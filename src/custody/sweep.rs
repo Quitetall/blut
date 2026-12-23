@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The sweep (docs/EXPORT_BOUNDARY.md §9): how a registry change reaches
+//! the jobs that are Open already, and the sidecars that relay them.
+//!
+//! Exports never need it: they revalidate every grant on every request
+//! (§6.2). The sidecars link only `blut-types` and cannot; they trust a job
+//! only while `<data>/custody-validated.json` records the registry files as
+//! they are now. Each run of the sweep:
+//!
+//! 1. reads each store's restriction epoch and the change rows its
+//!    triggers wrote since the last validation (any writer, raw SQL
+//!    included);
+//! 2. finds the Open jobs those changes affect: by path (a prefix query on
+//!    `custody_reads`), by record id, SHA-256, root or URL (through
+//!    `custody_grants`), by a record name newly withheld that their custody
+//!    inputs spell, and transitively through job grants;
+//! 3. re-judges each with the allow predicate, and appends `Revoked` to the
+//!    log of each that is no longer allowed;
+//! 4. writes `custody-validated.json` last, by atomic rename.
+//!
+//! A crash before step 4 leaves the validation stale, so the sidecars hold.
+//! A full sweep (no validation yet, an epoch that went back, `blut export
+//! sweep` without `--quick`) re-judges every Open job.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use blut_types::trust::{
+    CUSTODY_VALIDATED, CUSTODY_VALIDATED_SCHEMA, CustodyValidated, FileFingerprint, StoreEpoch,
+};
+
+use super::schema::{Change, Store};
+use super::{LogEntry, Reason, VerdictWord};
+use crate::error::{Result, TrainError};
+use crate::export::{ExportBoundary, Stores, Withholding};
+use crate::lineage_db::LineageDb;
+
+/// How much a sweep re-judges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The jobs the changes since the last validation affect; every Open
+    /// job when there is no usable validation.
+    Quick,
+    /// Every Open job.
+    Full,
+}
+
+/// What one sweep did.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Swept {
+    /// It re-judged every Open job.
+    pub full: bool,
+    /// How many Open jobs it re-judged.
+    pub checked: usize,
+    /// The jobs it revoked, in order.
+    pub revoked: Vec<String>,
+    /// It wrote `custody-validated.json`. False when a store's epoch is
+    /// unknown (its triggers are missing: `blut export migrate`) or the
+    /// stores kept changing under it; the sidecars then hold.
+    pub validated: bool,
+}
+
+/// The epochs a sweep read, and the change rows since the last validation.
+struct Delta {
+    epochs: Vec<StoreEpoch>,
+    changes: Vec<(Store, Change)>,
+    full: bool,
+}
+
+/// Run the sweep over `stores` (module docs).
+pub fn sweep(stores: &Stores, mode: Mode) -> Result<Swept> {
+    let mut swept = Swept::default();
+    for _ in 0..3 {
+        let before = fingerprints(stores);
+        let Some(delta) = revoke_affected(stores, mode, &mut swept)? else {
+            return Ok(swept);
+        };
+        if fingerprints(stores) == before {
+            write_validated(stores, delta.epochs, before)?;
+            swept.validated = true;
+            return Ok(swept);
+        }
+    }
+    Ok(swept)
+}
+
+/// Steps 1 to 3 of the sweep: revoke every Open job the changes since the
+/// last validation affect (all of them on a full sweep). `None` when a
+/// store's epoch is unknown: nothing can be validated.
+fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Option<Delta>> {
+    let Some(delta) = read_delta(stores, mode)? else {
+        return Ok(None);
+    };
+    swept.full |= delta.full;
+    let lineage = match stores.lineage.try_exists() {
+        Ok(true) => LineageDb::open_at(&stores.lineage)?,
+        Ok(false) => return Ok(Some(delta)),
+        Err(source) => {
+            return Err(TrainError::Io {
+                path: stores.lineage.clone(),
+                source,
+            });
+        }
+    };
+    let open: BTreeSet<String> = lineage
+        .custody_jobs()?
+        .into_iter()
+        .filter(|(_, effective)| *effective == VerdictWord::Open)
+        .map(|(job, _)| job)
+        .collect();
+    let epoch = delta.epochs.iter().map(|e| e.epoch).max().unwrap_or(0);
+    let boundary = ExportBoundary::open(&lineage, stores)?;
+    let mut pending: BTreeSet<String> = if delta.full {
+        open.clone()
+    } else {
+        affected(&lineage, &delta.changes)?
+    };
+    // A record name an Open job's inputs spell, newly withheld (§9 step 2).
+    let mut named: BTreeMap<String, Vec<Withholding>> = BTreeMap::new();
+    let changed_records: Vec<String> = if delta.full {
+        boundary.withheld_record_ids()?
+    } else {
+        delta
+            .changes
+            .iter()
+            .filter(|(_, c)| c.table == "datasets")
+            .map(|(_, c)| c.row.clone())
+            .collect()
+    };
+    let mut spellings: Vec<(String, String)> = Vec::new();
+    for id in changed_records {
+        if let Some(spelled) = boundary.withheld_record_spellings(&id)? {
+            spellings.extend(spelled.into_iter().map(|s| (id.clone(), s)));
+        }
+    }
+    if !spellings.is_empty() {
+        for job in &open {
+            let Some(text) = inputs_text(&stores.jobs.join(job)) else {
+                continue;
+            };
+            for (id, spelling) in &spellings {
+                if crate::export::spelled_in(&text, spelling) {
+                    named.entry(job.clone()).or_default().push(Withholding {
+                        code: super::ReasonCode::RestrictedRecord,
+                        pointer: String::new(),
+                        detail: format!("its inputs name the withheld record {id}"),
+                    });
+                    pending.insert(job.clone());
+                    break;
+                }
+            }
+        }
+    }
+    drop(boundary);
+    let mut revoked: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let boundary = ExportBoundary::open(&lineage, stores)?;
+        let mut newly = Vec::new();
+        for job in std::mem::take(&mut pending) {
+            if !open.contains(&job) || revoked.contains(&job) {
+                continue;
+            }
+            swept.checked += 1;
+            let reasons = match named.get(&job) {
+                Some(reasons) => reasons.clone(),
+                None => boundary.job_reasons(&job)?.as_ref().clone(),
+            };
+            if reasons.is_empty() {
+                continue;
+            }
+            revoke(stores, &lineage, &job, epoch, &reasons)?;
+            revoked.insert(job.clone());
+            swept.revoked.push(job.clone());
+            newly.push(job);
+        }
+        if newly.is_empty() {
+            break;
+        }
+        // Transitively: the Open jobs granted or reading through a job just
+        // revoked.
+        for job in newly {
+            pending.extend(lineage.open_jobs_naming("job", &job)?);
+            pending.extend(lineage.open_jobs_naming("run", &job)?);
+        }
+    }
+    Ok(Some(delta))
+}
+
+/// Step 1: each store's epoch now, and the change rows since the last
+/// validation. `None` when a store's epoch is unknown.
+fn read_delta(stores: &Stores, mode: Mode) -> Result<Option<Delta>> {
+    let previous = read_validated(&stores.data);
+    let mut delta = Delta {
+        epochs: Vec::new(),
+        changes: Vec::new(),
+        full: mode == Mode::Full || previous.is_none(),
+    };
+    for (path, store) in [
+        (&stores.datasets, Store::Registry),
+        (&stores.models, Store::Models),
+    ] {
+        let conn = match store {
+            Store::Registry => crate::datasets_db::open_read_only_at(path)?,
+            Store::Models => crate::model_registry::open_read_only(path)?,
+        };
+        let epoch = match conn {
+            None => 0,
+            Some(conn) => {
+                let Some(epoch) = super::schema::restriction_epoch(&conn, store)? else {
+                    tracing::warn!(
+                        "custody sweep: {} has no restriction epoch (run `blut export \
+                         migrate`); the sidecars hold",
+                        path.display()
+                    );
+                    return Ok(None);
+                };
+                let before = previous
+                    .as_ref()
+                    .and_then(|v| v.epochs.iter().find(|e| e.path == *path).map(|e| e.epoch));
+                match before {
+                    Some(before) if before <= epoch => {
+                        if !delta.full {
+                            delta.changes.extend(
+                                super::schema::changes_since(&conn, before)?
+                                    .into_iter()
+                                    .map(|change| (store, change)),
+                            );
+                        }
+                    }
+                    _ => delta.full = true,
+                }
+                epoch
+            }
+        };
+        delta.epochs.push(StoreEpoch {
+            path: path.clone(),
+            epoch,
+        });
+    }
+    Ok(Some(delta))
+}
+
+/// Step 2: the Open jobs the change rows name, by path, record, bytes,
+/// root, URL or model.
+fn affected(lineage: &LineageDb, changes: &[(Store, Change)]) -> Result<BTreeSet<String>> {
+    let mut jobs = BTreeSet::new();
+    for (_, change) in changes {
+        if let Some(path) = change.path.as_deref().filter(|p| !p.is_empty()) {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+            jobs.extend(lineage.open_jobs_reading_near(path)?);
+            if let Some(canonical) = canonical.to_str().filter(|c| *c != path) {
+                jobs.extend(lineage.open_jobs_reading_near(canonical)?);
+            }
+        }
+        if let Some(sha) = change.sha256.as_deref().filter(|s| !s.is_empty()) {
+            let sha = sha.to_ascii_lowercase();
+            for kind in ["sha256", "hash", "model"] {
+                jobs.extend(lineage.open_jobs_naming(kind, &sha)?);
+            }
+        }
+        match change.table.as_str() {
+            "datasets" => jobs.extend(lineage.open_jobs_naming("record", &change.row)?),
+            "open_roots" => {
+                if let Some((kind, value)) = change.row.split_once(':') {
+                    let kind = if kind == "path" { "root" } else { "url" };
+                    jobs.extend(lineage.open_jobs_naming(kind, value)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(jobs)
+}
+
+/// The text of every input the job in `dir` was judged on, its runtime
+/// additions included; `None` when they cannot be read.
+fn inputs_text(dir: &Path) -> Option<String> {
+    let record = super::record::read_record(dir).ok()??;
+    let mut text =
+        serde_json::to_string(&super::record::read_inputs(dir, &record).ok()?.inputs).ok()?;
+    for (_, _, inputs) in super::record::read_runtime_inputs(dir).ok()? {
+        text.push('\n');
+        text.push_str(&serde_json::to_string(&inputs.inputs).ok()?);
+    }
+    Some(text)
+}
+
+/// Step 3 for one job: append `Revoked` to its log, and mirror its
+/// effective custody. A job whose directory is pruned is revoked in the
+/// mirror only.
+fn revoke(
+    stores: &Stores,
+    lineage: &LineageDb,
+    job: &str,
+    epoch: u64,
+    reasons: &[Withholding],
+) -> Result<()> {
+    let dir = stores.jobs.join(job);
+    if crate::export::looks_like_job_id(job) && dir.is_dir() {
+        let reasons = reasons
+            .iter()
+            .map(|reason| Reason {
+                code: reason.code,
+                origin: None,
+                pointer: reason.pointer.clone(),
+            })
+            .collect();
+        super::record::append_log(
+            &dir,
+            &LogEntry::Revoked {
+                at_unix: now_unix(),
+                epoch,
+                reasons,
+            },
+        )?;
+    }
+    lineage.set_custody_effective(job, VerdictWord::Restricted)
+}
+
+/// The stat fingerprint of each registry and model-registry file, and of
+/// its `-wal` (§5.7): `None` for one that does not exist.
+fn fingerprints(stores: &Stores) -> Vec<FileFingerprint> {
+    let mut out = Vec::new();
+    for db in [&stores.datasets, &stores.models] {
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        for path in [db.clone(), wal] {
+            let stat = std::fs::metadata(&path)
+                .ok()
+                .map(|meta| crate::datasets_db::stat_identity(&meta));
+            out.push(FileFingerprint { path, stat });
+        }
+    }
+    out
+}
+
+/// The last validation the sweep wrote, when it reads.
+fn read_validated(data: &Path) -> Option<CustodyValidated> {
+    let text = std::fs::read_to_string(data.join(CUSTODY_VALIDATED)).ok()?;
+    serde_json::from_str::<CustodyValidated>(&text)
+        .ok()
+        .filter(|v| v.schema == CUSTODY_VALIDATED_SCHEMA)
+}
+
+/// Step 4: write `custody-validated.json` by atomic rename.
+fn write_validated(
+    stores: &Stores,
+    epochs: Vec<StoreEpoch>,
+    files: Vec<FileFingerprint>,
+) -> Result<()> {
+    let validated = CustodyValidated {
+        schema: CUSTODY_VALIDATED_SCHEMA.to_string(),
+        epochs,
+        files,
+        validated_unix: now_unix(),
+    };
+    std::fs::create_dir_all(&stores.data).map_err(|source| TrainError::Io {
+        path: stores.data.clone(),
+        source,
+    })?;
+    let path = stores.data.join(CUSTODY_VALIDATED);
+    let tmp = stores
+        .data
+        .join(format!(".{CUSTODY_VALIDATED}.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec_pretty(&validated)?;
+    std::fs::write(&tmp, body)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|source| TrainError::Io { path, source })
+}
+
+/// After a registry or model-registry write blut makes on `conn` (§9: in
+/// the same command): a quick sweep of the stores that database belongs to.
+/// A database that is not a store's (a test's scratch file) is left alone.
+/// A sweep that fails is logged: the write stands, and the sidecars hold
+/// until a sweep validates it.
+pub(crate) fn after_write(conn: &rusqlite::Connection) {
+    let Some(db) = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from) else {
+        return;
+    };
+    let Some(stores) = stores_of(&db) else {
+        return;
+    };
+    if let Err(error) = sweep(&stores, Mode::Quick) {
+        tracing::warn!(
+            "custody sweep after a write to {}: {error}; the sidecars hold until `blut export \
+             sweep` validates the stores",
+            db.display()
+        );
+    }
+}
+
+/// The stores the database file `db` is the registry or model registry
+/// of: this host's, or those of the data directory it lies in.
+fn stores_of(db: &Path) -> Option<Stores> {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let db = canonical(db);
+    let holds =
+        |stores: &Stores| canonical(&stores.datasets) == db || canonical(&stores.models) == db;
+    if let Ok(host) = Stores::from_env()
+        && holds(&host)
+    {
+        return Some(host);
+    }
+    let under = Stores::under(db.parent()?);
+    holds(&under).then_some(under)
+}
+
+/// What `blut export migrate` did.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Migrated {
+    /// The job directories whose `custody` word it rewrote to `restricted`.
+    pub rewritten: Vec<String>,
+    /// The first sweep.
+    pub swept: Swept,
+}
+
+/// `blut export migrate` (§12): install the registry tables and triggers,
+/// rewrite every legacy `custody` word to `restricted`, and write the first
+/// `custody-validated.json`. Idempotent.
+pub fn migrate(stores: &Stores) -> Result<Migrated> {
+    if let Some(parent) = stores.datasets.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| TrainError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    // Opening each for writing installs its custody tables and triggers.
+    drop(crate::datasets_db::open_at(&stores.datasets)?);
+    drop(crate::model_registry::open_at(&stores.models)?);
+    let mut migrated = Migrated::default();
+    match std::fs::read_dir(&stores.jobs) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|source| TrainError::Io {
+                    path: stores.jobs.clone(),
+                    source,
+                })?;
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                // A v2 job's word is `v2`, and its record says the rest.
+                let word = dir.join(blut_types::trust::CUSTODY_MARKER);
+                if !word.exists() || dir.join(super::CUSTODY_RECORD).exists() {
+                    continue;
+                }
+                if crate::jobs::record_custody_at(&dir, blut_types::trust::DataClass::Restricted)? {
+                    migrated
+                        .rewritten
+                        .push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(TrainError::Io {
+                path: stores.jobs.clone(),
+                source,
+            });
+        }
+    }
+    migrated.rewritten.sort();
+    migrated.swept = sweep(stores, Mode::Full)?;
+    Ok(migrated)
+}
+
+/// What `blut lineage reindex` runs after it indexes (§9, §12): the first
+/// time, before any validation was written, [`migrate`]; after that a full
+/// [`sweep`].
+pub fn after_reindex(stores: &Stores) -> Result<Swept> {
+    if stores.data.join(CUSTODY_VALIDATED).exists() {
+        sweep(stores, Mode::Full)
+    } else {
+        migrate(stores).map(|migrated| migrated.swept)
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Whether `custody-validated.json` records every store file as it is now:
+/// what the sidecars check last (§9).
+#[cfg(test)]
+pub(crate) fn validation_is_fresh(stores: &Stores) -> bool {
+    let Some(validated) = read_validated(&stores.data) else {
+        return false;
+    };
+    !validated.files.is_empty()
+        && validated.files.iter().all(|file| {
+            let now: Option<super::StatIdentity> = std::fs::metadata(&file.path)
+                .ok()
+                .map(|meta| crate::datasets_db::stat_identity(&meta));
+            now == file.stat
+        })
+}
+
+/// Steps 1 to 3 alone, as a sweep that crashed before it wrote the
+/// validation would leave the stores.
+#[cfg(test)]
+pub(crate) fn revoke_without_validating(stores: &Stores) -> Result<Swept> {
+    let mut swept = Swept::default();
+    revoke_affected(stores, Mode::Quick, &mut swept)?;
+    Ok(swept)
+}

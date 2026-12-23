@@ -127,17 +127,37 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
         stages.entry(i64::from(node_idx)).or_insert(stage);
     }
     db.record_node_stages(job_id, &stages.into_iter().collect::<Vec<_>>())?;
-    // What the run read, for the export boundary's taint rule. A job whose
-    // records cannot be read is unscanned, an earlier scan forgotten, and
-    // the boundary withholds it.
-    match super::bridge::scan_job_reads(&job_dir) {
-        Some(reads) => {
-            let tenant_marked = job_dir.join("tenant").is_file();
-            db.record_run_scan(job_id, tenant_marked, &reads)?;
-        }
-        None => db.forget_run_scan(job_id)?,
-    }
+    // The job's custody record (docs/EXPORT_BOUNDARY.md §5.6), mirrored so
+    // the allow predicate still judges the job once its directory is pruned.
+    mirror_job_custody(&db, &job_dir);
     Ok(())
+}
+
+/// Mirror the custody record of the job in `job_dir` into `db`, with its
+/// effective custody from its log. A job with no v2 record (a legacy job)
+/// has nothing to mirror. A record that cannot be read or trusted, or that
+/// the index already holds with another digest, is not mirrored and is
+/// logged: the predicate withholds that job whatever the index holds.
+pub(crate) fn mirror_job_custody(db: &LineageDb, job_dir: &Path) {
+    let mirrored = (|| -> Result<()> {
+        let Some(record) = crate::custody::record::read_record(job_dir)? else {
+            return Ok(());
+        };
+        let path = job_dir.join(crate::custody::CUSTODY_RECORD);
+        let bytes = std::fs::read(&path).map_err(|source| TrainError::Io { path, source })?;
+        let digest = faster_hex::hex_string(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let effective = match crate::custody::record::read_log(job_dir) {
+            Ok(log) => crate::custody::effective(Some(&record), &log),
+            Err(_) => crate::custody::VerdictWord::Restricted,
+        };
+        db.mirror_custody(&record, &digest, effective)
+    })();
+    if let Err(error) = mirrored {
+        tracing::warn!(
+            "custody record of {} not mirrored: {error}",
+            job_dir.display()
+        );
+    }
 }
 
 /// Best-effort `git rev-parse HEAD` of the working tree (None if not a repo).

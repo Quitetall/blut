@@ -716,9 +716,12 @@ fn sla_check_judges_each_breaching_job_and_no_other() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dirs = IsolatedDirs::new();
+    // Legacy jobs, recorded by their markers alone. The allowlist withholds
+    // a legacy job until its owner attests it (docs/EXPORT_BOUNDARY.md §8),
+    // so each open one is attested; its marker still reads Internal.
     let launch = |job: &str, tenant: &str, custody: DataClass, recipe: &str| {
-        let tenant = crate::tenant::Tenant::parse(tenant).unwrap();
-        crate::jobs::write_markers_in(&crate::paths::job_dir(job).unwrap(), &tenant, custody)
+        let parsed = crate::tenant::Tenant::parse(tenant).unwrap();
+        crate::jobs::write_markers_in(&crate::paths::job_dir(job).unwrap(), &parsed, custody)
             .unwrap();
         crate::jobs::write_provenance(job, None).unwrap();
         let path = crate::paths::job_dir(job).unwrap().join("provenance.json");
@@ -727,6 +730,10 @@ fn sla_check_judges_each_breaching_job_and_no_other() {
         std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
         crate::jobs::write_state(job, crate::jobs::JobState::Done).unwrap();
         ingest_job(job, recipe, "done").unwrap();
+        if custody != DataClass::Restricted {
+            let stores = crate::export::Stores::from_env().unwrap();
+            crate::custody::attest::attest(&stores, job, "reads only open data", "test").unwrap();
+        }
     };
     let open = "20261223-010203-000000011";
     let tainted = "20261223-010203-000000012";
@@ -831,7 +838,7 @@ fn final_metrics_for_nodes_reads_only_the_named_nodes() {
 /// A db written before ingest lowercased hashes may hold a restricted run's
 /// artifact and edge rows in capitals. `producers_of` matches lowercased
 /// hashes with `=`, so it missed them, and the export judged the bytes by the
-/// unrestricted run alone: it showed them and the unrestricted run's input.
+/// unrestricted run alone, and showed them.
 /// Opening the db for writing lowercases those rows; a read-only open refuses
 /// the db until then.
 #[test]
@@ -845,9 +852,10 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
             .unwrap();
         db.record_run(&run_in("job-model", "research/dev")).unwrap();
         db.record_artifact(&art("job-open", 2, "shared")).unwrap();
-        db.record_edge(&edge("job-open", 2, "open-input", "shared"))
-            .unwrap();
         db.record_artifact(&art("job-model", 1, "model")).unwrap();
+        // Each stage's file list is known (D2).
+        db.record_artifact_digests("shared", &[]).unwrap();
+        db.record_artifact_digests("model", &[]).unwrap();
         db.record_edge(&edge("job-model", 1, "shared", "model"))
             .unwrap();
         // As a binary from before ingest lowercased hashes wrote them: the
@@ -873,8 +881,8 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
         "{refused}"
     );
 
-    // The runs that are not restricted were scanned at ingest; nothing they
-    // read is restricted, so only the clinical run's rows withhold.
+    // The runs that are not restricted carry an Open v2 custody record
+    // that read nothing; only the clinical run's rows withhold.
     let stores = crate::export::Stores::under(dir.path());
     let exported = |db: &LineageDb| -> Vec<String> {
         let boundary = crate::export::ExportBoundary::open(db, &stores).unwrap();
@@ -889,7 +897,7 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
     };
     let db = LineageDb::open_at(&path).unwrap();
     for job in ["job-open", "job-model"] {
-        db.record_run_scan(job, false, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
     assert_eq!(exported(&db), ["model"]);
     let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();

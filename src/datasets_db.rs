@@ -195,6 +195,10 @@ pub fn open_at(path: &Path) -> Result<Connection> {
     apply_pragma_with_retry(&conn, "PRAGMA synchronous=NORMAL");
     conn.execute_batch(CREATE_SCHEMA)
         .map_err(|e| TrainError::other(format!("create datasets schema: {e}")))?;
+    // The open roots, the stat cache, the restriction epoch and its
+    // triggers (docs/EXPORT_BOUNDARY.md §5.5): every write to a table the
+    // export boundary reads, by any writer, bumps the epoch.
+    crate::custody::schema::install(&conn, crate::custody::schema::Store::Registry)?;
     Ok(conn)
 }
 
@@ -349,7 +353,11 @@ pub fn add(conn: &Connection, rec: &DatasetRecord) -> Result<()> {
         ],
     );
     match r {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            record_stat(conn, rec)?;
+            crate::custody::sweep::after_write(conn);
+            Ok(())
+        }
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -469,7 +477,77 @@ pub fn remove(conn: &Connection, name: &str) -> Result<bool> {
     let n = conn
         .execute("DELETE FROM datasets WHERE name = ?", params![name])
         .map_err(|e| TrainError::other(format!("DELETE: {e}")))?;
+    if n > 0 {
+        crate::custody::sweep::after_write(conn);
+    }
     Ok(n > 0)
+}
+
+/// The stat identity of a file (docs/EXPORT_BOUNDARY.md §3.4): what the
+/// stat cache and `custody-validated.json` compare.
+pub(crate) fn stat_identity(meta: &std::fs::Metadata) -> crate::custody::StatIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        crate::custody::StatIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_ns: meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+        crate::custody::StatIdentity {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_ns,
+        }
+    }
+}
+
+/// Record the stat identity of a file record's bytes as registered, so a
+/// launch that reads it need not hash it again while it is unchanged
+/// (§3.4). A directory record, a path that is gone, or a database opened
+/// without the custody tables records none.
+fn record_stat(conn: &Connection, rec: &DatasetRecord) -> Result<()> {
+    let cache: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dataset_stat')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| TrainError::other(format!("look up the stat cache: {e}")))?;
+    let Ok(meta) = std::fs::metadata(&rec.source_path) else {
+        return Ok(());
+    };
+    if !cache {
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let stat = stat_identity(&meta);
+    let int = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT OR REPLACE INTO dataset_stat (sha256, dev, ino, size, mtime_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rec.sha256.to_ascii_lowercase(),
+            int(stat.dev),
+            int(stat.ino),
+            int(stat.size),
+            stat.mtime_ns
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| TrainError::other(format!("record dataset stat: {e}")))
 }
 
 fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<DatasetRecord> {
