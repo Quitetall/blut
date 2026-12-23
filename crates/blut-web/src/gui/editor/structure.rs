@@ -12,14 +12,17 @@ use std::ops::ControlFlow;
 
 use blut::framework::plan_spec::PlanSpec;
 
-use crate::gui::types::{Diagnostic, Severity};
+use crate::gui::types::{Diagnostic, Severity, bounded};
 
 /// Parse `text` as a PlanSpec. A refusal is one diagnostic with serde's
-/// message and its line and column.
+/// message, which ends with its line and column, cut by [`bounded`].
 pub fn parse(text: &str) -> Result<PlanSpec, Vec<Diagnostic>> {
-    // serde's message already ends "at line L column C".
-    serde_json::from_str::<PlanSpec>(text)
-        .map_err(|e| vec![Diagnostic::error(format!("not a PlanSpec: {e}"))])
+    serde_json::from_str::<PlanSpec>(text).map_err(|e| {
+        vec![Diagnostic::error(format!(
+            "not a PlanSpec: {}",
+            bounded(&e)
+        ))]
+    })
 }
 
 /// The most diagnostics [`check`] reports. Past it the check stops and adds
@@ -210,6 +213,35 @@ mod tests {
         assert!(why[0].message.contains("unknown field `colour`"), "{why:?}");
         assert!(why[0].message.contains("line 2"), "{why:?}");
         assert!(parse("[]").is_err());
+    }
+
+    /// serde quotes an unexpected string whole, each U+007F as `\u{7f}`:
+    /// 12.6 MB of message for a 2 MiB buffer before. The refusal keeps the
+    /// start of the message and its end, which says what was expected and
+    /// where.
+    #[test]
+    fn a_parse_refusal_keeps_the_start_and_end_of_a_long_message() {
+        let text = format!(
+            "{{\"name\":\"x\",\"nodes\":\"{}\"}}",
+            "\u{7f}".repeat(crate::gui::types::MAX_FILE_BYTES - 32)
+        );
+        let why = parse(&text).unwrap_err();
+        assert_eq!(why.len(), 1);
+        let message = &why[0].message;
+        assert!(
+            message.len() <= crate::gui::types::MAX_MESSAGE_BYTES + 64,
+            "{}",
+            message.len()
+        );
+        assert!(
+            message.starts_with("not a PlanSpec: invalid type: string \"\\u{7f}\\u{7f}"),
+            "{message}"
+        );
+        assert!(message.contains(" bytes left out ...] "), "{message}");
+        assert!(
+            message.contains("\", expected a sequence at line 1 column "),
+            "{message}"
+        );
     }
 
     #[test]

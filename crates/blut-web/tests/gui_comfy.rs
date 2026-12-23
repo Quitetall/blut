@@ -732,6 +732,41 @@ async fn the_export_route_returns_the_prompt_or_every_refusal() {
     assert!(answer["error"].is_string(), "{answer:#}");
 }
 
+/// A body that is not the route's request is refused (422) with axum's
+/// message cut, as every GUI parse message is: serde quotes a string it did
+/// not expect whole, each U+007F as `\u{7f}`, and the answer escaped that
+/// again. A 2 MB export body gave a 14 MB refusal before.
+#[tokio::test]
+async fn a_body_that_is_not_the_request_is_refused_in_a_few_bytes() {
+    let web = web();
+    let body = format!(
+        r#"{{"spec":{{"name":"x","nodes":"{}"}}}}"#,
+        "\u{7f}".repeat(1_999_000)
+    );
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/comfy/export")
+        .header("host", HOST)
+        .header("origin", "http://127.0.0.1:7838")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let response = web.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 << 20)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(bytes.len() < 4096, "{}", bytes.len());
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("invalid type: string \"\\u{7f}"), "{error}");
+    assert!(error.contains(" bytes left out ...] "), "{error}");
+    assert!(error.contains("expected a sequence"), "{error}");
+}
+
 // ── the commands ────────────────────────────────────────────────────
 
 struct Ran {

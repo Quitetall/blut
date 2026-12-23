@@ -36,18 +36,31 @@
 //! And only a few run at once ([`slots`]): at most
 //! [`slots::CONCURRENT_TOOLS`] tools, and [`slots::CONCURRENT_WORK`] plans
 //! parsed, checked, edited and rendered in process, on the blocking pool. A
-//! request that finds no free slot is refused (503) before it does anything.
+//! request's body is read first, as bytes and at most `BODY_LIMIT` of them
+//! (twice a file and 64 KiB), in one of [`slots::CONCURRENT_INTAKE`] intake
+//! slots and within [`slots::BODY_TIMEOUT`] (408 after), so slow clients
+//! hold a few bodies at most and no other slot. Nothing in it is parsed, and
+//! no workspace file is read, until the request holds its slot: a request
+//! that finds none free is refused (503) then, having cost no more than its
+//! body. Parsing can cost many times the body (a `serde_json` value of
+//! nested arrays takes about 60 times their text), so it is work that only
+//! a slot may do, and a slot's parse is bounded by the body: about 60 times
+//! `BODY_LIMIT` at the most. What is only passed on is never parsed: an
+//! `apply`'s edits are counted and measured as the text sent before any is
+//! parsed, and a script's `args` go to `blut-dsl` as sent.
 
 use std::ffi::OsString;
 use std::sync::{Arc, LazyLock};
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use blut::framework::plan_spec::PlanSpec;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use super::security::{self, GuiPrincipal};
 use super::types::{self, Diagnostic, FileKind, FileVersion, MAX_FILE_BYTES, OverBudget};
@@ -69,10 +82,14 @@ use layout::Layout;
 /// can always be sent back.
 const BODY_LIMIT: usize = 2 * MAX_FILE_BYTES + 64 * 1024;
 
-/// Read the request body as JSON `T`, refusing (as an [`ApiError`]) a body
-/// that is not `application/json`, is over [`BODY_LIMIT`], or does not
-/// parse.
-async fn json_body<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, ApiError> {
+/// Read the request body as bytes, refusing (as an [`ApiError`]) a body
+/// that is not `application/json` or is over [`BODY_LIMIT`]. The body is
+/// read in an intake slot ([`slots::Capacity::intake`], 503 when none is
+/// free) and within [`slots::Capacity::body_timeout`] (408 after), so a
+/// flood of slow bodies holds no more than a few of them, and a stalled one
+/// holds its slot that long at most. Nothing in it is parsed: a route takes
+/// its slot next, then calls [`parse_body`].
+async fn read_body(gui: &GuiState, request: Request) -> Result<Bytes, ApiError> {
     let is_json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -85,29 +102,49 @@ async fn json_body<T: serde::de::DeserializeOwned>(request: Request) -> Result<T
             "send the request body as application/json",
         ));
     }
-    let bytes = axum::body::to_bytes(request.into_body(), BODY_LIMIT)
-        .await
-        .map_err(|e| {
-            let inner = e.into_inner();
-            if inner
-                .downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some()
-            {
-                ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("the request body is over {BODY_LIMIT} bytes"),
-                )
-            } else {
-                ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("could not read the request body: {inner}"),
-                )
-            }
-        })?;
-    serde_json::from_slice(&bytes).map_err(|e| {
+    let _intake = gui.editor.intake.take()?;
+    let timeout = gui.editor.body_timeout;
+    let read = tokio::time::timeout(
+        timeout,
+        axum::body::to_bytes(request.into_body(), BODY_LIMIT),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::REQUEST_TIMEOUT,
+            format!(
+                "the request body did not arrive within {} ms",
+                timeout.as_millis()
+            ),
+        )
+    })?;
+    read.map_err(|e| {
+        let inner = e.into_inner();
+        if inner
+            .downcast_ref::<http_body_util::LengthLimitError>()
+            .is_some()
+        {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("the request body is over {BODY_LIMIT} bytes"),
+            )
+        } else {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("could not read the request body: {inner}"),
+            )
+        }
+    })
+}
+
+/// `body` (from [`read_body`]) as JSON `T`, which may borrow from it, or a
+/// refusal (422) with serde's message, cut by [`types::bounded`]. Call it
+/// only while holding the slot the work needs.
+fn parse_body<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("bad request body: {e}"),
+            format!("bad request body: {}", types::bounded(&e)),
         )
     })
 }
@@ -160,8 +197,12 @@ fn render(spec: PlanSpec) -> Result<(String, PlanView), OverBudget> {
     Ok((text, view))
 }
 
-/// The refusal (413) of a plan that [`render`] refused.
-fn too_large(_: OverBudget) -> ApiError {
+/// The refusal (413) of a plan that [`render`] refused, with the plan's
+/// structural `diagnostics` after [`over_limit`]'s, as [`view_of`] lists
+/// them: the raw view shows a refused buffer's diagnostics, not the error,
+/// and a plan too large to show is still one whose problems can be fixed in
+/// its text.
+fn too_large(diagnostics: Vec<Diagnostic>) -> ApiError {
     ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         format!(
@@ -169,6 +210,21 @@ fn too_large(_: OverBudget) -> ApiError {
              so the editor cannot show it as a graph or save it"
         ),
     )
+    .with_diagnostics(with_over_limit(diagnostics))
+}
+
+/// The diagnostic, listed first, of a plan [`render`] refused.
+fn over_limit() -> Diagnostic {
+    Diagnostic::error(format!(
+        "the plan's canonical text is over the {MAX_FILE_BYTES}-byte limit, \
+         so there is no graph view: edit the text"
+    ))
+}
+
+/// `diagnostics` with [`over_limit`] first.
+fn with_over_limit(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    diagnostics.insert(0, over_limit());
+    diagnostics
 }
 
 /// Refuse (413) a buffer over [`MAX_FILE_BYTES`] before it is parsed: no
@@ -208,29 +264,20 @@ struct Viewed {
 fn view_of(text: &str) -> Viewed {
     match structure::parse(text) {
         Ok(spec) => {
-            let mut diagnostics = structure::check(&spec);
+            let diagnostics = structure::check(&spec);
             match render(spec) {
                 Ok((canonical, plan)) => Viewed {
                     plan: Some(plan),
                     canonical: Some(canonical == text),
                     diagnostics,
                 },
-                Err(_) => {
-                    diagnostics.insert(
-                        0,
-                        Diagnostic::error(format!(
-                            "the plan's canonical text is over the {MAX_FILE_BYTES}-byte limit, \
-                             so there is no graph view: edit the text"
-                        )),
-                    );
-                    // The canonical text is longer than any file, so it is
-                    // not this one.
-                    Viewed {
-                        plan: None,
-                        canonical: Some(false),
-                        diagnostics,
-                    }
-                }
+                // The canonical text is longer than any file, so it is not
+                // this one.
+                Err(_) => Viewed {
+                    plan: None,
+                    canonical: Some(false),
+                    diagnostics: with_over_limit(diagnostics),
+                },
             }
         }
         Err(diagnostics) => Viewed {
@@ -301,7 +348,7 @@ pub(crate) async fn open_file(
     query: Result<Query<PathQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(PathQuery { path }) =
-        query.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.body_text()))?;
+        query.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, types::bounded(&e)))?;
     let slot = gui.editor.work.take()?;
     let (bytes, version) = gui.workspace.read(&path)?;
     slot.run_blocking(move || {
@@ -321,7 +368,7 @@ pub(crate) async fn open_file(
             FileKind::Unknown => {
                 let why = serde_json::from_str::<serde::de::IgnoredAny>(&text)
                     .err()
-                    .map(|e| format!("not JSON: {e}"))
+                    .map(|e| format!("not JSON: {}", types::bounded(&e)))
                     .unwrap_or_else(|| "not a file the editor knows".to_string());
                 Viewed {
                     plan: None,
@@ -388,15 +435,21 @@ pub(crate) async fn save_file(
 ) -> Result<Response, ApiError> {
     // Authorize (and audit) before the body is even read.
     security::enforce(&gui, &principal, blut::rbac::Action::PlanEdit)?;
-    let req: SaveRequest = json_body(request).await?;
-    // The slot is taken before anything is written, so a busy server
-    // refuses a save whole rather than write it and fail to answer.
+    let body = read_body(&gui, request).await?;
+    // The slot is taken before the body is parsed or anything is written,
+    // so a busy server refuses a save whole rather than write it and fail
+    // to answer.
     let slot = gui.editor.work.take()?;
     slot.run_blocking(move || {
+        let req: SaveRequest = parse_body(&body)?;
+        drop(body);
         if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(&req.text) {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                format!("the text is not JSON, so it was not saved: {e}"),
+                format!(
+                    "the text is not JSON, so it was not saved: {}",
+                    types::bounded(&e)
+                ),
             ));
         }
         let (version, written) =
@@ -434,13 +487,106 @@ pub(crate) async fn save_file(
 /// `POST /api/plan/apply`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ApplyRequest {
+pub(crate) struct ApplyRequest<'a> {
     /// The buffer: a PlanSpec's JSON text.
     text: String,
-    /// The edits, in order. None: parse and lay out only, the structural
-    /// check the raw view runs as it is typed.
-    #[serde(default)]
-    ops: Vec<ops::EditOp>,
+    /// The edits ([`ops::EditOp`]), in order, as the JSON text sent: counted
+    /// and measured, and the buffer's size checked, before any is parsed,
+    /// since an edit's args parse to many times their text. None: parse and
+    /// lay out only, the structural check the raw view runs as it is typed.
+    #[serde(default, borrow)]
+    ops: Sent<'a>,
+}
+
+/// An `apply`'s edits as sent: the first [`ops::MAX_OPS`], each as its JSON
+/// text borrowed from the body, and how many there were. Each past the cap
+/// is read past and only counted, so counting a list of millions holds
+/// nothing.
+#[derive(Debug, Default)]
+struct Sent<'a> {
+    kept: Vec<&'a RawValue>,
+    count: usize,
+}
+
+impl Sent<'_> {
+    /// Refuse (413) more than [`ops::MAX_OPS`] edits, or edits longer
+    /// together than [`ops::MAX_EDIT_BYTES`], before any is parsed.
+    fn within_limits(&self) -> Result<(), ApiError> {
+        if self.count > ops::MAX_OPS {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "{} edits in one request; at most {} are applied at once",
+                    self.count,
+                    ops::MAX_OPS
+                ),
+            ));
+        }
+        let bytes: usize = self.kept.iter().map(|op| op.get().len()).sum();
+        if bytes > ops::MAX_EDIT_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "the edits are {bytes} bytes of JSON; at most {} are applied at once",
+                    ops::MAX_EDIT_BYTES
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Each edit parsed, or a refusal (422) naming the first that is not
+    /// one.
+    fn parse(&self) -> Result<Vec<ops::EditOp>, ApiError> {
+        self.kept
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                serde_json::from_str::<ops::EditOp>(op.get()).map_err(|e| {
+                    ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("bad request body: edit {i}: {}", types::bounded(&e)),
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Sent<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Visit<'a> {
+            type Value = Sent<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of edits")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut sent = Sent::default();
+                loop {
+                    let more = if sent.kept.len() < ops::MAX_OPS {
+                        seq.next_element::<&'a RawValue>()?
+                            .map(|op| sent.kept.push(op))
+                            .is_some()
+                    } else {
+                        seq.next_element::<serde::de::IgnoredAny>()?.is_some()
+                    };
+                    if !more {
+                        return Ok(sent);
+                    }
+                    sent.count += 1;
+                }
+            }
+        }
+
+        deserializer.deserialize_seq(Visit(std::marker::PhantomData))
+    }
 }
 
 /// The answer to `POST /api/plan/apply`.
@@ -460,41 +606,44 @@ pub struct Edited {
 }
 
 /// `POST /api/plan/apply`: apply graph edits to a plan, writing nothing.
-/// A buffer over [`MAX_FILE_BYTES`], more than [`ops::MAX_OPS`] edits, or an
-/// edited plan whose canonical text is over [`MAX_FILE_BYTES`], is refused
-/// (413).
+/// A buffer over [`MAX_FILE_BYTES`], more than [`ops::MAX_OPS`] edits, edits
+/// over [`ops::MAX_EDIT_BYTES`] together, or an edited plan whose canonical
+/// text is over [`MAX_FILE_BYTES`], is refused (413); the last with the
+/// edited plan's structural diagnostics, as `open` lists them. The body is
+/// parsed, and the edits counted and measured before any is parsed, only in
+/// a `work` slot.
 pub(crate) async fn apply(
     State(gui): State<Arc<GuiState>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let req: ApplyRequest = json_body(request).await?;
-    within_file_limit(&req.text)?;
-    if req.ops.len() > ops::MAX_OPS {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "{} edits in one request; at most {} are applied at once",
-                req.ops.len(),
-                ops::MAX_OPS
-            ),
-        ));
-    }
+    let body = read_body(&gui, request).await?;
     let slot = gui.editor.work.take()?;
     slot.run_blocking(move || {
-        let spec = structure::parse(&req.text).map_err(|d| {
+        let (text, edits) = {
+            let ApplyRequest { text, ops: sent } = parse_body(&body)?;
+            within_file_limit(&text)?;
+            sent.within_limits()?;
+            (text, sent.parse()?)
+        };
+        drop(body);
+        let spec = structure::parse(&text).map_err(|d| {
             ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "the buffer is not a PlanSpec",
             )
             .with_diagnostics(d)
         })?;
-        let canonical = is_canonical_text(&spec, &req.text);
-        let edited = ops::apply(spec, &req.ops).map_err(|d| {
+        let canonical = is_canonical_text(&spec, &text);
+        drop(text);
+        let edited = ops::apply(spec, &edits).map_err(|d| {
             ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "the edit was refused")
                 .with_diagnostics(d)
         })?;
         let diagnostics = structure::check(&edited.spec);
-        let (text, plan) = render(edited.spec).map_err(too_large)?;
+        let (text, plan) = match render(edited.spec) {
+            Ok(rendered) => rendered,
+            Err(_) => return Err(too_large(diagnostics)),
+        };
         Ok(Json(Edited {
             text,
             canonical,
@@ -518,7 +667,10 @@ pub(crate) struct CheckRequest {
 /// The answer to `POST /api/plan/check`.
 #[derive(Debug, Serialize)]
 pub struct Checked {
-    /// The CLI's `blut.plan-check/v1` verdict, as it printed it.
+    /// The CLI's `blut.plan-check/v1` verdict, as it printed it, but for its
+    /// `error`, which is cut as every parse message is
+    /// ([`types::bounded`]): the CLI's refusal quotes the buffer, up to 7
+    /// times its length.
     pub verdict: serde_json::Value,
     /// The CLI's exit code (0: accepted); `null` when a signal ended it.
     pub exit_code: Option<i32>,
@@ -526,18 +678,21 @@ pub struct Checked {
     pub stderr: String,
 }
 
-/// `POST /api/plan/check`: `<cli> plan check <scratch> --json`, verbatim.
-/// The buffer goes to a private scratch file in the state dir (never the
+/// `POST /api/plan/check`: `<cli> plan check <scratch> --json`, its verdict
+/// as printed but for the error, which is cut ([`Checked::verdict`]). The
+/// buffer goes to a private scratch file in the state dir (never the
 /// workspace), removed when the CLI is done.
 pub(crate) async fn check(
     State(gui): State<Arc<GuiState>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let req: CheckRequest = json_body(request).await?;
-    within_file_limit(&req.text)?;
-    // Held until the answer is made: it bounds the verdicts parsed at once
-    // as well as the CLIs running.
+    let body = read_body(&gui, request).await?;
+    // Held until the answer is made: it bounds the bodies and verdicts
+    // parsed at once as well as the CLIs running.
     let slot = gui.editor.tools.take()?;
+    let req: CheckRequest = parse_body(&body)?;
+    drop(body);
+    within_file_limit(&req.text)?;
     let scratch = tool::Scratch::write(
         &gui.state_dir,
         "check",
@@ -559,7 +714,7 @@ pub(crate) async fn check(
     let ran = tool::run(&slot, &gui.launcher, &gui.cli, &args, &tool::CLI).await;
     drop(scratch);
     let ran = ran?;
-    let Ok(verdict) = serde_json::from_slice::<serde_json::Value>(&ran.stdout) else {
+    let Ok(mut verdict) = serde_json::from_slice::<serde_json::Value>(&ran.stdout) else {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!(
@@ -570,6 +725,14 @@ pub(crate) async fn check(
             ),
         ));
     };
+    drop(ran.stdout);
+    // The refusal quotes the buffer back: 14.7 MB of verdict for 2 MiB of
+    // U+007F. Read whole, so the verdict is kept, and cut here.
+    if let Some(error) = verdict.get_mut("error")
+        && let Some(message) = error.as_str()
+    {
+        *error = serde_json::Value::String(types::bounded(&message));
+    }
     Ok(Json(Checked {
         verdict,
         exit_code: ran.code,
@@ -605,13 +768,22 @@ pub(crate) async fn catalog(State(gui): State<Arc<GuiState>>) -> Result<Response
 /// `POST /api/plan/star`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StarRequest {
+pub(crate) struct StarRequest<'a> {
     /// Workspace-relative path of a `.star` script.
     path: String,
-    /// The script's `build(args)` argument, a JSON object. Default `{}`.
-    #[serde(default)]
-    args: Option<serde_json::Value>,
+    /// The script's `build(args)` argument, a JSON object of at most
+    /// [`MAX_ARGS_BYTES`]. Default `{}`. Kept as the JSON text sent,
+    /// borrowed from the body, and handed to `blut-dsl` as it is: parsed
+    /// here, a value of nested arrays would take about 60 times its text.
+    #[serde(default, borrow)]
+    args: Option<&'a RawValue>,
 }
+
+/// The most bytes of `args` a `star` request carries; more is refused
+/// (413). They are one argument of `blut-dsl`'s command line, and Linux
+/// takes at most 128 KiB in one (`MAX_ARG_STRLEN`): past that the script
+/// could not be started at all.
+pub const MAX_ARGS_BYTES: usize = 64 * 1024;
 
 /// The answer to `POST /api/plan/star`.
 #[derive(Debug, Serialize)]
@@ -629,47 +801,57 @@ pub struct Evaluated {
 /// and evaluated from a scratch copy, so the version reported is the one
 /// evaluated (`blut-dsl` is hermetic: a script has no `load`). `blut-dsl`
 /// runs under [`tool::DSL`]'s limits: a plan it prints over
-/// [`MAX_FILE_BYTES`] stops it and is refused (413) unread. It runs in a
-/// `tools` slot, and the plan it printed is read and rendered in a `work`
-/// slot.
+/// [`MAX_FILE_BYTES`] stops it and is refused (413) unread, as `args` over
+/// [`MAX_ARGS_BYTES`] are before it starts. The body is parsed, the script
+/// read and `blut-dsl` run in a `tools` slot, and the plan it printed is
+/// read and rendered in a `work` slot.
 pub(crate) async fn star(
     State(gui): State<Arc<GuiState>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let req: StarRequest = json_body(request).await?;
-    if !req.path.ends_with(".star") {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "only a .star script is evaluated here",
-        ));
-    }
-    let args = req.args.unwrap_or_else(|| serde_json::json!({}));
-    if !args.is_object() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "args must be a JSON object",
-        ));
-    }
-    let (bytes, version) = gui.workspace.read(&req.path)?;
+    let body = read_body(&gui, request).await?;
     let slot = gui.editor.tools.take()?;
+    let (path, args) = {
+        let req: StarRequest<'_> = parse_body(&body)?;
+        if !req.path.ends_with(".star") {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "only a .star script is evaluated here",
+            ));
+        }
+        // A value that is JSON text and starts with `{` is an object.
+        let args = req.args.map_or("{}", RawValue::get);
+        if !args.starts_with('{') {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "args must be a JSON object",
+            ));
+        }
+        if args.len() > MAX_ARGS_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("args is over {MAX_ARGS_BYTES} bytes of JSON"),
+            ));
+        }
+        (req.path, OsString::from(args))
+    };
+    drop(body);
+    let (bytes, version) = gui.workspace.read(&path)?;
     let scratch = tool::Scratch::write(&gui.state_dir, "star", "star", &bytes).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not write the scratch file: {e}"),
         )
     })?;
-    let argv: Vec<OsString> = vec![
-        scratch.path().into(),
-        "--args".into(),
-        args.to_string().into(),
-    ];
+    drop(bytes);
+    let argv: Vec<OsString> = vec![scratch.path().into(), "--args".into(), args];
     let ran = tool::run(&slot, &gui.launcher, &gui.dsl, &argv, &tool::DSL).await;
     let scratch_name = scratch.path().display().to_string();
     drop(scratch);
     drop(slot);
     let ran = ran?;
     // The script's messages name the file the user knows, not the copy.
-    let stderr = ran.stderr.replace(&scratch_name, &req.path);
+    let stderr = ran.stderr.replace(&scratch_name, &path);
     if !ran.success() {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -695,7 +877,10 @@ pub(crate) async fn star(
             .with_diagnostics(d)
         })?;
         let diagnostics = structure::check(&spec);
-        let (text, plan) = render(spec).map_err(too_large)?;
+        let (text, plan) = match render(spec) {
+            Ok(rendered) => rendered,
+            Err(_) => return Err(too_large(diagnostics)),
+        };
         Ok(Json(Evaluated {
             version,
             text,

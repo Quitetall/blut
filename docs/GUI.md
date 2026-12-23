@@ -121,27 +121,54 @@ their own rules unchanged.
      is rendered through a 2 MiB budget
      (`gui::types::canonical_text_within`), and its nodes' args through
      another. Past either, `apply` and `star` answer 413, and `open` and
-     `save` show no graph and send a diagnostic saying why. The text can
-     still be edited. The structural check lists at most 1000 problems,
-     then one saying there are more. It follows expansion templates 8
-     deep and names a template's path only in the diagnostic's field.
-     The CLI and `blut-dsl` are read only up to their limits, and either
-     is killed past them: the CLI at 9 MiB on stdout (502; a refusal
-     quotes the buffer back escaped twice, up to 4 times its length),
-     `blut-dsl` at 2 MiB (413, the plan it prints is its canonical text),
-     and both at 64 MiB on stderr (502). Stderr is only shown, so of it
-     the first and last 32 KiB are kept, with a line saying how much was
-     left out; a long refusal on stderr does not lose the verdict. Both
-     run with `RLIMIT_AS` at 1 GiB, set by the engine's rlimit
-     containment rung, and with `MALLOC_ARENA_MAX=2` and
+     `save` show no graph; each lists the plan's structural diagnostics
+     after one saying why. The text can still be edited. The structural
+     check lists at most 1000 problems, then one saying there are more.
+     It follows expansion templates 8 deep and names a template's path
+     only in the diagnostic's field. A parse message (of a plan, a file,
+     a request body or the CLI's verdict, in every GUI answer: the
+     editor's, a run's and ComfyUI's) keeps at most its first and last
+     512 bytes, with a note of how many were left out
+     (`gui::types::bounded`): serde quotes a string it did not expect in
+     full, escaped as Rust's `Debug` writes it, and the answer escapes it
+     again, 7 times the text for U+007F. The CLI and
+     `blut-dsl` are read only up to their limits, and either is killed
+     past them: the CLI at 15 MiB on stdout (502; its refusal quotes the
+     buffer back that way, up to 7 times its length, 14,679,612 bytes of
+     verdict for 2 MiB of U+007F), `blut-dsl` at 2 MiB (413, the plan it
+     prints is its canonical text), and both at 64 MiB on stderr (502;
+     the CLI repeats its refusal there, up to 6 times the buffer). Stderr
+     is only shown, so of it the first and last 32 KiB are kept, with a
+     line saying how much was left out; a long refusal on stderr does not
+     lose the verdict, and the verdict's `error` is cut as a parse
+     message is. Both run with `RLIMIT_AS` at 1 GiB, set by the
+     engine's rlimit containment rung, and with `MALLOC_ARENA_MAX=2` and
      `TOKIO_WORKER_THREADS=2`, because glibc and tokio reserve address
      space per core (the CLI reserved about 2 GiB on 32 cores, 14 MiB of
-     it resident). An `apply` carries at most 64 edits. At most 4 tools
-     run at once, and at most 4 plans are parsed, checked, edited and
-     rendered in process at once, on the blocking pool; a request that
-     finds no free slot is refused (503) before it does anything. Opening,
-     checking and evaluating need no role, so these bound what any
-     admitted token can make the server do at once.
+     it resident). An `apply` carries at most 64 edits, of at most 2 MiB
+     of JSON together, and `star` at most 64 KiB of `args` (one argument
+     of `blut-dsl`'s command line, which Linux caps at 128 KiB); more is
+     a 413. At most 4 tools run at once, and at most 4 plans are parsed,
+     checked, edited and rendered in process at once, on the blocking
+     pool; a run's plan is parsed and judged in one of those 4 too, for
+     the launch and for each status. A request's body is read first, as
+     bytes and at most the body limit, in one of 8 intake slots and
+     within 30 s (408 after), so slow clients hold at most 8 bodies and
+     no other slot. It is parsed, and a script read, only once the
+     request holds its slot, and a request that finds no free slot is
+     refused (503) then, having cost about its body; a run's status the
+     page asks for again. Parsing is what costs: a `serde_json` value of
+     nested arrays takes about 60 times their text, so a slot's parse
+     can take about 60 times the body limit, some 250 MiB, and the 4
+     about 1 GiB. What is only passed on is never parsed: `apply` counts
+     and measures its edits on the text sent, keeping none past the
+     64th, and checks the buffer's size before it parses an edit, and
+     `star` hands a script's `args` to `blut-dsl` as the text sent.
+     Opening, checking and evaluating need no role, so these bound what
+     any admitted token can make the editor do at once. They do not
+     bound connections: an answer is held until its client reads it,
+     and blut-web caps neither how many connections are open nor how
+     long a write may take (§7).
 6. **Runs and writes are authorized and audited like the exec bridge.** A
    write calls `rbac::enforce(PlanEdit)` and a run calls
    `rbac::enforce(Run)`. Both target tenant `default`, and the allow or deny
@@ -739,6 +766,7 @@ packages.
 | Q9 | Who owns `Action::PlanEdit`? | It was added to the engine in this design package (operator, audited `plan_edit`). |
 | Q10 | Should a remote GUI over plain HTTP be allowed on a trusted LAN? | No: https only. |
 | Q11 | With a token store, should the launch token also open the 0.4 read routes (`/api/jobs/{id}/events`, `/queue`'s API)? | No. Those keep their own rule (store tokens only when a store exists; anonymous on loopback without one). A page opened with the launch token follows a run through `GET /api/plan/runs/{launch}` (its state, job id, exit code and log tail); a store token in the box also opens the event stream. |
+| Q12 | Should blut-web cap how many connections are open, and how long writing an answer may take? | Not yet. Each answer is bounded (the largest, a plan's, is a few MiB) and the editor's slots bound the work, but an answer is held until its client reads it, so many clients that never read hold many answers. A cap applies to every route, and needs a listener of blut-web's own: axum 0.8 gives a peer address, which the GUI's guard reads, only for its own `TcpListener`. |
 
 Status: design and seams landed; gui-editor, gui-run and gui-comfy
 landed.

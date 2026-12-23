@@ -203,6 +203,88 @@ impl std::io::Write for Bounded {
     }
 }
 
+/// The most bytes of a parse message an answer carries: half from its start
+/// and half from its end ([`bounded`]).
+///
+/// serde quotes a string it did not expect in full, escaped as Rust's `Debug`
+/// writes it (`\u{7f}` for the one byte of U+007F), and the answer escapes
+/// that again, so a whole message could be seven times the text it is about.
+pub const MAX_MESSAGE_BYTES: usize = 1024;
+
+/// `message` as written, or, when it is over [`MAX_MESSAGE_BYTES`], its
+/// first and last `MAX_MESSAGE_BYTES / 2` bytes (on character boundaries)
+/// with a note between of how many were left out. The end of serde's message
+/// says what was expected and where ("expected a sequence at line 1 column
+/// 9"), so it is kept. Nothing past the kept bytes is held while the message
+/// is written. Every GUI answer that carries a parse message (of a plan, a
+/// file, a request body or a tool's verdict) carries it through this.
+pub fn bounded(message: &impl std::fmt::Display) -> String {
+    bounded_to(message, MAX_MESSAGE_BYTES)
+}
+
+/// [`bounded`], keeping at most `max` bytes of `message` instead of
+/// [`MAX_MESSAGE_BYTES`].
+pub fn bounded_to(message: &impl std::fmt::Display, max: usize) -> String {
+    let mut kept = Kept {
+        half: max / 2,
+        head: String::new(),
+        head_closed: false,
+        tail: std::collections::VecDeque::new(),
+        total: 0,
+    };
+    std::fmt::write(&mut kept, format_args!("{message}")).expect("Kept never refuses a write");
+    let mut tail = Vec::from(kept.tail);
+    // The tail was cut by bytes: start it on a character boundary.
+    let start = tail
+        .iter()
+        .position(|&b| (b as i8) >= -0x40)
+        .unwrap_or(tail.len());
+    tail.drain(..start);
+    let tail = String::from_utf8(tail).expect("a UTF-8 message, cut on a boundary");
+    let left_out = kept.total - kept.head.len() - tail.len();
+    let mut text = kept.head;
+    if left_out > 0 {
+        text.push_str(&format!(" [... {left_out} bytes left out ...] "));
+    }
+    text.push_str(&tail);
+    text
+}
+
+/// What [`bounded_to`] keeps of a message as it is written.
+struct Kept {
+    /// How many bytes each end keeps.
+    half: usize,
+    /// Its first bytes, up to `half`.
+    head: String,
+    /// Set once a byte did not fit in `head`: every later byte goes to the
+    /// tail, so `head` is the message's start.
+    head_closed: bool,
+    /// Its last bytes, up to `half`.
+    tail: std::collections::VecDeque<u8>,
+    /// Every byte written.
+    total: usize,
+}
+
+impl std::fmt::Write for Kept {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.total += s.len();
+        let mut rest = s;
+        if !self.head_closed {
+            let mut end = (self.half - self.head.len()).min(rest.len());
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.head.push_str(&rest[..end]);
+            rest = &rest[end..];
+            self.head_closed = !rest.is_empty();
+        }
+        self.tail.extend(rest.bytes());
+        let excess = self.tail.len().saturating_sub(self.half);
+        self.tail.drain(..excess);
+        Ok(())
+    }
+}
+
 /// How bad a [`Diagnostic`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -442,6 +524,29 @@ mod tests {
             }],
             version: 1,
         }
+    }
+
+    #[test]
+    fn a_short_message_is_kept_whole_and_a_long_one_cut_on_character_boundaries() {
+        assert_eq!(bounded(&"short"), "short");
+        let exact = "x".repeat(MAX_MESSAGE_BYTES);
+        assert_eq!(bounded(&exact), exact);
+        // Two-byte characters, the cut falling inside one at each end.
+        let long = format!("a{}b", "é".repeat(MAX_MESSAGE_BYTES));
+        let cut = bounded(&long);
+        let (head, rest) = cut.split_once(" [... ").unwrap();
+        let (note, tail) = rest.split_once(" ...] ").unwrap();
+        assert_eq!(head, format!("a{}", "é".repeat(255)));
+        assert_eq!(tail, format!("{}b", "é".repeat(255)));
+        let left_out: usize = note
+            .strip_suffix(" bytes left out")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(head.len() + left_out + tail.len(), long.len());
+        // Another size keeps that many.
+        let cut = bounded_to(&"x".repeat(100), 10);
+        assert_eq!(cut, "xxxxx [... 90 bytes left out ...] xxxxx");
     }
 
     #[test]

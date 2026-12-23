@@ -56,8 +56,9 @@ pub struct Limits {
 /// The most bytes of a tool's stderr kept, half from its start and half
 /// from its end, with a line between saying how much was left out. Stderr is
 /// only shown, so a long one is cut, not refused: the real CLI repeats the
-/// text it refuses on stderr, about 3.5 times its length when the text is
-/// all escapes.
+/// text it refuses on stderr, escaped as Rust's `Debug` writes it, up to 6
+/// times its length (12,582,425 bytes for a buffer of [`MAX_FILE_BYTES`]
+/// of U+007F).
 pub const STDERR_KEPT: usize = 64 * 1024;
 
 /// The most bytes of stderr read from any tool: enough for the CLI to
@@ -78,16 +79,28 @@ const ADDRESS_SPACE: u64 = 1024 * 1024 * 1024;
 /// bigger one. These keep its reservations small whatever the core count.
 const CAPPED_ENV: &[(&str, &str)] = &[("MALLOC_ARENA_MAX", "2"), ("TOKIO_WORKER_THREADS", "2")];
 
+/// How many times its length a buffer can grow when a refusal quotes it.
+/// serde quotes a string it did not expect escaped as Rust's `Debug` writes
+/// it, and the verdict escapes that again as JSON. The one byte of U+007F,
+/// which JSON lets a string hold raw, becomes `\u{7f}` and then `\\u{7f}`:
+/// 7 bytes. No byte grows more: every other one-byte character JSON allows
+/// raw is printable (a quote or a backslash takes two bytes in the buffer
+/// and four in the verdict), a control character takes at least two bytes in
+/// the buffer, and a character of two, three or four bytes becomes at most
+/// `\u{7ff}`, `\u{ffff}` or `\u{10ffff}`: 8, 9 or 11 bytes with the JSON
+/// escape.
+pub const QUOTE_GROWTH: usize = 7;
+
 /// `<cli> plan check` and `<cli> catalog export`: a verdict, and a catalog
 /// of every registered stage. The CLI is configured, not sent; more output
-/// than this is a fault (502). A refusal quotes the buffer back escaped
-/// twice (Rust's `Debug`, then JSON), which is up to 4 times its length: a
-/// buffer of [`MAX_FILE_BYTES`] of combining marks gave a verdict of
-/// 8,388,506 bytes. `plan check` parses the client's buffer, so its address
-/// space is capped too.
+/// than this is a fault (502). A refusal quotes the buffer back, up to
+/// [`QUOTE_GROWTH`] times its length: a buffer of [`MAX_FILE_BYTES`] of
+/// U+007F gave a verdict of 14,679,612 bytes, which the limit keeps with 1
+/// MiB to spare for the rest of the verdict. `plan check` parses the
+/// client's buffer, so its address space is capped too.
 pub const CLI: Limits = Limits {
     timeout: Duration::from_secs(60),
-    stdout: 4 * MAX_FILE_BYTES + 1024 * 1024,
+    stdout: QUOTE_GROWTH * MAX_FILE_BYTES + 1024 * 1024,
     stdout_over: StatusCode::BAD_GATEWAY,
     stderr: STDERR_READ,
     address_space: Some(ADDRESS_SPACE),
@@ -427,6 +440,39 @@ mod tests {
             s.path().to_path_buf()
         };
         assert!(!path.exists());
+    }
+
+    /// Every character, quoted by a refusal (Rust's `Debug`, then JSON),
+    /// grows at most [`QUOTE_GROWTH`] times the bytes it takes in a JSON
+    /// buffer, and U+007F that much. So the CLI's stdout limit holds the
+    /// verdict on any buffer the editor sends it; the limit was 4 times the
+    /// buffer and 1 MiB, and a buffer of U+007F was refused (502) with its
+    /// verdict lost.
+    #[test]
+    fn the_cli_limit_holds_a_refusal_quoting_any_buffer() {
+        let mut worst = (0, 1, '\0');
+        for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            let text = c.to_string();
+            // Its bytes in a buffer, the fewest JSON allows.
+            let sent = serde_json::to_string(&text).unwrap().len() - 2;
+            let debug = format!("{text:?}");
+            let quoted = serde_json::to_string(&debug[1..debug.len() - 1])
+                .unwrap()
+                .len()
+                - 2;
+            if quoted * worst.1 > worst.0 * sent {
+                worst = (quoted, sent, c);
+            }
+        }
+        let (quoted, sent, _) = worst;
+        assert_eq!(worst, (7, 1, '\u{7f}'));
+        assert_eq!(QUOTE_GROWTH, quoted / sent);
+        // The quote, and room for the rest of the verdict.
+        assert!(
+            CLI.stdout >= quoted * MAX_FILE_BYTES / sent + 64 * 1024,
+            "{}",
+            CLI.stdout
+        );
     }
 
     /// [`CLI`]'s limits with `timeout`.

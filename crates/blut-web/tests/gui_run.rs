@@ -42,8 +42,9 @@ const JOB: &str = "20261222-000000-7";
 /// - it writes its argv (one per line) to `argv`, its working directory to
 ///   `cwd`, its environment to `env`, and its pid and process group to `pid`
 ///   and `pgid`;
-/// - `plan run SNAPSHOT --dry-run` prints what a dry run prints and exits
-///   with the code in `dry-exit` (default 0);
+/// - `plan run SNAPSHOT --dry-run` prints what a dry run prints, waits while
+///   `dry-hold` is there (20 s at most), and exits with the code in
+///   `dry-exit` (default 0);
 /// - `plan run SNAPSHOT --json` prints `job    <id>` on stderr, waits for
 ///   `release` (20 s at most), copies the snapshot it was given to
 ///   `snapshot-seen`, prints the `blut.run-result/v1` line and exits with the
@@ -58,6 +59,8 @@ echo $$ > "$fx/pid"
 if [ -r /proc/$$/stat ]; then cut -d' ' -f5 /proc/$$/stat > "$fx/pgid"; fi
 if [ "$4" = "--dry-run" ]; then
   echo "would launch p  (0 node(s), fingerprint abc)  — nothing was run"
+  i=0
+  while [ -e "$fx/dry-hold" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done
   exit "$(cat "$fx/dry-exit" 2>/dev/null || echo 0)"
 fi
 echo "recipe p" >&2
@@ -177,6 +180,8 @@ struct Fixture {
     workspace: PathBuf,
     audit: PathBuf,
     app: axum::Router,
+    /// The editor's slots, which a test can take to fill.
+    capacity: blut_web::gui::editor::slots::Capacity,
 }
 
 impl Fixture {
@@ -252,6 +257,7 @@ fn fixture_audit(
         LaunchToken::from_hex(HEX).unwrap(),
     )
     .unwrap();
+    let capacity = gui.editor.clone();
     let app = blut_web::build_app(state, Some(gui));
     Fixture {
         _dir: dir,
@@ -260,6 +266,7 @@ fn fixture_audit(
         workspace,
         audit,
         app,
+        capacity,
     }
 }
 
@@ -490,6 +497,132 @@ async fn a_dry_run_calls_plan_run_dry_run_and_answers_with_its_end() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["exit_code"], 2);
+}
+
+/// Judging a launch parses its plan, which can cost about 60 times its
+/// text, so it is done in one of the editor's `work` slots, as every plan
+/// parsed in process is. With every one taken, a run is refused (503)
+/// before anything is copied or started, a status is refused (503; the page
+/// asks again), and a dry run that has run waits for one to answer. Before,
+/// each status parsed the launch's plan, with no bound on how many at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_is_judged_only_in_a_work_slot() {
+    use blut_web::gui::editor::slots::CONCURRENT_WORK;
+    let fx = fixture();
+    let dry = json!({"path": "plans/p.json", "sha256": plan_sha(), "dry_run": true});
+    let (status, done) = run(&fx, dry.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let launch = done["launch_id"].as_str().unwrap().to_string();
+    std::fs::remove_file(fx.root.join("argv")).unwrap();
+    let take_all = || -> Vec<_> {
+        (0..CONCURRENT_WORK)
+            .map(|_| fx.capacity.work.take().unwrap())
+            .collect()
+    };
+
+    let held = take_all();
+    let (status, why) = status_of(&fx, &launch).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
+    assert!(why["error"].as_str().unwrap().contains("busy"), "{why}");
+    for body in [
+        json!({"path": "plans/p.json", "sha256": plan_sha()}),
+        dry.clone(),
+    ] {
+        let (status, why) = run(&fx, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fx.spawned(), "a run started with no slot to judge it in");
+    drop(held);
+    let (status, again) = status_of(&fx, &launch).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, done);
+
+    // A dry run judged in a free slot runs; its answer then waits for one.
+    std::fs::write(fx.root.join("dry-hold"), "").unwrap();
+    let answered = std::sync::atomic::AtomicBool::new(false);
+    let ask = async {
+        let answer = run(&fx, dry.clone()).await;
+        answered.store(true, std::sync::atomic::Ordering::SeqCst);
+        answer
+    };
+    let hold_then_free = async {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !fx.spawned() {
+            assert!(Instant::now() < deadline, "the dry run did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let held = take_all();
+        std::fs::remove_file(fx.root.join("dry-hold")).unwrap();
+        // Its exit is recorded once it ran, before it is answered.
+        let exits = || {
+            std::fs::read_dir(fx.runs())
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".exit")
+                })
+                .count()
+        };
+        while exits() < 2 {
+            assert!(Instant::now() < deadline, "the dry run did not end");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !answered.load(std::sync::atomic::Ordering::SeqCst),
+            "answered with every work slot taken"
+        );
+        drop(held);
+    };
+    let ((status, body), ()) = tokio::join!(ask, hold_then_free);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "exited", "{body}");
+    assert_eq!(fx.capacity.work.free(), CONCURRENT_WORK);
+}
+
+/// A request that is not a run request is refused (400) with serde's
+/// message cut, as every GUI parse message is: serde quotes a string it
+/// did not expect whole, each U+007F as `\u{7f}`, and the answer escaped
+/// that again. A 2 MB body gave a 14 MB answer before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_is_not_a_run_request_is_refused_in_a_few_bytes() {
+    let fx = fixture();
+    let fill = 1_999_000;
+    let body = format!(
+        r#"{{"path":"plans/p.json","sha256":"{}","dry_run":"{}"}}"#,
+        plan_sha(),
+        "\u{7f}".repeat(fill)
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/plan/run")
+        .header("host", HOST)
+        .header("origin", "http://127.0.0.1:7838")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 64 << 20)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bytes.len() < 4096, "{}", bytes.len());
+    let why: Value = serde_json::from_slice(&bytes).unwrap();
+    let error = why["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("not a run request: invalid type: string \"\\u{7f}"),
+        "{error}"
+    );
+    assert!(error.contains(" bytes left out ...] "), "{error}");
+    assert!(error.contains("expected a boolean"), "{error}");
+    assert!(!fx.spawned());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

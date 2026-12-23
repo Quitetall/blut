@@ -21,7 +21,7 @@ use blut::framework::plan_spec::{PlanSpec, SpecNode};
 use serde::{Deserialize, Serialize};
 
 use super::structure::{MAX_DIAGNOSTICS, capped};
-use crate::gui::types::Diagnostic;
+use crate::gui::types::{Diagnostic, MAX_FILE_BYTES};
 
 /// The most edits one `POST /api/plan/apply` carries; more is refused
 /// (413). The page sends one for each gesture. An edit can cost time in
@@ -29,6 +29,15 @@ use crate::gui::types::Diagnostic;
 /// without a cap a request of many edits on a large plan costs their
 /// product.
 pub const MAX_OPS: usize = 64;
+
+/// The most bytes of JSON one `POST /api/plan/apply`'s edits take together;
+/// more is refused (413) before any is parsed. An edit's text is about what
+/// it puts in the plan (a node and its args, as the page shows them), and a
+/// plan the editor shows is at most [`MAX_FILE_BYTES`], so this is room for
+/// any edit the page makes. It bounds what parsing the edits costs as the
+/// file limit bounds the buffer's parse: a `serde_json` value of nested
+/// arrays takes about 60 times their text.
+pub const MAX_EDIT_BYTES: usize = MAX_FILE_BYTES;
 
 /// One graph edit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
