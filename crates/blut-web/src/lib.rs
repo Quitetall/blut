@@ -8,11 +8,13 @@
 //! shares), the model registry, and the dataset catalog.
 //!
 //! Custody posture (fail-closed, ADR 0061/0095):
-//! * **The web is an EXPORT surface**: every lineage read passes the export
-//!   boundary unconditionally ([`export_visibility`] — one function, not a
-//!   knob), with this host's dataset registry judging the raw data sources,
-//!   and the model registry is served for the shared tenant only. A Restricted
-//!   artifact structurally cannot appear in a response, whoever asks.
+//! * **The web is an EXPORT surface**: every read passes the one export
+//!   boundary, [`blut::export::ExportBoundary`], built for the request from
+//!   this host's stores ([`with_boundary`] — one function, not a knob). Every
+//!   job, artifact, run, model, experiment and cost row a response names has
+//!   passed `allows`, and the JSON passes `redact` on the way out. Unknown
+//!   and withheld read alike (one 404 text per route), and a store that
+//!   cannot be read refuses the response with one fixed text (503).
 //! * **Auth**: with a token store (`$XDG_CONFIG_HOME/blut/web-tokens.toml`, the ADR 0095
 //!   sha256-hashed store), every request needs `Authorization: Bearer <token>`
 //!   resolving to a principal — else 401. Without a store the server refuses
@@ -45,15 +47,104 @@ mod pages;
 pub mod program;
 mod queue;
 
-/// The web surface is an EXPORT: every lineage read passes the boundary
-/// (ADR 0061), unconditionally, with `withholds` judging the raw data sources.
-/// One function, not a knob, so "make it configurable" has to touch — and
-/// justify itself against — ADR 0061 here.
-pub fn export_visibility(
-    withholds: &dyn Fn(&str) -> blut::error::Result<bool>,
-) -> blut::lineage_db::Visibility<'_> {
-    blut::lineage_db::Visibility::Export(withholds)
+/// The stores this server reads: this host's, as every command resolves
+/// them ([`blut::export::Stores::from_env`]), with the lineage index at
+/// `lineage_path` when the state names one.
+#[allow(clippy::result_large_err)] // an axum Response IS the error surface here
+fn stores(state: &AppState) -> Result<blut::export::Stores, Response> {
+    let mut stores = blut::export::Stores::from_env().map_err(|_| refused())?;
+    if let Some(path) = &state.lineage_path {
+        stores.lineage = path.clone();
+    }
+    Ok(stores)
 }
+
+/// The one response of a refused export: a store could not be read, or a
+/// judgement failed. Details stay in local tracing.
+fn refused() -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        blut::export::EXPORT_REFUSED,
+    )
+}
+
+/// Run `view` with the export boundary of this request. The web is an
+/// EXPORT (ADR 0061): every read goes through here, unconditionally. One
+/// function, not a knob, so "make it configurable" has to touch, and justify
+/// itself against, ADR 0061 here.
+pub fn with_boundary<T>(
+    stores: &blut::export::Stores,
+    view: impl FnOnce(&blut::export::ExportBoundary<'_>) -> blut::error::Result<T>,
+) -> blut::error::Result<T> {
+    let lineage = match stores.open_lineage()? {
+        Some(db) => db,
+        None => blut::lineage_db::LineageDb::empty()?,
+    };
+    let boundary = blut::export::ExportBoundary::open(&lineage, stores)?;
+    view(&boundary)
+}
+
+/// [`with_boundary`] for a handler, on a blocking thread (a boundary reads
+/// the registries and the index and judges what the view names; none of
+/// that belongs on the async runtime): a refusal is [`refused`].
+async fn exported<T: Send + 'static>(
+    state: &AppState,
+    view: impl FnOnce(&blut::export::ExportBoundary<'_>) -> blut::error::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    let stores = stores(state)?;
+    match tokio::task::spawn_blocking(move || with_boundary(&stores, view)).await {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err(refused()),
+    }
+}
+
+/// `value` as JSON, through the boundary's redaction.
+fn export_json<T: serde::Serialize>(
+    boundary: &blut::export::ExportBoundary<'_>,
+    value: &T,
+) -> blut::error::Result<Response> {
+    let text =
+        serde_json::to_string(value).map_err(|e| blut::error::TrainError::other(e.to_string()))?;
+    let text = boundary.redact_json_text(&text)?;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        text,
+    )
+        .into_response())
+}
+
+/// `text` as plain text, through the boundary's scrub.
+fn export_text(
+    boundary: &blut::export::ExportBoundary<'_>,
+    text: &str,
+    content_type: &'static str,
+) -> blut::error::Result<Response> {
+    let text = boundary.scrub(text)?;
+    Ok(([(axum::http::header::CONTENT_TYPE, content_type)], text).into_response())
+}
+
+/// The rank of each waiting node of this host's queue among the waiting
+/// nodes of the jobs the boundary allows (the first is 1): an exported queue
+/// position, which counts no withheld job (D7).
+pub(crate) fn visible_ranks(
+    b: &blut::export::ExportBoundary<'_>,
+) -> blut::error::Result<std::collections::HashMap<(String, u32), u32>> {
+    let mut ranks = std::collections::HashMap::new();
+    let mut rank = 0u32;
+    for (job, node) in blut::queue::waiting_order()? {
+        if b.allows(blut::export::Subject::Job(&job))? {
+            rank += 1;
+            ranks.insert((job, node), rank);
+        }
+    }
+    Ok(ranks)
+}
+
+/// One 404 text per kind of thing, for what is unknown and what is withheld.
+const NO_SUCH_JOB: &str = "no such job";
+const UNKNOWN_ARTIFACT: &str = "unknown artifact";
+const UNKNOWN_RUN: &str = "unknown run";
+const NO_SUCH_POINTER: &str = "no such pointer";
 
 /// Hard cap on `?tail=` for status streams (bounded responses, no file slurp).
 const STATUS_TAIL_CAP: usize = 1000;
@@ -167,24 +258,24 @@ async fn require_token(
     next.run(request).await
 }
 
-/// Authorise + audit a bridge mutation (`rbac::enforce`): the audit row is
-/// written for allow AND deny BEFORE anything is dispatched, and an audit
-/// write failure is itself a deny. Every bridge mutation targets the
-/// `default` tenant, the one the launched `recipe run` runs under — the web
-/// surface structurally cannot act on a restricted tenant (same posture as the
-/// read side, ADR 0061/0096).
+/// Authorise + audit a bridge mutation (`rbac::enforce`) against `target`,
+/// the tenant the mutation acts in: the audit row is written for allow AND
+/// deny BEFORE anything is dispatched, and an audit write failure is itself
+/// a deny. A launch targets `default`, the tenant the launched `recipe run`
+/// runs under; a cancel targets the job's own tenant, and only a job the
+/// export boundary allows can be named at all (ADR 0061/0096).
 #[allow(clippy::result_large_err)] // an axum Response IS the error surface here
 fn enforce_bridge(
     state: &AppState,
     principal: Option<&blut::rbac::Principal>,
     action: blut::rbac::Action,
+    target: &blut::tenant::Tenant,
 ) -> Result<(), Response> {
-    let target = blut::tenant::Tenant::default();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let decision = blut::rbac::enforce(principal, action, &target, &state.audit_path, now);
+    let decision = blut::rbac::enforce(principal, action, target, &state.audit_path, now);
     if decision.allowed {
         Ok(())
     } else {
@@ -192,56 +283,51 @@ fn enforce_bridge(
     }
 }
 
-/// The lineage index, opened READ-ONLY: `None` when there is none yet. A GET
-/// never creates or migrates `lineage.db` (an empty home stays empty; an
-/// older binary sharing the file keeps the schema it wrote).
-#[allow(clippy::result_large_err)] // an axum Response IS the error surface here
-fn lineage(state: &AppState) -> Result<Option<blut::lineage_db::LineageDb>, Response> {
-    let path = match &state.lineage_path {
-        Some(p) => p.clone(),
-        None => blut::paths::data_dir()
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .join("lineage.db"),
-    };
-    blut::lineage_db::LineageDb::open_read_only_at(&path)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
-}
-
 async fn healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "service": "blut-web" }))
 }
 
-fn exportable_job_dir(id: &str) -> Result<PathBuf, Box<Response>> {
+/// Whether the export boundary allows the job `id`: refused (400) when the
+/// id could not name a job directory, a 404 when the job is unknown or
+/// withheld.
+pub(crate) async fn exportable_job(state: &AppState, id: &str) -> Result<PathBuf, Response> {
     if !valid_name(id) {
-        return Err(Box::new(err(StatusCode::BAD_REQUEST, "invalid job id")));
+        return Err(err(StatusCode::BAD_REQUEST, "invalid job id"));
     }
-    let dir = blut::paths::jobs_dir()
-        .map_err(|error| Box::new(err(StatusCode::INTERNAL_SERVER_ERROR, error)))?
-        .join(id);
-    if !dir.is_dir() {
-        return Err(Box::new(err(StatusCode::NOT_FOUND, "no such job")));
-    }
-    let tenant = blut::jobs::read_tenant(id)
-        .map_err(|_| Box::new(err(StatusCode::NOT_FOUND, "job is not exportable")))?;
-    if tenant.is_restricted() {
-        return Err(Box::new(err(
-            StatusCode::NOT_FOUND,
-            "job is not exportable",
-        )));
+    let dir = stores(state)?.jobs.join(id);
+    let job = id.to_string();
+    let allowed = exported(state, move |b| b.allows(blut::export::Subject::Job(&job))).await?;
+    if !allowed || !dir.is_dir() {
+        return Err(err(StatusCode::NOT_FOUND, NO_SUCH_JOB));
     }
     Ok(dir)
 }
 
-async fn jobs() -> Response {
-    match blut::jobs::list_jobs() {
-        Ok(mut list) => {
-            // Fail closed: malformed custody metadata and restricted tenants
-            // are absent from the export rather than partially disclosed.
-            list.retain(|job| exportable_job_dir(&job.id).is_ok());
-            Json(list).into_response()
+/// Whether a status line says it carries restricted data: a `data_class`
+/// that is `Restricted`, or that names no class (fail closed). `Public` and
+/// `Internal` may leave the box, as `custody_allows_off_box` rules.
+fn restricted_line(line: &serde_json::Value) -> bool {
+    line.get("data_class").is_some_and(|class| {
+        class
+            .as_str()
+            .map(blut_types::trust::DataClass::from_marker)
+            .is_none_or(|class| class == blut_types::trust::DataClass::Restricted)
+    })
+}
+
+async fn jobs(State(state): State<AppState>) -> Response {
+    let listed = exported(&state, |b| {
+        let mut list = blut::jobs::list_jobs()?;
+        let mut kept = Vec::new();
+        for job in list.drain(..) {
+            if b.allows(blut::export::Subject::Job(&job.id))? {
+                kept.push(job);
+            }
         }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+        export_json(b, &kept)
+    })
+    .await;
+    listed.unwrap_or_else(|response| response)
 }
 
 #[derive(serde::Deserialize)]
@@ -249,10 +335,14 @@ struct TailQuery {
     tail: Option<usize>,
 }
 
-async fn job_status(AxPath(id): AxPath<String>, Query(q): Query<TailQuery>) -> Response {
-    let dir = match exportable_job_dir(&id) {
+async fn job_status(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<TailQuery>,
+) -> Response {
+    let dir = match exportable_job(&state, &id).await {
         Ok(d) => d,
-        Err(response) => return *response,
+        Err(response) => return response,
     };
     let path = dir.join("status.jsonl");
     let text = match std::fs::read_to_string(&path) {
@@ -263,21 +353,29 @@ async fn job_status(AxPath(id): AxPath<String>, Query(q): Query<TailQuery>) -> R
     let lines: Vec<serde_json::Value> = text
         .lines()
         .rev()
-        .take(n)
         .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|line| !restricted_line(line))
+        .take(n)
         .collect();
     let lines: Vec<_> = lines.into_iter().rev().collect();
-    Json(serde_json::json!({ "job": id, "events": lines })).into_response()
+    exported(&state, move |b| {
+        export_json(b, &serde_json::json!({ "job": id, "events": lines }))
+    })
+    .await
+    .unwrap_or_else(|response| response)
 }
 
 /// SSE live-tail of a job's `status.jsonl` (ADR 0093 read-only v1). Emits every
 /// complete line already present, then each newly-appended line as it lands, as
 /// `text/event-stream` `data:` frames. Purely a reader — it opens no write path
 /// into the engine; the client dropping the connection drops the stream.
-async fn job_events(AxPath(id): AxPath<String>) -> Response {
-    let dir = match exportable_job_dir(&id) {
+async fn job_events(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Response {
+    let dir = match exportable_job(&state, &id).await {
         Ok(d) => d,
-        Err(response) => return *response,
+        Err(response) => return response,
+    };
+    let Ok(stores) = stores(&state) else {
+        return refused();
     };
     let path = dir.join("status.jsonl");
     if !path.is_file() {
@@ -315,6 +413,7 @@ async fn job_events(AxPath(id): AxPath<String>) -> Response {
                         if let Ok(n) = f.take(len - offset).read_to_end(&mut buf) {
                             offset += n as u64;
                             carry.extend_from_slice(&buf);
+                            let mut complete = Vec::new();
                             while let Some(nl) = carry.iter().position(|&b| b == b'\n') {
                                 let raw: Vec<u8> = carry.drain(..=nl).collect();
                                 // The tail of a record we already abandoned for
@@ -328,10 +427,53 @@ async fn job_events(AxPath(id): AxPath<String>) -> Response {
                                 let line = String::from_utf8_lossy(&raw);
                                 let line = line.trim_end_matches(['\n', '\r']);
                                 if !line.is_empty() {
-                                    yield Ok::<_, std::convert::Infallible>(
-                                        axum::response::sse::Event::default().data(line),
-                                    );
+                                    complete.push(line.to_string());
                                 }
+                            }
+                            // Every batch is judged by a boundary built for it,
+                            // from the stores as they are now, on a blocking
+                            // thread: a job withheld since the stream began
+                            // ends it. The boundary is dropped before anything
+                            // is yielded.
+                            let judged = if complete.is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                let (stores, id) = (stores.clone(), id.clone());
+                                let batch = tokio::task::spawn_blocking(move || {
+                                    with_boundary(&stores, |b| {
+                                        if !b.allows(blut::export::Subject::Job(&id))? {
+                                            return Ok(None);
+                                        }
+                                        let mut out = Vec::new();
+                                        for line in &complete {
+                                            let Ok(value) =
+                                                serde_json::from_str::<serde_json::Value>(line)
+                                            else {
+                                                continue;
+                                            };
+                                            if restricted_line(&value) {
+                                                continue;
+                                            }
+                                            out.push(b.redact_json_text(line)?);
+                                        }
+                                        Ok(Some(out))
+                                    })
+                                })
+                                .await;
+                                match batch {
+                                    Ok(Ok(Some(lines))) => Ok(lines),
+                                    _ => Err(()),
+                                }
+                            };
+                            match judged {
+                                Ok(lines) => {
+                                    for line in lines {
+                                        yield Ok::<_, std::convert::Infallible>(
+                                            axum::response::sse::Event::default().data(line),
+                                        );
+                                    }
+                                }
+                                Err(()) => return,
                             }
                             // A writer that never terminates a line must not
                             // grow this buffer without bound. Abandon the record
@@ -362,69 +504,44 @@ async fn lineage_graph(
     AxPath(hash): AxPath<String>,
     Query(q): Query<GraphQuery>,
 ) -> Response {
-    let db = match lineage(&state) {
-        Ok(Some(db)) => db,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "unknown artifact"),
-        Err(r) => return r,
-    };
-    let datasets = match blut::datasets_db::open_read_only() {
-        Ok(datasets) => datasets,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let withholds =
-        |sha256: &str| blut::dataset_registry::export_withholds(datasets.as_ref(), sha256);
-    match db.graph_upstream(&hash, export_visibility(&withholds)) {
-        // An unknown hash comes back as a bare, un-indexed root with no edges —
-        // serve 404, not an empty-looking graph.
-        Ok(graph)
-            if graph.edges.is_empty()
-                && graph
-                    .nodes
-                    .iter()
-                    .all(|n| n.stage_name.is_none() && n.kind.is_none() && n.job_id.is_none()) =>
-        {
-            err(StatusCode::NOT_FOUND, "unknown artifact")
-        }
-        Ok(graph) => match q.format.as_deref() {
-            Some("dot") => graph.to_dot().into_response(),
-            _ => Json(graph).into_response(),
-        },
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    exported(&state, move |b| {
+        Ok(match b.graph(&hash)? {
+            blut::export::Found::Shown(graph) => match q.format.as_deref() {
+                Some("dot") => export_text(b, &graph.to_dot(), "text/plain; charset=utf-8")?,
+                _ => export_json(b, &graph)?,
+            },
+            _ => err(StatusCode::NOT_FOUND, UNKNOWN_ARTIFACT),
+        })
+    })
+    .await
+    .unwrap_or_else(|response| response)
 }
 
+/// `GET /api/lineage/card/{hash}`: the card `blut lineage card` exports,
+/// licences included (one builder, [`blut::export::ExportBoundary::card`]).
 async fn lineage_card(State(state): State<AppState>, AxPath(hash): AxPath<String>) -> Response {
-    let db = match lineage(&state) {
-        Ok(Some(db)) => db,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "no card for artifact"),
-        Err(r) => return r,
-    };
-    let datasets = match blut::datasets_db::open_read_only() {
-        Ok(datasets) => datasets,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let withholds =
-        |sha256: &str| blut::dataset_registry::export_withholds(datasets.as_ref(), sha256);
-    match db.model_card(&hash, export_visibility(&withholds)) {
-        Ok(Some(card)) => Json(card).into_response(),
-        Ok(None) => err(StatusCode::NOT_FOUND, "no card for artifact"),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    exported(&state, move |b| {
+        Ok(match b.card(&hash)? {
+            blut::export::Found::Shown(card) => export_json(b, &card)?,
+            _ => err(StatusCode::NOT_FOUND, UNKNOWN_ARTIFACT),
+        })
+    })
+    .await
+    .unwrap_or_else(|response| response)
 }
 
 async fn lineage_diff(
     State(state): State<AppState>,
-    AxPath((a, b)): AxPath<(String, String)>,
+    AxPath((a, b_id)): AxPath<(String, String)>,
 ) -> Response {
-    let db = match lineage(&state) {
-        Ok(Some(db)) => db,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "unknown run"),
-        Err(r) => return r,
-    };
-    match db.run_diff(&a, &b) {
-        Ok(diff) => Json(diff).into_response(),
-        Err(e) => err(StatusCode::NOT_FOUND, e),
-    }
+    exported(&state, move |b| {
+        Ok(match b.diff(&a, &b_id)? {
+            blut::export::Found::Shown(diff) => export_json(b, &diff)?,
+            _ => err(StatusCode::NOT_FOUND, UNKNOWN_RUN),
+        })
+    })
+    .await
+    .unwrap_or_else(|response| response)
 }
 
 #[derive(serde::Deserialize)]
@@ -435,9 +552,11 @@ struct ModelQuery {
 /// `GET /api/models/{name}/{alias}[?tenant=<t>]` — the pointer's hash + audit
 /// trail. The tenant defaults to `default`, the tenant `blut model` writes to;
 /// records from the older `shared` default stay reachable with
-/// `?tenant=shared`. A restricted/clinical tenant is never exported: it gets
-/// the same 404 as an absent pointer (ADR 0061/0096), like the job views.
+/// `?tenant=shared`. The pointer is served only when the export boundary
+/// allows its model in that tenant, and each history entry likewise; else the
+/// same 404 as an absent pointer (ADR 0061/0096).
 async fn model_pointer(
+    State(state): State<AppState>,
     AxPath((name, alias)): AxPath<(String, String)>,
     Query(q): Query<ModelQuery>,
 ) -> Response {
@@ -448,47 +567,62 @@ async fn model_pointer(
             None => return err(StatusCode::BAD_REQUEST, "invalid tenant"),
         },
     };
-    if tenant.is_restricted() {
-        return err(StatusCode::NOT_FOUND, "no such pointer");
-    }
     let tenant = tenant.to_string();
-    let tenant = tenant.as_str();
-    // READ-ONLY: a GET never creates `registry.db` or adds tables to it. No
-    // file, or a file only the plan registry has used, has no pointers.
-    let path = match blut::registry_db::registry_db_path() {
-        Ok(p) => p,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let Ok(stores) = stores(&state) else {
+        return refused();
     };
-    let conn = match blut::model_registry::open_read_only(&path) {
-        Ok(Some(c)) => c,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "no such pointer"),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    match conn
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_pointers'")
-        .and_then(|mut stmt| stmt.exists([]))
-    {
-        Ok(true) => {}
-        Ok(false) => return err(StatusCode::NOT_FOUND, "no such pointer"),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let shown = exported(&state, move |b| {
+        if !b.allows(blut::export::Subject::Tenant(&tenant))? {
+            return Ok(None);
+        }
+        // READ-ONLY: a GET never creates `registry.db` or adds tables to it.
+        // No file, or a file only the plan registry has used, has no pointers.
+        let Some(conn) = blut::model_registry::open_read_only(&stores.models)? else {
+            return Ok(None);
+        };
+        let has_pointers = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_pointers'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(|e| blut::error::TrainError::other(e.to_string()))?;
+        if !has_pointers {
+            return Ok(None);
+        }
+        let Some(resolved) = blut::model_registry::resolve_pointer(&conn, &tenant, &name, &alias)?
+        else {
+            return Ok(None);
+        };
+        let model = |hash: &str| {
+            b.allows(blut::export::Subject::Model {
+                tenant: &tenant,
+                hash,
+            })
+        };
+        if !model(&resolved)? {
+            return Ok(None);
+        }
+        let mut history = Vec::new();
+        for h in blut::model_registry::history(&conn, &tenant, &name, &alias)? {
+            if model(&h.model_hash)? {
+                history.push(serde_json::json!({ "hash": h.model_hash, "moved_at": h.moved_at }));
+            }
+        }
+        export_json(
+            b,
+            &serde_json::json!({
+                "pointer": format!("model://{name}@{alias}"),
+                "tenant": tenant,
+                "hash": resolved,
+                "history": history,
+            }),
+        )
+        .map(Some)
+    })
+    .await;
+    match shown {
+        Ok(Some(response)) => response,
+        Ok(None) => err(StatusCode::NOT_FOUND, NO_SUCH_POINTER),
+        Err(response) => response,
     }
-    let resolved = match blut::model_registry::resolve_pointer(&conn, tenant, &name, &alias) {
-        Ok(Some(h)) => h,
-        Ok(None) => return err(StatusCode::NOT_FOUND, "no such pointer"),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let history = blut::model_registry::history(&conn, tenant, &name, &alias)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|h| serde_json::json!({ "hash": h.model_hash, "moved_at": h.moved_at }))
-        .collect::<Vec<_>>();
-    Json(serde_json::json!({
-        "pointer": format!("model://{name}@{alias}"),
-        "tenant": tenant,
-        "hash": resolved,
-        "history": history,
-    }))
-    .into_response()
 }
 
 // ── cost dashboards (ADR 0098) ─────────────────────────────────────
@@ -496,34 +630,48 @@ async fn model_pointer(
 /// `GET /api/cost` — spend rolled up per run, per tenant, and per provider,
 /// plus a linear burn forecast when `?progress=` is supplied.
 ///
-/// Custody: this is an EXPORT surface, so restricted-tenant rows are filtered
-/// out via the shared `exportable_rows` before anything is summed — the same
-/// fail-closed posture as every other view here (ADR 0061/0096). The rollup
-/// ARITHMETIC comes from `blut_types::cost`, the identical implementation the
-/// engine's budget guard uses, so the dashboard can never disagree with the
-/// number a job was refused over.
-async fn cost_report(Query(q): Query<CostQuery>) -> Response {
-    let ledger = blut::cost::default_ledger_path();
-    let rows = blut::cost::read_ledger(&ledger);
-    let exportable: Vec<blut::cost::CostRow> = blut::cost::exportable_rows(&rows)
-        .into_iter()
-        .cloned()
-        .collect();
-    let summary = blut::cost::rollup(&exportable);
-    let cap = match q.cap_cents {
-        Some(cents) if cents > 0 => blut::cost::BudgetCap(blut::cost::Micros::from_cents(cents)),
-        // Absent cap reads as REFUSE_ALL, matching the guard (ADR 0098).
-        _ => blut::cost::BudgetCap::REFUSE_ALL,
-    };
-    let forecast = q
-        .progress
-        .map(|p| blut::cost::forecast(summary.total, p, cap));
-    Json(serde_json::json!({
-        "rollup": summary,
-        "forecast": forecast,
-        "withheld_restricted_rows": rows.len() - exportable.len(),
-    }))
-    .into_response()
+/// Custody: this is an EXPORT surface, so a row is summed only when the
+/// export boundary allows its tenant and, when the row names a job, that
+/// job. Nothing says how many rows were left out. The rollup ARITHMETIC comes
+/// from `blut_types::cost`, the implementation the engine's budget guard
+/// uses, but over the rows an export may show: where the boundary withholds
+/// a job of an open tenant (a run that read restricted data, or one it
+/// cannot judge), the dashboard's total for that tenant is below the spend
+/// the guard (ADR 0098) counts, which includes it.
+async fn cost_report(State(state): State<AppState>, Query(q): Query<CostQuery>) -> Response {
+    exported(&state, move |b| {
+        let ledger = blut::cost::default_ledger_path();
+        let rows = blut::cost::read_ledger(&ledger);
+        let mut exportable = Vec::new();
+        for row in rows {
+            let names_job = blut::export::looks_like_job_id(&row.run_id);
+            if b.allows(blut::export::Subject::Tenant(&row.tenant))?
+                && (!names_job || b.allows(blut::export::Subject::Job(&row.run_id))?)
+            {
+                exportable.push(row);
+            }
+        }
+        let summary = blut::cost::rollup(&exportable);
+        let cap = match q.cap_cents {
+            Some(cents) if cents > 0 => {
+                blut::cost::BudgetCap(blut::cost::Micros::from_cents(cents))
+            }
+            // Absent cap reads as REFUSE_ALL, matching the guard (ADR 0098).
+            _ => blut::cost::BudgetCap::REFUSE_ALL,
+        };
+        let forecast = q
+            .progress
+            .map(|p| blut::cost::forecast(summary.total, p, cap));
+        export_json(
+            b,
+            &serde_json::json!({
+                "rollup": summary,
+                "forecast": forecast,
+            }),
+        )
+    })
+    .await
+    .unwrap_or_else(|response| response)
 }
 
 #[derive(serde::Deserialize)]
@@ -739,7 +887,12 @@ async fn run_recipe(
     axum::Extension(bridge): axum::Extension<Bridge>,
     Json(req): Json<RunRequest>,
 ) -> Response {
-    if let Err(deny) = enforce_bridge(&state, principal.as_ref(), blut::rbac::Action::Run) {
+    if let Err(deny) = enforce_bridge(
+        &state,
+        principal.as_ref(),
+        blut::rbac::Action::Run,
+        &blut::tenant::Tenant::default(),
+    ) {
         return deny;
     }
     if !valid_name(&req.recipe) {
@@ -748,6 +901,20 @@ async fn run_recipe(
     let args = req.args.unwrap_or_else(|| serde_json::json!({}));
     if !args.is_object() {
         return err(StatusCode::BAD_REQUEST, "args must be a JSON object");
+    }
+    // The launch custody: a launch from the web runs in `default`, and may
+    // not carry a restriction marker or read restricted data (an argument
+    // naming a restricted record's path or bytes, or a withheld run).
+    let judged = args.clone();
+    match exported(&state, move |b| b.launch_restricted(&judged)).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return err(
+                StatusCode::FORBIDDEN,
+                "this launch reads restricted data; run it on this host's CLI",
+            );
+        }
+        Err(response) => return response,
     }
     // Launch DETACHED through the CLI — the run must outlive this server, and
     // args travel as one argv element (never a shell), so there is nothing to
@@ -802,14 +969,10 @@ async fn run_recipe(
                 "spawned": true,
                 "recipe": req.recipe,
                 "pid": child.id(),
-                "log": log_path,
             })),
         )
             .into_response(),
-        Err(e) => err(
-            StatusCode::BAD_GATEWAY,
-            format!("exec {} failed: {e}", bridge.cli(&state).display()),
-        ),
+        Err(_) => err(StatusCode::BAD_GATEWAY, "the launch could not be started"),
     }
 }
 
@@ -826,9 +989,6 @@ async fn cancel_job(
     axum::Extension(bridge): axum::Extension<Bridge>,
     body: Option<Json<CancelRequest>>,
 ) -> Response {
-    if let Err(deny) = enforce_bridge(&state, principal.as_ref(), blut::rbac::Action::Cancel) {
-        return deny;
-    }
     if !valid_name(&id) {
         return err(StatusCode::BAD_REQUEST, "invalid job id");
     }
@@ -838,8 +998,76 @@ async fn cancel_job(
     {
         return err(StatusCode::BAD_REQUEST, "invalid grace duration");
     }
-    // Cancel is quick (SIGTERM + bookkeeping) — run it synchronously and
-    // return the CLI's own words, one enforcement path for human and API.
+    // The job is resolved here, among the jobs the boundary allows: its id,
+    // or a prefix of exactly one. The CLI's own matching would see the
+    // withheld jobs too, and its errors name them.
+    let wanted = id.clone();
+    let resolved = exported(&state, move |b| {
+        let id = wanted;
+        let mut matches = Vec::new();
+        for job in blut::jobs::list_jobs()? {
+            if (job.id == id || job.id.starts_with(&id))
+                && b.allows(blut::export::Subject::Job(&job.id))?
+            {
+                if job.id == id {
+                    matches = vec![job.id];
+                    break;
+                }
+                matches.push(job.id);
+            }
+        }
+        // The tenant the one match runs in.
+        let tenant = match matches.as_slice() {
+            [one] => b.job_tenant(one)?,
+            _ => None,
+        };
+        Ok((matches, tenant))
+    })
+    .await;
+    let (job, target) = match resolved {
+        Ok((matches, Some(tenant))) if matches.len() == 1 => {
+            (matches.into_iter().next().unwrap_or_default(), tenant)
+        }
+        Ok((matches, _)) if matches.len() > 1 => {
+            // Audited like every attempt, then refused.
+            if let Err(deny) = enforce_bridge(
+                &state,
+                principal.as_ref(),
+                blut::rbac::Action::Cancel,
+                &blut::tenant::Tenant::default(),
+            ) {
+                return deny;
+            }
+            return err(
+                StatusCode::BAD_REQUEST,
+                "that is a prefix of several jobs; give more of the id",
+            );
+        }
+        Ok(_) => {
+            // Unknown or withheld: the attempt is audited, then the same 404.
+            if let Err(deny) = enforce_bridge(
+                &state,
+                principal.as_ref(),
+                blut::rbac::Action::Cancel,
+                &blut::tenant::Tenant::default(),
+            ) {
+                return deny;
+            }
+            return err(StatusCode::NOT_FOUND, NO_SUCH_JOB);
+        }
+        Err(response) => return response,
+    };
+    // Authorised against the job's own tenant (an allowed job's is never
+    // restricted).
+    if let Err(deny) = enforce_bridge(
+        &state,
+        principal.as_ref(),
+        blut::rbac::Action::Cancel,
+        &target,
+    ) {
+        return deny;
+    }
+    // The CLI the bridge starts, as a launch does (see [`Bridge`]).
     let mut cmd = match bridge.command(&state) {
         Ok(cmd) => tokio::process::Command::from(cmd),
         Err(e) => {
@@ -849,10 +1077,11 @@ async fn cancel_job(
             );
         }
     };
-    cmd.arg("cancel").arg(&id);
+    cmd.arg("cancel").arg(&job);
     if let Some(g) = grace {
         cmd.arg("--grace").arg(g);
     }
+    // The CLI's output is never relayed: it is a local view (C7).
     match cmd.output().await {
         Ok(out) => {
             let ok = out.status.success();
@@ -865,17 +1094,13 @@ async fn cancel_job(
                 status,
                 Json(serde_json::json!({
                     "ok": ok,
-                    "job": id,
-                    "stdout": String::from_utf8_lossy(&out.stdout),
-                    "stderr": String::from_utf8_lossy(&out.stderr),
+                    "job": job,
+                    "message": if ok { "cancel requested" } else { "the cancel did not complete" },
                 })),
             )
                 .into_response()
         }
-        Err(e) => err(
-            StatusCode::BAD_GATEWAY,
-            format!("exec {} failed: {e}", bridge.cli(&state).display()),
-        ),
+        Err(_) => err(StatusCode::BAD_GATEWAY, "the cancel could not be started"),
     }
 }
 
@@ -1020,14 +1245,19 @@ mod tests {
     }
 
     #[test]
-    fn every_lineage_read_is_an_export() {
+    fn every_read_passes_the_one_boundary() {
         // ADR 0061 tripwire: making this configurable must consciously edit
-        // this test and argue with the clinical hard-block.
-        let withholds = |_: &str| -> blut::error::Result<bool> { Ok(false) };
-        assert!(matches!(
-            export_visibility(&withholds),
-            blut::lineage_db::Visibility::Export(_)
-        ));
+        // this test and argue with the clinical hard-block. A boundary over
+        // an empty home allows an unknown artifact by name (D9) and shows it
+        // nowhere: every view finds nothing.
+        let td = tempfile::tempdir().unwrap();
+        let stores = blut::export::Stores::under(td.path());
+        let found = with_boundary(&stores, |b| {
+            assert!(b.allows(blut::export::Subject::Hash(&"a".repeat(64)))?);
+            b.graph(&"a".repeat(64))
+        })
+        .unwrap();
+        assert_eq!(found, blut::export::Found::NotFound);
     }
 
     #[tokio::test]
@@ -1127,8 +1357,8 @@ tenant = "shared"
         let td = tempfile::tempdir().unwrap();
         let mut st = state(Some(store));
         st.audit_path = td.path().join("audit.jsonl");
-        // Point the bridge CLI at /bin/echo: the cancel path runs it
-        // synchronously and returns its words, proving the argv it built.
+        // The lineage index of an empty data directory: no job is known.
+        st.lineage_path = Some(td.path().join("lineage.db"));
         st.cli = PathBuf::from("/bin/echo");
         let app = build_router(st);
 
@@ -1145,7 +1375,8 @@ tenant = "shared"
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // Operator: allowed; the CLI (echo) reflects `cancel j123 --grace 30s`.
+        // Operator: allowed, but no job the export shows is `j123`: the same
+        // 404 as for a withheld one, and nothing of the CLI's is relayed.
         let res = app
             .oneshot(
                 Request::post("/api/jobs/j123/cancel")
@@ -1156,18 +1387,7 @@ tenant = "shared"
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["ok"], true);
-        assert!(
-            v["stdout"]
-                .as_str()
-                .unwrap()
-                .contains("cancel j123 --grace 30s")
-        );
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
         // Both decisions are on the audit record.
         let log = std::fs::read_to_string(td.path().join("audit.jsonl")).unwrap();
         assert!(log.contains(r#""allowed":false"#) && log.contains(r#""allowed":true"#));

@@ -283,6 +283,46 @@ fn render_float(value: f64) -> String {
     }
 }
 
+/// Whether the job whose `status.jsonl` is at `status` may be scraped off
+/// the box: its job directory's tenant marker (none: the `default` tenant,
+/// ADR 0096) parses, is canonical and is not restricted, and its custody
+/// marker (`blut_types::trust::CUSTODY_MARKER`, what the engine's export
+/// boundary judged its launch to read; none: Internal) is not Restricted.
+/// A marker that cannot be read fails closed.
+pub fn status_exportable(status: &std::path::Path) -> bool {
+    use blut_types::trust::{CUSTODY_MARKER, DataClass};
+    let Some(job_dir) = status.parent() else {
+        return false;
+    };
+    let tenant_ok = match std::fs::read_to_string(job_dir.join("tenant")) {
+        Ok(written) => {
+            let written = written.trim();
+            blut_types::tenant::Tenant::parse(written)
+                .is_some_and(|t| t.to_string() == written && !t.is_restricted())
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let custody_ok = match std::fs::read_to_string(job_dir.join(CUSTODY_MARKER)) {
+        Ok(marker) => DataClass::from_marker(&marker) != DataClass::Restricted,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    tenant_ok && custody_ok
+}
+
+/// Whether one status line may be scraped off the box: it carries no
+/// `data_class`, or one that is `Public` or `Internal`.
+pub fn line_exportable(line: &str) -> bool {
+    use blut_types::trust::DataClass;
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return true; // not telemetry: the store skips it
+    };
+    value.get("data_class").is_none_or(|class| {
+        class
+            .as_str()
+            .is_some_and(|class| DataClass::from_marker(class) != DataClass::Restricted)
+    })
+}
+
 /// The scrape router. Lives in the lib so the acceptance gate exercises the
 /// REAL endpoint over a real socket — a gate that scrapes a stand-in proves
 /// nothing about what an operator's Prometheus will receive.
@@ -530,5 +570,52 @@ mod tests {
         exporter.export(&store.drain_spans()).unwrap();
         exporter.export(&store.drain_spans()).unwrap();
         assert_eq!(exporter.exported.len(), 1, "no double export");
+    }
+}
+
+#[cfg(test)]
+mod custody_tests {
+    /// A job whose tenant or custody marker is restricted is not scraped;
+    /// a restricted status line is not either.
+    #[test]
+    fn a_restricted_job_or_line_is_not_scraped() {
+        let td = tempfile::tempdir().unwrap();
+        let job = |name: &str, tenant: Option<&str>, custody: Option<&str>| {
+            let dir = td.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(t) = tenant {
+                std::fs::write(dir.join("tenant"), t).unwrap();
+            }
+            if let Some(c) = custody {
+                std::fs::write(dir.join(blut_types::trust::CUSTODY_MARKER), c).unwrap();
+            }
+            dir.join("status.jsonl")
+        };
+        assert!(super::status_exportable(&job("legacy", None, None)));
+        assert!(super::status_exportable(&job(
+            "open",
+            Some("research/dev"),
+            Some("internal")
+        )));
+        assert!(!super::status_exportable(&job(
+            "clinical",
+            Some("clinical/prod"),
+            None
+        )));
+        assert!(!super::status_exportable(&job("odd", Some("a/b/c"), None)));
+        assert!(!super::status_exportable(&job(
+            "tainted",
+            Some("research/dev"),
+            Some("restricted")
+        )));
+        assert!(!super::status_exportable(&job(
+            "bogus",
+            None,
+            Some("bogus")
+        )));
+        assert!(super::line_exportable(r#"{"kind":"stage_step"}"#));
+        assert!(super::line_exportable(r#"{"data_class":"Internal"}"#));
+        assert!(!super::line_exportable(r#"{"data_class":"restricted"}"#));
+        assert!(!super::line_exportable(r#"{"data_class":3}"#));
     }
 }

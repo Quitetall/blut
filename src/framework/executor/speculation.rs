@@ -767,10 +767,13 @@ pub(super) fn publish_speculative_inner(
         return Err(NodeFailure::Plan(error));
     }
     let persisted = stored.is_some();
-    let metadata = ArtifactMetadata::new(output.kind.clone(), output.schema, content_id)
+    let mut metadata = ArtifactMetadata::new(output.kind.clone(), output.schema, content_id)
         .with_logical_hash(output_hash)
         .with_extra("persisted", serde_json::Value::Bool(persisted))
         .with_stage(prepared.stage_name.clone());
+    if let Some(stored) = &stored {
+        metadata = metadata.with_files(super::run_node::file_digests(&stored.manifest));
+    }
     if let Err(error) = metadata.write_to(&final_stage_dir.join("output.metadata.json")) {
         tracing::warn!(
             "executor: speculative sidecar write for stage '{}' failed: {error}",

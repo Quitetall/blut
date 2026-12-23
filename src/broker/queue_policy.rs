@@ -528,11 +528,19 @@ fn capacity_hold(dim: &Dim, used: u64, capacity: u64, need: u64) -> HoldReason {
         .with_reason(format!("needs {}{unit}", fmt_amount(needed)))
 }
 
+/// The text of a queue hold around its count, `behind {n} higher-priority
+/// node(s)`: an export drops the count (docs/EXPORT_BOUNDARY.md, D7).
+pub(crate) const QUEUE_HOLD_TEXT: (&str, &str) = ("behind ", " higher-priority node(s)");
+
+/// A queue hold as an export shows it, without the count.
+pub(crate) const QUEUE_HOLD_UNCOUNTED: &str = "behind higher-priority work";
+
 /// The hold of a node behind `n` others.
 pub(crate) fn queue_hold(n: usize) -> HoldReason {
+    let (head, tail) = QUEUE_HOLD_TEXT;
     HoldReason::new(QUEUE_ORDER, HoldKind::Queue)
         .with_resource("queue")
-        .with_reason(format!("behind {n} higher-priority node(s)"))
+        .with_reason(format!("{head}{n}{tail}"))
 }
 
 /// The queue holds of a held ticket behind `n` others: none when nothing is

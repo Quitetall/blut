@@ -146,3 +146,12 @@ blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
 # ADVERT-GOSSIP (gossip of adverts, PARTICIPATION.md P9): members push signed
 # adverts in a new frame.
 blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertGossip
+
+# EXPORT-BOUNDARY (one fail-closed export predicate, ExportBoundary): lineage
+# trace and run diff take the boundary; sidecars record file digests
+# (CHANGELOG, Breaking). The method lint's item ends in a comma, like the
+# function lint's above; its counts include `self`.
+blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::trace now takes 3 parameters instead of 2,
+blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff now takes 4 parameters instead of 3,
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field ArtifactMetadata.files
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHit.files

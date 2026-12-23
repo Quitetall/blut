@@ -723,6 +723,32 @@ pub struct ArtifactMetadata {
     /// cares to record.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+    /// Each file of the artifact by its plain SHA-256, the domain the dataset
+    /// registry keys records by: the bridge the export boundary uses to ask
+    /// the registry about produced bytes (docs/EXPORT_BOUNDARY.md). `None`
+    /// when the producer did not know them (an output that was not persisted,
+    /// a cache hit, a sidecar written before this field existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileDigest>>,
+}
+
+/// One file of an artifact by its plain SHA-256 ([`ArtifactMetadata::files`]).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDigest {
+    /// The file's path in the artifact, `/`-separated.
+    pub rel: String,
+    /// Lowercase hex SHA-256 of its bytes.
+    pub sha256: String,
+}
+
+impl FileDigest {
+    pub fn new(rel: impl Into<String>, sha256: impl Into<String>) -> Self {
+        Self {
+            rel: rel.into(),
+            sha256: sha256.into().to_ascii_lowercase(),
+        }
+    }
 }
 
 impl ArtifactMetadata {
@@ -740,6 +766,7 @@ impl ArtifactMetadata {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             extra: serde_json::Map::new(),
+            files: None,
         }
     }
 
@@ -759,7 +786,14 @@ impl ArtifactMetadata {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             extra: serde_json::Map::new(),
+            files: None,
         }
+    }
+
+    /// Record the artifact's files by their plain SHA-256.
+    pub fn with_files(mut self, files: Vec<FileDigest>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     pub fn with_stage(mut self, stage: impl Into<String>) -> Self {

@@ -20,6 +20,42 @@ pub enum TrustLevel {
     Trusted,
 }
 
+/// The file a job directory records its custody in, beside its `tenant`
+/// marker: the class the engine's export boundary judged the launch's
+/// reads to be (docs/EXPORT_BOUNDARY.md §2.8). A sidecar that relays a job
+/// off the box obeys it as well as the tenant.
+pub const CUSTODY_MARKER: &str = "custody";
+
+impl DataClass {
+    /// The word a custody marker holds.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Internal => "internal",
+            Self::Restricted => "restricted",
+        }
+    }
+
+    /// The class a custody marker's text names, any case, surrounding white
+    /// space ignored. Anything else is Restricted (fail closed).
+    pub fn from_marker(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "public" => Self::Public,
+            "internal" => Self::Internal,
+            _ => Self::Restricted,
+        }
+    }
+
+    /// The stricter of `self` and `other`.
+    pub fn stricter(self, other: Self) -> Self {
+        if class_index(other) > class_index(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// The shared custody rule for every transport and sidecar boundary.
 pub fn custody_allows_off_box(tenant: &Tenant, data: DataClass) -> bool {
     !tenant.is_restricted() && data != DataClass::Restricted

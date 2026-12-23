@@ -443,7 +443,7 @@ impl CacheHandle {
                     false
                 }
             };
-        let artifact = match materialize(
+        let (artifact, files) = match materialize(
             &record,
             object_bytes,
             stage,
@@ -477,6 +477,7 @@ impl CacheHandle {
             artifact,
             content_id: record.content_id,
             tier: CacheTier::Remote,
+            files,
         })
     }
 
@@ -676,6 +677,10 @@ pub struct CacheHit {
     pub content_id: ArtifactContentId,
     /// The tier that served the hit (#143), reported on `stage_skipped`.
     pub tier: CacheTier,
+    /// The SHA-256 of each file of the artifact, from its content object's
+    /// manifest: the cache-hit sidecar records them, so the export
+    /// boundary's hash bridge knows an artifact this host only restored.
+    pub files: Vec<crate::framework::FileDigest>,
 }
 
 /// The tier of the last hit [`CacheHandle::lookup`] restored beneath each

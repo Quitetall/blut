@@ -9,11 +9,16 @@
 //!   or with `format=text` the frame `blut queue view` prints. `all=true`
 //!   adds the last finished jobs and `job=ID` (an id or a unique prefix)
 //!   selects one job, as `blut queue status --all --job` do.
-//! - The web is an export surface: a job whose tenant is restricted, or whose
-//!   tenant marker does not parse, is left out of the response, as from
-//!   `GET /api/jobs`, and `job=` never matches one (no such job is a 404, a
-//!   prefix of several exportable jobs a 400). Pool usage is aggregate counts
-//!   and stays.
+//! - The web is an export surface: a job the export boundary withholds is
+//!   left out of the response, as from `GET /api/jobs`, and `job=` never
+//!   matches one (no such job is a 404, a prefix of several exportable jobs a
+//!   400). A node's queue position is its rank among the waiting nodes the
+//!   boundary shows, and a queue hold says what is ahead without counting it
+//!   (D7). What is left passes the boundary's redaction, which replaces a
+//!   withheld job inside a hold's text (`after:<job>`, `waits for job
+//!   <job>`) and a restricted project. Pool usage is aggregate capacity and
+//!   stays (D7, an owner decision). An engine error is the one fixed refusal
+//!   text.
 //! - `GET /queue` is a static page with no data in it, served like the
 //!   dashboard shell with the nav, token box and content security policy
 //!   every page shares ([`crate::pages`]). Its script reads the text form
@@ -21,14 +26,13 @@
 
 use std::sync::LazyLock;
 
-use axum::Json;
-use axum::extract::Query;
+use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use blut_types::queue::QueueSnapshot;
 
 use crate::pages::{Page, Scripts};
-use crate::{err, exportable_job_dir, valid_name};
+use crate::{AppState, err, valid_name};
 
 /// The query of `GET /api/queue`.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -49,7 +53,10 @@ enum Format {
 }
 
 /// `GET /api/queue`: this host's queue, read-only.
-pub(crate) async fn api_queue(Query(q): Query<QueueQuery>) -> Response {
+pub(crate) async fn api_queue(
+    State(state): State<AppState>,
+    Query(q): Query<QueueQuery>,
+) -> Response {
     // Every parameter is checked before anything is read.
     let format = match q.format.as_deref() {
         None | Some("json") => Format::Json,
@@ -62,14 +69,19 @@ pub(crate) async fn api_queue(Query(q): Query<QueueQuery>) -> Response {
         return err(StatusCode::BAD_REQUEST, "invalid job id");
     }
     let all = q.all.unwrap_or(false);
+    let Ok(stores) = crate::stores(&state) else {
+        return crate::refused();
+    };
     // Reading lists and folds the job directories and the ledger: blocking
     // work.
-    let read = tokio::task::spawn_blocking(move || read_exported(all, q.job.as_deref())).await;
+    let read = tokio::task::spawn_blocking(move || {
+        crate::with_boundary(&stores, |b| read_exported(b, all, q.job.as_deref(), format))
+    })
+    .await;
     match read {
-        Ok(Ok(snap)) => respond(&snap, format),
-        Ok(Err(Unread::Job(status, msg))) => err(status, msg),
-        Ok(Err(Unread::Engine(e))) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Ok(Ok(response))) => response,
+        Ok(Ok(Err(Unread::Job(status, msg)))) => err(status, msg),
+        _ => crate::refused(),
     }
 }
 
@@ -77,68 +89,97 @@ pub(crate) async fn api_queue(Query(q): Query<QueueQuery>) -> Response {
 #[derive(Debug)]
 enum Unread {
     /// `job` named no exportable job, or several.
-    Job(StatusCode, String),
-    /// The engine could not read the queue.
-    Engine(blut::error::TrainError),
+    Job(StatusCode, &'static str),
 }
 
-/// The exported snapshot: every job `all` selects, or the one job `job`
-/// names, without the jobs the web may not show.
+/// The exported snapshot in `format`: every job `all` selects, or the one
+/// job `job` names, without the jobs the boundary withholds, through its
+/// redaction.
 ///
 /// `job` is matched here, among the exportable jobs only, and the engine is
 /// then asked for that exact id. The engine's own matching would see the
-/// restricted jobs too, and its error for an ambiguous prefix lists every id
+/// withheld jobs too, and its error for an ambiguous prefix lists every id
 /// that matched.
-fn read_exported(all: bool, job: Option<&str>) -> Result<QueueSnapshot, Unread> {
+fn read_exported(
+    b: &blut::export::ExportBoundary<'_>,
+    all: bool,
+    job: Option<&str>,
+    format: Format,
+) -> blut::error::Result<Result<Response, Unread>> {
     let mut opts = blut::queue::SnapshotOptions::new().with_all(all);
     if let Some(query) = job {
-        opts = opts.with_job(exportable_job(query)?);
+        match exportable_job(b, query)? {
+            Ok(id) => opts = opts.with_job(id),
+            Err(unread) => return Ok(Err(unread)),
+        }
     }
-    blut::queue::snapshot_with(opts)
-        .map(exported)
-        .map_err(Unread::Engine)
+    let mut snap = blut::queue::snapshot_with(opts)?;
+    let mut kept = Vec::new();
+    for job in snap.jobs.drain(..) {
+        if b.allows(blut::export::Subject::Job(&job.job_id))? {
+            kept.push(job);
+        }
+    }
+    snap.jobs = kept;
+    // Positions rank the waiting nodes the boundary shows (D7).
+    let ranks = crate::visible_ranks(b)?;
+    for job in &mut snap.jobs {
+        for node in &mut job.nodes {
+            if node.queue_position.is_some() {
+                node.queue_position = ranks.get(&(job.job_id.clone(), node.idx)).copied();
+            }
+        }
+    }
+    respond(b, &snap, format).map(Ok)
 }
 
 /// The id of the one exportable job that `query` names: its id, or a prefix
 /// of exactly one exportable id.
-fn exportable_job(query: &str) -> Result<String, Unread> {
-    let ids: Vec<String> = blut::jobs::list_jobs()
-        .map_err(Unread::Engine)?
-        .into_iter()
-        .map(|job| job.id)
-        .filter(|id| exportable_job_dir(id).is_ok())
-        .collect();
-    if ids.iter().any(|id| id == query) {
-        return Ok(query.to_string());
+fn exportable_job(
+    b: &blut::export::ExportBoundary<'_>,
+    query: &str,
+) -> blut::error::Result<Result<String, Unread>> {
+    let mut ids = Vec::new();
+    for job in blut::jobs::list_jobs()? {
+        if job.id.starts_with(query) && b.allows(blut::export::Subject::Job(&job.id))? {
+            ids.push(job.id);
+        }
     }
-    let mut matches = ids.into_iter().filter(|id| id.starts_with(query));
-    match (matches.next(), matches.next()) {
+    if ids.iter().any(|id| id == query) {
+        return Ok(Ok(query.to_string()));
+    }
+    let mut matches = ids.into_iter();
+    Ok(match (matches.next(), matches.next()) {
         (Some(id), None) => Ok(id),
-        (None, _) => Err(Unread::Job(StatusCode::NOT_FOUND, "no such job".into())),
+        (None, _) => Err(Unread::Job(StatusCode::NOT_FOUND, "no such job")),
         (Some(_), Some(_)) => Err(Unread::Job(
             StatusCode::BAD_REQUEST,
-            format!("'{query}' is a prefix of several jobs; give more of the id"),
+            "that is a prefix of several jobs; give more of the id",
         )),
-    }
+    })
 }
 
-/// `snap` without the jobs the web may not show (fail-closed: a job whose
-/// tenant cannot be read is left out too).
-fn exported(mut snap: QueueSnapshot) -> QueueSnapshot {
-    snap.jobs
-        .retain(|job| exportable_job_dir(&job.job_id).is_ok());
-    snap
-}
-
-/// The response body of `snap` in `format`.
-fn respond(snap: &QueueSnapshot, format: Format) -> Response {
+/// The response body of `snap` in `format`, through the boundary.
+fn respond(
+    b: &blut::export::ExportBoundary<'_>,
+    snap: &QueueSnapshot,
+    format: Format,
+) -> blut::error::Result<Response> {
     match format {
-        Format::Json => Json(snap).into_response(),
-        Format::Text => (
+        Format::Json => {
+            let text = serde_json::to_string(snap)
+                .map_err(|e| blut::error::TrainError::other(e.to_string()))?;
+            Ok((
+                [(header::CONTENT_TYPE, "application/json")],
+                b.redact_json_text(&text)?,
+            )
+                .into_response())
+        }
+        Format::Text => Ok((
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            blut::queue::render::frame(snap, None),
+            b.scrub(&blut::queue::render::frame(snap, None))?,
         )
-            .into_response(),
+            .into_response()),
     }
 }
 
@@ -314,20 +355,27 @@ mod tests {
     #[tokio::test]
     async fn the_response_is_the_snapshot_json_or_its_view_frame() {
         let snap = fixture();
-        let res = respond(&snap, Format::Json);
-        assert_eq!(res.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        let td = tempfile::tempdir().unwrap();
+        let stores = blut::export::Stores::under(td.path());
+        let (json, text) = crate::with_boundary(&stores, |b| {
+            Ok((
+                respond(b, &snap, Format::Json)?,
+                respond(b, &snap, Format::Text)?,
+            ))
+        })
+        .unwrap();
+        assert_eq!(json.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(json.into_body(), 1 << 20)
             .await
             .unwrap();
         let back: QueueSnapshot = serde_json::from_slice(&body).unwrap();
         assert_eq!(back, snap, "the JSON is the snapshot");
 
-        let res = respond(&snap, Format::Text);
         assert_eq!(
-            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            text.headers().get(header::CONTENT_TYPE).unwrap(),
             "text/plain; charset=utf-8"
         );
-        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        let body = axum::body::to_bytes(text.into_body(), 1 << 20)
             .await
             .unwrap();
         assert_eq!(

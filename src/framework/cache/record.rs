@@ -257,13 +257,15 @@ pub(super) fn check_record(
 /// Decode a content object read under `record.content_id` and restore it
 /// beneath `into_stage_dir`. Restore recomputes the pack hash and the content
 /// id from the bytes received, so a changed byte anywhere is caught here.
+/// With the artifact, the SHA-256 of each of its files, as the content
+/// object's manifest records them (the export boundary's hash bridge).
 pub(super) fn materialize(
     record: &CacheRecord,
     object_bytes: Vec<u8>,
     stage: &dyn StageDyn,
     into_stage_dir: &Path,
     source: &Path,
-) -> Verdict<ErasedArtifact> {
+) -> Verdict<(ErasedArtifact, Vec<crate::framework::FileDigest>)> {
     let Ok(stored) = decode_stored(object_bytes) else {
         return Verdict::Corrupt("the content object does not decode".into());
     };
@@ -280,6 +282,12 @@ pub(super) fn materialize(
         );
         return Verdict::Miss;
     }
+    let files = stored
+        .manifest
+        .files
+        .iter()
+        .map(|file| crate::framework::FileDigest::new(file.rel.clone(), file.hash.to_hex()))
+        .collect();
     match restore(
         stage,
         &stored,
@@ -287,7 +295,7 @@ pub(super) fn materialize(
         ArtifactRole::Output,
         Some(record.content_id),
     ) {
-        Ok(artifact) => Verdict::Valid(artifact),
+        Ok(artifact) => Verdict::Valid((artifact, files)),
         Err(error) => match restore_corruption(&error) {
             Some(reason) => Verdict::Corrupt(reason),
             None => {
@@ -354,10 +362,11 @@ pub(super) fn lookup_local(
         }
     };
     match materialize(&record, object_bytes, stage, into_stage_dir, &object_path) {
-        Verdict::Valid(artifact) => Some(CacheHit {
+        Verdict::Valid((artifact, files)) => Some(CacheHit {
             artifact,
             content_id: record.content_id,
             tier: CacheTier::Local,
+            files,
         }),
         Verdict::Miss => None,
         Verdict::Corrupt(reason) => {

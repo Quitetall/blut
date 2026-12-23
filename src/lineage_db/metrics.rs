@@ -428,6 +428,10 @@ impl LineageDb {
     }
 
     /// Artifacts whose content hash starts with `prefix` (the `trace` key).
+    ///
+    /// Unfiltered, so a local view: export code reaches it only through
+    /// [`crate::export::ExportBoundary`], which judges what it returns
+    /// (docs/EXPORT_BOUNDARY.md).
     pub fn find_artifacts(&self, prefix: &str) -> Result<Vec<ArtifactRow>> {
         let like = format!("{}%", prefix.to_lowercase());
         let mut stmt = self

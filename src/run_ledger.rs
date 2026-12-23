@@ -273,26 +273,24 @@ pub enum Record {
     },
 }
 
-/// Whether a run may appear in an EXPORT — a rendered doc, a published report,
-/// anything leaving the machine.
+/// Whether a run's tenant label may appear in an EXPORT — a rendered doc, a
+/// published report, anything leaving the machine.
 ///
-/// Delegates to [`crate::tenant::Tenant::is_restricted`] rather than re-deriving
-/// the rule, because that check is deliberately case-insensitive "so spelling
-/// cannot bypass custody policy" and a second implementation is a second place
-/// for that to rot. A `clinical`/`restricted` tenant is fail-closed excluded
-/// from any export (ADR 0061/0099), and a generated doc tree is an export.
+/// The export boundary's tenant rule ([`crate::export::tenant_allowed`]), not
+/// a second implementation of it: empty (the flat `default` namespace), or a
+/// label that parses, is canonical and is not restricted (case-insensitive,
+/// "so spelling cannot bypass custody policy"). A `clinical`/`restricted`
+/// tenant is fail-closed excluded from any export (ADR 0061/0099), and a
+/// generated doc tree is an export.
 ///
-/// FAIL-CLOSED on an unparseable tenant: a label we cannot classify is treated
-/// as restricted. The alternative — defaulting an unrecognised namespace to
-/// exportable — is how PHI leaves by typo.
+/// FAIL-CLOSED on an unparseable or non-canonical tenant: a label we cannot
+/// classify is treated as restricted. The alternative — defaulting an
+/// unrecognised namespace to exportable — is how PHI leaves by typo. A run's
+/// tenant label is only one authority: an export of the run itself asks
+/// [`crate::export::ExportBoundary::allows`].
 pub fn exportable(tenant: &str) -> bool {
-    if tenant.is_empty() {
-        return true; // the flat `default` namespace
-    }
-    match crate::tenant::Tenant::parse(tenant) {
-        Some(t) => !t.is_restricted(),
-        None => false,
-    }
+    // The export boundary's tenant rule: one rule for every surface.
+    crate::export::tenant_allowed(tenant)
 }
 
 /// The project segment of a `project[/domain]` tenant, for "is this mine?".
@@ -753,13 +751,15 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_only_tenant_is_the_default_namespace_not_a_failure() {
-        // Tenant::parse TRIMS before the empty check, so "   " is the flat
-        // `default` namespace and exports. Asserted explicitly because it is
-        // the one input that looks like it should fail closed and does not —
-        // worth pinning so a future trim change is caught here rather than by
-        // a doc quietly gaining or losing rows.
-        assert!(exportable("   "));
+    fn whitespace_only_tenant_is_not_canonical_and_fails_closed() {
+        // Tenant::parse TRIMS before the empty check, so "   " parses as the
+        // flat `default` namespace. It is not that namespace's canonical
+        // label (the empty string or `default`), and the export boundary's
+        // tenant rule refuses every label that is not canonical
+        // (docs/EXPORT_BOUNDARY.md): it used to export. Pinned so a trim
+        // change is caught here rather than by a doc quietly gaining rows.
+        assert!(!exportable("   "));
+        assert!(!exportable(" lamquant"));
         assert_eq!(tenant_project("   "), "   ".split('/').next().unwrap());
     }
 

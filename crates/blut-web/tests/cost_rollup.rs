@@ -83,8 +83,8 @@ async fn cost_rollup_gate() {
     );
     assert_eq!(rollup["rows"], 3, "the clinical row is not summed here");
 
-    // ── the clinical row is withheld, and says so ──────────────────────
-    assert_eq!(v["withheld_restricted_rows"], 1);
+    // ── the clinical row is withheld, and nothing counts it (D7) ───────
+    assert!(v.get("withheld_restricted_rows").is_none(), "{v}");
     assert!(
         rollup["by_tenant"].get("clinical/prod").is_none(),
         "a restricted tenant must never appear on the export surface"

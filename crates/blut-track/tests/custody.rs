@@ -65,6 +65,29 @@ fn restricted_and_unparseable_tenants_never_reach_a_remote_sink() {
     assert_eq!(refused, vec![("remote", true); 4]);
 }
 
+/// A research run whose launch read restricted data: the engine recorded a
+/// Restricted custody in its job directory, and the remote sink gets
+/// nothing, its tenant notwithstanding; the loopback sink still does.
+#[test]
+fn a_restricted_custody_marker_keeps_a_research_run_off_a_remote_sink() {
+    let stub = Stub::start();
+    let fx = Fixture::new();
+    for (job, marker) in [("J-tainted", "restricted"), ("J-garbled", "bogus")] {
+        fx.ledger(&fx.started(job, "research", json!({})));
+        fx.point(job, 1, 1, json!({"loss": 1.0}));
+        std::fs::write(
+            fx.jobs.join(job).join(blut_types::trust::CUSTODY_MARKER),
+            marker,
+        )
+        .unwrap();
+    }
+    let mut poller = fx.poller(config(&fx, &stub));
+    let report = fx.poll(&mut poller);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.refused, 2, "both remote pairs refused");
+    assert_eq!(stub.lock().runs.len(), 2, "the loopback sink still mirrors");
+}
+
 #[test]
 fn a_research_tenant_passes_custody_for_a_remote_sink() {
     let fx = Fixture::new();

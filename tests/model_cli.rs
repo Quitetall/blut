@@ -306,6 +306,10 @@ fn indexed(sb: &Sandbox, hash: &str, job: &str) {
         produced_unix: Some(10),
     })
     .unwrap();
+    // Scanned at ingest, with a known file list: the export boundary judges
+    // the run clean and the checkpoint exportable.
+    db.record_run_scan(job, true, &[]).unwrap();
+    db.record_artifact_digests(hash, &[]).unwrap();
 }
 
 /// The registry every test starts from:
@@ -607,13 +611,20 @@ fn model_show_lists_origins_pointers_and_verdicts() {
     assert_eq!(verdicts[0]["role"], "challenger");
     assert_eq!(verdicts[0]["decision"], "promote");
     assert_eq!(verdicts[0]["arm"], "conv");
-    // The card hash is the lineage index's own.
-    let card = LineageDb::open_at(sb.lineage_db())
-        .unwrap()
-        .model_card(&w.b, Visibility::Export(&|_: &str| Ok(false)))
+    // The card hash is the exported card's own.
+    let db = LineageDb::open_at(sb.lineage_db()).unwrap();
+    let stores = blut::export::Stores::from_env().unwrap();
+    let boundary = blut::export::ExportBoundary::open(&db, &stores).unwrap();
+    let card = match boundary.card(&w.b).unwrap() {
+        blut::export::Found::Shown(card) => card,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(shown["card_hash"], card.card.card_hash.as_str());
+    let plain = db
+        .model_card(&w.b, Visibility::Export(&boundary))
         .unwrap()
         .unwrap();
-    assert_eq!(shown["card_hash"], card.card_hash.as_str());
+    assert_eq!(plain.card_hash, card.card.card_hash);
 
     // The champion, by bare hash: the same verdict cites it as the champion.
     let champion = cli_json(&["model", "show", &w.a, "--json"]);

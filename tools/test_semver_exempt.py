@@ -84,6 +84,22 @@ UNRELEASED_BREAKS = [
         "blut::catalog::build_index now takes 3 parameters instead of 2, in /src/blut/src/catalog.rs:278",
     ),
     ("enum_variant_added", "variant Action:PlanEdit in /src/blut/src/rbac.rs:40"),
+    (
+        "method_parameter_count_changed",
+        "blut::lineage_db::LineageDb::trace now takes 3 parameters instead of 2, in /src/blut/src/lineage_db/graph.rs:63",
+    ),
+    (
+        "method_parameter_count_changed",
+        "blut::lineage_db::LineageDb::run_diff now takes 4 parameters instead of 3, in /src/blut/src/lineage_db/diff.rs:13",
+    ),
+    (
+        "constructible_struct_adds_field",
+        "field ArtifactMetadata.files in /src/blut/src/framework/artifact.rs:700",
+    ),
+    (
+        "constructible_struct_adds_field",
+        "field CacheHit.files in /src/blut/src/framework/cache.rs:680",
+    ),
 ]
 
 

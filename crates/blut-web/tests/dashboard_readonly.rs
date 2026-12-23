@@ -130,6 +130,9 @@ async fn dashboard_readonly_gate() {
                 ..Default::default()
             })
             .unwrap();
+            // Scanned at ingest, with a known file list.
+            db.record_run_scan(jid, true, &[]).unwrap();
+            db.record_artifact_digests(hash, &[]).unwrap();
         }
     }
 

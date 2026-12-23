@@ -1338,10 +1338,13 @@ pub(super) async fn run_node_with_admission(
         let _ = local_attempt.succeed(content_id, None, run_elapsed);
     }
     let persisted = stored.is_some();
-    let metadata = ArtifactMetadata::new(output.kind.clone(), output.schema, content_id)
+    let mut metadata = ArtifactMetadata::new(output.kind.clone(), output.schema, content_id)
         .with_logical_hash(logical_hash)
         .with_extra("persisted", serde_json::Value::Bool(persisted))
         .with_stage(stage_name.clone());
+    if let Some(stored) = &stored {
+        metadata = metadata.with_files(file_digests(&stored.manifest));
+    }
     if let Err(e) = metadata.write_to(&final_stage_dir.join("output.metadata.json")) {
         tracing::warn!(
             "executor: sidecar write for stage '{stage_name}' failed: {e}; lineage tooling will not see this artifact"
@@ -1445,4 +1448,17 @@ pub(super) async fn stop_slurm_job(name: String, idx: u32, stage_name: &str) {
         }
         Err(e) => tracing::warn!("node {idx} ({stage_name}): scancel task failed: {e}"),
     }
+}
+
+/// Each file of a persisted artifact by its plain SHA-256, for the sidecar's
+/// `files`: the hash bridge the export boundary asks the dataset registry
+/// through (docs/EXPORT_BOUNDARY.md). The store hashed them on capture.
+pub(super) fn file_digests(
+    manifest: &crate::framework::ArtifactManifest,
+) -> Vec<crate::framework::FileDigest> {
+    manifest
+        .files
+        .iter()
+        .map(|file| crate::framework::FileDigest::new(file.rel.clone(), file.hash.to_hex()))
+        .collect()
 }

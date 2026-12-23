@@ -188,10 +188,16 @@ impl Notifier {
                 report.malformed += 1; // fail closed on invalid custody marker
                 continue;
             };
+            // The job's custody: its tenant, and what the engine's export
+            // boundary judged its launch to read (the custody marker). A
+            // research run that read a clinical record by path is
+            // Restricted although its tenant is not.
             let data_class = if tenant.is_restricted() {
                 DataClass::Restricted
             } else {
-                DataClass::Internal
+                read_custody(&job_dir)
+                    .unwrap_or(DataClass::Internal)
+                    .stricter(DataClass::Internal)
             };
             for status_path in [job_dir.join("status.jsonl.1"), job_dir.join("status.jsonl")] {
                 for line in self.read_new_lines(&status_path)? {
@@ -203,11 +209,12 @@ impl Notifier {
                             continue;
                         }
                     };
-                    let class = if value
-                        .get("data_class")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|value| value.eq_ignore_ascii_case("restricted"))
-                    {
+                    let class = if value.get("data_class").is_some_and(|class| {
+                        class
+                            .as_str()
+                            .map(DataClass::from_marker)
+                            .is_none_or(|class| class == DataClass::Restricted)
+                    }) {
                         DataClass::Restricted
                     } else {
                         data_class
@@ -453,6 +460,17 @@ pub(crate) fn excerpt(text: &str, max: usize) -> String {
     cut
 }
 
+/// The custody marker of `job_dir` (`blut_types::trust::CUSTODY_MARKER`):
+/// `None` when the job has none (launched before custody was recorded); a
+/// marker that cannot be read is Restricted.
+fn read_custody(job_dir: &std::path::Path) -> Option<DataClass> {
+    match std::fs::read_to_string(job_dir.join(blut_types::trust::CUSTODY_MARKER)) {
+        Ok(value) => Some(DataClass::from_marker(&value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(DataClass::Restricted),
+    }
+}
+
 fn read_tenant(job_dir: &std::path::Path) -> Option<Tenant> {
     match std::fs::read_to_string(job_dir.join("tenant")) {
         Ok(value) => {
@@ -648,6 +666,44 @@ mod tests {
             .unwrap();
         assert_eq!(report.custody_refused, 1);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A research job whose launch read restricted data: the engine wrote
+    /// a Restricted custody marker, and an off-box sink gets nothing,
+    /// whatever its tenant says. A marker that names no class counts as
+    /// Restricted; `Public` and `Internal` leave the tenant's rule alone.
+    #[test]
+    fn the_custody_marker_keeps_a_research_job_on_the_box() {
+        for (marker, refused) in [
+            ("restricted", 1),
+            ("bogus", 1),
+            ("internal", 0),
+            ("public", 0),
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let job = td.path().join("jobs/j1");
+            std::fs::create_dir_all(&job).unwrap();
+            std::fs::write(job.join("tenant"), "research/dev").unwrap();
+            std::fs::write(job.join(blut_types::trust::CUSTODY_MARKER), marker).unwrap();
+            std::fs::write(job.join("status.jsonl"), "{\"kind\":\"failed\"}\n").unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
+                std::collections::HashMap::new();
+            sinks.insert(
+                "capture".into(),
+                Box::new(Capture {
+                    boundary: SinkBoundary::OffBox,
+                    seen: seen.clone(),
+                }),
+            );
+            let mut notifier =
+                Notifier::with_sinks(vec![rule()], sinks, td.path().join("cursor.json")).unwrap();
+            let report = notifier
+                .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
+                .unwrap();
+            assert_eq!(report.custody_refused, refused, "{marker}");
+            assert_eq!(seen.lock().unwrap().is_empty(), refused == 1, "{marker}");
+        }
     }
 
     #[test]
