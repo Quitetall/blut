@@ -2,16 +2,25 @@
 // Copyright (C) 2026 Brian Lam
 //! Durable `status.jsonl` / `sla.jsonl` / `exp-ledger.jsonl` tailer and rule
 //! router (ADR 0094).
+//!
+//! Each line reaches local sinks as a summary. It reaches an off-box sink
+//! only as a typed [`Notice`] of a job [`Custodian`] admits: a status line
+//! as an [`ExportLine`], a breach as an `SlaNotice`, a ledger line as a
+//! [`LedgerNotice`](crate::ledger::LedgerNotice) (docs/EXPORT_BOUNDARY.md
+//! §8, §9).
 
 use std::io::{Read as _, Seek as _};
 
+use blut_types::cloud::{ExportLine, Label};
 use blut_types::sla::SlaBreach;
-use blut_types::tenant::Tenant;
 use blut_types::trust::DataClass;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{NotifyConfig, NotifyRule, NotifySource};
-use crate::{NotificationEnvelope, NotifyError, NotifySink, deliver};
+use crate::custody::Custodian;
+use crate::{
+    Event, Notice, Notification, NotificationEnvelope, NotifyError, NotifySink, Words, deliver,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunReport {
@@ -48,11 +57,17 @@ struct LockGuard {
 /// daemons cannot race delivery from the same durable offset ledger.
 pub struct Notifier {
     rules: Vec<NotifyRule>,
+    /// The rule names: what a notice may call its rule.
+    rule_names: Words,
+    /// The stage names the rules match on: the stages a status notice may
+    /// name.
+    stages: Words,
     sinks: std::collections::HashMap<String, Box<dyn NotifySink>>,
     cursors: CursorFile,
     cursor_path: std::path::PathBuf,
     include_error_text: bool,
     ledger: Option<std::path::PathBuf>,
+    custodian: Custodian,
     _lock: LockGuard,
 }
 
@@ -67,9 +82,9 @@ impl Notifier {
 
     /// Put an event's error text in status summaries, and a verdict's reason
     /// text (why it rejected or could not decide, its cautions) in ledger
-    /// summaries. Off by default: both are free-form, can hold paths, names or
-    /// credentials, and a summary can reach an off-box sink. Restricted data
-    /// never carries either, whatever this says.
+    /// summaries. Off by default: both are free-form and can hold paths,
+    /// names or credentials. Summaries reach local sinks only, and
+    /// restricted data never carries either, whatever this says.
     pub fn include_error_text(mut self, include: bool) -> Self {
         self.include_error_text = include;
         self
@@ -81,6 +96,14 @@ impl Notifier {
     /// sources: at least once.
     pub fn ledger(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.ledger = path;
+        self
+    }
+
+    /// Read each job's custody with `custodian`: the data directory its
+    /// validation is in, and the sweep a held job runs. The default holds
+    /// every job.
+    pub fn custodian(mut self, custodian: Custodian) -> Self {
+        self.custodian = custodian;
         self
     }
 
@@ -129,13 +152,23 @@ impl Notifier {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => CursorFile::default(),
             Err(_) => return Err("read notification cursor state".to_string()),
         };
+        let rule_names = Words::new(rules.iter().map(|rule| rule.name.clone()));
+        let stages = Words::new(rules.iter().flat_map(|rule| {
+            std::iter::once((&rule.field, &rule.equals))
+                .chain(rule.also.iter().map(|also| (&also.field, &also.equals)))
+                .filter(|(field, _)| *field == "stage_name")
+                .map(|(_, equals)| equals.clone())
+        }));
         Ok(Self {
             rules,
+            rule_names,
+            stages,
             sinks,
             cursors,
             cursor_path,
             include_error_text: false,
             ledger: None,
+            custodian: Custodian::default(),
             _lock: LockGuard { _file: lock_file },
         })
     }
@@ -184,59 +217,57 @@ impl Notifier {
             else {
                 continue;
             };
-            // The job's custody: its tenant, and what the engine's export
-            // boundary judged its launch to read (the custody marker). A
-            // research run that read a clinical record by path is
-            // Restricted although its tenant is not, and a job minted after
-            // the cutover without both markers is Restricted.
-            let (custody, tenant_marked) = job_custody(&job_dir, &job_id);
-            let tenant = match custody.tenant.clone() {
-                Some(tenant) => tenant,
-                // No tenant marker where one is required: the job's lines
-                // still reach a local sink, Restricted, under the flat
-                // namespace's label.
-                None if !tenant_marked => Tenant::default(),
-                None => {
-                    report.malformed += 1; // fail closed on an invalid tenant marker
-                    continue;
-                }
-            };
-            let data_class = custody.class;
+            let mut lines = Vec::new();
             for status_path in [job_dir.join("status.jsonl.1"), job_dir.join("status.jsonl")] {
-                for line in self.read_new_lines(&status_path)? {
-                    report.lines_read += 1;
-                    let value: serde_json::Value = match serde_json::from_str(&line) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            report.malformed += 1;
-                            continue;
-                        }
-                    };
-                    let class = if value.get("data_class").is_some_and(|class| {
-                        class
-                            .as_str()
-                            .map(DataClass::from_marker)
-                            .is_none_or(|class| class == DataClass::Restricted)
-                    }) {
-                        DataClass::Restricted
-                    } else {
-                        data_class
-                    };
-                    let envelope = NotificationEnvelope {
-                        tenant: tenant.clone(),
-                        data_class: class,
-                        summary: String::new(),
-                    };
-                    let summary =
-                        status_summary(&job_id, &value, &tenant, class, self.include_error_text);
-                    self.route(
-                        NotifySource::Status,
-                        &value,
-                        envelope,
-                        &summary,
-                        &mut report,
-                    )?;
-                }
+                lines.extend(self.read_new_lines(&status_path)?);
+            }
+            if lines.is_empty() {
+                continue;
+            }
+            // The job's custody, by its v2 record (§9): its tenant marker,
+            // and the job when it may leave the box.
+            let custody = self.custodian.job(&job_dir);
+            let tenant = custody.tenant().cloned().unwrap_or_default();
+            for line in lines {
+                report.lines_read += 1;
+                let value: serde_json::Value = match serde_json::from_str(&line) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        report.malformed += 1;
+                        continue;
+                    }
+                };
+                let marked_restricted = value.get("data_class").is_some_and(|class| {
+                    class
+                        .as_str()
+                        .map(DataClass::from_marker)
+                        .is_none_or(|class| class == DataClass::Restricted)
+                });
+                let job = custody.job().filter(|_| !marked_restricted);
+                let class = if job.is_some() {
+                    DataClass::Internal
+                } else {
+                    DataClass::Restricted
+                };
+                let local = NotificationEnvelope {
+                    tenant: tenant.clone(),
+                    data_class: class,
+                    summary: status_summary(&job_id, &value, class, self.include_error_text),
+                };
+                let stages = &self.stages;
+                route(
+                    &self.rules,
+                    &self.rule_names,
+                    &mut self.sinks,
+                    NotifySource::Status,
+                    &value,
+                    &local,
+                    &|| {
+                        job.and_then(|job| ExportLine::of(job.clone(), &value, stages))
+                            .map(Event::Status)
+                    },
+                    &mut report,
+                )?;
             }
         }
 
@@ -251,27 +282,26 @@ impl Notifier {
             };
             let value = serde_json::to_value(&breach)
                 .map_err(|_| "serialize SLA breach for matching".to_string())?;
-            // The breach's class is the engine's export boundary's verdict on
-            // its job; the job's own markers can only make it stricter.
-            let mut envelope = crate::breach_to_envelope(&breach);
-            if !crate::safe_job_name(&breach.job_id) {
-                envelope.data_class = DataClass::Restricted;
-            } else {
-                let job_dir = jobs_dir.join(&breach.job_id);
-                if job_dir.is_dir() {
-                    let (custody, tenant_marked) = job_custody(&job_dir, &breach.job_id);
-                    // The job's tenant marker must name the breach's tenant.
-                    if tenant_marked && custody.tenant.as_ref() != Some(&envelope.tenant) {
-                        envelope.data_class = DataClass::Restricted;
-                    }
-                    envelope.data_class = envelope.data_class.stricter(custody.class);
-                }
-            }
-            self.route(
+            // The producer judged the breach by the export boundary; it
+            // leaves only typed, for a job `of_record` admits too (G2).
+            let job = self.custodian.admit(jobs_dir, &breach.job_id);
+            let export = job
+                .clone()
+                .and_then(|job| blut_types::sla::SlaNotice::of(job, &breach))
+                .is_some();
+            let local = crate::breach_envelope(&breach, export);
+            route(
+                &self.rules,
+                &self.rule_names,
+                &mut self.sinks,
                 NotifySource::Sla,
                 &value,
-                envelope,
-                &breach.summary,
+                &local,
+                &|| {
+                    job.clone()
+                        .and_then(|job| blut_types::sla::SlaNotice::of(job, &breach))
+                        .map(Event::Sla)
+                },
                 &mut report,
             )?;
         }
@@ -287,18 +317,31 @@ impl Notifier {
                     }
                 };
                 let (tenant, class) = crate::ledger::ledger_custody(&value);
-                let summary =
-                    crate::ledger::ledger_summary(&value, &tenant, class, self.include_error_text);
-                let envelope = NotificationEnvelope {
+                let custodian = &mut self.custodian;
+                let notice =
+                    crate::ledger::ledger_notice(&value, &mut |job| custodian.admit(jobs_dir, job));
+                let local = NotificationEnvelope {
+                    summary: crate::ledger::ledger_summary(
+                        &value,
+                        &tenant,
+                        class,
+                        self.include_error_text,
+                    ),
                     tenant,
-                    data_class: class,
-                    summary: String::new(),
+                    data_class: if notice.is_some() {
+                        class
+                    } else {
+                        DataClass::Restricted
+                    },
                 };
-                self.route(
+                route(
+                    &self.rules,
+                    &self.rule_names,
+                    &mut self.sinks,
                     NotifySource::Ledger,
                     &value,
-                    envelope,
-                    &summary,
+                    &local,
+                    &|| notice.clone().map(Event::Ledger),
                     &mut report,
                 )?;
             }
@@ -306,38 +349,6 @@ impl Notifier {
 
         self.save_cursors()?;
         Ok(report)
-    }
-
-    fn route(
-        &mut self,
-        source: NotifySource,
-        value: &serde_json::Value,
-        envelope: NotificationEnvelope,
-        summary: &str,
-        report: &mut RunReport,
-    ) -> Result<(), String> {
-        for rule in &self.rules {
-            if !rule.matches(source, value) {
-                continue;
-            }
-            report.matched += 1;
-            let mut envelope = envelope.clone();
-            envelope.summary = format!("rule '{}': {summary}", rule.name);
-            for name in &rule.sinks {
-                let sink = self
-                    .sinks
-                    .get_mut(name)
-                    .ok_or_else(|| format!("rule references unavailable sink {name:?}"))?;
-                match deliver(sink.as_mut(), &envelope) {
-                    Ok(()) => report.delivered += 1,
-                    Err(NotifyError::RestrictedOutbound { .. }) => report.custody_refused += 1,
-                    Err(NotifyError::Sink(error)) => {
-                        return Err(format!("sink {name:?} failed: {error}"));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     fn read_new_lines(&mut self, path: &std::path::Path) -> Result<Vec<String>, String> {
@@ -412,30 +423,65 @@ impl Notifier {
     }
 }
 
+/// Route one line to the sinks of every rule that matches it: each sink
+/// gets `local`, prefixed with the rule, when it is local, and the notice
+/// of `event()` when it is off-box and `event()` gives one. A held
+/// delivery counts as `custody_refused`.
+#[allow(clippy::too_many_arguments)]
+fn route(
+    rules: &[NotifyRule],
+    rule_names: &Words,
+    sinks: &mut std::collections::HashMap<String, Box<dyn NotifySink>>,
+    source: NotifySource,
+    value: &serde_json::Value,
+    local: &NotificationEnvelope,
+    event: &dyn Fn() -> Option<Event>,
+    report: &mut RunReport,
+) -> Result<(), String> {
+    for rule in rules {
+        if !rule.matches(source, value) {
+            continue;
+        }
+        report.matched += 1;
+        let mut envelope = local.clone();
+        envelope.summary = format!("rule '{}': {}", rule.name, local.summary);
+        let notice = event().map(|event| Notice::new(Label::lookup(rule_names, &rule.name), event));
+        let notification = Notification::new(envelope, notice.as_ref());
+        for name in &rule.sinks {
+            let sink = sinks
+                .get_mut(name)
+                .ok_or_else(|| format!("rule references unavailable sink {name:?}"))?;
+            match deliver(sink.as_mut(), &notification) {
+                Ok(()) => report.delivered += 1,
+                Err(NotifyError::Held) => report.custody_refused += 1,
+                Err(NotifyError::Sink(error)) => {
+                    return Err(format!("sink {name:?} failed: {error}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The longest error excerpt a status summary carries, in characters.
 const SUMMARY_ERROR_MAX_CHARS: usize = 200;
 /// The longest event kind or stage name a status summary carries.
 const SUMMARY_NAME_MAX_CHARS: usize = 64;
 
-/// A status line's summary: the job, the event kind, the stage that emitted
-/// it, and its error (`error`, else `reason`) cut to
-/// [`SUMMARY_ERROR_MAX_CHARS`]. It used to be "status event for job X" and
-/// nothing else.
+/// A status line's summary, for local sinks only: the job, the event kind,
+/// the stage that emitted it, and its error (`error`, else `reason`) cut to
+/// [`SUMMARY_ERROR_MAX_CHARS`].
 ///
 /// Error text is free-form: a trainer's message can name a file, a subject, a
 /// record or a credential. It is included only when the operator opted in
-/// (`--include-error-text`) and custody would let the event leave the box anyway
-/// ([`custody_allows_off_box`]); for a restricted tenant or a `restricted` line
-/// it is withheld regardless, so a restricted summary stays the PHI-free
-/// operational identity (job, kind, stage) on every sink, local ones included.
-/// Control characters are replaced, so a line cannot forge extra lines in a
-/// sink's message.
-///
-/// [`custody_allows_off_box`]: blut_types::trust::custody_allows_off_box
+/// (`--include-error-text`) and the line's `class` is not Restricted (its job
+/// is admitted and the line is not marked restricted); otherwise it is
+/// withheld, so a restricted summary stays the operational identity (job,
+/// kind, stage). Control characters are replaced, so a line cannot forge
+/// extra lines in a sink's message.
 fn status_summary(
     job_id: &str,
     value: &serde_json::Value,
-    tenant: &Tenant,
     class: DataClass,
     include_error_text: bool,
 ) -> String {
@@ -451,7 +497,7 @@ fn status_summary(
         ));
     }
     if let Some(error) = field("error").or_else(|| field("reason")) {
-        if !blut_types::trust::custody_allows_off_box(tenant, class) {
+        if class == DataClass::Restricted {
             summary.push_str(" (error withheld: restricted data)");
         } else if include_error_text {
             summary.push_str(&format!(" — {}", excerpt(error, SUMMARY_ERROR_MAX_CHARS)));
@@ -478,21 +524,6 @@ pub(crate) fn excerpt(text: &str, max: usize) -> String {
     cut
 }
 
-/// The custody of the job `job_id` whose directory is `job_dir`: its tenant
-/// and custody markers, read by the one rule every sidecar follows
-/// ([`blut_types::trust::JobCustody::of_markers`]), and whether it has a
-/// tenant marker at all.
-fn job_custody(job_dir: &std::path::Path, job_id: &str) -> (blut_types::trust::JobCustody, bool) {
-    use blut_types::trust::{CUSTODY_MARKER, JobCustody, MarkerRead, TENANT_MARKER};
-    let read = |name: &str| std::fs::read_to_string(job_dir.join(name));
-    let (tenant, custody) = (read(TENANT_MARKER), read(CUSTODY_MARKER));
-    let tenant = MarkerRead::of(&tenant);
-    (
-        JobCustody::of_markers(job_id, tenant, MarkerRead::of(&custody)),
-        tenant != MarkerRead::Missing,
-    )
-}
-
 #[cfg(unix)]
 fn file_identity(metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt as _;
@@ -514,12 +545,36 @@ fn file_identity(metadata: &std::fs::Metadata) -> String {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use blut_types::trust::VerdictWord;
+
     use super::*;
-    use crate::SinkBoundary;
+    use crate::fixture::{JOB, World, held_cases};
+    use crate::{Payload, SinkBoundary};
+
+    /// What a sink was handed: the local summary, or the off-box body.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Seen {
+        Local(String),
+        OffBox(String),
+    }
 
     struct Capture {
         boundary: SinkBoundary,
-        seen: Arc<Mutex<Vec<NotificationEnvelope>>>,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl NotifySink for Capture {
+        fn boundary(&self) -> SinkBoundary {
+            self.boundary
+        }
+
+        fn send(&mut self, payload: Payload<'_>) -> Result<(), String> {
+            self.seen.lock().unwrap().push(match payload {
+                Payload::Local(envelope) => Seen::Local(envelope.summary.clone()),
+                Payload::OffBox(body) => Seen::OffBox(body.as_str().to_string()),
+            });
+            Ok(())
+        }
     }
 
     struct FailOnce {
@@ -531,7 +586,7 @@ mod tests {
             SinkBoundary::Local
         }
 
-        fn send(&mut self, _envelope: &NotificationEnvelope) -> Result<(), String> {
+        fn send(&mut self, _payload: Payload<'_>) -> Result<(), String> {
             let mut attempts = self.attempts.lock().unwrap();
             *attempts += 1;
             if *attempts == 1 {
@@ -542,75 +597,231 @@ mod tests {
         }
     }
 
-    impl NotifySink for Capture {
-        fn boundary(&self) -> SinkBoundary {
-            self.boundary
-        }
-
-        fn send(&mut self, envelope: &NotificationEnvelope) -> Result<(), String> {
-            self.seen.lock().unwrap().push(envelope.clone());
-            Ok(())
-        }
-    }
-
-    fn rule() -> NotifyRule {
+    fn rule(source: NotifySource, field: &str, equals: &str) -> NotifyRule {
         NotifyRule {
             name: "failed".into(),
-            source: NotifySource::Status,
-            field: "kind".into(),
-            equals: "failed".into(),
-            sinks: vec!["capture".into()],
+            source,
+            field: field.into(),
+            equals: equals.into(),
+            sinks: vec!["local".into(), "remote".into()],
             also: Vec::new(),
         }
     }
 
-    /// A restricted tenant's error text never reaches a summary, even on a
-    /// local sink: job, event kind and stage are its PHI-free identity.
-    #[test]
-    fn status_tail_routes_once_and_never_echoes_restricted_payload() {
-        let td = tempfile::tempdir().unwrap();
-        let job = td.path().join("jobs/j1");
-        std::fs::create_dir_all(&job).unwrap();
-        std::fs::write(job.join("tenant"), "clinical/prod").unwrap();
-        std::fs::write(
-            job.join("status.jsonl"),
-            "{\"kind\":\"failed\",\"stage_name\":\"train\",\"error\":\"patient Alice\"}\n",
-        )
-        .unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
-            std::collections::HashMap::new();
-        sinks.insert(
-            "capture".into(),
-            Box::new(Capture {
-                boundary: SinkBoundary::Local,
-                seen: seen.clone(),
-            }),
-        );
-        let mut notifier =
-            Notifier::with_sinks(vec![rule()], sinks, td.path().join("cursor.json")).unwrap();
-        let first = notifier
-            .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-            .unwrap();
-        assert_eq!(first.delivered, 1);
-        let summary = seen.lock().unwrap()[0].summary.clone();
-        assert!(!summary.contains("Alice"), "{summary}");
-        assert_eq!(
-            summary,
-            "rule 'failed': status event for job j1: failed in stage 'train' \
-             (error withheld: restricted data)"
-        );
-        let second = notifier
-            .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-            .unwrap();
-        assert_eq!(second.delivered, 0);
+    fn status_rule() -> NotifyRule {
+        rule(NotifySource::Status, "kind", "stage_failed")
     }
 
-    /// E2E follow-up: summaries said only "status event for job X". A
-    /// non-restricted event names its kind, stage and (bounded) error.
+    /// A notifier over `w` with one local and one off-box capture sink.
+    struct Rig {
+        notifier: Notifier,
+        local: Arc<Mutex<Vec<Seen>>>,
+        remote: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl Rig {
+        fn new(w: &World, rules: Vec<NotifyRule>) -> Self {
+            let local = Arc::new(Mutex::new(Vec::new()));
+            let remote = Arc::new(Mutex::new(Vec::new()));
+            let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
+                std::collections::HashMap::new();
+            sinks.insert(
+                "local".into(),
+                Box::new(Capture {
+                    boundary: SinkBoundary::Local,
+                    seen: local.clone(),
+                }),
+            );
+            sinks.insert(
+                "remote".into(),
+                Box::new(Capture {
+                    boundary: SinkBoundary::OffBox,
+                    seen: remote.clone(),
+                }),
+            );
+            let notifier = Notifier::with_sinks(rules, sinks, w.td.path().join("cursor.json"))
+                .unwrap()
+                .custodian(Custodian::new(Some(w.data())));
+            Self {
+                notifier,
+                local,
+                remote,
+            }
+        }
+
+        fn poll(&mut self, w: &World) -> RunReport {
+            self.notifier
+                .run_once(&w.jobs(), &w.td.path().join("sla.jsonl"))
+                .unwrap()
+        }
+
+        fn local(&self) -> Vec<Seen> {
+            self.local.lock().unwrap().clone()
+        }
+
+        fn remote(&self) -> Vec<Seen> {
+            self.remote.lock().unwrap().clone()
+        }
+    }
+
+    fn append(path: &std::path::Path, line: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    const FAILED: &str = r#"{"kind":"stage_failed","node_idx":2,"stage_name":"train","error":"could not read /srv/clinical/ward7/rec.edf"}"#;
+
+    /// E6, G8: each way the sidecars cannot be sure a job is open holds its
+    /// status lines on the box; a local sink still gets them. An Open v2
+    /// job's line leaves.
+    #[test]
+    fn of_record_in_each_sidecar() {
+        for (case, w, job) in held_cases() {
+            append(&w.job(job).join("status.jsonl"), FAILED);
+            let mut rig = Rig::new(&w, vec![status_rule()]);
+            let report = rig.poll(&w);
+            assert_eq!(report.custody_refused, 1, "{case}");
+            assert!(rig.remote().is_empty(), "{case}");
+            assert_eq!(rig.local().len(), 1, "{case}");
+        }
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        append(&w.job(JOB).join("status.jsonl"), FAILED);
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        let report = rig.poll(&w);
+        assert_eq!((report.delivered, report.custody_refused), (2, 0));
+        assert_eq!(rig.remote().len(), 1);
+        // A line the job marks restricted stays here, open job or not.
+        append(
+            &w.job(JOB).join("status.jsonl"),
+            r#"{"kind":"stage_failed","data_class":"restricted"}"#,
+        );
+        assert_eq!(rig.poll(&w).custody_refused, 1);
+    }
+
+    /// E1: a status line leaves only as an `ExportLine`: its kind, node,
+    /// stage (a stage a rule names) and numbers. A dependency, a path, a
+    /// record name or any other text in it never reaches an off-box sink.
+    #[test]
+    fn status_lines_leave_only_as_export_lines() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        let other = "20261224-120000-000000007";
+        let line = serde_json::json!({
+            "kind": "stage_failed", "node_idx": 2, "stage_name": "train",
+            "error": format!("blocked: after:{other} read /srv/clinical/ward7/rec.edf"),
+            "reason": "record ward7-alice withheld",
+            "detail": {"path": "/srv/clinical/ward7", "record": "ward7-alice"},
+            "phase": "patient Alice", "attempt": 3,
+        });
+        append(&w.job(JOB).join("status.jsonl"), &line.to_string());
+        let rules = vec![
+            rule(NotifySource::Status, "kind", "stage_failed"),
+            NotifyRule {
+                name: "train-stage".into(),
+                ..rule(NotifySource::Status, "stage_name", "train")
+            },
+        ];
+        let mut rig = Rig::new(&w, rules);
+        rig.poll(&w);
+        let remote = rig.remote();
+        assert_eq!(
+            remote,
+            [
+                Seen::OffBox(format!(
+                    r#"{{"rule":"failed","event":{{"status":{{"job":"{JOB}","kind":"stage_failed","node":2,"stage":"train","attempt":3}}}}}}"#
+                )),
+                Seen::OffBox(format!(
+                    r#"{{"rule":"train-stage","event":{{"status":{{"job":"{JOB}","kind":"stage_failed","node":2,"stage":"train","attempt":3}}}}}}"#
+                )),
+            ]
+        );
+        for seen in remote {
+            let Seen::OffBox(body) = seen else {
+                unreachable!()
+            };
+            for text in [other, "after:", "/srv", "ward7", "alice", "Alice"] {
+                assert!(!body.contains(text), "{text} in {body}");
+            }
+        }
+        // A stage no rule names is left out; a kind outside the list does
+        // not leave at all.
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        append(
+            &w.job(JOB).join("status.jsonl"),
+            r#"{"kind":"stage_failed","stage_name":"ward7-alice"}"#,
+        );
+        append(
+            &w.job(JOB).join("status.jsonl"),
+            r#"{"kind":"note","stage_name":"train"}"#,
+        );
+        let mut rig = Rig::new(
+            &w,
+            vec![
+                status_rule(),
+                NotifyRule {
+                    name: "notes".into(),
+                    ..rule(NotifySource::Status, "kind", "note")
+                },
+            ],
+        );
+        let report = rig.poll(&w);
+        assert_eq!(
+            rig.remote(),
+            [Seen::OffBox(format!(
+                r#"{{"rule":"failed","event":{{"status":{{"job":"{JOB}","kind":"stage_failed"}}}}}}"#
+            ))]
+        );
+        assert_eq!(report.custody_refused, 1, "the unlisted kind is held");
+    }
+
+    /// `--include-error-text` puts the error in local summaries only; an
+    /// off-box sink of the same open job gets the typed line.
+    #[test]
+    fn include_error_text_reaches_local_sinks_only() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        append(&w.job(JOB).join("status.jsonl"), FAILED);
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        rig.notifier.include_error_text = true;
+        rig.poll(&w);
+        assert_eq!(
+            rig.local(),
+            [Seen::Local(format!(
+                "rule 'failed': status event for job {JOB}: stage_failed in stage 'train' \
+                 — could not read /srv/clinical/ward7/rec.edf"
+            ))]
+        );
+        let remote = rig.remote();
+        assert_eq!(remote.len(), 1);
+        assert!(!format!("{remote:?}").contains("/srv"), "{remote:?}");
+    }
+
+    /// A held job's summary withholds its error on every sink.
+    #[test]
+    fn a_held_jobs_error_text_is_withheld_everywhere() {
+        let (_, w, job) = held_cases().remove(0);
+        append(&w.job(job).join("status.jsonl"), FAILED);
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        rig.notifier.include_error_text = true;
+        rig.poll(&w);
+        assert_eq!(
+            rig.local(),
+            [Seen::Local(format!(
+                "rule 'failed': status event for job {job}: stage_failed in stage 'train' \
+                 (error withheld: restricted data)"
+            ))]
+        );
+    }
+
     #[test]
     fn status_summaries_name_the_stage_and_the_error() {
-        let shared = Tenant::parse("shared").unwrap();
         let line = serde_json::json!({
             "kind": "stage_failed",
             "node_idx": 3,
@@ -618,319 +829,189 @@ mod tests {
             "error": "CUDA out of memory\nsecond line",
         });
         assert_eq!(
-            status_summary("j1", &line, &shared, DataClass::Internal, true),
+            status_summary("j1", &line, DataClass::Internal, true),
             "status event for job j1: stage_failed in stage 'train' — CUDA out of memory second line"
         );
-        // A line marked restricted withholds its error under any tenant.
         assert_eq!(
-            status_summary("j1", &line, &shared, DataClass::Restricted, true),
+            status_summary("j1", &line, DataClass::Restricted, true),
             "status event for job j1: stage_failed in stage 'train' (error withheld: restricted data)"
         );
-        // By default no error text leaves, even for a tenant that may go off box.
-        let summary = status_summary("j1", &line, &shared, DataClass::Internal, false);
         assert_eq!(
-            summary,
+            status_summary("j1", &line, DataClass::Internal, false),
             "status event for job j1: stage_failed in stage 'train' \
              (error withheld: --include-error-text is off)"
         );
-        // A pruned stage's reason is its error; an event with neither says so.
         let pruned =
             serde_json::json!({"kind": "stage_pruned", "stage_name": "eval", "reason": "branch b"});
-        assert!(
-            status_summary("j1", &pruned, &shared, DataClass::Internal, true)
-                .ends_with("— branch b")
-        );
+        assert!(status_summary("j1", &pruned, DataClass::Internal, true).ends_with("— branch b"));
         let end = serde_json::json!({"kind": "stage_end", "stage_name": "eval"});
         assert_eq!(
-            status_summary("j1", &end, &shared, DataClass::Internal, true),
+            status_summary("j1", &end, DataClass::Internal, true),
             "status event for job j1: stage_end in stage 'eval'"
         );
-        // The error is bounded.
         let long = serde_json::json!({"kind": "stage_failed", "error": "x".repeat(5000)});
-        let summary = status_summary("j1", &long, &shared, DataClass::Internal, true);
+        let summary = status_summary("j1", &long, DataClass::Internal, true);
         let error = summary.split(" — ").nth(1).unwrap();
         assert_eq!(error.chars().count(), SUMMARY_ERROR_MAX_CHARS);
         assert!(error.ends_with('…'));
     }
 
+    /// G2 through the tailer: a breach of a held job reaches local sinks
+    /// only; an open job's breach leaves typed, without its summary.
     #[test]
-    fn restricted_status_never_reaches_off_box_sink() {
-        let td = tempfile::tempdir().unwrap();
-        let job = td.path().join("jobs/j1");
-        std::fs::create_dir_all(&job).unwrap();
-        std::fs::write(job.join("tenant"), "clinical/prod").unwrap();
-        std::fs::write(job.join("status.jsonl"), "{\"kind\":\"failed\"}\n").unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
-            std::collections::HashMap::new();
-        sinks.insert(
-            "capture".into(),
-            Box::new(Capture {
-                boundary: SinkBoundary::OffBox,
-                seen: seen.clone(),
-            }),
-        );
-        let mut notifier =
-            Notifier::with_sinks(vec![rule()], sinks, td.path().join("cursor.json")).unwrap();
-        let report = notifier
-            .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-            .unwrap();
-        assert_eq!(report.custody_refused, 1);
-        assert!(seen.lock().unwrap().is_empty());
-    }
-
-    /// A research job whose launch read restricted data: the engine wrote
-    /// a Restricted custody marker, and an off-box sink gets nothing,
-    /// whatever its tenant says. A marker that names no class counts as
-    /// Restricted; `Public` and `Internal` leave the tenant's rule alone.
-    #[test]
-    fn the_custody_marker_keeps_a_research_job_on_the_box() {
-        for (marker, refused) in [
-            ("restricted", 1),
-            ("bogus", 1),
-            ("internal", 0),
-            ("public", 0),
-        ] {
-            let td = tempfile::tempdir().unwrap();
-            let job = td.path().join("jobs/j1");
-            std::fs::create_dir_all(&job).unwrap();
-            std::fs::write(job.join("tenant"), "research/dev").unwrap();
-            std::fs::write(job.join(blut_types::trust::CUSTODY_MARKER), marker).unwrap();
-            std::fs::write(job.join("status.jsonl"), "{\"kind\":\"failed\"}\n").unwrap();
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
-                std::collections::HashMap::new();
-            sinks.insert(
-                "capture".into(),
-                Box::new(Capture {
-                    boundary: SinkBoundary::OffBox,
-                    seen: seen.clone(),
-                }),
-            );
-            let mut notifier =
-                Notifier::with_sinks(vec![rule()], sinks, td.path().join("cursor.json")).unwrap();
-            let report = notifier
-                .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-                .unwrap();
-            assert_eq!(report.custody_refused, refused, "{marker}");
-            assert_eq!(seen.lock().unwrap().is_empty(), refused == 1, "{marker}");
-        }
-    }
-
-    /// One status line of `job` (with `markers` written in its directory),
-    /// and one SLA breach line per `breaches` entry, through an off-box
-    /// sink: how many deliveries custody refused.
-    fn refused_off_box(
-        job: &str,
-        markers: &[(&str, &str)],
-        breaches: &[(&str, &str, DataClass)],
-    ) -> usize {
-        let td = tempfile::tempdir().unwrap();
-        let dir = td.path().join("jobs").join(job);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, text) in markers {
-            std::fs::write(dir.join(name), text).unwrap();
-        }
-        std::fs::write(dir.join("status.jsonl"), "{\"kind\":\"failed\"}\n").unwrap();
-        let mut lines = String::new();
-        for (job_id, tenant, class) in breaches {
+    fn sla_lines_leave_typed_and_only_for_admitted_jobs() {
+        use blut_types::sla::SlaKind;
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        let tightened = "20261224-120000-000000003";
+        w.v2_job(tightened, "research/dev", VerdictWord::Open);
+        w.revoke(tightened);
+        let sla = w.td.path().join("sla.jsonl");
+        for job in [JOB, tightened] {
             let breach = SlaBreach {
                 rule: "cap".into(),
-                kind: blut_types::sla::SlaKind::MaxRuntime,
-                job_id: (*job_id).into(),
-                tenant: (*tenant).into(),
-                data_class: *class,
+                kind: SlaKind::MaxRuntime,
+                job_id: job.into(),
+                tenant: "research/dev".into(),
+                data_class: DataClass::Internal,
                 observed_secs: 20,
                 limit_secs: 10,
-                summary: format!("max_runtime breach on job {job_id}"),
+                summary: format!("max_runtime breach on job {job}: 20s vs limit 10s"),
                 detected_unix: 1,
             };
-            lines.push_str(&breach.to_line());
-            lines.push('\n');
+            append(&sla, &breach.to_line());
         }
-        std::fs::write(td.path().join("sla.jsonl"), lines).unwrap();
-        let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
-            std::collections::HashMap::new();
-        sinks.insert(
-            "capture".into(),
-            Box::new(Capture {
-                boundary: SinkBoundary::OffBox,
-                seen: Arc::new(Mutex::new(Vec::new())),
-            }),
-        );
-        let sla = NotifyRule {
-            name: "sla".into(),
-            source: NotifySource::Sla,
-            field: "rule".into(),
-            equals: "cap".into(),
-            sinks: vec!["capture".into()],
-            also: Vec::new(),
-        };
-        let mut notifier =
-            Notifier::with_sinks(vec![rule(), sla], sinks, td.path().join("cursor.json")).unwrap();
-        let report = notifier
-            .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-            .unwrap();
-        assert_eq!(report.malformed, 0);
+        let mut rig = Rig::new(&w, vec![rule(NotifySource::Sla, "rule", "cap")]);
+        let report = rig.poll(&w);
+        assert_eq!((report.delivered, report.custody_refused), (3, 1));
+        assert_eq!(rig.local().len(), 2);
         assert_eq!(
-            report.delivered + report.custody_refused,
-            1 + breaches.len()
+            rig.remote(),
+            [Seen::OffBox(format!(
+                r#"{{"rule":"failed","event":{{"sla":{{"rule":"cap","kind":"max_runtime","job":"{JOB}","observed":20,"limit":10}}}}}}"#
+            ))]
         );
-        report.custody_refused
     }
 
-    /// A job with no custody marker was read as Internal, and its status
-    /// lines left the box: one minted after the marker cutover (hpo, k8s and
-    /// others wrote the tenant only), and every job minted before it,
-    /// whatever it read. Each stays on the box until its marker says
-    /// otherwise; a legacy job's is written when the engine judges it.
+    /// O14: a sidecar that holds a job while the validation is stale runs
+    /// `blut export sweep --quick`, at most once per poll interval, and
+    /// reads the job again after it. A job held for another reason, under a
+    /// fresh validation, runs nothing.
+    #[cfg(unix)]
     #[test]
-    fn a_job_without_a_custody_marker_stays_on_the_box() {
-        let new = "20261223-120000-000000001";
-        let old = "20261201-120000-000000001";
-        let research = [("tenant", "research/dev")];
-        let both = [("tenant", "research/dev"), ("custody", "internal")];
-        assert_eq!(refused_off_box(new, &research, &[]), 1);
-        assert_eq!(refused_off_box(new, &[("custody", "internal")], &[]), 1);
-        assert_eq!(refused_off_box(new, &both, &[]), 0);
-        assert_eq!(refused_off_box(old, &research, &[]), 1);
-        assert_eq!(refused_off_box(old, &[], &[]), 1);
-        // Judged and recorded open: a legacy job with no tenant marker is the
-        // `default` tenant's (ADR 0096).
-        assert_eq!(refused_off_box(old, &both, &[]), 0);
-        assert_eq!(refused_off_box(old, &[("custody", "internal")], &[]), 0);
+    fn a_held_sidecar_runs_sweep_quick_at_most_once_per_interval() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        std::fs::write(w.registry(), b"registry, changed").unwrap();
+        // The fake CLI records its arguments, and re-validates the stores
+        // only on its second run.
+        let calls = w.td.path().join("calls");
+        let cli = w.td.path().join("blut");
+        let validated = w.data().join(blut_types::trust::CUSTODY_VALIDATED);
+        let fresh = w.td.path().join("fresh.json");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$(wc -l < '{}')\" -ge 2 ] && cp '{}' '{}'\nexit 0\n",
+                calls.display(),
+                calls.display(),
+                fresh.display(),
+                validated.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        rig.notifier.custodian = Custodian::new(Some(w.data())).sweeper(
+            crate::custody::Sweeper::new(&cli, std::time::Duration::from_secs(3600)),
+        );
+        // Two polls inside one interval: one sweep, and both lines held.
+        for _ in 0..2 {
+            append(&w.job(JOB).join("status.jsonl"), FAILED);
+            assert_eq!(rig.poll(&w).custody_refused, 1);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "export sweep --quick\n"
+        );
+        // The next interval: the sweep runs again, re-validates, and the
+        // job's line leaves.
+        // The validation the fake sweep installs: of the stores as they are
+        // now. Until it runs, there is none.
+        w.validate();
+        std::fs::rename(&validated, &fresh).unwrap();
+        rig.notifier.custodian = Custodian::new(Some(w.data())).sweeper(
+            crate::custody::Sweeper::new(&cli, std::time::Duration::ZERO),
+        );
+        append(&w.job(JOB).join("status.jsonl"), FAILED);
+        let report = rig.poll(&w);
+        assert_eq!(report.custody_refused, 0, "read again after the sweep");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+        // A fresh validation and a Restricted record: no sweep.
+        w.v2_job(
+            "20261224-120000-000000002",
+            "research/dev",
+            VerdictWord::Restricted,
+        );
+        append(
+            &w.job("20261224-120000-000000002").join("status.jsonl"),
+            FAILED,
+        );
+        assert_eq!(rig.poll(&w).custody_refused, 1);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
     }
 
-    /// An SLA breach went out by its own tenant and class only, never
-    /// reading the job's custody marker: a research job whose launch read
-    /// clinical data had its job id posted off the box.
     #[test]
-    fn an_sla_breach_obeys_its_jobs_custody_marker() {
-        let job = "20261223-120000-000000001";
-        let tainted = [("tenant", "research/dev"), ("custody", "restricted")];
-        let open = [("tenant", "research/dev"), ("custody", "internal")];
-        let internal = DataClass::Internal;
-        // Status line and breach both refused for the tainted job.
-        assert_eq!(
-            refused_off_box(job, &tainted, &[(job, "research/dev", internal)]),
-            2
-        );
-        // The open job's breach goes, unless its tenant disagrees with the
-        // job's marker, or the producer judged it Restricted.
-        assert_eq!(
-            refused_off_box(job, &open, &[(job, "research/dev", internal)]),
-            0
-        );
-        assert_eq!(refused_off_box(job, &open, &[(job, "shared", internal)]), 1);
-        // A legacy job with no tenant marker has nothing to disagree with,
-        // once its custody is recorded; until then its breach stays here.
-        let old = "20261201-120000-000000001";
-        assert_eq!(
-            refused_off_box(
-                old,
-                &[("custody", "internal")],
-                &[(old, "research/dev", internal)]
-            ),
-            0
-        );
-        assert_eq!(
-            refused_off_box(old, &[], &[(old, "research/dev", internal)]),
-            2
-        );
-        assert_eq!(
-            refused_off_box(job, &open, &[(job, "research/dev", DataClass::Restricted)]),
-            1
-        );
-        // A breach naming no job directory: the producer's verdict, unless
-        // its job id could name none.
-        assert_eq!(
-            refused_off_box(
-                job,
-                &open,
-                &[("20261223-130000-000000001", "research/dev", internal)]
-            ),
-            0
-        );
-        assert_eq!(
-            refused_off_box(job, &open, &[("../x", "research/dev", internal)]),
-            1
-        );
+    fn a_sweeper_is_due_once_per_interval() {
+        let start = std::time::Instant::now();
+        let interval = std::time::Duration::from_secs(5);
+        let mut sweeper = crate::custody::Sweeper::new("/nonexistent/blut", interval);
+        assert!(sweeper.due(start));
+        assert!(sweeper.run(start), "a missing CLI still counts as a run");
+        assert!(!sweeper.due(start + std::time::Duration::from_secs(4)));
+        assert!(!sweeper.run(start + std::time::Duration::from_secs(4)));
+        assert!(sweeper.due(start + interval));
     }
 
     #[test]
     fn status_rotation_carries_the_cursor_by_file_identity() {
-        let td = tempfile::tempdir().unwrap();
-        let job = td.path().join("jobs/j1");
-        std::fs::create_dir_all(&job).unwrap();
-        std::fs::write(job.join("tenant"), "shared").unwrap();
-        let current = job.join("status.jsonl");
-        std::fs::write(&current, "{\"kind\":\"failed\"}\n").unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
-            std::collections::HashMap::new();
-        sinks.insert(
-            "capture".into(),
-            Box::new(Capture {
-                boundary: SinkBoundary::Local,
-                seen: seen.clone(),
-            }),
-        );
-        let mut notifier =
-            Notifier::with_sinks(vec![rule()], sinks, td.path().join("cursor.json")).unwrap();
-        assert_eq!(
-            notifier
-                .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-                .unwrap()
-                .delivered,
-            1
-        );
-
-        std::fs::rename(&current, job.join("status.jsonl.1")).unwrap();
-        std::fs::write(&current, "{\"kind\":\"failed\"}\n").unwrap();
-        let after_rotation = notifier
-            .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-            .unwrap();
-        assert_eq!(after_rotation.delivered, 1);
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        let current = w.job(JOB).join("status.jsonl");
+        append(&current, FAILED);
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        assert_eq!(rig.poll(&w).delivered, 2);
+        std::fs::rename(&current, w.job(JOB).join("status.jsonl.1")).unwrap();
+        append(&current, FAILED);
+        assert_eq!(rig.poll(&w).delivered, 2);
+        assert_eq!(rig.local().len(), 2);
     }
 
     #[test]
     fn sink_failure_retries_the_same_line_in_the_same_process() {
-        let td = tempfile::tempdir().unwrap();
-        let job = td.path().join("jobs/j1");
-        std::fs::create_dir_all(&job).unwrap();
-        std::fs::write(job.join("tenant"), "shared").unwrap();
-        std::fs::write(job.join("status.jsonl"), "{\"kind\":\"failed\"}\n").unwrap();
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        append(&w.job(JOB).join("status.jsonl"), FAILED);
         let attempts = Arc::new(Mutex::new(0));
         let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
             std::collections::HashMap::new();
         sinks.insert(
-            "capture".into(),
+            "local".into(),
             Box::new(FailOnce {
                 attempts: attempts.clone(),
             }),
         );
+        let failed = NotifyRule {
+            sinks: vec!["local".into()],
+            ..status_rule()
+        };
         let mut notifier =
-            Notifier::with_sinks(vec![rule()], sinks, td.path().join("cursor.json")).unwrap();
-        assert!(
-            notifier
-                .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-                .is_err()
-        );
-        assert_eq!(
-            notifier
-                .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-                .unwrap()
-                .delivered,
-            1
-        );
-        assert_eq!(
-            notifier
-                .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
-                .unwrap()
-                .delivered,
-            0
-        );
+            Notifier::with_sinks(vec![failed], sinks, w.td.path().join("cursor.json")).unwrap();
+        let sla = w.td.path().join("sla.jsonl");
+        assert!(notifier.run_once(&w.jobs(), &sla).is_err());
+        assert_eq!(notifier.run_once(&w.jobs(), &sla).unwrap().delivered, 1);
+        assert_eq!(notifier.run_once(&w.jobs(), &sla).unwrap().delivered, 0);
         assert_eq!(*attempts.lock().unwrap(), 2);
     }
 

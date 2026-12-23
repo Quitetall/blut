@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! Custody and summaries for lines of the experiment ledger,
+//! Custody, notices and summaries for lines of the experiment ledger,
 //! `exp-ledger.jsonl` (one [`ExpRecord`] per line).
 //!
 //! Rules match a ledger line as raw JSON, so a kind this build does not know
-//! still routes. The summary is built from the typed record when the line
-//! parses as one, and names only the kind and experiment otherwise.
+//! still routes. A local sink gets a summary, built from the typed record
+//! when the line parses as one. An off-box sink gets a [`LedgerNotice`]
+//! only, of a line that parses as a kind this build knows.
 
-use blut_types::experiment::{ExpRecord, ExpVerdict};
+use blut_types::cloud::{Classified, Ident, Name, Word};
+use blut_types::experiment::{ExpRecord, ExpVerdict, ScoredSubject};
 use blut_types::tenant::Tenant;
-use blut_types::trust::{DataClass, custody_allows_off_box};
+use blut_types::trust::{DataClass, SidecarJob, custody_allows_off_box};
 use serde::Deserialize as _;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::tailer::excerpt;
@@ -21,13 +24,13 @@ const NAME_MAX_CHARS: usize = 64;
 const REASON_MAX_CHARS: usize = 200;
 
 /// The custody of one ledger line: the record's `tenant`, and `Restricted`
-/// data when that tenant is restricted.
+/// data when that tenant is restricted or the line says `restricted`.
 ///
 /// A missing, non-string or unparseable tenant fails closed: the line is
-/// treated as restricted data, so it may reach a local sink but never an
-/// off-box one, and its summary carries no reason text. A tenant whose
-/// canonical form differs from what was written (`" clinical/prod"`) counts as
-/// unparseable, as a job's `tenant` marker does.
+/// treated as restricted data, so its summary carries no reason text and it
+/// leaves the box in no form. A tenant whose canonical form differs from
+/// what was written (`" clinical/prod"`) counts as unparseable, as a job's
+/// `tenant` marker does.
 pub fn ledger_custody(value: &Value) -> (Tenant, DataClass) {
     let tenant = value
         .get("tenant")
@@ -51,6 +54,103 @@ pub fn ledger_custody(value: &Value) -> (Tenant, DataClass) {
     }
 }
 
+/// What an off-box sink is told of one ledger line
+/// (docs/EXPORT_BOUNDARY.md §8): the experiment's tenant, the event kind,
+/// the arm as a `Name`, and a trial's job as a [`SidecarJob`]. Hashes,
+/// models, ids, verdicts, reasons and hypotheses never leave.
+#[derive(Clone, Debug, Serialize, Classified)]
+pub struct LedgerNotice {
+    tenant: Name<Ident>,
+    kind: Word,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arm: Option<Name<Ident>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job: Option<SidecarJob>,
+}
+
+/// The notice of the ledger line `value`, when it may leave: its tenant is
+/// canonical and open, the line is not marked restricted, it parses as a
+/// kind this build knows, and `admit` admits every job it names, in its
+/// tenant: a trial's job, a scorecard's evaluation job and trained run, a
+/// tracker link's run, a preflight's jobs. Anything else is held whole.
+/// An arm that is not a `Name` is left out.
+pub fn ledger_notice(
+    value: &Value,
+    admit: &mut dyn FnMut(&str) -> Option<SidecarJob>,
+) -> Option<LedgerNotice> {
+    let (tenant, class) = ledger_custody(value);
+    if class == DataClass::Restricted {
+        return None;
+    }
+    let record = ExpRecord::deserialize(value).ok()?;
+    let mut job_of = |id: &str| admit(id).filter(|job| job.tenant() == &tenant);
+    let (kind, arm, job) = match &record {
+        ExpRecord::ExperimentDeclared(_) => (blut_types::word!("experiment_declared"), None, None),
+        ExpRecord::ModelClaimed(_) => (blut_types::word!("model_claimed"), None, None),
+        ExpRecord::ArmCreated(r) => (blut_types::word!("arm_created"), Some(&r.arm), None),
+        ExpRecord::ArmDisposition(r) => (blut_types::word!("arm_disposition"), Some(&r.arm), None),
+        ExpRecord::TrialQueued(r) => (blut_types::word!("trial_queued"), Some(&r.arm), None),
+        ExpRecord::TrialApproved(_) => (blut_types::word!("trial_approved"), None, None),
+        ExpRecord::TrialRefused(_) => (blut_types::word!("trial_refused"), None, None),
+        ExpRecord::TrialStarted(r) => (
+            blut_types::word!("trial_started"),
+            None,
+            Some(job_of(&r.job_id)?),
+        ),
+        ExpRecord::TrialEnded(r) => (
+            blut_types::word!("trial_ended"),
+            None,
+            Some(job_of(&r.job_id)?),
+        ),
+        ExpRecord::ScorecardRecorded(r) => {
+            job_of(&r.scorecard.provenance.eval_job_id)?;
+            let arm = match &r.scorecard.subject {
+                ScoredSubject::Champion { .. } => None,
+                ScoredSubject::Trial { arm, run_uid, .. } => {
+                    job_of(run_uid)?;
+                    Some(arm)
+                }
+                _ => return None,
+            };
+            (blut_types::word!("scorecard_recorded"), arm, None)
+        }
+        ExpRecord::VerdictRecorded(r) => (
+            blut_types::word!("verdict_recorded"),
+            Some(&r.verdict.arm),
+            None,
+        ),
+        ExpRecord::ChampionChanged(r) => (
+            blut_types::word!("champion_changed"),
+            r.to.arm.as_ref(),
+            None,
+        ),
+        ExpRecord::ExperimentState(r) => {
+            (blut_types::word!("experiment_state"), r.arm.as_ref(), None)
+        }
+        ExpRecord::TrackerLinked(r) => {
+            job_of(&r.root_run_uid)?;
+            (blut_types::word!("tracker_linked"), None, None)
+        }
+        ExpRecord::PreflightRecorded(r) => {
+            for id in &r.record.job_ids {
+                job_of(id)?;
+            }
+            (
+                blut_types::word!("preflight_recorded"),
+                Some(&r.record.arm),
+                None,
+            )
+        }
+        _ => return None,
+    };
+    Some(LedgerNotice {
+        tenant: Name::parse(&tenant.to_string())?,
+        kind,
+        arm: arm.and_then(|arm| Name::parse(arm)),
+        job,
+    })
+}
+
 /// A one-line summary of a ledger line.
 ///
 /// - `verdict_recorded`: the experiment, the arm, the decision and what the
@@ -60,13 +160,13 @@ pub fn ledger_custody(value: &Value) -> (Tenant, DataClass) {
 ///   which, with the verdict behind it.
 /// - any other kind: `ledger event <kind> for experiment '<name>'`.
 ///
-/// Reason text (why a verdict rejected or could not decide, its cautions) is
-/// free-form and can name files, subjects or metrics an operator would rather
-/// keep on the box. It is included only with `include_reason_text`
-/// (`--include-error-text`) and only when custody would let the line leave
-/// the box ([`custody_allows_off_box`]). For restricted data it is withheld
-/// on every sink, local ones included. Control characters are replaced and
-/// every field is bounded, so a line cannot forge extra lines in a message.
+/// The summary reaches local sinks only. Reason text (why a verdict
+/// rejected or could not decide, its cautions) is free-form and can name
+/// files, subjects or metrics. It is included only with
+/// `include_reason_text` (`--include-error-text`), and never for restricted
+/// data ([`custody_allows_off_box`] of the line's custody). Control
+/// characters are replaced and every field is bounded, so a line cannot
+/// forge extra lines in a message.
 pub fn ledger_summary(
     value: &Value,
     tenant: &Tenant,
@@ -341,6 +441,111 @@ mod tests {
             ledger_summary(&line, &shared(), DataClass::Internal, true),
             "ledger event from_the_future for experiment 'lr [31m'"
         );
+    }
+
+    /// A ledger line leaves an off-box sink as its tenant, kind and arm, and
+    /// a trial's job only when `of_record` admits it. No hash, model, id,
+    /// verdict or reason leaves.
+    #[test]
+    fn exp_ledger_lines_carry_no_hash() {
+        use crate::fixture::{JOB, World};
+        use blut_types::experiment::{TrialRole, TrialStarted};
+        use blut_types::trust::VerdictWord;
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        let withheld = "20261224-120000-000000002";
+        w.v2_job(withheld, "research/dev", VerdictWord::Restricted);
+        let elsewhere = "20261224-120000-000000003";
+        w.v2_job(elsewhere, "research/other", VerdictWord::Open);
+        let mut custodian = crate::custody::Custodian::new(Some(w.data()));
+        let jobs = w.jobs();
+        let mut admit = |id: &str| custodian.admit(&jobs, id);
+        let emitted = |notice: Option<LedgerNotice>| {
+            notice.map(|notice| blut_types::cloud::gatekeeper::to_string(&notice).unwrap())
+        };
+        let hash = "a".repeat(64);
+
+        let champion = ChampionChanged::new(
+            "research/dev",
+            "lr-sweep",
+            2,
+            "eeg-net",
+            ChangeCause::Promote,
+            ChampionRef::new(hash.clone()).with_arm(Some("warmup".into())),
+            41,
+        )
+        .with_from(Some(ChampionRef::new("b".repeat(64))))
+        .with_verdict_id(Some("v-1".into()));
+        let line = serde_json::to_value(ExpRecord::from(champion)).unwrap();
+        assert_eq!(
+            emitted(ledger_notice(&line, &mut admit)).as_deref(),
+            Some(r#"{"tenant":"research/dev","kind":"champion_changed","arm":"warmup"}"#)
+        );
+
+        let mut verdict = ExpVerdict::new(
+            "lr-sweep",
+            "research/dev",
+            "warmup",
+            "fp-1",
+            StatsLevel::Checkpoint,
+            hash.clone(),
+            Decision::Reject {
+                reasons: vec![RejectReason::TargetLoss {
+                    metric: "subject-17 acc".into(),
+                }],
+            },
+        );
+        verdict.champion_scorecards = vec!["c".repeat(64)];
+        let line = serde_json::to_value(ExpRecord::from(VerdictRecorded::new(
+            1,
+            "v-1",
+            verdict,
+            VerdictAction::None,
+            "auto",
+        )))
+        .unwrap();
+        assert_eq!(
+            emitted(ledger_notice(&line, &mut admit)).as_deref(),
+            Some(r#"{"tenant":"research/dev","kind":"verdict_recorded","arm":"warmup"}"#)
+        );
+
+        let started = |job: &str| {
+            serde_json::to_value(ExpRecord::from(TrialStarted::new(
+                "research/dev",
+                "lr-sweep",
+                3,
+                "t-1",
+                TrialRole::Train,
+                1,
+                job,
+            )))
+            .unwrap()
+        };
+        assert_eq!(
+            emitted(ledger_notice(&started(JOB), &mut admit)),
+            Some(format!(
+                r#"{{"tenant":"research/dev","kind":"trial_started","job":"{JOB}"}}"#
+            ))
+        );
+        // A trial whose job is withheld, unknown or another tenant's: held whole.
+        for job in [withheld, "20261224-120000-000000009", elsewhere, "../x"] {
+            assert_eq!(
+                emitted(ledger_notice(&started(job), &mut admit)),
+                None,
+                "{job}"
+            );
+        }
+        // A line marked restricted, a restricted tenant, a kind this build
+        // does not know: held.
+        let mut marked = started(JOB);
+        marked["data_class"] = "restricted".into();
+        let mut clinical = started(JOB);
+        clinical["tenant"] = "clinical/prod".into();
+        let future = serde_json::json!({"kind": "from_the_future", "tenant": "research/dev",
+                                         "experiment": "lr-sweep", "hash": hash});
+        for line in [marked, clinical, future] {
+            assert_eq!(emitted(ledger_notice(&line, &mut admit)), None, "{line}");
+        }
     }
 
     #[test]
