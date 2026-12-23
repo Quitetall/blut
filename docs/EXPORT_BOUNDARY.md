@@ -365,6 +365,14 @@ boundary withholds it or refuses to judge it; it does not fail.
 - **A job launched before the marker cutover** stays on the box for the
   sidecars until `blut lineage reindex` (or a resume) judges it; nothing
   judges it unasked.
+- **A file list an older scan recorded** stays unknown (D2) until `blut
+  lineage reindex` records it again, and reindex walks only the job
+  directories that exist. The list of an artifact whose producing job
+  directory is gone (pruned under `--retain`), and that no later cache hit
+  records again, stays unknown, so D2 withholds that open artifact while
+  the registry withholds a record no known list accounts for (the usual
+  state of a clinical install). Its files are still each held by it. The
+  content store's manifests are not yet read to record such a list again.
 - **The experiment-ledger notifier** (blut-notify) judges a line by its
   experiment's tenant; a champion hash in a line of an open experiment that
   the boundary withholds is not yet marked.

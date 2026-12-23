@@ -998,7 +998,8 @@ release has had.
   and file lists an older scan recorded are no longer trusted: such a run
   is scanned again from its job directory and such a file list is unknown
   (D2) until `blut lineage reindex` records them again (run it after
-  upgrading). A legacy run with no recorded arguments and no directory is
+  upgrading; the list of an artifact whose job directory is gone stays
+  unknown, docs/EXPORT_BOUNDARY.md, "Not yet covered"). A legacy run with no recorded arguments and no directory is
   no longer clean (J4); the scan bound counts distinct reads; a stage file
   list with a FIFO or an outside link is unknown rather than short.
 
