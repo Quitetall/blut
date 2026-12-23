@@ -166,23 +166,29 @@ jobs:
           ! grep -E '^(\.claude/|docker/|docs/|scripts/(k8s_kind|minio)_smoke\.sh)' /tmp/blut-package.txt
           cargo publish --dry-run --locked --manifest-path crates/blut-types/Cargo.toml
           cargo package --locked --list --manifest-path crates/blut-dsl/Cargo.toml > /tmp/blut-dsl-package.txt
+          # The engine chain, packaged and verified together in publish order:
+          # each tarball builds against the chain's other tarballs (cargo's
+          # local overlay on crates.io), so nothing waits for indexing. The
+          # engine used to be packaged alone once blut-types and blut-stats of
+          # its version were indexed, and was then built against those
+          # published crates: after a release, the first engine change that
+          # used something newer in blut-types failed here (2026-12-22,
+          # `blut_types::history::UNKNOWN_PROFILE`).
+          cargo package --locked -p blut-types -p blut-stats -p blut-notify -p blut
           # `cargo info <name>@<ver>` must be asked from OUTSIDE this workspace.
           # Run inside it, cargo answers from the local PATH member and exits 0
-          # for a version that was never published, so the guards below always
-          # took their "already indexed" branch and ran `cargo package`, which
-          # then failed with "no matching package named `blut-types` found". A
+          # for a version that was never published, so the guard below always
+          # took its "already indexed" branch and ran `cargo package`, which
+          # then failed with "no matching package named `blut` found". A
           # conditional that cannot take its false branch is not a guard.
           indexed() { ( cd "$RUNNER_TEMP" && cargo info "$1" ) >/dev/null 2>&1; }
           # The release train shares one version; read it from the manifest so
-          # a version bump cannot leave the guards asking about the old one.
+          # a version bump cannot leave the guard asking about the old one.
+          # blut-dsl is a workspace of its own, so it cannot join the overlay:
+          # its tarball builds against blut as crates.io has it.
           ver=$(cargo metadata --locked --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "blut") | .version')
           test -n "$ver"
-          if indexed "blut-types@$ver" && indexed "blut-stats@$ver"; then
-            cargo package --locked
-          else
-            echo "::notice::blut tarball verification awaits blut-types $ver and blut-stats $ver indexing; rerun this exact SHA after publishing both"
-          fi
           if indexed "blut@$ver"; then
             cargo package --locked --manifest-path crates/blut-dsl/Cargo.toml
           else

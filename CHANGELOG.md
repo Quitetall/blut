@@ -190,6 +190,14 @@ depend on this crate.
   `blut-dsl` out of process (`POST /api/plan/star`).
 
 ### Fixed
+- **CI verifies the engine chain's tarballs together.** The tarball step
+  packaged `blut` alone once `blut-types` and `blut-stats` of its version
+  were on crates.io, and so built it against the published crates: after
+  0.4.0-alpha.1 was published, the engine's first use of something newer in
+  `blut-types` (`history::UNKNOWN_PROFILE`) failed the step. It now runs
+  `cargo package -p blut-types -p blut-stats -p blut-notify -p blut`, which
+  builds each tarball against the others; blut-dsl's still waits for `blut`
+  to be indexed.
 - **The secret scan accepts the blut-web tests' fake launch token.**
   `gitleaks` flagged the counting sequence `0011…eeff` cut to 63 characters
   in `crates/blut-web/src/pages.rs` (commit 4e49fe6f) as a

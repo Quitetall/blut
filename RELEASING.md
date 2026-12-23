@@ -135,8 +135,8 @@ Each publish is irreversible. Confirm package contents before removing
 (cd crates/blut-types && cargo publish --dry-run --locked)
 (cd crates/blut-types && cargo publish --locked)
 # Wait until crates.io resolves blut-types at the exact preview version.
-# Re-run exact-SHA CI now; root and DSL tarball verification cannot resolve
-# their exact owner dependencies until the preceding package is indexed.
+# (CI verifies the engine chain's tarballs together, against each other, on
+# every run; only blut-dsl's waits for blut to be indexed, below.)
 
 cargo publish --dry-run --locked -p blut-stats
 cargo publish --locked -p blut-stats
@@ -150,7 +150,8 @@ cargo publish --locked -p blut-notify
 
 cargo publish --dry-run --locked
 cargo publish --locked
-# Wait until crates.io resolves blut at the exact preview version.
+# Wait until crates.io resolves blut at the exact preview version, then
+# re-run exact-SHA CI: blut-dsl's tarball verification needs blut indexed.
 
 (cd crates/blut-dsl && cargo publish --dry-run --locked)
 (cd crates/blut-dsl && cargo publish --locked)
