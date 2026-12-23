@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Brian Lam
 //! The registries an export reads, loaded once per boundary, read-only.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
@@ -16,14 +16,16 @@ pub(super) struct RegistryRecord {
     pub(super) record: DatasetRecord,
     /// Its metadata makes it restricted, or cannot be read (fail closed).
     pub(super) restricted: bool,
-    /// Its bytes are restricted data: it is restricted, or a restricted
-    /// record lies inside or around its path, so its bytes hold that
-    /// record's ([`RegistrySnapshot::restricted_nested`]). Another record at
-    /// the same path is another version of what is there, judged by its own
-    /// metadata and bytes.
+    /// Its bytes are, or hold, restricted data (`RegistrySnapshot::load`):
+    /// a pin of them, an artifact holding them and a read of its path all
+    /// read restricted data.
     pub(super) bytes_restricted: bool,
     /// `source_path`, canonical when it exists.
     pub(super) path: PathBuf,
+    /// `path` is a directory: another version at its path holds what it
+    /// holds. A file version is its own bytes, which a pin checks against
+    /// the live file.
+    pub(super) dir: bool,
 }
 
 /// One `dataset://` binding of some bytes.
@@ -57,9 +59,15 @@ pub(super) struct RegistrySnapshot {
     by_string: HashMap<String, Vec<usize>>,
     /// Each record by its path, lexical and canonical.
     by_path: HashMap<PathBuf, Vec<usize>>,
-    /// The paths of the records with restricted metadata, in path order: the
-    /// paths inside one sort together, right after it.
+    /// The paths of the records whose bytes are restricted data whole (their
+    /// metadata is restricted, they lie inside such a record, they are a
+    /// directory at its path, or they are its bytes under another name), in
+    /// path order: the paths inside one sort together, right after it.
     restricted_paths: BTreeSet<PathBuf>,
+    /// The paths of the records whose bytes are, or hold, restricted data:
+    /// `restricted_paths`, and each record that holds one of these inside
+    /// it, or is a directory at one, or holds its bytes under another name.
+    holding_paths: BTreeSet<PathBuf>,
 }
 
 impl RegistrySnapshot {
@@ -144,26 +152,16 @@ impl RegistrySnapshot {
                         slot.push(index);
                     }
                 }
-                if restricted {
-                    snap.restricted_paths.insert(path.clone());
-                }
+                let dir = path.is_dir();
                 snap.records.push(RegistryRecord {
                     record,
                     restricted,
-                    bytes_restricted: restricted,
+                    bytes_restricted: false,
                     path,
+                    dir,
                 });
             }
-            // A record inside or around a restricted one holds restricted
-            // bytes, as a read of its path reads them.
-            let nested: Vec<bool> = snap
-                .records
-                .iter()
-                .map(|r| snap.restricted_nested(&r.path))
-                .collect();
-            for (record, nested) in snap.records.iter_mut().zip(nested) {
-                record.bytes_restricted |= nested;
-            }
+            snap.judge_bytes();
         }
         if table_exists(&conn, "dataset_refs")? {
             let mut stmt = conn
@@ -244,33 +242,123 @@ impl RegistrySnapshot {
             .is_some_and(|pins| pins.iter().any(Pin::restricted))
     }
 
-    /// Whether a record with restricted metadata lies at, inside or around
-    /// `path` (path components compared, as `Path::starts_with` does):
-    /// reading `path` reads its bytes. The rule a read of a path, and an
-    /// artifact directory, are judged by.
-    pub(super) fn restricted_near(&self, path: &Path) -> bool {
-        self.restricted_paths.contains(path) || self.restricted_nested(path)
+    /// Which records' bytes are, or hold, restricted data, by the path rule
+    /// and by their bytes: `restricted_paths`, `holding_paths` and each
+    /// record's `bytes_restricted`.
+    ///
+    /// Restricted data whole: a record with restricted metadata, a record
+    /// inside one whose bytes are, a directory at its path (the same
+    /// directory), and a record of the same bytes under another name or
+    /// path. Holding it: each of those, a record around one that holds it
+    /// (an open directory that holds a clinical record), a directory at its
+    /// path, and a record of the same bytes. A file at the path of a
+    /// restricted record is another version of what is there: its own bytes,
+    /// which a pin checks against the live file.
+    ///
+    /// Only paths of the first kind make what lies inside them restricted:
+    /// an open file beside a clinical directory, in an open directory that
+    /// holds both, stays open.
+    fn judge_bytes(&mut self) {
+        let records = &self.records;
+        let mut by_path: BTreeMap<&Path, Vec<usize>> = BTreeMap::new();
+        for (index, record) in records.iter().enumerate() {
+            by_path.entry(&record.path).or_default().push(index);
+        }
+        let same_bytes = |index: usize| {
+            self.by_sha
+                .get(&records[index].record.sha256.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+                .copied()
+        };
+        let directories_at = |path: &Path| {
+            by_path
+                .get(path)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&j| records[j].dir)
+                .collect::<Vec<_>>()
+        };
+        // Restricted data whole, from the records with restricted metadata.
+        let mut whole = vec![false; records.len()];
+        let mut pending: Vec<usize> = (0..records.len())
+            .filter(|&i| records[i].restricted)
+            .collect();
+        while let Some(index) = pending.pop() {
+            if std::mem::replace(&mut whole[index], true) {
+                continue;
+            }
+            let path = records[index].path.as_path();
+            pending.extend(same_bytes(index));
+            pending.extend(directories_at(path));
+            pending.extend(
+                by_path
+                    .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
+                    .take_while(|(inside, _)| inside.starts_with(path))
+                    .flat_map(|(_, indices)| indices.iter().copied()),
+            );
+        }
+        // Holding it, from those.
+        let mut holding = vec![false; records.len()];
+        let mut pending: Vec<usize> = (0..records.len()).filter(|&i| whole[i]).collect();
+        while let Some(index) = pending.pop() {
+            if std::mem::replace(&mut holding[index], true) {
+                continue;
+            }
+            let path = records[index].path.as_path();
+            pending.extend(same_bytes(index));
+            pending.extend(directories_at(path));
+            pending.extend(
+                around(path).flat_map(|around| by_path.get(around).into_iter().flatten().copied()),
+            );
+        }
+        let (mut restricted_paths, mut holding_paths) = (BTreeSet::new(), BTreeSet::new());
+        for (index, record) in records.iter().enumerate() {
+            if whole[index] {
+                restricted_paths.insert(record.path.clone());
+            }
+            if holding[index] {
+                holding_paths.insert(record.path.clone());
+            }
+        }
+        self.restricted_paths = restricted_paths;
+        self.holding_paths = holding_paths;
+        for (record, holding) in self.records.iter_mut().zip(holding) {
+            record.bytes_restricted = holding;
+        }
     }
 
-    /// Whether a record with restricted metadata lies inside or around
-    /// `path`, not at it: the bytes at `path` hold its bytes, or are part of
-    /// them. The rule the bytes of a record at `path` are judged by.
-    pub(super) fn restricted_nested(&self, path: &Path) -> bool {
-        // Around: an ancestor of `path`, the empty path included (every
-        // path starts with it), `path` itself not.
-        let mut ancestor = PathBuf::new();
-        for component in path.components() {
-            if self.restricted_paths.contains(&ancestor) {
-                return true;
-            }
-            ancestor.push(component.as_os_str());
-        }
-        // Inside: paths are ordered component by component, so those that
-        // start with `path` follow it, together.
-        self.restricted_paths
-            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
-            .next()
-            .is_some_and(|first| first.starts_with(path))
+    /// Whether reading `path` reads restricted data (path components
+    /// compared, as `Path::starts_with` does): a record whose bytes are, or
+    /// hold, restricted data lies at or inside it, or one whose bytes are
+    /// restricted data whole lies around it. The rule a read of a path, and
+    /// an artifact directory, are judged by.
+    pub(super) fn restricted_near(&self, path: &Path) -> bool {
+        self.restricted_around(path) || first_inside(&self.holding_paths, path, true)
+    }
+
+    /// Whether `path` lies inside a record whose bytes are restricted data
+    /// whole, not at it: its bytes are part of them.
+    pub(super) fn restricted_around(&self, path: &Path) -> bool {
+        around(path).any(|around| self.restricted_paths.contains(around))
+    }
+
+    /// Whether a record whose bytes are, or hold, restricted data lies
+    /// inside `path`, not at it: what is at `path` holds it.
+    pub(super) fn holds_restricted(&self, path: &Path) -> bool {
+        first_inside(&self.holding_paths, path, false)
+    }
+
+    /// Whether the bytes of a record at `path` (a directory when `dir`) are,
+    /// or hold, restricted data by where it lies, its own bytes and metadata
+    /// aside: inside a record whose bytes are restricted data whole, around
+    /// one whose bytes hold it, or a directory at its path. The rule a record
+    /// the registry does not hold is judged by.
+    pub(super) fn path_holds_restricted(&self, path: &Path, dir: bool) -> bool {
+        self.restricted_around(path)
+            || self.holds_restricted(path)
+            || (dir && self.holding_paths.contains(path))
     }
 
     /// The records whose path lies inside `dir`.
@@ -352,6 +440,29 @@ impl ModelSnapshot {
             .cloned()
             .collect()
     }
+}
+
+/// The paths around `path`: each ancestor but itself, and the empty path,
+/// which every other path starts with.
+fn around(path: &Path) -> impl Iterator<Item = &Path> {
+    let empty = Path::new("");
+    path.ancestors()
+        .skip(1)
+        .chain((path != empty).then_some(empty))
+}
+
+/// Whether a path of `set` lies inside `path`, or at it too when `at`:
+/// paths are ordered component by component, so those that start with
+/// `path` follow it, together.
+fn first_inside(set: &BTreeSet<PathBuf>, path: &Path, at: bool) -> bool {
+    let from = if at {
+        Bound::Included(path)
+    } else {
+        Bound::Excluded(path)
+    };
+    set.range::<Path, _>((from, Bound::Unbounded))
+        .next()
+        .is_some_and(|first| first.starts_with(path))
 }
 
 /// `path` canonical when it exists, else as given.

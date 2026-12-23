@@ -541,6 +541,13 @@ impl Overlay {
         self.paths.push(p.clone());
         self.word(&p)
     }
+    /// A path a launch may not read, which an export may still show (the
+    /// job directories: an open run's path is in them).
+    fn read(&mut self, p: &Path) -> String {
+        let p = p.display().to_string();
+        self.paths.push(p.clone());
+        p
+    }
 }
 
 /// The leak shapes (docs/EXPORT_BOUNDARY.md §5.1).
@@ -568,6 +575,8 @@ enum Shape {
     S20HeldOnWithheldJob,
     S21PathInsideArgs,
     S22RecordHoldsRestricted,
+    S23RecordSharesRestrictedBytes,
+    S24ReadsJobDirectories,
 }
 
 const SHAPES: &[Shape] = &[
@@ -593,6 +602,8 @@ const SHAPES: &[Shape] = &[
     Shape::S20HeldOnWithheldJob,
     Shape::S21PathInsideArgs,
     Shape::S22RecordHoldsRestricted,
+    Shape::S23RecordSharesRestrictedBytes,
+    Shape::S24ReadsJobDirectories,
 ];
 
 /// The shapes whose stores refuse every export.
@@ -1008,6 +1019,14 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &hx("f9", fill),
                 serde_json::json!({ "modality": "eeg" }),
             );
+            // Another version of the clinical directory, open by its
+            // metadata: the same directory holds the same files.
+            add(
+                &format!("ward-dir-v2-{fill}"),
+                &ward,
+                &hx("f3", fill),
+                serde_json::json!({ "modality": "eeg" }),
+            );
             let tag = format!("tag-{fill}22");
             w.tag(&holds, &tag);
             ov.tags.push(tag);
@@ -1025,6 +1044,75 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &ov.word(&format!("pin-status-{fill}")),
             );
             w.cost(&r, OPEN_TENANT, 5);
+        }
+        Shape::S23RecordSharesRestrictedBytes => {
+            // An open record of a clinical record's bytes, under another
+            // name and path (the registry takes the same bytes twice), and an
+            // open run that read it by its path.
+            let bytes = ov.hash(&hx("f2", fill));
+            let clinical_name = ov.word(&format!("ward-bytes-{fill}"));
+            ov.word(&format!("id-{clinical_name}"));
+            let path = w.record(
+                &clinical_name,
+                &bytes,
+                serde_json::json!({ "clinical": true }),
+            );
+            ov.path(&path);
+            let twin = ov.word(&format!("open-twin-{fill}"));
+            ov.word(&format!("id-{twin}"));
+            let twin_path = w.record(&twin, &bytes, serde_json::json!({ "modality": "eeg" }));
+            let twin_path = ov.path(&twin_path);
+            let r = ov.word(&job(0));
+            let h = ov.hash(&hx("e2", fill));
+            w.run(
+                &r,
+                OPEN_TENANT,
+                None,
+                &[RunRead::new(ReadKind::Path, twin_path)],
+            );
+            w.art(&r, 0, &ov.word(&format!("twin-stage-{fill}")), &h, &[]);
+            w.job_dir(
+                &r,
+                Some(OPEN_TENANT),
+                &ov.word(&format!("twin-status-{fill}")),
+            );
+            let tag = format!("tag-{fill}23");
+            w.tag(&twin, &tag);
+            ov.tags.push(tag);
+        }
+        Shape::S24ReadsJobDirectories => {
+            // Open runs that read the job directories, and the data
+            // directory that holds them, where a restricted run has its
+            // directory: they read restricted data.
+            let c = ov.word(&job(5));
+            w.run(&c, clinical, None, &[]);
+            w.job_dir(
+                &c,
+                Some(clinical),
+                &ov.word(&format!("jobs-clin-status-{fill}")),
+            );
+            ov.word(clinical);
+            for (k, (read, prefix)) in [(w.jobs(), "e4"), (w.root.clone(), "e5")]
+                .into_iter()
+                .enumerate()
+            {
+                let r = ov.word(&job(k as u32));
+                let h = ov.hash(&hx(prefix, fill));
+                let read = ov.read(&read);
+                w.run(&r, OPEN_TENANT, None, &[RunRead::new(ReadKind::Path, read)]);
+                w.art(
+                    &r,
+                    k as i64,
+                    &ov.word(&format!("jobs-stage-{fill}{k}")),
+                    &h,
+                    &[],
+                );
+                w.job_dir(
+                    &r,
+                    Some(OPEN_TENANT),
+                    &ov.word(&format!("jobs-status-{fill}{k}")),
+                );
+            }
         }
     }
     // The champion of the open experiment is a hash this shape withholds:
@@ -1996,6 +2084,8 @@ shape_tests! {
     s20_held_on_withheld_job => Shape::S20HeldOnWithheldJob,
     s21_path_inside_args => Shape::S21PathInsideArgs,
     s22_record_holds_restricted => Shape::S22RecordHoldsRestricted,
+    s23_record_shares_restricted_bytes => Shape::S23RecordSharesRestrictedBytes,
+    s24_reads_job_directories => Shape::S24ReadsJobDirectories,
 }
 
 // ── falsifying the probe ────────────────────────────────────────────

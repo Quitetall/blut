@@ -198,6 +198,12 @@ struct Memo {
     jobs: HashMap<String, bool>,
     hashes_in_progress: HashSet<String>,
     jobs_in_progress: HashSet<String>,
+    /// Whether each job is clean apart from its reads of the job
+    /// directories as a whole (`ExportBoundary::job_clean_apart`).
+    jobs_apart: HashMap<String, bool>,
+    jobs_apart_in_progress: HashSet<String>,
+    /// The directories in the job directories, read on first use.
+    job_dirs: Option<Vec<Option<String>>>,
     /// The run ledger's tenant of each run, read on first use.
     ledger: Option<HashMap<String, String>>,
     /// Whether the registry withholds a record no artifact with a known file

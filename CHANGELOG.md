@@ -533,13 +533,19 @@ release has had.
   graph` and `card` do: only exportable matches are counted or chosen, and a
   prefix that matches only withheld artifacts reads as unknown, echoing the
   prefix as typed.
-- **The export boundary withholds a dataset record that holds or lies in a
-  clinical one, and says why a launch went Restricted.** The cloud catalog
-  listed an open directory record that holds a clinical record, and a run
-  that pinned it was clean, though a launch reading that directory was
-  refused; such a record, and an open file inside a clinical directory, is
-  now withheld, with its bytes and the runs that pin it. `blut model show`,
-  a local view, failed with `export refused` where the boundary could not
+- **The export boundary judges a dataset record, and a read of a path, by
+  where its bytes lie and what they are, and says why a launch went
+  Restricted.** The cloud catalog listed an open directory record that holds
+  a clinical record, and a run that pinned it was clean, though a launch
+  reading that directory was refused; such a record, an open file inside a
+  clinical directory, and an open directory at a clinical directory's path
+  are now withheld, with their bytes and the runs that pin them. A launch,
+  or a run, that read an open record holding a clinical record's bytes
+  under another name or path, or the job directories or the data directory
+  around a restricted run's directory, was not restricted; it now is (each
+  run in the job directories judged apart from its own reads of them, so
+  open runs that read them do not taint one another). `blut model show`, a
+  local view, failed with `export refused` where the boundary could not
   judge the card; it now leaves the card hash out. A launch whose stores
   could not be judged went Restricted (no notifications, mirror, scrape or
   remote cache) silently; a warning now names the reason.
