@@ -3,7 +3,9 @@
 //! What leaves the box, typed (docs/EXPORT_BOUNDARY.md §7).
 //!
 //! Every value an export or a sidecar sends off the box is a class
-//! ([`classes`]), or a structure `#[derive(Classified)]` built of classes.
+//! ([`Word`], [`Template`], [`Label`], [`Name`], [`Measure`], [`Agg`],
+//! [`Digest`], an admitted id), or a structure `#[derive(Classified)]` built
+//! of classes.
 //! The [`gatekeeper`] checks values at run time in tests and debug builds;
 //! the derive checks types at compile time. [`ExportLine`] is the typed
 //! status line the web and the sidecars share.
