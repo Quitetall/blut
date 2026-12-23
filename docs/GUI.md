@@ -469,11 +469,14 @@ Byte-stability rules:
    absolute path:
    - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default
      --require-open`, waited for (killed after 120 s, 504), and answered 200
-     with the launch's status (state `exited` and its exit code).
+     with the launch's status (state `exited` and its exit code), or 403
+     with the refusal's fixed text when the CLI refused it (exit 77).
    - **Real run:** start `<cli> plan run SNAPSHOT --json --tenant default
-     --require-open` detached, in its own process group, and answer 202
-     with `{launch}`. A CLI that cannot be started is a 502, recorded as
-     exit 127.
+     --require-open` detached, in its own process group, and answer once
+     the CLI has given its verdict (its `custody: open` or `custody:
+     restricted` line, or its exit; at most 45 s): 403 with the refusal's
+     fixed text when it refused, else 202 with `{launch}`. A CLI that
+     cannot be started is a 502, recorded as exit 127.
 
 `GET /api/plan/runs/{launch}` reads that log, a bounded window of its start
 and its end, and answers `{launch, state, job, exit_code}`. It reports the job id once the CLI has printed `job    <id>` (or
