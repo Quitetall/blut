@@ -44,10 +44,12 @@ const JOB: &str = "20261222-000000-7";
 ///   and `pgid`;
 /// - `plan run SNAPSHOT --dry-run` prints what a dry run prints and exits
 ///   with the code in `dry-exit` (default 0);
-/// - `plan run SNAPSHOT --json` prints `job    <id>` on stderr, waits for
-///   `release` (20 s at most), copies the snapshot it was given to
-///   `snapshot-seen`, prints the `blut.run-result/v1` line and exits with the
-///   code in `exit-code` (default 0).
+/// - `plan run SNAPSHOT --json` refuses as the CLI refuses a launch that is
+///   not Open (its `custody: restricted` line, exit 77) when `refuse` is
+///   there; else it prints `custody: open` and `job    <id>` on stderr,
+///   waits for `release` (20 s at most), copies the snapshot it was given
+///   to `snapshot-seen`, prints the `blut.run-result/v1` line and exits
+///   with the code in `exit-code` (default 0).
 const FAKE_CLI: &str = r#"#!/bin/sh
 fx=$(cd .. && pwd)
 for a in "$@"; do printf '%s\n' "$a"; done > "$fx/argv.tmp"
@@ -60,6 +62,11 @@ if [ "$4" = "--dry-run" ]; then
   echo "would launch p  (0 node(s), fingerprint abc)  — nothing was run"
   exit "$(cat "$fx/dry-exit" 2>/dev/null || echo 0)"
 fi
+if [ -e "$fx/refuse" ]; then
+  echo "custody: restricted (unknown-path; blut export why 20261222-000000-7)" >&2
+  exit 77
+fi
+echo "custody: open" >&2
 echo "recipe p" >&2
 echo "job    20261222-000000-7" >&2
 i=0
@@ -843,7 +850,9 @@ async fn plan_run_is_judged_in_the_workspace() {
 
 /// The exec bridge's fake CLI: its argv to `argv`, then by the recipe it
 /// is asked for: `refused` is the CLI's own refusal of a launch that is not
-/// Open (exit 77), `fails` fails at once, anything else runs on.
+/// Open (exit 77), `slow-refused` the same refusal after 6 s (a judgement
+/// that takes its time: the judge's deadline is 30 s), `fails` fails at
+/// once, anything else says `custody: open` and runs on.
 fn bridge_fake(dir: &Path) -> PathBuf {
     let cli = dir.join("bridge-cli.sh");
     executable(
@@ -851,7 +860,8 @@ fn bridge_fake(dir: &Path) -> PathBuf {
         &format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{argv}'\n\
              echo \"SECRET-OUTPUT {ward}\"\necho \"SECRET-ERROR {clinical}\" >&2\n\
-             case \"$3\" in\n  refused) exit 77 ;;\n  fails) exit 1 ;;\n  *) sleep 30 ;;\nesac\n",
+             case \"$3\" in\n  refused) exit 77 ;;\n  slow-refused) sleep 6; exit 77 ;;\n  \
+             fails) exit 1 ;;\n  *) echo 'custody: open' >&2; sleep 30 ;;\nesac\n",
             argv = dir.join("argv").display(),
             ward = clinical_path().display(),
             clinical = CLINICAL_JOB,
@@ -919,6 +929,12 @@ async fn post_jobs_passes_require_open_and_maps_the_refusal_to_403() {
         "recipe\nrun\nrefused\n--args\n{\"lr\":1}\n--require-open\n"
     );
 
+    // A refusal that takes longer than a glance (the CLI's judgement may
+    // take up to its 30 s deadline) is still the refusal, never `started`.
+    let (status, body) = launch("slow-refused", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}).to_string());
+
     let (status, body) = launch("fails", json!({})).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
     assert_eq!(
@@ -930,6 +946,29 @@ async fn post_jobs_passes_require_open_and_maps_the_refusal_to_403() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body, r#"{"launch":"started"}"#);
     assert!(argv().unwrap().ends_with("--require-open\n"));
+}
+
+/// A launch the CLI itself refuses (its `--require-open` judgement, exit
+/// 77) is answered as the refusal it is: 403 with fixed text, for a dry run
+/// and for a real run alike, never a dry run's 200 or a run's 202. Its
+/// status, read later, names no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_the_cli_refuses_is_403() {
+    let fx = fixture();
+    std::fs::write(fx.root.join("dry-exit"), "77").unwrap();
+    let (status, body) = run(
+        &fx,
+        json!({"path": "plans/p.json", "sha256": plan_sha(), "dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}));
+
+    std::fs::write(fx.root.join("refuse"), "").unwrap();
+    let (status, body) = run(&fx, json!({"path": "plans/p.json", "sha256": plan_sha()})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}));
+    assert!(fx.spawned(), "the CLI judged it");
 }
 
 /// `path`, absolute, named from this process's working directory: below

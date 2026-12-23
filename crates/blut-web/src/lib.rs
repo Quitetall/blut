@@ -128,9 +128,84 @@ pub(crate) const EXIT_NOT_OPEN: i32 = 77;
 /// The flag that makes the CLI refuse a launch that is not Open.
 pub(crate) const REQUIRE_OPEN: &str = "--require-open";
 
-/// How long a launch is watched for the CLI's own refusal before it is
-/// answered as started.
-const LAUNCH_VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a launch is watched for the CLI's verdict ([`cli_verdict`])
+/// before it is answered as not judged yet: the judge's own deadline
+/// (docs/EXPORT_BOUNDARY.md §3.6, 30 s) and the CLI's start and compile
+/// before it.
+pub(crate) const LAUNCH_VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How often a launch's exit and log are looked at while it is judged.
+const VERDICT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How much of a launch's log, from its start, is searched for the verdict
+/// line: the CLI prints it before anything runs.
+const VERDICT_WINDOW: u64 = 64 * 1024;
+
+/// What the CLI said of a launch it judged with `--require-open`
+/// (docs/EXPORT_BOUNDARY.md §3.5, §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliVerdict {
+    /// It printed `custody: open`, or it ended with success.
+    Open,
+    /// It printed `custody: restricted …`, or exited [`EXIT_NOT_OPEN`].
+    Refused,
+    /// It exited with another code, or by a signal, before it said.
+    Failed,
+    /// It said nothing within the wait, and runs on.
+    Pending,
+}
+
+/// Wait at most `limit` for the CLI started as `child`, whose stdout and
+/// stderr go to `log`, to give its verdict on the launch: its `custody:`
+/// line (every launch prints one on stderr before anything runs), or its
+/// exit, which decides when it came first. The answer of a launch is this
+/// verdict, never a guess that it started: a refusal that takes the judge
+/// its whole deadline is still a refusal.
+pub(crate) async fn cli_verdict(
+    child: &mut tokio::process::Child,
+    log: &Path,
+    limit: std::time::Duration,
+) -> std::io::Result<CliVerdict> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(match status.code() {
+                Some(0) => CliVerdict::Open,
+                Some(EXIT_NOT_OPEN) => CliVerdict::Refused,
+                _ => CliVerdict::Failed,
+            });
+        }
+        if let Some(verdict) = verdict_line(log).await {
+            return Ok(verdict);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(CliVerdict::Pending);
+        }
+        tokio::time::sleep(VERDICT_POLL).await;
+    }
+}
+
+/// The verdict line the CLI has printed in `log` (`custody: open` or
+/// `custody: restricted (…)`), if it has printed one.
+async fn verdict_line(log: &Path) -> Option<CliVerdict> {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::open(log).await.ok()?;
+    let mut head = Vec::new();
+    file.take(VERDICT_WINDOW)
+        .read_to_end(&mut head)
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&head).lines().find_map(|line| {
+        let line = line.trim_end();
+        if line == "custody: open" {
+            Some(CliVerdict::Open)
+        } else if line.starts_with("custody: restricted") {
+            Some(CliVerdict::Refused)
+        } else {
+            None
+        }
+    })
+}
 
 /// The refusal of a launch that is not Open: it names nothing.
 pub(crate) const LAUNCH_REFUSED: Template =
@@ -1133,8 +1208,11 @@ struct Launched {
 /// `POST /api/jobs`: run a recipe. Judged first, with the folder the CLI
 /// runs in as the base its relative paths name files under, then run as
 /// `recipe run --require-open`, so the CLI's own judgement is the authority:
-/// its refusal ([`EXIT_NOT_OPEN`]) is 403 with fixed text. No CLI output is
-/// relayed (its log stays beside the audit trail).
+/// the answer waits for its verdict ([`cli_verdict`]), and its refusal
+/// ([`EXIT_NOT_OPEN`]) is 403 with fixed text. A CLI that says nothing
+/// within [`LAUNCH_VERDICT_WAIT`] is answered 202 `judging`, never
+/// `started`. No CLI output is relayed (its log stays beside the audit
+/// trail).
 pub(crate) async fn run_recipe(
     State(state): State<AppState>,
     axum::Extension(MaybePrincipal(principal)): axum::Extension<MaybePrincipal>,
@@ -1198,8 +1276,24 @@ pub(crate) async fn run_recipe(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // A log of its own, never one another launch writes to: the verdict is
+    // read from it.
+    let mut nonce = [0u8; 8];
+    if getrandom::getrandom(&mut nonce).is_err() {
+        return CloudResponse::error(StatusCode::INTERNAL_SERVER_ERROR, NOT_STARTED);
+    }
+    let log_path = logs.join(format!(
+        "{started}-{}-{}.log",
+        faster_hex::hex_string(&nonce),
+        req.recipe
+    ));
     let log = std::fs::create_dir_all(&logs)
-        .and_then(|()| std::fs::File::create(logs.join(format!("{started}-{}.log", req.recipe))))
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&log_path)
+        })
         .and_then(|log| Ok((log.try_clone()?, log)));
     let Ok((log, log_err)) = log else {
         return CloudResponse::error(StatusCode::INTERNAL_SERVER_ERROR, NOT_STARTED);
@@ -1221,31 +1315,25 @@ pub(crate) async fn run_recipe(
     let Ok(mut child) = tokio::process::Command::from(cmd).spawn() else {
         return CloudResponse::error(StatusCode::BAD_GATEWAY, NOT_STARTED);
     };
-    // The CLI refuses a launch that is not Open before it starts anything:
-    // its refusal comes within the window, a run's does not.
-    match tokio::time::timeout(LAUNCH_VERDICT_WAIT, child.wait()).await {
-        Ok(Ok(status)) if status.code() == Some(EXIT_NOT_OPEN) => {
-            CloudResponse::error(StatusCode::FORBIDDEN, LAUNCH_REFUSED)
-        }
-        Ok(Ok(status)) if !status.success() => CloudResponse::error(
+    // The CLI judges the launch before it starts anything, and says so.
+    let verdict = cli_verdict(&mut child, &log_path, LAUNCH_VERDICT_WAIT).await;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        // Reap it when it ends; it outlives this answer.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+    let launched =
+        |launch: Template| CloudResponse::json_with(StatusCode::ACCEPTED, &Launched { launch });
+    match verdict {
+        Ok(CliVerdict::Refused) => CloudResponse::error(StatusCode::FORBIDDEN, LAUNCH_REFUSED),
+        Ok(CliVerdict::Failed) => CloudResponse::error(
             StatusCode::BAD_GATEWAY,
             blut_types::template!("the launch failed; its log is on this host"),
         ),
-        Ok(Err(_)) => CloudResponse::error(StatusCode::BAD_GATEWAY, NOT_STARTED),
-        finished_or_running => {
-            if finished_or_running.is_err() {
-                // Reap it when it ends; it outlives this answer.
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-            }
-            CloudResponse::json_with(
-                StatusCode::ACCEPTED,
-                &Launched {
-                    launch: blut_types::template!("started"),
-                },
-            )
-        }
+        Err(_) => CloudResponse::error(StatusCode::BAD_GATEWAY, NOT_STARTED),
+        Ok(CliVerdict::Open) => launched(blut_types::template!("started")),
+        Ok(CliVerdict::Pending) => launched(blut_types::template!("judging")),
     }
 }
 

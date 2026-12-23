@@ -45,11 +45,15 @@
 //!    snapshot it is handed is absolute (the state dir is canonical):
 //!    - a **dry run** is `plan run SNAPSHOT --dry-run --tenant default
 //!      --require-open`, waited for (at most [`DRY_RUN_LIMIT`]) and answered
-//!      200 with its status;
+//!      200 with its status, or 403 with fixed text when the CLI refused it
+//!      (exit 77);
 //!    - a **real run** is `plan run SNAPSHOT --json --tenant default
 //!      --require-open` in its own process group, so it outlives this
-//!      server and its signals, and is answered 202 with its launch id. A
-//!      waiter task records its exit code in `<launch>.exit`.
+//!      server and its signals. It is answered once the CLI gave its
+//!      verdict (`crate::cli_verdict`: its `custody:` line or its exit, at
+//!      most `crate::LAUNCH_VERDICT_WAIT`): 403 with fixed text when it
+//!      refused the launch, else 202 with its launch id. A waiter task
+//!      records its exit code in `<launch>.exit`.
 //!
 //! `GET /api/plan/runs/{launch}` reads those files back: the job id once the
 //! CLI printed `job    <id>` (or its `blut.run-result/v1` line names one)
@@ -541,6 +545,13 @@ async fn start_authorized(
         if let Some(code) = code {
             record_exit(&launch, code).map_err(|_| internal())?;
         }
+        // The CLI's own judgement refused it: the refusal, not a status.
+        if code == Some(crate::EXIT_NOT_OPEN) {
+            return Err(CloudResponse::error(
+                StatusCode::FORBIDDEN,
+                crate::LAUNCH_REFUSED,
+            ));
+        }
         // The answer is the status, as `GET /api/plan/runs/{launch}` gives
         // it.
         let root = gui.workspace.root().to_path_buf();
@@ -549,6 +560,9 @@ async fn start_authorized(
         ));
     }
 
+    // The CLI judges the launch before it starts anything, and says so:
+    // its refusal is the answer, whenever within the wait it comes.
+    let verdict = crate::cli_verdict(&mut child, &launch.log(), crate::LAUNCH_VERDICT_WAIT).await;
     waiting().insert(launch.id.clone());
     tokio::spawn(async move {
         let code = match child.wait().await {
@@ -565,6 +579,12 @@ async fn start_authorized(
         }
         waiting().remove(&launch.id);
     });
+    if matches!(verdict, Ok(crate::CliVerdict::Refused)) {
+        return Err(CloudResponse::error(
+            StatusCode::FORBIDDEN,
+            crate::LAUNCH_REFUSED,
+        ));
+    }
     Ok(CloudResponse::json_with(
         StatusCode::ACCEPTED,
         &Accepted { launch: name },

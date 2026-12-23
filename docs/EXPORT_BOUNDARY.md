@@ -888,10 +888,10 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `/api/jobs` | Admitted jobs: id, state, last loss and step |
 | Web `/api/jobs/{id}/status`, `/events` (SSE) | An admitted job. Lines go out as `ExportLine` (§9). SSE admits the job again for each batch |
 | Web `POST /api/jobs/{id}/cancel` | An admitted job. Fixed text |
-| Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority. A refusal is 403 with fixed text. No CLI output is relayed |
+| Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority: the answer waits for its verdict (its `custody:` line or its exit, at most 45 s, past the judge's 30 s deadline). A refusal is 403 with fixed text; a CLI that has not said is 202 `judging`, never `started`. No CLI output is relayed |
 | Web `/api/queue` (JSON and text) | Admitted jobs, with typed holds and ranks among shown nodes. Pools show capacity, and `used` over shown jobs only. The text frame is drawn from the cloud type |
 | Web `/api/cost` | Rows of admitted jobs in open tenants. A row whose run id is not a job id is dropped. Totals and the forecast are `Agg` |
-| Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text |
+| Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text; the answer waits for the CLI's verdict as `POST /api/jobs` does, and a dry run the CLI refuses (exit 77) is 403 too |
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
 | Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged |
 | notify: status lines | `of_record` Open. Lines go out as `ExportLine`. The job is a `SidecarJob` |
