@@ -4,35 +4,44 @@
 //! the `/queue` page. Both are read-only; pausing and cancelling stay CLI
 //! verbs (`blut pause`, `blut cancel`), which the text form's footer names.
 //!
-//! - `GET /api/queue` (token-gated like every `/api` read) serves
-//!   `blut::queue::snapshot_with` as `QueueSnapshot` JSON (`blut.queue/v1`),
-//!   or with `format=text` the frame `blut queue view` prints. `all=true`
-//!   adds the last finished jobs and `job=ID` (an id or a unique prefix)
-//!   selects one job, as `blut queue status --all --job` do.
-//! - The web is an export surface: a job the export boundary withholds is
-//!   left out of the response, as from `GET /api/jobs`, and `job=` never
-//!   matches one (no such job is a 404, a prefix of several exportable jobs a
-//!   400). A node's queue position is its rank among the waiting nodes the
-//!   boundary shows, and a queue hold says what is ahead without counting it
-//!   (D7). What is left passes the boundary's redaction, which replaces a
-//!   withheld job inside a hold's text (`after:<job>`, `waits for job
-//!   <job>`) and a restricted project. Pool usage is aggregate capacity and
-//!   stays (D7, an owner decision). An engine error is the one fixed refusal
-//!   text.
+//! - `GET /api/queue` (token-gated like every `/api` read) serves the host
+//!   queue as [`QueueCloud`] (docs/EXPORT_BOUNDARY.md §8), drawn from the
+//!   rows of `blut::queue::snapshot_with` the boundary admits, or with
+//!   `format=text` a frame drawn from that value. `all=true` adds the last
+//!   finished jobs and `job=ID` (an id or a unique prefix) selects one job,
+//!   as `blut queue status --all --job` do.
+//! - A job the boundary withholds is not in it, and `job=` never matches
+//!   one (no such job is a 404, a prefix of several admitted jobs a 400). A
+//!   hold leaves typed, never as its rule or reason text; a dependency names
+//!   the job it waits for only when that job is admitted. A node's position
+//!   is its rank among the waiting nodes shown, and a pool's `used` counts
+//!   the slots granted to the running nodes of the jobs shown (O6). Nothing
+//!   counts what was left out. An engine error is the one fixed refusal.
 //! - `GET /queue` is a static page with no data in it, served like the
 //!   dashboard shell with the nav, token box and content security policy
 //!   every page shares ([`crate::pages`]). Its script reads the text form
 //!   every two seconds with that token.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use blut_types::queue::QueueSnapshot;
+use axum::http::StatusCode;
+use axum::response::Response;
+use blut::export::token::{self, Open};
+use blut::export::{Admissible, ExportBoundary, Subject};
+use blut_types::admission::{HoldKind, HoldReason};
+use blut_types::cloud::queue::{
+    CloudHold, CloudJob, CloudNode, CloudPool, GrantRow, HoldRow, JobRow, NodeRow, Pools,
+    QueueCloud, Resources,
+};
+use blut_types::cloud::{Admitted, Agg, Label, Template};
+use blut_types::queue::{NodeQueueState, QueueJob, QueueNode};
 
 use crate::pages::{Page, Scripts};
-use crate::{AppState, err, valid_name};
+use crate::{AppState, CloudResponse, Rendered, valid_name};
 
 /// The query of `GET /api/queue`.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -45,142 +54,344 @@ pub(crate) struct QueueQuery {
     format: Option<String>,
 }
 
-/// The two forms `GET /api/queue` serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Format {
-    Json,
-    Text,
-}
+/// The rule prefix of a dependency hold (`after:<job>`, the engine's
+/// `broker::after::AFTER_RULE`).
+const AFTER_RULE: &str = "after:";
+
+const NO_SUCH_JOB: Template = blut_types::template!("no such job");
 
 /// `GET /api/queue`: this host's queue, read-only.
 pub(crate) async fn api_queue(
     State(state): State<AppState>,
-    Query(q): Query<QueueQuery>,
+    query: Result<Query<QueueQuery>, QueryRejection>,
 ) -> Response {
     // Every parameter is checked before anything is read.
-    let format = match q.format.as_deref() {
-        None | Some("json") => Format::Json,
-        Some("text") => Format::Text,
-        Some(_) => return err(StatusCode::BAD_REQUEST, "format is json or text"),
+    let Ok(Query(q)) = query else {
+        return CloudResponse::error(
+            StatusCode::BAD_REQUEST,
+            blut_types::template!("invalid query"),
+        );
+    };
+    let text = match q.format.as_deref() {
+        None | Some("json") => false,
+        Some("text") => true,
+        Some(_) => {
+            return CloudResponse::error(
+                StatusCode::BAD_REQUEST,
+                blut_types::template!("format is json or text"),
+            );
+        }
     };
     if let Some(job) = &q.job
         && !valid_name(job)
     {
-        return err(StatusCode::BAD_REQUEST, "invalid job id");
+        return CloudResponse::error(
+            StatusCode::BAD_REQUEST,
+            blut_types::template!("invalid job id"),
+        );
     }
     let all = q.all.unwrap_or(false);
-    let Ok(stores) = crate::stores(&state) else {
-        return crate::refused();
-    };
     // Reading lists and folds the job directories and the ledger: blocking
-    // work.
-    let read = tokio::task::spawn_blocking(move || {
-        crate::with_boundary(&stores, |b| read_exported(b, all, q.job.as_deref(), format))
+    // work, on the boundary's thread.
+    let read = crate::on_boundary(&state, move |_, b| {
+        Ok(match read_cloud(b, all, q.job.as_deref())? {
+            Ok(cloud) if text => match Rendered::text(&cloud, frame) {
+                Ok(rendered) => CloudResponse::rendered(rendered),
+                Err(_) => CloudResponse::refused(),
+            },
+            Ok(cloud) => CloudResponse::json(&cloud),
+            Err(answer) => answer,
+        })
     })
     .await;
-    match read {
-        Ok(Ok(Ok(response))) => response,
-        Ok(Ok(Err(Unread::Job(status, msg)))) => err(status, msg),
-        _ => crate::refused(),
+    read.unwrap_or_else(|refused| refused)
+}
+
+/// A job of the snapshot: admitted for itself.
+struct QJob(QueueJob);
+
+impl JobRow for QJob {
+    fn job(&self) -> &QueueJob {
+        &self.0
     }
 }
 
-/// Why [`read_exported`] served nothing.
-#[derive(Debug)]
-enum Unread {
-    /// `job` named no exportable job, or several.
-    Job(StatusCode, &'static str),
+impl Admissible for QJob {
+    fn subjects(&self) -> Vec<Subject<'_>> {
+        vec![Subject::Job(&self.0.job_id)]
+    }
 }
 
-/// The exported snapshot in `format`: every job `all` selects, or the one
-/// job `job` names, without the jobs the boundary withholds, through its
-/// redaction.
+/// A node, a hold, a grant or a place in the waiting order: admitted for
+/// its job.
+struct Of<T> {
+    job: String,
+    row: T,
+}
+
+impl<T> Admissible for Of<T> {
+    fn subjects(&self) -> Vec<Subject<'_>> {
+        vec![Subject::Job(&self.job)]
+    }
+}
+
+impl NodeRow for Of<QueueNode> {
+    fn node(&self) -> &QueueNode {
+        &self.row
+    }
+}
+
+impl HoldRow for Of<HoldReason> {
+    fn hold(&self) -> &HoldReason {
+        &self.row
+    }
+}
+
+impl GrantRow for Of<u32> {
+    fn slots(&self) -> u32 {
+        self.row
+    }
+}
+
+/// The queue as an export shows it: every job `all` selects, or the one
+/// admitted job `job` names, each admitted, or the answer that `job` names
+/// none or several.
 ///
-/// `job` is matched here, among the exportable jobs only, and the engine is
+/// `job` is matched here, among the admitted jobs only, and the engine is
 /// then asked for that exact id. The engine's own matching would see the
 /// withheld jobs too, and its error for an ambiguous prefix lists every id
 /// that matched.
-fn read_exported(
-    b: &blut::export::ExportBoundary<'_>,
+fn read_cloud(
+    b: &ExportBoundary<'_>,
     all: bool,
     job: Option<&str>,
-    format: Format,
-) -> blut::error::Result<Result<Response, Unread>> {
+) -> blut::error::Result<Result<QueueCloud<Open<token::Job>>, Response>> {
     let mut opts = blut::queue::SnapshotOptions::new().with_all(all);
     if let Some(query) = job {
-        match exportable_job(b, query)? {
+        match admitted_match(b, query)? {
             Ok(id) => opts = opts.with_job(id),
-            Err(unread) => return Ok(Err(unread)),
+            Err(answer) => return Ok(Err(answer)),
         }
     }
-    let mut snap = blut::queue::snapshot_with(opts)?;
-    let mut kept = Vec::new();
-    for job in snap.jobs.drain(..) {
-        if b.allows(blut::export::Subject::Job(&job.job_id))? {
-            kept.push(job);
+    // The local readers, each row admitted as it is read.
+    #[allow(clippy::disallowed_methods)]
+    let snap = blut::queue::snapshot_with(opts)?;
+    #[allow(clippy::disallowed_methods)]
+    let order = blut::queue::waiting_order()?;
+    let pools = Pools::of(snap.pools.iter().map(|p| p.name.clone()));
+    let resources = Resources::with_pools(pools.clone());
+    let stages = crate::stage_vocabulary();
+    // The waiting nodes shown, in the host's order: a position ranks among
+    // these only.
+    let mut waiting = Vec::new();
+    let mut places = Vec::new();
+    for (place, (job, node)) in order.into_iter().enumerate() {
+        if let Some(row) = b.admit(Of {
+            job: job.clone(),
+            row: place,
+        })? {
+            waiting.push(row);
+            places.push((job, node));
         }
     }
-    snap.jobs = kept;
-    // Positions rank the waiting nodes the boundary shows (D7).
-    let ranks = crate::visible_ranks(b)?;
-    for job in &mut snap.jobs {
-        for node in &mut job.nodes {
-            if node.queue_position.is_some() {
-                node.queue_position = ranks.get(&(job.job_id.clone(), node.idx)).copied();
+    let mut grants: BTreeMap<String, Vec<Admitted<Of<u32>>>> = BTreeMap::new();
+    let mut jobs = Vec::new();
+    for mut job in snap.jobs {
+        let Some(id) = b.admit_job(&job.job_id)? else {
+            continue;
+        };
+        let nodes = std::mem::take(&mut job.nodes);
+        let job_id = job.job_id.clone();
+        let Some(job_row) = b.admit(QJob(job))? else {
+            continue;
+        };
+        let mut shown = Vec::new();
+        for mut node in nodes {
+            if node.state == NodeQueueState::Running
+                && let Some(grant) = &node.granted
+            {
+                for (pool, slots) in &grant.pools {
+                    if let Some(row) = b.admit(Of {
+                        job: job_id.clone(),
+                        row: *slots,
+                    })? {
+                        grants.entry(pool.clone()).or_default().push(row);
+                    }
+                }
             }
+            let position = match node.queue_position {
+                Some(_) => places
+                    .iter()
+                    .position(|(j, n)| *j == job_id && *n == node.idx)
+                    .and_then(|at| Agg::rank(&waiting, |w: &Of<usize>| w.row, at)),
+                None => None,
+            };
+            let holds = std::mem::take(&mut node.held_by);
+            let Some(node_row) = b.admit(Of {
+                job: job_id.clone(),
+                row: node,
+            })?
+            else {
+                continue;
+            };
+            let mut held_by = Vec::new();
+            for hold in holds {
+                let after = match hold.rule.strip_prefix(AFTER_RULE) {
+                    Some(dep) if hold.kind == HoldKind::Dependency => b.admit_job(dep)?,
+                    _ => None,
+                };
+                if let Some(row) = b.admit(Of {
+                    job: job_id.clone(),
+                    row: hold,
+                })? {
+                    held_by.push(CloudHold::of(&row, &resources, after));
+                }
+            }
+            shown.push(CloudNode::of(&node_row, &stages, held_by, position));
         }
+        jobs.push(CloudJob::of(id, &job_row, shown));
     }
-    respond(b, &snap, format).map(Ok)
+    let pools_shown = snap
+        .pools
+        .iter()
+        .filter_map(|pool| {
+            let name = Label::lookup(&pools, &pool.name)?;
+            let used = grants.get(&pool.name).map_or(&[][..], Vec::as_slice);
+            Some(CloudPool::of(name, pool.capacity, used))
+        })
+        .collect();
+    Ok(Ok(QueueCloud::new(jobs, pools_shown)))
 }
 
-/// The id of the one exportable job that `query` names: its id, or a prefix
-/// of exactly one exportable id.
-fn exportable_job(
-    b: &blut::export::ExportBoundary<'_>,
+/// The id of the one admitted job that `query` names: its id, or a prefix
+/// of exactly one admitted id.
+fn admitted_match(
+    b: &ExportBoundary<'_>,
     query: &str,
-) -> blut::error::Result<Result<String, Unread>> {
-    let mut ids = Vec::new();
-    for job in blut::jobs::list_jobs()? {
-        if job.id.starts_with(query) && b.allows(blut::export::Subject::Job(&job.id))? {
-            ids.push(job.id);
-        }
-    }
+) -> blut::error::Result<Result<String, Response>> {
+    let ids: Vec<String> = crate::admitted_jobs(b)?
+        .into_iter()
+        .map(|(id, _)| id.as_str().to_string())
+        .filter(|id| id.starts_with(query))
+        .collect();
     if ids.iter().any(|id| id == query) {
         return Ok(Ok(query.to_string()));
     }
     let mut matches = ids.into_iter();
     Ok(match (matches.next(), matches.next()) {
         (Some(id), None) => Ok(id),
-        (None, _) => Err(Unread::Job(StatusCode::NOT_FOUND, "no such job")),
-        (Some(_), Some(_)) => Err(Unread::Job(
+        (None, _) => Err(CloudResponse::not_found(NO_SUCH_JOB)),
+        (Some(_), Some(_)) => Err(CloudResponse::error(
             StatusCode::BAD_REQUEST,
-            "that is a prefix of several jobs; give more of the id",
+            blut_types::template!("that is a prefix of several jobs; give more of the id"),
         )),
     })
 }
 
-/// The response body of `snap` in `format`, through the boundary.
-fn respond(
-    b: &blut::export::ExportBoundary<'_>,
-    snap: &QueueSnapshot,
-    format: Format,
-) -> blut::error::Result<Response> {
-    match format {
-        Format::Json => Ok((
-            [(header::CONTENT_TYPE, "application/json")],
-            b.export_json(snap)?,
-        )
-            .into_response()),
-        Format::Text => Ok((
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            b.export_rendered(snap, |snap| blut::queue::render::frame(snap, None))?,
-        )
-            .into_response()),
+/// The text form of `queue`: a table of its jobs' nodes and one of its
+/// pools, drawn from the value alone.
+fn frame(queue: &QueueCloud<Open<token::Job>>) -> String {
+    let mut rows = Vec::new();
+    for job in &queue.jobs {
+        for node in &job.nodes {
+            let held: Vec<String> = node
+                .held_by
+                .iter()
+                .map(|hold| {
+                    let mut text = hold.kind.as_str().to_string();
+                    if let Some(resource) = &hold.resource {
+                        let _ = write!(text, " {}", resource.as_str());
+                    }
+                    if let Some(after) = &hold.after {
+                        let _ = write!(text, " after {}", after.as_str());
+                    }
+                    if let Some(waits) = &hold.waits {
+                        let _ = write!(text, " ({})", waits.as_str());
+                    }
+                    text
+                })
+                .collect();
+            let mut state = node.state.as_str().to_string();
+            if let Some(position) = &node.position {
+                let _ = write!(state, " #{}", position.get());
+            }
+            rows.push(vec![
+                job.job.as_str().to_string(),
+                match &node.stage {
+                    Some(stage) => format!("{} {}", node.idx.get(), stage.as_str()),
+                    None => node.idx.get().to_string(),
+                },
+                state,
+                if held.is_empty() {
+                    "-".into()
+                } else {
+                    held.join("; ")
+                },
+                node.elapsed_ms
+                    .map(|ms| blut::queue::render::elapsed(ms.get()))
+                    .unwrap_or_else(|| "-".into()),
+            ]);
+        }
     }
+    let mut out = String::from("blut queue\n\n");
+    if rows.is_empty() {
+        out.push_str("no jobs in the queue\n");
+    } else {
+        out.push_str(&align(
+            &["JOB", "NODE", "STATE", "HELD BY", "ELAPSED"],
+            &rows,
+        ));
+    }
+    if !queue.pools.is_empty() {
+        let rows: Vec<Vec<String>> = queue
+            .pools
+            .iter()
+            .map(|pool| {
+                vec![
+                    pool.name.as_str().to_string(),
+                    pool.capacity.get().to_string(),
+                    pool.used.get().to_string(),
+                ]
+            })
+            .collect();
+        out.push('\n');
+        out.push_str(&align(&["POOL", "SLOTS", "USED"], &rows));
+    }
+    out.push('\n');
+    out.push_str(blut::queue::render::FOOTER);
+    out.push('\n');
+    out
 }
 
-/// `GET /queue`: the page. Static, with no data in it, served with the nav
-/// and policy every page shares.
+/// `rows` under `header`, each column as wide as its widest cell.
+fn align(header: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut text = String::new();
+        for (i, (cell, w)) in cells.iter().zip(&widths).enumerate() {
+            if i > 0 {
+                text.push_str("  ");
+            }
+            text.push_str(cell);
+            text.extend(std::iter::repeat_n(
+                ' ',
+                w.saturating_sub(cell.chars().count()),
+            ));
+        }
+        format!("{}\n", text.trim_end())
+    };
+    let mut out = line(header.to_vec());
+    for row in rows {
+        out.push_str(&line(row.iter().map(String::as_str).collect()));
+    }
+    out
+}
+
 pub(crate) async fn page() -> Response {
     PAGE.respond()
 }
@@ -255,8 +466,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::Request;
-    use blut_types::admission::QueueClass;
-    use blut_types::queue::{JobQueueState, NodeQueueState, QueueJob, QueueNode};
+    use axum::http::header;
     use tower::util::ServiceExt;
 
     use super::*;
@@ -336,48 +546,5 @@ mod tests {
         }
         let (status, _, _) = get("/api/queue?all=maybe", Some(SECRET)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "all is a boolean");
-    }
-
-    /// A fixture snapshot: one job with a held node.
-    fn fixture() -> QueueSnapshot {
-        let mut node = QueueNode::new(0, "command", NodeQueueState::Held);
-        node.label = Some("train".into());
-        node.queue_position = Some(1);
-        let mut job = QueueJob::new("job-1", QueueClass::Ci, JobQueueState::Queued);
-        job.nodes = vec![node];
-        QueueSnapshot::empty("box", 1_796_119_200_000).with_job(job)
-    }
-
-    #[tokio::test]
-    async fn the_response_is_the_snapshot_json_or_its_view_frame() {
-        let snap = fixture();
-        let td = tempfile::tempdir().unwrap();
-        let stores = blut::export::Stores::under(td.path());
-        let (json, text) = crate::with_boundary(&stores, |b| {
-            Ok((
-                respond(b, &snap, Format::Json)?,
-                respond(b, &snap, Format::Text)?,
-            ))
-        })
-        .unwrap();
-        assert_eq!(json.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(json.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let back: QueueSnapshot = serde_json::from_slice(&body).unwrap();
-        assert_eq!(back, snap, "the JSON is the snapshot");
-
-        assert_eq!(
-            text.headers().get(header::CONTENT_TYPE).unwrap(),
-            "text/plain; charset=utf-8"
-        );
-        let body = axum::body::to_bytes(text.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&body),
-            blut::queue::render::frame(&snap, None),
-            "the text is the `blut queue view` frame"
-        );
     }
 }
