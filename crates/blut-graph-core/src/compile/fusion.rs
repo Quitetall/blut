@@ -2,17 +2,17 @@
 //! Fusion: enumeration of semantic regions, and the conditions under which a
 //! fused kernel preserves semantics.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use super::contracts::{
     compiled_port_contract, failure_domain_union, fused_layouts_compatible, select_layout,
 };
 use super::error::CompileError;
-use super::lower::PhysicalLowering;
+use super::lower::{PhysicalLowering, spend};
 use crate::model::{
-    CompiledNode, Graph, KernelDescriptor, NodeDescriptor, NodeId, NodeTypeRef, OutputBinding,
-    StateContract, StateScope, StepId,
+    CompiledNode, Edge, Graph, KernelDescriptor, NodeDescriptor, NodeId, NodeTypeRef,
+    OutputBinding, StateContract, StateScope, StepId,
 };
 
 /// The compile-wide budget of semantic regions, and what has been spent of it.
@@ -23,7 +23,8 @@ pub(super) struct RegionBudget<'a> {
 
 /// Enumerate every partition of `order` into single-node regions and
 /// registered fused regions, and hand each candidate to `visit` as soon as it
-/// is built.
+/// is built. `alternatives[position]` lists the fused kernels that may start
+/// a region at `position` ([`fused_alternatives`]).
 ///
 /// The enumeration is a depth-first backtracking walk over one path of fused
 /// choices, so memory is linear in the graph, not in the number of candidates.
@@ -33,7 +34,7 @@ pub(super) struct RegionBudget<'a> {
 /// tried first and the fused alternatives after it, in their sorted order.
 pub(super) fn for_each_semantic_region_candidate(
     context: &PhysicalLowering<'_>,
-    fuse: bool,
+    alternatives: &[Vec<&KernelDescriptor>],
     max_candidates: usize,
     budget: RegionBudget<'_>,
     mut visit: impl FnMut(Vec<CompiledNode>) -> Result<(), CompileError>,
@@ -53,15 +54,6 @@ pub(super) fn for_each_semantic_region_candidate(
     let descriptors = context.descriptors;
     let kernels = context.kernels;
     let instances: BTreeMap<_, _> = graph.nodes.iter().map(|node| (node.id, node)).collect();
-    let alternatives: Vec<Vec<&KernelDescriptor>> = (0..order.len())
-        .map(|position| {
-            if fuse {
-                fused_alternatives(context, &instances, position)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
 
     let mut emitted = 0usize;
     let mut fused_choices = Vec::<(usize, &KernelDescriptor)>::new();
@@ -147,15 +139,76 @@ pub(super) fn for_each_semantic_region_candidate(
     Ok(())
 }
 
+/// The graph's edges indexed by node, built once per lowering so that judging
+/// a fusion window costs the same however large the graph is.
+struct FusionIndex<'a> {
+    instances: BTreeMap<NodeId, &'a crate::model::NodeInstance>,
+    /// The edges leaving each node.
+    outgoing: BTreeMap<NodeId, Vec<&'a Edge>>,
+    /// The edges entering each node.
+    incoming: BTreeMap<NodeId, Vec<&'a Edge>>,
+    /// The nodes at either end of a feedback edge.
+    feedback: BTreeSet<NodeId>,
+}
+
+impl<'a> FusionIndex<'a> {
+    fn new(graph: &'a Graph, work: &mut usize) -> Self {
+        let mut index = Self {
+            instances: graph.nodes.iter().map(|node| (node.id, node)).collect(),
+            outgoing: BTreeMap::new(),
+            incoming: BTreeMap::new(),
+            feedback: BTreeSet::new(),
+        };
+        for edge in &graph.edges {
+            spend(work, 1);
+            index.outgoing.entry(edge.from.node).or_default().push(edge);
+            index.incoming.entry(edge.to.node).or_default().push(edge);
+        }
+        for edge in &graph.feedback {
+            spend(work, 1);
+            index.feedback.insert(edge.from.node);
+            index.feedback.insert(edge.to.node);
+        }
+        index
+    }
+
+    fn outgoing(&self, node: NodeId) -> &[&'a Edge] {
+        self.outgoing.get(&node).map_or(&[][..], Vec::as_slice)
+    }
+
+    fn incoming(&self, node: NodeId) -> &[&'a Edge] {
+        self.incoming.get(&node).map_or(&[][..], Vec::as_slice)
+    }
+}
+
+/// For each position of `order`, the registered fused kernels that may start
+/// a region there, in the order the search tries them. None when `fuse` is
+/// off.
+pub(super) fn fused_alternatives<'a>(
+    context: &PhysicalLowering<'a>,
+    fuse: bool,
+    work: &mut usize,
+) -> Vec<Vec<&'a KernelDescriptor>> {
+    if !fuse {
+        return alloc::vec![Vec::new(); context.order.len()];
+    }
+    let index = FusionIndex::new(context.graph, work);
+    (0..context.order.len())
+        .map(|position| fused_alternatives_at(context, &index, position, work))
+        .collect()
+}
+
 /// The registered fused kernels that may start a region at `position`, in the
 /// order the search tries them.
-fn fused_alternatives<'a>(
+fn fused_alternatives_at<'a>(
     context: &PhysicalLowering<'a>,
-    instances: &BTreeMap<NodeId, &crate::model::NodeInstance>,
+    index: &FusionIndex<'_>,
     position: usize,
+    work: &mut usize,
 ) -> Vec<&'a KernelDescriptor> {
     let order = context.order;
     let descriptors = context.descriptors;
+    let instances = &index.instances;
     let mut alternatives: Vec<_> = context
         .registry
         .kernels
@@ -183,7 +236,7 @@ fn fused_alternatives<'a>(
                     descriptors[ids.last().expect("non-empty")],
                     kernel,
                 )
-                && linear_fusion_is_safe(context.graph, ids, descriptors)
+                && linear_fusion_is_safe(index, ids, descriptors, work)
         })
         .collect();
     alternatives.sort_by_key(|kernel| {
@@ -269,15 +322,13 @@ fn semantic_region(
 }
 
 fn linear_fusion_is_safe(
-    graph: &Graph,
+    index: &FusionIndex<'_>,
     ids: &[NodeId],
     descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+    work: &mut usize,
 ) -> bool {
-    if graph
-        .feedback
-        .iter()
-        .any(|edge| ids.contains(&edge.from.node) || ids.contains(&edge.to.node))
-    {
+    spend(work, ids.len());
+    if ids.iter().any(|id| index.feedback.contains(id)) {
         return false;
     }
     if ids.iter().any(|id| {
@@ -294,16 +345,8 @@ fn linear_fusion_is_safe(
     ids.windows(2).all(|pair| {
         let from = pair[0];
         let to = pair[1];
-        let outgoing: Vec<_> = graph
-            .edges
-            .iter()
-            .filter(|edge| edge.from.node == from)
-            .collect();
-        let incoming: Vec<_> = graph
-            .edges
-            .iter()
-            .filter(|edge| edge.to.node == to)
-            .collect();
+        let outgoing = index.outgoing(from);
+        let incoming = index.incoming(to);
         descriptors[&from].outputs.len() == 1
             && descriptors[&to].inputs.len() == 1
             && outgoing.len() == 1

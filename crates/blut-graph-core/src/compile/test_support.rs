@@ -227,3 +227,52 @@ pub(super) fn fixture(reverse: bool) -> (KernelRegistry, Graph) {
     };
     (registry, graph)
 }
+
+/// Lower the fixture descriptor `type_name` (one input `in`, one output `out`)
+/// onto a new subgraph holding one node of the same type. Walking that
+/// subgraph costs three entries: one node, one input and one output.
+pub(super) fn lower_onto_leaf(registry: &mut KernelRegistry, type_name: &str) {
+    let interface = |name: &str| crate::SubgraphInterfacePort {
+        name: name.into(),
+        inner: PortRef {
+            node: NodeId(0),
+            port: name.into(),
+        },
+    };
+    let mut leaf = crate::SubgraphSchema {
+        id: crate::SubgraphId([0; 32]),
+        version: 1,
+        nodes: vec![crate::SubgraphNode {
+            id: NodeId(0),
+            node_type: NodeTypeRef {
+                type_name: type_name.into(),
+                version: 1,
+            },
+            config: BTreeMap::from([("gain".into(), crate::ConfigValue::Text("1".into()))]),
+            child: None,
+        }],
+        edges: vec![],
+        inputs: vec![interface("in")],
+        outputs: vec![interface("out")],
+    };
+    leaf.id = crate::compile::subgraph_identity(&leaf);
+    registry.register_subgraph(leaf.clone()).unwrap();
+    let map = |name: &str| crate::PortMap {
+        outer: name.into(),
+        inner: name.into(),
+    };
+    registry
+        .descriptors
+        .get_mut(&(type_name.to_string(), 1))
+        .unwrap()
+        .subgraph = Some(crate::SubgraphLowering {
+        subgraph: leaf.id,
+        input_map: vec![map("in")],
+        output_map: vec![map("out")],
+        config_map: vec![crate::SubgraphConfigMap {
+            outer: "gain".into(),
+            node: NodeId(0),
+            inner: "gain".into(),
+        }],
+    });
+}

@@ -14,8 +14,8 @@ use super::contracts::{
 use super::error::CompileError;
 use super::identity::subgraph_identity;
 use super::subgraph::{
-    subgraph_implements_descriptor, subgraph_is_acyclic, validate_subgraph_lowering,
-    validate_subgraph_path,
+    SubgraphBudget, subgraph_implements_descriptor, subgraph_is_acyclic,
+    validate_subgraph_lowering, validate_subgraph_path,
 };
 use crate::model::{
     AuthorizedPlan, CompiledPlan, KernelDescriptor, KernelId, NodeDescriptor, NodeTypeRef,
@@ -275,15 +275,22 @@ impl KernelRegistry {
     ///
     /// The interface inputs become the reference graph's invocation inputs,
     /// and its contract is what every one of the outer node's input values
-    /// was guaranteed to carry: the outer node's own proof and policy
-    /// requirements, plus the requirements that every outer input port shares,
-    /// which the outer edge (or the outer graph's contract, for an
-    /// invocation-bound port) discharged. A graph has one contract for all of
-    /// its invocation inputs, so a requirement of only some ports is not
-    /// assumed: it vouches for that port's value, not for its siblings'. An
-    /// interface port that requires more than every outer input port shares is
-    /// therefore refused (`InvocationContractMismatch`) when the reference
-    /// graph is compiled.
+    /// was guaranteed to carry. That is the proof and policy requirements
+    /// every outer input port shares, which the outer edge (or the outer
+    /// graph's contract, for an invocation-bound port) discharged, and the
+    /// outer node's own proof requirements, which the semantic pass checks
+    /// against what every input carries. The outer node's own policy
+    /// requirements are not included when it has inputs: the semantic pass
+    /// joins policy labels by union, so such a requirement is met when any
+    /// one input carries the label. A node without inputs starts from the
+    /// outer graph's contract alone, so its own policy requirements are
+    /// included.
+    ///
+    /// A graph has one contract for all of its invocation inputs, so a
+    /// requirement of only some ports is not assumed: it vouches for that
+    /// port's value, not for its siblings'. An interface port that requires
+    /// more than that contract is therefore refused
+    /// (`InvocationContractMismatch`) when the reference graph is compiled.
     pub fn materialize_subgraph(
         &self,
         instance: &crate::NodeInstance,
@@ -385,10 +392,17 @@ impl KernelRegistry {
             }
             shared
         };
+        // The semantic pass meets proofs by intersection, so the outer node's
+        // own proof requirements held of every value it received. It joins
+        // policy labels by union, so the outer node's own policy requirement
+        // held only of some value, unless the node has no inputs: then the
+        // only value it started from was the outer graph's contract.
         let mut required_proofs = descriptor.proof.requires.clone();
         required_proofs.extend(shared(|port| &port.proof.requires));
-        let mut policy = descriptor.policy.requires.clone();
-        policy.extend(shared(|port| &port.policy.requires));
+        let mut policy = shared(|port| &port.policy.requires);
+        if descriptor.inputs.is_empty() {
+            policy.extend(descriptor.policy.requires.iter().cloned());
+        }
         required_proofs.sort_unstable();
         required_proofs.dedup();
         policy.sort_unstable();
@@ -438,6 +452,11 @@ impl KernelRegistry {
     ) -> Result<AuthorizedPlan, crate::PlanDecodeError> {
         let plan = CompiledPlan::from_authorized_aot_bytes(bytes, limits, authorization)?;
         let target = plan.realm.target();
+        // As in `Compiler::compile`: one subgraph budget for the whole plan,
+        // and each lowering validated once however many steps use it.
+        let mut subgraph_budget =
+            SubgraphBudget::new(limits.max_subgraph_depth, limits.max_contract_entries);
+        let mut validated_lowerings = BTreeSet::new();
         for node in &plan.nodes {
             let kernel = self
                 .kernels
@@ -570,12 +589,13 @@ impl KernelRegistry {
                 {
                     return Err(crate::PlanDecodeError::UnauthorizedPlan);
                 }
-                if let Some(lowering) = &first.subgraph {
+                if let Some(lowering) = &first.subgraph
+                    && validated_lowerings.insert((first.type_name.as_str(), first.version))
+                {
                     validate_subgraph_path(
                         &self.subgraphs,
                         lowering.subgraph,
-                        limits.max_subgraph_depth,
-                        limits.max_contract_entries,
+                        &mut subgraph_budget,
                     )
                     .map_err(|_| crate::PlanDecodeError::UnauthorizedPlan)?;
                     validate_subgraph_lowering(first, lowering, &self.subgraphs, &self.descriptors)
@@ -612,7 +632,7 @@ mod tests {
     use alloc::vec;
 
     use super::KernelRegistry;
-    use crate::compile::test_support::{descriptor, fixture};
+    use crate::compile::test_support::{descriptor, fixture, lower_onto_leaf};
     use crate::compile::{CompileError, Compiler, hash_plan};
     use crate::model::{
         CompiledPlan, DomainToken, DomainType, ExecutionRealm, KernelId, NodeTypeRef, PlanId,
@@ -728,6 +748,33 @@ mod tests {
         let mut foreign = descriptor("foreign-domain-vocabulary", false);
         foreign.outputs[0].domain = DomainType::new("dicom-series", "frame");
         assert!(registry.register_descriptor(foreign).is_ok());
+    }
+
+    #[test]
+    fn decode_spends_one_subgraph_budget_for_the_whole_plan() {
+        let (mut registry, graph) = fixture(false);
+        lower_onto_leaf(&mut registry, "process");
+        lower_onto_leaf(&mut registry, "sink");
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap();
+        let bytes = plan.to_aot_bytes().unwrap();
+        let decode = |max_contract_entries| {
+            registry.decode_authorized_plan(
+                &bytes,
+                crate::PlanLimits {
+                    max_contract_entries,
+                    ..crate::PlanLimits::default()
+                },
+                crate::PlanAuthorization {
+                    expected_realm: plan.realm,
+                    expected_plan_id: plan.plan_id,
+                },
+            )
+        };
+        // Two lowerings of three entries each.
+        assert_eq!(decode(5), Err(crate::PlanDecodeError::UnauthorizedPlan));
+        assert_eq!(decode(6).unwrap(), plan);
     }
 
     #[test]

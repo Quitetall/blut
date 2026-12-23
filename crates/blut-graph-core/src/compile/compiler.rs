@@ -15,7 +15,7 @@ use super::identity::{hash_graph, hash_plan};
 use super::lower::{PhysicalLowering, PhysicalSearchLimits, SearchSpent, lower_physical_plan};
 use super::passes::{propagate_contracts, topological_order};
 use super::registry::KernelRegistry;
-use super::subgraph::{validate_subgraph_lowering, validate_subgraph_path};
+use super::subgraph::{SubgraphBudget, validate_subgraph_lowering, validate_subgraph_path};
 use crate::model::{
     AuthorizedPlan, BufferPlan, CompiledNode, CompiledPlan, ExecutionRealm, Graph, GraphId,
     KernelDescriptor, KernelId, NodeDescriptor, NodeId, NodeTypeRef, PlanId, PortDescriptor,
@@ -41,8 +41,12 @@ pub struct CompileLimits {
     /// candidate lowering.
     pub max_conversion_states: usize,
     /// Semantic regions built, summed over every candidate lowering. Each
-    /// candidate costs one region per physical step it would have, so this
-    /// bounds the search's work by graph size as well as by candidate count.
+    /// candidate costs one region per semantic step it would have. Lowering a
+    /// candidate takes time linear in the graph, up to a logarithmic factor:
+    /// in its nodes, and in its edges and feedback edges, each of which binds
+    /// a distinct input port. A region stands for at most as many nodes as the
+    /// longest registered fused kernel implements, so this bounds the search's
+    /// work by graph size as well as by candidate count.
     pub max_region_states: usize,
     pub max_semantic_nodes: usize,
     pub max_steps: usize,
@@ -109,6 +113,16 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn compile(&self, graph: &Graph) -> Result<AuthorizedPlan, CompileError> {
+        self.compile_spending(graph, &mut SearchSpent::default())
+    }
+
+    /// [`Self::compile`], recording in `spent` what the compile spent. `spent`
+    /// starts empty; tests read it.
+    pub(super) fn compile_spending(
+        &self,
+        graph: &Graph,
+        spent: &mut SearchSpent,
+    ) -> Result<AuthorizedPlan, CompileError> {
         if graph.version != 3 {
             return Err(CompileError::UnsupportedGraphVersion(graph.version));
         }
@@ -127,7 +141,12 @@ impl<'a> Compiler<'a> {
         {
             return Err(CompileError::InvalidGraphContract);
         }
-        if graph.nodes.len() > self.limits.max_semantic_nodes {
+        // Checked before any work that grows with the feedback edges: the
+        // assignment search aligns every feedback edge for every kernel
+        // assignment it lowers.
+        if graph.nodes.len() > self.limits.max_semantic_nodes
+            || graph.feedback.len() > self.limits.max_feedback_edges
+        {
             return Err(CompileError::CompileLimitExceeded);
         }
 
@@ -142,6 +161,13 @@ impl<'a> Compiler<'a> {
         let mut descriptors = BTreeMap::new();
         let target = self.realm.target();
         let required_caps: BTreeSet<_> = graph.required_capabilities.iter().collect();
+        // Every subgraph walk in this compile spends from one budget, and a
+        // lowering is validated once, however many instances use it.
+        let mut subgraph_budget = SubgraphBudget::new(
+            self.limits.max_subgraph_depth,
+            self.limits.max_subgraph_entries,
+        );
+        let mut validated_lowerings = BTreeSet::new();
         for node in &normalized_graph.nodes {
             let key = (node.descriptor.clone(), node.descriptor_version);
             let descriptor = self
@@ -164,12 +190,13 @@ impl<'a> Compiler<'a> {
             {
                 return Err(CompileError::InvalidState(node.id));
             }
-            if let Some(lowering) = &descriptor.subgraph {
+            if let Some(lowering) = &descriptor.subgraph
+                && validated_lowerings.insert((descriptor.type_name.as_str(), descriptor.version))
+            {
                 validate_subgraph_path(
                     &self.registry.subgraphs,
                     lowering.subgraph,
-                    self.limits.max_subgraph_depth,
-                    self.limits.max_subgraph_entries,
+                    &mut subgraph_budget,
                 )?;
                 validate_subgraph_lowering(
                     descriptor,
@@ -216,13 +243,20 @@ impl<'a> Compiler<'a> {
         let invocation_ports = self.verify_edges(&normalized_graph, &descriptors)?;
         let order = topological_order(&normalized_graph)?;
         let (proofs, policy, fidelity) =
-            propagate_contracts(&normalized_graph, &order, &descriptors)?;
-        let (mut compiled_nodes, buffers, peak_bytes) =
-            self.select_and_lower(&normalized_graph, &order, &nodes, &descriptors, target)?;
+            propagate_contracts(&normalized_graph, &order, &descriptors, &mut spent.work)?;
+        let (mut compiled_nodes, buffers, peak_bytes) = self.select_and_lower(
+            &normalized_graph,
+            &order,
+            &nodes,
+            &descriptors,
+            target,
+            spent,
+        )?;
         let (feedback, feedback_bytes) = lower_feedback(
             &normalized_graph,
             &mut compiled_nodes,
             self.limits.max_feedback_edges,
+            &mut spent.work,
         )?;
         let node_state_bytes = compiled_nodes
             .iter()
@@ -432,6 +466,7 @@ impl<'a> Compiler<'a> {
         instances: &BTreeMap<NodeId, &crate::model::NodeInstance>,
         descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
         target: Target,
+        spent: &mut SearchSpent,
     ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
         let candidates = self.kernel_candidates(order, instances, target)?;
         let assignment_count = order.iter().try_fold(1usize, |count, node| {
@@ -454,9 +489,9 @@ impl<'a> Compiler<'a> {
         let mut saw_layout_failure = false;
         let mut saw_feedback_failure = false;
         let mut saw_resource_failure = false;
-        // One budget for the whole search: every assignment's lowering spends
-        // from it, so the limits bound the compile, not each call.
-        let mut spent = SearchSpent::default();
+        // One budget for the whole search (`spent`, created by the compile):
+        // every assignment's lowering spends from it, so the limits bound the
+        // compile, not each call.
         for ordinal in 0..assignment_count {
             let mut remainder = ordinal;
             let mut selected = alloc::vec![0usize; order.len()];
@@ -487,18 +522,24 @@ impl<'a> Compiler<'a> {
                     max_steps: self.limits.max_steps,
                     max_buffers: self.limits.max_buffers,
                 },
-                &mut spent,
+                spent,
             ) {
                 Ok((mut nodes, buffers, peak))
                     if peak <= self.max_peak_bytes
                         && nodes.len() <= self.limits.max_steps
                         && buffers.len() <= self.limits.max_buffers =>
                 {
-                    if !align_feedback_layouts(graph, descriptors, self.registry, &mut nodes)? {
+                    if !align_feedback_layouts(
+                        graph,
+                        descriptors,
+                        self.registry,
+                        &mut nodes,
+                        &mut spent.work,
+                    )? {
                         saw_feedback_failure = true;
                         continue;
                     }
-                    if !feedback_physical_compatible(graph, &nodes)? {
+                    if !feedback_physical_compatible(graph, &nodes, &mut spent.work)? {
                         saw_feedback_failure = true;
                         continue;
                     }

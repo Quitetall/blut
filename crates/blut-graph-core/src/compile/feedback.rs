@@ -7,24 +7,49 @@ use alloc::vec::Vec;
 
 use super::contracts::compiled_port_contract_satisfies;
 use super::error::CompileError;
+use super::lower::spend;
 use super::registry::KernelRegistry;
 use crate::model::{CompiledNode, Graph, NodeDescriptor, NodeId, OutputBinding};
+
+/// The index of the step that runs each semantic node: the first step that
+/// lists it, which a scan from the front would find. Built once per pass, so
+/// finding a feedback edge's steps does not scan every step per edge.
+fn step_of_node(nodes: &[CompiledNode], work: &mut usize) -> BTreeMap<NodeId, usize> {
+    let mut steps = BTreeMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        spend(work, node.semantic_nodes.len());
+        for id in &node.semantic_nodes {
+            steps.entry(*id).or_insert(index);
+        }
+    }
+    steps
+}
+
+fn step_index(steps: &BTreeMap<NodeId, usize>, node: NodeId) -> Result<usize, CompileError> {
+    steps
+        .get(&node)
+        .copied()
+        .ok_or(CompileError::UnknownNode(node))
+}
 
 pub(super) fn align_feedback_layouts(
     graph: &Graph,
     descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
     registry: &KernelRegistry,
     nodes: &mut [CompiledNode],
+    work: &mut usize,
 ) -> Result<bool, CompileError> {
+    if graph.feedback.is_empty() {
+        return Ok(true);
+    }
+    let steps = step_of_node(nodes, work);
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for edge in &graph.feedback {
+        spend(work, 1);
         groups.entry(edge.from.clone()).or_default().push(edge);
     }
     for (source, edges) in groups {
-        let from_index = nodes
-            .iter()
-            .position(|node| node.semantic_nodes.contains(&source.node))
-            .ok_or(CompileError::UnknownNode(source.node))?;
+        let from_index = step_index(&steps, source.node)?;
         let from_port = nodes[from_index]
             .output_ports
             .iter()
@@ -51,10 +76,7 @@ pub(super) fn align_feedback_layouts(
             .collect();
         let mut consumers = Vec::with_capacity(edges.len());
         for edge in edges {
-            let to_index = nodes
-                .iter()
-                .position(|node| node.semantic_nodes.contains(&edge.to.node))
-                .ok_or(CompileError::UnknownNode(edge.to.node))?;
+            let to_index = step_index(&steps, edge.to.node)?;
             let to_port = nodes[to_index]
                 .input_ports
                 .iter()
@@ -96,21 +118,21 @@ pub(super) fn align_feedback_layouts(
 pub(super) fn feedback_physical_compatible(
     graph: &Graph,
     nodes: &[CompiledNode],
+    work: &mut usize,
 ) -> Result<bool, CompileError> {
+    if graph.feedback.is_empty() {
+        return Ok(true);
+    }
+    let steps = step_of_node(nodes, work);
     for edge in &graph.feedback {
-        let from = nodes
-            .iter()
-            .find(|node| node.semantic_nodes.contains(&edge.from.node))
-            .ok_or(CompileError::UnknownNode(edge.from.node))?;
+        spend(work, 1);
+        let from = &nodes[step_index(&steps, edge.from.node)?];
         let from_port = from
             .output_ports
             .iter()
             .position(|port| port == &edge.from.port)
             .ok_or_else(|| CompileError::UnknownPort(edge.from.node, edge.from.port.clone()))?;
-        let to = nodes
-            .iter()
-            .find(|node| node.semantic_nodes.contains(&edge.to.node))
-            .ok_or(CompileError::UnknownNode(edge.to.node))?;
+        let to = &nodes[step_index(&steps, edge.to.node)?];
         let to_port = to
             .input_ports
             .iter()
@@ -130,7 +152,10 @@ pub(super) fn lower_feedback(
     graph: &Graph,
     nodes: &mut [CompiledNode],
     max_feedback_edges: usize,
+    work: &mut usize,
 ) -> Result<(Vec<crate::FeedbackPlan>, u64), CompileError> {
+    // `Compiler::compile` refuses this before searching; kept so that this
+    // function is bounded on its own.
     if graph.feedback.len() > max_feedback_edges {
         return Err(CompileError::CompileLimitExceeded);
     }
@@ -145,22 +170,18 @@ pub(super) fn lower_feedback(
             feedback_edges[0].to.port.clone(),
         ));
     }
+    let steps = step_of_node(nodes, work);
     let mut plans = Vec::with_capacity(feedback_edges.len());
     let mut state_bytes = 0u64;
     for edge in feedback_edges {
-        let from_step_index = nodes
-            .iter()
-            .position(|node| node.semantic_nodes.contains(&edge.from.node))
-            .ok_or(CompileError::UnknownNode(edge.from.node))?;
+        spend(work, 1);
+        let from_step_index = step_index(&steps, edge.from.node)?;
         let from_port = nodes[from_step_index]
             .output_ports
             .iter()
             .position(|port| port == &edge.from.port)
             .ok_or_else(|| CompileError::UnknownPort(edge.from.node, edge.from.port.clone()))?;
-        let to_step_index = nodes
-            .iter()
-            .position(|node| node.semantic_nodes.contains(&edge.to.node))
-            .ok_or(CompileError::UnknownNode(edge.to.node))?;
+        let to_step_index = step_index(&steps, edge.to.node)?;
         let to_port = nodes[to_step_index]
             .input_ports
             .iter()
@@ -208,7 +229,7 @@ mod tests {
 
     use super::feedback_id;
     use crate::compile::test_support::fixture;
-    use crate::compile::{CompileError, Compiler};
+    use crate::compile::{CompileError, CompileLimits, Compiler};
     use crate::model::{
         CompiledPlan, ExecutionRealm, Layout, NodeId, NodeTypeRef, PortDescriptor, PortRef,
         StateContract, StateScope,
@@ -224,6 +245,75 @@ mod tests {
         assert_eq!(
             feedback_id(u32::MAX as usize + 1),
             Err(CompileError::CompileLimitExceeded)
+        );
+    }
+
+    /// The feedback-edge limit is checked before the kernel-assignment
+    /// search, which aligns every feedback edge for every assignment it
+    /// lowers: what the search would find cannot mask it, and the search
+    /// does no work for a graph the limit refuses.
+    #[test]
+    fn feedback_edge_limit_is_checked_before_the_search() {
+        let (mut registry, mut graph) = fixture(false);
+        let mut history = PortDescriptor::opaque("history", "sample.block", 64);
+        history.optional = true;
+        registry
+            .descriptors
+            .get_mut(&("source".into(), 1))
+            .unwrap()
+            .inputs
+            .push(history);
+        graph.feedback.push(crate::FeedbackEdge {
+            from: PortRef {
+                node: NodeId(1),
+                port: "out".into(),
+            },
+            to: PortRef {
+                node: NodeId(0),
+                port: "history".into(),
+            },
+            delay: crate::DelayContract {
+                invocations: 1,
+                initial: crate::DelayInitial::Absent,
+            },
+        });
+        graph.session = Some(crate::SessionContract {
+            namespace: "feedback".into(),
+            max_concurrent_sessions: 1,
+            max_idle_millis: 1_000,
+            reset_on_plan_change: true,
+        });
+        let compiler = |max_feedback_edges, max_search_states| {
+            Compiler::new(&registry, ExecutionRealm::HostStream).with_limits(CompileLimits {
+                max_feedback_edges,
+                max_search_states,
+                ..CompileLimits::default()
+            })
+        };
+        // No assignment fits in one byte, and one search state is too few.
+        for limited in [
+            compiler(0, CompileLimits::default().max_search_states).with_memory_limit(1),
+            compiler(0, 1),
+        ] {
+            assert_eq!(
+                limited.compile(&graph),
+                Err(CompileError::CompileLimitExceeded)
+            );
+        }
+        let mut spent = crate::compile::lower::SearchSpent::default();
+        assert_eq!(
+            compiler(0, CompileLimits::default().max_search_states)
+                .compile_spending(&graph, &mut spent),
+            Err(CompileError::CompileLimitExceeded)
+        );
+        assert_eq!((spent.regions, spent.work), (0, 0));
+        assert_eq!(
+            compiler(1, CompileLimits::default().max_search_states)
+                .compile(&graph)
+                .unwrap()
+                .feedback
+                .len(),
+            1
         );
     }
 

@@ -14,7 +14,7 @@ use super::compiler::LoweredCandidate;
 use super::contracts::conversion_port_contract;
 use super::conversion::{ConversionBudget, ConversionRequest, conversion_path};
 use super::error::CompileError;
-use super::fusion::{RegionBudget, for_each_semantic_region_candidate};
+use super::fusion::{RegionBudget, for_each_semantic_region_candidate, fused_alternatives};
 use super::registry::KernelRegistry;
 use crate::model::{
     BufferPlan, CompiledNode, Edge, Graph, KernelDescriptor, Layout, NodeDescriptor, NodeId,
@@ -52,6 +52,17 @@ pub(super) struct SearchSpent {
     pub(super) regions: usize,
     /// Layout-conversion search states.
     pub(super) conversion_states: usize,
+    /// Steps of the compile's loops over a graph's routes, buffers, edges and
+    /// feedback edges: routes placed, alias slots examined, edges examined
+    /// for fusion, feedback edges and steps examined to find their ports.
+    /// Not a budget: each candidate is charged by its regions, which is sound
+    /// only while this grows linearly with them. Tests hold it there.
+    pub(super) work: usize,
+}
+
+/// Count `steps` steps of work.
+pub(super) fn spend(work: &mut usize, steps: usize) {
+    *work = work.saturating_add(steps);
 }
 
 #[derive(Clone)]
@@ -88,21 +99,23 @@ pub(super) fn lower_physical_plan(
     let SearchSpent {
         regions,
         conversion_states,
+        work,
     } = spent;
     let mut conversion_budget = ConversionBudget {
         searched: conversion_states,
         max_states: limits.max_conversion_states,
     };
+    let alternatives = fused_alternatives(&context, fuse, work);
     for_each_semantic_region_candidate(
         &context,
-        fuse,
+        &alternatives,
         limits.region_candidates,
         RegionBudget {
             spent: regions,
             max_regions: limits.max_region_states,
         },
         |semantic_regions| {
-            match lower_semantic_regions(&context, semantic_regions, &mut conversion_budget) {
+            match lower_semantic_regions(&context, semantic_regions, &mut conversion_budget, work) {
                 Ok((nodes, buffers, _))
                     if nodes.len() > limits.max_steps || buffers.len() > limits.max_buffers =>
                 {
@@ -147,6 +160,7 @@ fn lower_semantic_regions(
     context: &PhysicalLowering<'_>,
     semantic_regions: Vec<CompiledNode>,
     conversion_budget: &mut ConversionBudget<'_>,
+    work: &mut usize,
 ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
     let graph = context.graph;
     let descriptors = context.descriptors;
@@ -279,70 +293,77 @@ fn lower_semantic_regions(
         });
     }
 
+    // Each region's routes, in group then route order: a region's conversion
+    // steps run just before it. Bucketed once, so placing the steps visits
+    // each route once rather than once per region.
+    let mut routes_into: Vec<Vec<(usize, usize)>> = alloc::vec![Vec::new(); semantic_regions.len()];
+    for (group_index, group) in groups.iter().enumerate() {
+        for (route_index, route) in group.routes.iter().enumerate() {
+            routes_into[route.consumer_region].push((group_index, route_index));
+        }
+    }
     let mut nodes = Vec::new();
     let mut semantic_steps = alloc::vec![StepId(0); semantic_regions.len()];
     let mut conversion_steps: BTreeMap<(usize, usize), Vec<StepId>> = BTreeMap::new();
-    for region_index in 0..semantic_regions.len() {
-        for (group_index, group) in groups.iter().enumerate() {
-            for (route_index, route) in group.routes.iter().enumerate() {
-                if route.consumer_region != region_index {
-                    continue;
-                }
-                let mut steps = Vec::new();
-                for (path_index, kernel) in route.path.iter().enumerate() {
-                    let conversion = kernel
-                        .conversion
-                        .clone()
-                        .expect("conversion path contains conversion kernels");
-                    let id = StepId(nodes.len() as u32);
-                    steps.push(id);
-                    nodes.push(CompiledNode {
-                        id,
-                        semantic_nodes: Vec::new(),
-                        semantic_types: Vec::new(),
-                        semantic_configs: Vec::new(),
-                        kernel: kernel.id,
-                        implementation_id: kernel.implementation_id,
-                        resources: kernel.resources.clone(),
-                        determinism: kernel.determinism,
-                        lowering: kernel.lowering.clone(),
-                        conversion: Some(conversion.clone()),
-                        input_ports: alloc::vec!["input".to_string()],
-                        output_ports: alloc::vec!["output".to_string()],
-                        input_contracts: alloc::vec![conversion_port_contract(
-                            &group.contract,
-                            conversion.from,
-                            "input",
-                            if path_index == 0 {
-                                group.capacity_bytes
-                            } else {
-                                route.path[path_index - 1]
-                                    .conversion
-                                    .as_ref()
-                                    .expect("conversion path")
-                                    .max_output_bytes
-                            },
-                        )],
-                        output_contracts: alloc::vec![conversion_port_contract(
-                            &group.contract,
-                            conversion.to,
-                            "output",
-                            conversion.max_output_bytes,
-                        )],
-                        input_bindings: alloc::vec![crate::model::InputBinding::Absent],
-                        output_bindings: alloc::vec![OutputBinding::Terminal],
-                        partiality: crate::model::Partiality::Atomic,
-                        failure: crate::model::FailureContract {
-                            domains: Vec::new(),
+    for (region_index, routes) in routes_into.iter().enumerate() {
+        for &(group_index, route_index) in routes {
+            spend(work, 1);
+            let group = &groups[group_index];
+            let route = &group.routes[route_index];
+            let mut steps = Vec::new();
+            for (path_index, kernel) in route.path.iter().enumerate() {
+                let conversion = kernel
+                    .conversion
+                    .clone()
+                    .expect("conversion path contains conversion kernels");
+                let id = StepId(nodes.len() as u32);
+                steps.push(id);
+                nodes.push(CompiledNode {
+                    id,
+                    semantic_nodes: Vec::new(),
+                    semantic_types: Vec::new(),
+                    semantic_configs: Vec::new(),
+                    kernel: kernel.id,
+                    implementation_id: kernel.implementation_id,
+                    resources: kernel.resources.clone(),
+                    determinism: kernel.determinism,
+                    lowering: kernel.lowering.clone(),
+                    conversion: Some(conversion.clone()),
+                    input_ports: alloc::vec!["input".to_string()],
+                    output_ports: alloc::vec!["output".to_string()],
+                    input_contracts: alloc::vec![conversion_port_contract(
+                        &group.contract,
+                        conversion.from,
+                        "input",
+                        if path_index == 0 {
+                            group.capacity_bytes
+                        } else {
+                            route.path[path_index - 1]
+                                .conversion
+                                .as_ref()
+                                .expect("conversion path")
+                                .max_output_bytes
                         },
-                        effect: crate::model::Effect::Pure,
-                        retry_limit: 0,
-                        state: StateContract::stateless(),
-                        subgraph_path: Vec::new(),
-                    });
-                }
-                conversion_steps.insert((group_index, route_index), steps);
+                    )],
+                    output_contracts: alloc::vec![conversion_port_contract(
+                        &group.contract,
+                        conversion.to,
+                        "output",
+                        conversion.max_output_bytes,
+                    )],
+                    input_bindings: alloc::vec![crate::model::InputBinding::Absent],
+                    output_bindings: alloc::vec![OutputBinding::Terminal],
+                    partiality: crate::model::Partiality::Atomic,
+                    failure: crate::model::FailureContract {
+                        domains: Vec::new(),
+                    },
+                    effect: crate::model::Effect::Pure,
+                    retry_limit: 0,
+                    state: StateContract::stateless(),
+                    subgraph_path: Vec::new(),
+                });
             }
+            conversion_steps.insert((group_index, route_index), steps);
         }
         let mut semantic = semantic_regions[region_index].clone();
         semantic.id = StepId(nodes.len() as u32);
@@ -436,7 +457,7 @@ fn lower_semantic_regions(
     }
     canonicalize_buffers(&mut nodes, &mut buffers);
     synchronize_port_layouts(&mut nodes, &buffers);
-    assign_aliases(&mut buffers);
+    assign_aliases(&mut buffers, work);
     let arena_bytes = buffers
         .iter()
         .filter(|buffer| buffer.aliases.is_none())
@@ -465,9 +486,127 @@ fn lower_semantic_regions(
 
 #[cfg(test)]
 mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    use super::SearchSpent;
     use crate::compile::test_support::fixture;
-    use crate::compile::{CompileError, Compiler};
-    use crate::model::{ExecutionRealm, Layout};
+    use crate::compile::{CompileError, Compiler, KernelRegistry};
+    use crate::model::{
+        Determinism, Edge, ExecutionRealm, Graph, ImplementationId, KernelDescriptor, KernelId,
+        Layout, NodeId, NodeInstance, NodeTypeRef, PortDescriptor, PortRef, ResourceEnvelope,
+        Target,
+    };
+
+    /// `source -> p1 -> ... -> pN`, each `pi` also feeding sink `si`, and each
+    /// `si` feeding its own optional `history` input back. The sinks run after
+    /// every process, so all `N` process buffers are live at once; every
+    /// adjacent pair of processes matches a registered fused kernel but fans
+    /// out, so it is examined and refused; and every sink is a feedback
+    /// cycle of its own.
+    fn fan_out_chain(count: u32) -> (KernelRegistry, Graph) {
+        let (mut registry, mut graph) = fixture(false);
+        let mut history = PortDescriptor::opaque("history", "sample.block", 64);
+        history.optional = true;
+        registry
+            .descriptors
+            .get_mut(&("sink".to_string(), 1))
+            .unwrap()
+            .inputs
+            .push(history);
+        registry
+            .register_kernel(KernelDescriptor {
+                id: KernelId(500),
+                implements: vec![
+                    NodeTypeRef {
+                        type_name: "process".to_string(),
+                        version: 1,
+                    },
+                    NodeTypeRef {
+                        type_name: "process".to_string(),
+                        version: 1,
+                    },
+                ],
+                implementation_id: ImplementationId([50; 32]),
+                conversion: None,
+                target: Target::Host,
+                input_layouts: vec![Layout::Canonical],
+                output_layouts: vec![Layout::Canonical],
+                resources: ResourceEnvelope::bounded(64, 0, 1),
+                determinism: Determinism::BitExact,
+                lowering: "test.fused.process-process".to_string(),
+            })
+            .unwrap();
+        let node = |id: u32, descriptor: &str| NodeInstance {
+            id: NodeId(id),
+            descriptor: descriptor.to_string(),
+            descriptor_version: 1,
+            config: BTreeMap::new(),
+        };
+        let port = |node: u32, port: &str| PortRef {
+            node: NodeId(node),
+            port: port.to_string(),
+        };
+        graph.nodes = core::iter::once(node(0, "source"))
+            .chain((1..=count).map(|id| node(id, "process")))
+            .chain((1..=count).map(|id| node(count + id, "sink")))
+            .collect();
+        graph.edges = (1..=count)
+            .flat_map(|id| {
+                [
+                    Edge {
+                        from: port(id - 1, "out"),
+                        to: port(id, "in"),
+                    },
+                    Edge {
+                        from: port(id, "out"),
+                        to: port(count + id, "in"),
+                    },
+                ]
+            })
+            .collect();
+        graph.feedback = (1..=count)
+            .map(|id| crate::FeedbackEdge {
+                from: port(count + id, "out"),
+                to: port(count + id, "history"),
+                delay: crate::DelayContract {
+                    invocations: 1,
+                    initial: crate::DelayInitial::Absent,
+                },
+            })
+            .collect();
+        graph.session = Some(crate::SessionContract {
+            namespace: "work".into(),
+            max_concurrent_sessions: 1,
+            max_idle_millis: 1_000,
+            reset_on_plan_change: true,
+        });
+        (registry, graph)
+    }
+
+    /// The region budget stands for the lowering's work only while that work
+    /// is linear in the graph. Placing conversion steps, aliasing buffers,
+    /// judging fusion windows and finding feedback ports each scanned the
+    /// whole graph once per region, buffer, window or edge, which is
+    /// quadratic in a graph like this one.
+    #[test]
+    fn compile_work_is_linear_in_the_graph() {
+        for count in [128, 256] {
+            let (registry, graph) = fan_out_chain(count);
+            let mut spent = SearchSpent::default();
+            let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile_spending(&graph, &mut spent)
+                .unwrap();
+            assert_eq!(plan.feedback.len(), count as usize);
+            let size = graph.nodes.len() + graph.edges.len() + graph.feedback.len();
+            assert!(
+                spent.work <= 8 * size,
+                "{} steps of work for a graph of {size}",
+                spent.work
+            );
+        }
+    }
 
     #[test]
     fn physical_lowering_is_independent_of_layout_declaration_order() {

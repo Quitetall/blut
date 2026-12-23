@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::error::CompileError;
+use super::lower::spend;
 use crate::model::{Edge, Graph, NodeDescriptor, NodeId};
 
 pub(super) fn topological_order(graph: &Graph) -> Result<Vec<NodeId>, CompileError> {
@@ -117,6 +118,7 @@ pub(super) fn propagate_contracts(
     graph: &Graph,
     order: &[NodeId],
     descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+    work: &mut usize,
 ) -> Result<(Vec<String>, Vec<String>, u16), CompileError> {
     let initial = State {
         proofs: graph.required_proofs.iter().cloned().collect(),
@@ -139,12 +141,19 @@ pub(super) fn propagate_contracts(
         has_successor.insert(edge.from.node);
         connected_outputs.insert((edge.from.node, edge.from.port.as_str()));
     }
+    // Nodes that feed themselves: a component of one node is a cycle only
+    // then.
+    let mut self_fed = BTreeSet::new();
     for edge in &graph.feedback {
+        spend(work, 1);
         sources
             .feedback
             .entry(edge.to.node)
             .or_default()
             .push(edge.from.node);
+        if edge.from.node == edge.to.node {
+            self_fed.insert(edge.to.node);
+        }
     }
     for values in sources
         .edges
@@ -175,11 +184,7 @@ pub(super) fn propagate_contracts(
     let mut inputs: BTreeMap<NodeId, State> = BTreeMap::new();
     let mut outputs: BTreeMap<NodeId, State> = BTreeMap::new();
     for component in components(graph, order) {
-        let cyclic = component.len() > 1
-            || graph
-                .feedback
-                .iter()
-                .any(|edge| edge.from.node == component[0] && edge.to.node == component[0]);
+        let cyclic = component.len() > 1 || self_fed.contains(&component[0]);
         if cyclic {
             solve_cycle(
                 &component,

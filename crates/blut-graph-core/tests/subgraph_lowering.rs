@@ -300,8 +300,26 @@ fn two_input_subgraph(
     inner_b: &[&str],
     check_requires: &[&str],
 ) -> (KernelRegistry, blut_graph_core::MaterializedSubgraph) {
+    two_input_subgraph_with(outer_b, inner_b, check_requires, |_, _| {})
+}
+
+/// [`two_input_subgraph`], with `adjust` applied to the outer descriptor and
+/// to `right` before they are registered.
+fn two_input_subgraph_with(
+    outer_b: &[&str],
+    inner_b: &[&str],
+    check_requires: &[&str],
+    adjust: impl FnOnce(&mut NodeDescriptor, &mut NodeDescriptor),
+) -> (KernelRegistry, blut_graph_core::MaterializedSubgraph) {
     let strings = |values: &[&str]| values.iter().map(|value| (*value).into()).collect();
     let mut registry = KernelRegistry::default();
+    let mut outer = descriptor(
+        "test.outer",
+        "test.signal",
+        "test.packet",
+        ConfigSchema::default(),
+        &[],
+    );
     let mut right = descriptor(
         "test.right",
         "test.signal",
@@ -310,6 +328,7 @@ fn two_input_subgraph(
         &[],
     );
     right.inputs[0].proof.requires = strings(inner_b);
+    adjust(&mut outer, &mut right);
     let mut check = descriptor(
         "test.check",
         "test.packet",
@@ -377,13 +396,6 @@ fn two_input_subgraph(
     schema.id = subgraph_identity(&schema);
     registry.register_subgraph(schema.clone()).unwrap();
 
-    let mut outer = descriptor(
-        "test.outer",
-        "test.signal",
-        "test.packet",
-        ConfigSchema::default(),
-        &[],
-    );
     let mut a = PortDescriptor::opaque("a", "test.signal", 64);
     a.proof.requires = vec!["signed".into()];
     a.policy.requires = vec!["phi-cleared".into()];
@@ -445,6 +457,172 @@ fn materialized_subgraph_credits_only_what_every_input_port_carried() {
     assert_eq!(materialized.graph.required_proofs, vec!["signed"]);
     assert!(materialized.graph.policy.is_empty());
     compile(&registry, &materialized.graph).unwrap();
+}
+
+/// The semantic pass joins policy labels by union, so the outer node's own
+/// policy requirement is met when one input carries the label. Here `a`
+/// carries it and `b` does not: the outer graph compiles, so the reference
+/// graph may not assume the label of `b`'s value, and `right`, which
+/// requires it of `b`, is refused.
+#[test]
+fn materialized_subgraph_does_not_credit_a_node_policy_requirement_to_every_input() {
+    let (mut registry, materialized) = two_input_subgraph_with(&[], &[], &[], |outer, right| {
+        outer.policy.requires = vec!["L".into()];
+        right.inputs[0].policy.requires = vec!["L".into()];
+    });
+    assert!(materialized.graph.policy.is_empty());
+    assert_eq!(
+        Compiler::new(&registry, ExecutionRealm::HostStream).compile(&materialized.graph),
+        Err(CompileError::InvocationContractMismatch(
+            NodeId(1),
+            "input".into()
+        ))
+    );
+
+    // The outer graph: `tagged` feeds `a` and adds "L", `plain` feeds `b`.
+    let source = |name: &str| {
+        let mut source = descriptor(
+            name,
+            "test.unused",
+            "test.signal",
+            ConfigSchema::default(),
+            &[],
+        );
+        source.inputs.clear();
+        source
+    };
+    let mut tagged = source("test.tagged");
+    tagged.outputs[0].proof.provides = vec!["signed".into()];
+    tagged.outputs[0].policy.adds = vec!["phi-cleared".into()];
+    tagged.policy.adds = vec!["L".into()];
+    for (id, emitter) in [(10, tagged), (11, source("test.plain"))] {
+        let name = emitter.type_name.clone();
+        registry.register_descriptor(emitter).unwrap();
+        registry
+            .register_kernel(kernel(
+                id,
+                &[name.as_str()],
+                Layout::Canonical,
+                Layout::Canonical,
+            ))
+            .unwrap();
+    }
+    registry
+        .register_kernel(kernel(
+            12,
+            &["test.outer"],
+            Layout::Canonical,
+            Layout::Canonical,
+        ))
+        .unwrap();
+    let node = |id, name: &str| NodeInstance {
+        id: NodeId(id),
+        descriptor: name.into(),
+        descriptor_version: 1,
+        config: BTreeMap::new(),
+    };
+    let edge = |from, to: &str| Edge {
+        from: PortRef {
+            node: NodeId(from),
+            port: "output".into(),
+        },
+        to: PortRef {
+            node: NodeId(2),
+            port: to.into(),
+        },
+    };
+    let outer_graph = Graph {
+        version: 3,
+        nodes: vec![
+            node(0, "test.tagged"),
+            node(1, "test.plain"),
+            node(2, "test.outer"),
+        ],
+        edges: vec![edge(0, "a"), edge(1, "b")],
+        feedback: vec![],
+        invocation_inputs: vec![],
+        required_capabilities: vec![Capability("test.capability".into())],
+        required_proofs: vec![],
+        policy: vec![],
+        minimum_fidelity: 0,
+        session: None,
+    };
+    Compiler::new(&registry, ExecutionRealm::HostStream)
+        .compile(&outer_graph)
+        .unwrap();
+}
+
+/// A node without inputs starts from the outer graph's contract alone, which
+/// met its own policy requirement, so its reference graph keeps it.
+#[test]
+fn materialized_subgraph_of_a_node_without_inputs_keeps_its_policy_requirement() {
+    let mut registry = KernelRegistry::default();
+    let mut emit = descriptor(
+        "test.emit",
+        "test.unused",
+        "test.signal",
+        ConfigSchema::default(),
+        &[],
+    );
+    emit.inputs.clear();
+    emit.policy.requires = vec!["L".into()];
+    registry.register_descriptor(emit.clone()).unwrap();
+    registry
+        .register_kernel(kernel(
+            1,
+            &["test.emit"],
+            Layout::Canonical,
+            Layout::Canonical,
+        ))
+        .unwrap();
+    let mut schema = SubgraphSchema {
+        id: blut_graph_core::SubgraphId([0; 32]),
+        version: 1,
+        nodes: vec![SubgraphNode {
+            id: NodeId(0),
+            node_type: NodeTypeRef {
+                type_name: "test.emit".into(),
+                version: 1,
+            },
+            config: BTreeMap::new(),
+            child: None,
+        }],
+        edges: vec![],
+        inputs: vec![],
+        outputs: vec![SubgraphInterfacePort {
+            name: "output".into(),
+            inner: PortRef {
+                node: NodeId(0),
+                port: "output".into(),
+            },
+        }],
+    };
+    schema.id = subgraph_identity(&schema);
+    registry.register_subgraph(schema.clone()).unwrap();
+    let mut outer = emit;
+    outer.type_name = "test.outer".into();
+    outer.subgraph = Some(SubgraphLowering {
+        subgraph: schema.id,
+        input_map: vec![],
+        output_map: vec![PortMap {
+            outer: "output".into(),
+            inner: "output".into(),
+        }],
+        config_map: vec![],
+    });
+    registry.register_descriptor(outer).unwrap();
+    let materialized = registry
+        .materialize_subgraph(&NodeInstance {
+            id: NodeId(9),
+            descriptor: "test.outer".into(),
+            descriptor_version: 1,
+            config: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(materialized.graph.policy, vec!["L"]);
+    Compiler::new(&registry, ExecutionRealm::HostStream)
+        .compile(&materialized.graph)
+        .unwrap();
 }
 
 #[test]

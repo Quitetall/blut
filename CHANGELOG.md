@@ -429,6 +429,23 @@ depend on this crate.
   across the whole compile. Graphs that compiled before can be refused; see
   the crate README's "Upgrading from 0.3.0". `blut-semantic` already refused
   invocation and feedback bindings and is unaffected beyond the version bump.
+- **`blut-graph-core` 0.4.0 bounds the rest of its compile work, and a
+  subgraph's reference graph no longer assumes the outer node's own policy
+  requirement.** The semantic pass meets a node's policy requirement when any
+  one input carries the label, so `materialize_subgraph` no longer puts that
+  requirement into the contract of a node with inputs; an interface port that
+  requires the label of another input is now refused
+  (`InvocationContractMismatch`). Lowering a candidate was quadratic in the
+  graph (conversion steps were placed once per region per route, buffers
+  aliased by scanning every slot, fusion windows and feedback ports found by
+  scanning every edge or step), so `max_region_states` did not bound the
+  work it charged for; each is now linear up to a logarithmic factor.
+  `max_subgraph_entries` was reset for every node instance, and
+  `decode_authorized_plan`'s `max_contract_entries` for every plan step: both
+  are now spent across the whole compile or decode, and a lowering used by
+  many instances is validated once. `max_feedback_edges` was checked only
+  after the assignment search had aligned every feedback edge for every
+  assignment; it is now checked first. Wire and `PlanId`s are unchanged.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

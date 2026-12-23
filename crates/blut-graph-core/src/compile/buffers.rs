@@ -2,10 +2,12 @@
 //! Buffer allocation, binding, canonical numbering and alias assignment for a
 //! lowered plan.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use super::error::CompileError;
+use super::lower::spend;
 use crate::model::{BufferId, BufferPlan, CompiledNode, Layout, OutputBinding, StepId};
 
 pub(super) fn synchronize_port_layouts(nodes: &mut [CompiledNode], buffers: &[BufferPlan]) {
@@ -123,33 +125,57 @@ pub(super) fn canonicalize_buffers(nodes: &mut [CompiledNode], buffers: &mut [Bu
     }
 }
 
-pub(super) fn assign_aliases(buffers: &mut [BufferPlan]) {
-    struct Slot {
-        root: BufferId,
-        layout: Layout,
-        capacity_bytes: u64,
-        available_after: StepId,
-    }
-    let mut slots: Vec<Slot> = Vec::new();
+/// Let each buffer reuse the storage of one whose last reader has run: the
+/// smallest such slot of its layout that is large enough, the lowest root
+/// breaking ties, or a slot of its own if none is free.
+///
+/// `buffers` must be in canonical order ([`canonicalize_buffers`]), which
+/// runs producers in non-decreasing order, so a slot that is free for one
+/// buffer stays free for every later one until it is reused. Free slots are
+/// therefore kept in an ordered set and busy ones in a heap keyed by the step
+/// after which they free up: each buffer costs a logarithmic number of steps,
+/// not one per slot, and a plan with many buffers live at once is not
+/// quadratic to alias.
+pub(super) fn assign_aliases(buffers: &mut [BufferPlan], work: &mut usize) {
+    debug_assert!(
+        buffers
+            .windows(2)
+            .all(|pair| pair[0].producer <= pair[1].producer),
+        "alias assignment needs buffers in canonical order"
+    );
+    // (available after, layout, capacity, root) of slots still being read.
+    let mut busy: BinaryHeap<Reverse<(StepId, Layout, u64, BufferId)>> = BinaryHeap::new();
+    // (layout, capacity, root) of slots free to reuse.
+    let mut free: BTreeSet<(Layout, u64, BufferId)> = BTreeSet::new();
     for buffer in buffers {
-        let candidate = slots
-            .iter_mut()
-            .filter(|slot| slot.available_after < buffer.producer)
-            .filter(|slot| {
-                slot.layout == buffer.layout && slot.capacity_bytes >= buffer.capacity_bytes
-            })
-            .min_by_key(|slot| (slot.capacity_bytes, slot.root));
-        if let Some(slot) = candidate {
-            buffer.aliases = Some(slot.root);
-            slot.available_after = buffer.last_consumer;
-        } else {
-            slots.push(Slot {
-                root: buffer.id,
-                layout: buffer.layout,
-                capacity_bytes: buffer.capacity_bytes,
-                available_after: buffer.last_consumer,
-            });
+        while let Some(Reverse((available_after, layout, capacity_bytes, root))) =
+            busy.peek().copied()
+            && available_after < buffer.producer
+        {
+            spend(work, 1);
+            busy.pop();
+            free.insert((layout, capacity_bytes, root));
         }
+        spend(work, 1);
+        let candidate = free
+            .range((buffer.layout, buffer.capacity_bytes, BufferId(0))..)
+            .next()
+            .copied()
+            .filter(|(layout, _, _)| *layout == buffer.layout);
+        let (capacity_bytes, root) = match candidate {
+            Some(slot @ (_, capacity_bytes, root)) => {
+                free.remove(&slot);
+                buffer.aliases = Some(root);
+                (capacity_bytes, root)
+            }
+            None => (buffer.capacity_bytes, buffer.id),
+        };
+        busy.push(Reverse((
+            buffer.last_consumer,
+            buffer.layout,
+            capacity_bytes,
+            root,
+        )));
     }
 }
 
@@ -157,6 +183,7 @@ pub(super) fn assign_aliases(buffers: &mut [BufferPlan]) {
 mod tests {
     use alloc::string::ToString;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::assign_aliases;
     use crate::compile::Compiler;
@@ -221,11 +248,80 @@ mod tests {
                 aliases: None,
             },
         ];
-        assign_aliases(&mut buffers);
+        assign_aliases(&mut buffers, &mut 0);
         assert_eq!(buffers[1].aliases, Some(BufferId(0)));
         assert_eq!(
             buffers[2].aliases, None,
             "overlapping lifetime needs a new slot"
         );
+    }
+
+    /// The rule `assign_aliases` implements, one scan of every slot per
+    /// buffer.
+    fn aliases_by_scan(buffers: &mut [BufferPlan]) {
+        struct Slot {
+            root: BufferId,
+            layout: Layout,
+            capacity_bytes: u64,
+            available_after: StepId,
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        for buffer in buffers {
+            let candidate = slots
+                .iter_mut()
+                .filter(|slot| slot.available_after < buffer.producer)
+                .filter(|slot| {
+                    slot.layout == buffer.layout && slot.capacity_bytes >= buffer.capacity_bytes
+                })
+                .min_by_key(|slot| (slot.capacity_bytes, slot.root));
+            if let Some(slot) = candidate {
+                buffer.aliases = Some(slot.root);
+                slot.available_after = buffer.last_consumer;
+            } else {
+                slots.push(Slot {
+                    root: buffer.id,
+                    layout: buffer.layout,
+                    capacity_bytes: buffer.capacity_bytes,
+                    available_after: buffer.last_consumer,
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn alias_assignment_matches_a_scan_of_every_slot() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for _ in 0..200 {
+            let count = 1 + next(40) as usize;
+            let mut buffers: Vec<_> = (0..count)
+                .map(|_| {
+                    let producer = next(30) as u32;
+                    let last_consumer = producer + 1 + next(8) as u32;
+                    BufferPlan {
+                        id: BufferId(0),
+                        layout: [Layout::Canonical, Layout::TimeMajor][next(2) as usize],
+                        capacity_bytes: 16 * (1 + next(4)),
+                        producer: StepId(producer),
+                        consumers: vec![StepId(last_consumer)],
+                        last_consumer: StepId(last_consumer),
+                        aliases: None,
+                    }
+                })
+                .collect();
+            buffers.sort_by_key(|buffer| (buffer.producer, buffer.last_consumer));
+            for (index, buffer) in buffers.iter_mut().enumerate() {
+                buffer.id = BufferId(index as u32);
+            }
+            let mut expected = buffers.clone();
+            aliases_by_scan(&mut expected);
+            assign_aliases(&mut buffers, &mut 0);
+            assert_eq!(buffers, expected);
+        }
     }
 }
