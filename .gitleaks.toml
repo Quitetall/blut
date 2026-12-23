@@ -56,3 +56,21 @@ field, or one of any other length or alphabet, still fails the gate.
 """
 regexes = ['''idempotency_key":"[0-9a-f]{64}"''']
 regexTarget = "match"
+
+[[allowlists]]
+description = """
+A FAKE launch token in the blut-web tests (`token_js_*` in
+`crates/blut-web/src/pages.rs`, `HEX` in `crates/blut-web/src/gui/security.rs`):
+the counting sequence `00112233445566778899aabbccddeeff`, twice, sometimes cut
+short or upper-cased, so a test can tell a launch token from a malformed one.
+`generic-api-key` flags the `token=` name next to it.
+
+Verified 2026-12-22 on the one flagged value (commit 4e49fe6f,
+crates/blut-web/src/pages.rs:328, the sequence cut to 63 characters): it is
+that counting sequence and grants no access. History cannot be rewritten, so
+the exemption is needed for that commit. Value-only: the regex is the sequence
+itself (its first 62 characters, any case), so a token with any other value,
+in any file, still fails the gate.
+"""
+regexes = ['''(?i)00112233445566778899aabbccddeeff00112233445566778899aabbccddee''']
+regexTarget = "match"

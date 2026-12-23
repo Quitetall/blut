@@ -190,6 +190,13 @@ depend on this crate.
   `blut-dsl` out of process (`POST /api/plan/star`).
 
 ### Fixed
+- **The secret scan accepts the blut-web tests' fake launch token.**
+  `gitleaks` flagged the counting sequence `0011…eeff` cut to 63 characters
+  in `crates/blut-web/src/pages.rs` (commit 4e49fe6f) as a
+  `generic-api-key`, so the security job's scan of any range holding that
+  commit failed, and so did the release candidate gate
+  (`gitleaks git --log-opts="--all"`). `.gitleaks.toml` exempts that one
+  value, in any case, and nothing else.
 - **A sub-plan a seeded run spawns is bound to the run's seed.**
   `CompiledPlan::with_seed` bound the plan's nodes and map templates only, so
   a seeded stage in a sub-plan a control policy spawned at run time (HPO, PBT,
