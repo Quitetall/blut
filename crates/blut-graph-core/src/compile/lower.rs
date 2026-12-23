@@ -56,7 +56,9 @@ pub(super) struct SearchSpent {
     /// feedback edges: routes placed, alias slots examined, edges examined
     /// for fusion, feedback edges and steps examined to find their ports.
     /// Not a budget: each candidate is charged by its regions, which is sound
-    /// only while this grows linearly with them. Tests hold it there.
+    /// only while the lowering's work grows linearly with them. Tests hold it
+    /// there by what no loop can leave out of the count: the identifier
+    /// comparisons a compile makes, and, in an optimized build, its time.
     pub(super) work: usize,
 }
 
@@ -592,14 +594,24 @@ mod tests {
     /// judging fusion windows and finding feedback ports each scanned the
     /// whole graph once per region, buffer, window or edge, which is
     /// quadratic in a graph like this one.
+    ///
+    /// What is counted is every comparison of a node, step, buffer, kernel or
+    /// feedback identifier (`crate::probe`), which a scan makes however it is
+    /// written, not the steps the loops report for themselves (`work`): an
+    /// index lookup costs a logarithmic number of comparisons, a scan one per
+    /// element. A graph 64 times larger costs more comparisons per element,
+    /// by the growth of the logarithm; each of the old scans cost over four
+    /// times as many per element at this size, and more beyond it.
     #[test]
     fn compile_work_is_linear_in_the_graph() {
-        for count in [128, 256] {
+        let measure = |count| {
             let (registry, graph) = fan_out_chain(count);
             let mut spent = SearchSpent::default();
-            let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
-                .compile_spending(&graph, &mut spent)
-                .unwrap();
+            let (plan, compared) = crate::probe::comparisons(|| {
+                Compiler::new(&registry, ExecutionRealm::HostStream)
+                    .compile_spending(&graph, &mut spent)
+                    .unwrap()
+            });
             assert_eq!(plan.feedback.len(), count as usize);
             let size = graph.nodes.len() + graph.edges.len() + graph.feedback.len();
             assert!(
@@ -607,7 +619,50 @@ mod tests {
                 "{} steps of work for a graph of {size}",
                 spent.work
             );
-        }
+            (compared, size as u64)
+        };
+        let (small, small_size) = measure(128);
+        let (large, large_size) = measure(8192);
+        std::eprintln!("comparisons {small} for {small_size}, {large} for {large_size}");
+        // Per element, the larger graph may cost at most three times as many
+        // comparisons.
+        assert!(
+            large * small_size <= 3 * small * large_size,
+            "{large} comparisons for a graph of {large_size}, {small} for {small_size}"
+        );
+    }
+
+    /// Wall time is the one measure no scan can skip, the loop that places
+    /// conversion steps included: it compares region numbers, not
+    /// identifiers. An unoptimized build's timings are dominated by overhead
+    /// the optimizer removes, so this runs under `cargo test --release`.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "times an optimized build; run with cargo test --release"
+    )]
+    fn compile_time_is_linear_in_the_graph() {
+        let nanos_per_element = |count| {
+            let (registry, graph) = fan_out_chain(count);
+            let size = graph.nodes.len() + graph.edges.len() + graph.feedback.len();
+            let compiler = Compiler::new(&registry, ExecutionRealm::HostStream);
+            let fastest = (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    compiler.compile(&graph).unwrap();
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs");
+            fastest.as_nanos() / size as u128
+        };
+        let small = nanos_per_element(1024);
+        let large = nanos_per_element(16_384);
+        std::eprintln!("ns per element {small} at 1024, {large} at 16384");
+        assert!(
+            large <= 3 * small,
+            "{large} ns per element at 16384, {small} ns at 1024"
+        );
     }
 
     #[test]
