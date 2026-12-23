@@ -993,23 +993,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         let model_name = ov.word("extra-model-b");
         w.model(&model, &model_name, &tenant);
         ov.models.push((model_name, tenant.clone()));
-        let experiment = ov.word("extrab");
-        let ledger = w.root.join("exp-ledger.jsonl");
-        let declared = std::fs::read_to_string(exp_fixtures().join("exp-ledger.jsonl"))
-            .unwrap()
-            .lines()
-            .find(|l| l.contains("\"experiment\":\"ward\""))
-            .unwrap()
-            .replace(
-                "\"experiment\":\"ward\"",
-                &format!("\"experiment\":\"{experiment}\""),
-            )
-            .replace("\"model\":\"ward\"", "\"model\":\"extramodel\"")
-            .replace("clinical/icu", &tenant);
-        let mut text = std::fs::read_to_string(&ledger).unwrap_or_default();
-        text.push_str(&declared);
-        text.push('\n');
-        std::fs::write(&ledger, text).unwrap();
+        ov.word("extrab");
     }
     // The champion of the open experiment: a hash this shape withholds.
     let champion = {
@@ -1038,6 +1022,23 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         &trial_tenant,
         2 + 3 * variant,
     );
+    if variant == 1 {
+        // B declares one more restricted experiment (after the ledger is
+        // written): a view that counted the withheld ones would differ.
+        let ledger = w.root.join("exp-ledger.jsonl");
+        let declared = std::fs::read_to_string(exp_fixtures().join("exp-ledger.jsonl"))
+            .unwrap()
+            .lines()
+            .find(|l| l.contains("\"experiment\":\"ward\""))
+            .unwrap()
+            .replace("\"experiment\":\"ward\"", "\"experiment\":\"extrab\"")
+            .replace("\"model\":\"ward\"", "\"model\":\"extramodel\"")
+            .replace("clinical/icu", "restricted/extra");
+        let mut text = std::fs::read_to_string(&ledger).unwrap();
+        text.push_str(&declared);
+        text.push('\n');
+        std::fs::write(&ledger, text).unwrap();
+    }
     if shape == Shape::S17RegistryAbsent {
         std::fs::remove_file(w.root.join("conversations.db")).unwrap();
     }
