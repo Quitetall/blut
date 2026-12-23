@@ -423,6 +423,17 @@ impl LineageDb {
         Ok(Self { conn })
     }
 
+    /// Mirror a job's custody record into the index's custody tables
+    /// (docs/EXPORT_BOUNDARY.md §5.6): [`crate::custody::schema::mirror`].
+    pub fn mirror_custody(
+        &self,
+        record: &crate::custody::CustodyRecordV2,
+        record_digest: &str,
+        effective: crate::custody::VerdictWord,
+    ) -> Result<()> {
+        crate::custody::schema::mirror(&self.conn, record, record_digest, effective)
+    }
+
     /// An empty index in memory: what an export judges against when this host
     /// has no lineage index (nothing was produced, so only the registries
     /// speak).
