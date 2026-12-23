@@ -53,10 +53,10 @@ fn word_end(form: &str, at: usize) -> usize {
     super::walk::strip_trailing(form, at, end).max(at)
 }
 
-/// Every registry handle (`dataset://`, `model://`, `model-path://`,
-/// `run://`, any case, at any offset). The registry's name index decides
-/// where the name ends (the longest registered name wins); a handle that
-/// resolves to nothing is unknown.
+/// Every registry handle (a scheme of [`HANDLE_SCHEMES`], any case, at any
+/// offset). The registry's name index decides where the name ends (the
+/// longest registered name wins); a handle that resolves to nothing is
+/// unknown.
 pub(super) fn handles(
     form: &str,
     tenant: &Tenant,
