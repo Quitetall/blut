@@ -153,6 +153,8 @@ is a leaf, and every form of a leaf must pass. The forms are:
   reaches the record (§5.2);
 - the leaf with a leading `~` or `~user` expanded.
 
+Forms compose, up to 16 per leaf.
+
 A **shell script** is a command node's `shell` field, and each entry of an
 `argv` that runs a shell: one of whose words names, by its file name, `sh`,
 `bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash`, `yash`, `fish`, `csh`, `tcsh`,
@@ -162,8 +164,6 @@ break, backquote or `$(`: `sbatch --wrap 'cd x; cat y'`). Any other `argv`
 entry is exec'd as it is: it is shell-unquoted, and may hold shell operators,
 but the script rules (the unbalanced quote, `cd`, variables and `?` below)
 do not apply to it.
-
-Forms compose, up to 16 per leaf.
 
 **Spans.** In each form the judge finds every span that names something:
 
