@@ -108,6 +108,8 @@ impl Drop for LedgerLock {
 
 /// The ledger's entries, sorted by liveness.
 pub(super) struct Scan {
+    /// The admission state directory scanned.
+    dir: PathBuf,
     /// Live tickets of this boot.
     pub(super) tickets: Vec<(PathBuf, Entry)>,
     /// Live leases of this boot.
@@ -121,6 +123,7 @@ pub(super) struct Scan {
 impl Scan {
     pub(super) fn read(dir: &Path, boot: Option<&str>) -> Self {
         let mut scan = Scan {
+            dir: dir.to_path_buf(),
             tickets: Vec::new(),
             leases: Vec::new(),
             dead: Vec::new(),
@@ -143,10 +146,26 @@ impl Scan {
         scan
     }
 
-    /// Remove the dead entries (the caller holds `ledger.lock`).
+    /// Remove the dead entries, and the temp files of entry writers that
+    /// died between writing the temp file and renaming it (the caller holds
+    /// `ledger.lock`). Every entry write holds `ledger.lock` from its temp
+    /// file to its rename, so a temp file seen under the lock has no writer
+    /// left. Nothing removed them before: a launch killed in that window
+    /// left its temp file for good.
     pub(super) fn collect(&self) {
         for (_, path, _) in &self.dead {
             remove_entry_files(path);
+        }
+        for sub in [TICKETS, LEASES] {
+            let Ok(read) = std::fs::read_dir(self.dir.join(sub)) else {
+                continue;
+            };
+            for path in read.flatten().map(|e| e.path()) {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                if name.is_some_and(|n| n.starts_with('.') && n.ends_with(".tmp")) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
     }
 }

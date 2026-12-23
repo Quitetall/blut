@@ -198,6 +198,11 @@ depend on this crate.
   (`tests/queue_supersede.rs` failed this way in CI). The cancel now runs on
   a thread of its own, and the launch waits for it when it ends, for at most
   60 s a victim.
+- **A ledger temp file left by a killed writer is removed.** A launch killed
+  between writing a ticket's or lease's temp file and renaming it left
+  `.<entry>.<pid>.tmp` in the ledger for good. Every entry write holds
+  `ledger.lock` until its rename, so the next poll or `blut queue gc`, under
+  the lock, now removes any such file.
 - **CI verifies the engine chain's tarballs together.** The tarball step
   packaged `blut` alone once `blut-types` and `blut-stats` of its version
   were on crates.io, and so built it against the published crates: after
