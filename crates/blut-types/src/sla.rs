@@ -73,9 +73,124 @@ impl SlaBreach {
     }
 }
 
+/// What leaves the box for an SLA breach (docs/EXPORT_BOUNDARY.md §8): its
+/// rule, kind, job and the two numbers, typed. The breach's summary stays
+/// on the box (G2). Only [`SlaNotice::of`] makes one, for a job a sidecar's
+/// `JobCustody::of_record` admitted.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+pub struct SlaNotice {
+    /// The rule that fired, when its name is a `Name`.
+    rule: crate::cloud::Name<crate::cloud::Ident>,
+    /// The kind of SLA.
+    kind: crate::cloud::Word,
+    /// The job in breach.
+    job: crate::trust::SidecarJob,
+    /// What was observed, in seconds.
+    observed: crate::cloud::Measure<i64>,
+    /// The limit, in seconds.
+    limit: crate::cloud::Measure<i64>,
+}
+
+impl SlaNotice {
+    /// The notice of `breach` for `job`: `None` unless `job` is the
+    /// breach's job, the breach's tenant (canonical) is the job's, the
+    /// producer did not judge the breach Restricted, and its rule's name is
+    /// a `Name` (O10).
+    pub fn of(job: crate::trust::SidecarJob, breach: &SlaBreach) -> Option<Self> {
+        if job.id() != breach.job_id
+            || breach.data_class == DataClass::Restricted
+            || breach.tenant != job.tenant().to_string()
+        {
+            return None;
+        }
+        let kind = match breach.kind {
+            SlaKind::MaxRuntime => crate::word!("max_runtime"),
+            SlaKind::Deadline => crate::word!("deadline"),
+            SlaKind::Freshness => crate::word!("freshness"),
+        };
+        Some(Self {
+            rule: crate::cloud::Name::parse(&breach.rule)?,
+            kind,
+            job,
+            observed: crate::cloud::Measure::of_line(breach.observed_secs),
+            limit: crate::cloud::Measure::of_line(breach.limit_secs),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::SidecarJob;
+
+    fn breach(job: &str, tenant: &str, rule: &str, class: DataClass) -> SlaBreach {
+        SlaBreach {
+            rule: rule.into(),
+            kind: SlaKind::Deadline,
+            job_id: job.into(),
+            tenant: tenant.into(),
+            data_class: class,
+            observed_secs: 90,
+            limit_secs: 60,
+            summary: "deadline breach on job j (patient Alice, /srv/clinical)".into(),
+            detected_unix: 7,
+        }
+    }
+
+    /// G2: what leaves the box for a breach is its rule, kind, job and two
+    /// numbers, typed. The summary stays on the box, and a notice is made
+    /// only for the breach's own job, in its own tenant, that the producer
+    /// did not judge Restricted.
+    #[test]
+    fn an_sla_notice_is_typed_and_carries_no_summary() {
+        let job = || SidecarJob::for_tests("20270101-000000-000000001");
+        let open = breach(
+            "20270101-000000-000000001",
+            "default",
+            "nightly",
+            DataClass::Internal,
+        );
+        let notice = SlaNotice::of(job(), &open).unwrap();
+        let json = crate::cloud::gatekeeper::to_string(&notice).unwrap();
+        assert_eq!(
+            json,
+            r#"{"rule":"nightly","kind":"deadline","job":"20270101-000000-000000001","observed":90,"limit":60}"#
+        );
+        for held in [
+            breach(
+                "20270101-000000-000000002",
+                "default",
+                "nightly",
+                DataClass::Internal,
+            ),
+            breach(
+                "20270101-000000-000000001",
+                "research/dev",
+                "nightly",
+                DataClass::Internal,
+            ),
+            breach(
+                "20270101-000000-000000001",
+                "default",
+                "nightly",
+                DataClass::Restricted,
+            ),
+            breach(
+                "20270101-000000-000000001",
+                "default",
+                "Ward 7 ICU",
+                DataClass::Internal,
+            ),
+            breach(
+                "20270101-000000-000000001",
+                " default",
+                "nightly",
+                DataClass::Internal,
+            ),
+        ] {
+            assert!(SlaNotice::of(job(), &held).is_none(), "{held:?}");
+        }
+    }
 
     #[test]
     fn breach_line_roundtrips() {

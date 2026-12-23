@@ -4,7 +4,10 @@
 // (PHI-free) notification through a local sink — and that same restricted
 // breach is REFUSED at an off-box sink (clinical content never leaves the box).
 
-use blut_notify::{NotificationEnvelope, NotifySink, SinkBoundary, notify_breaches, read_breaches};
+use blut_notify::custody::Custodian;
+use blut_notify::{
+    NotificationEnvelope, NotifySink, Payload, SinkBoundary, notify_breaches, read_breaches,
+};
 use blut_types::sla::{SlaBreach, SlaKind};
 use blut_types::trust::DataClass;
 
@@ -18,8 +21,11 @@ impl NotifySink for CapturingSink {
     fn boundary(&self) -> SinkBoundary {
         self.boundary
     }
-    fn send(&mut self, envelope: &NotificationEnvelope) -> Result<(), String> {
-        self.seen.push(envelope.clone());
+    fn send(&mut self, payload: Payload<'_>) -> Result<(), String> {
+        match payload {
+            Payload::Local(envelope) => self.seen.push(envelope.clone()),
+            Payload::OffBox(_) => panic!("a restricted breach reached an off-box sink"),
+        }
         Ok(())
     }
 }
@@ -60,7 +66,9 @@ fn sla_breach_writes_a_row_and_notifies_once_redacted() {
         boundary: SinkBoundary::Local,
         seen: Vec::new(),
     };
-    let delivered = notify_breaches(&mut local, &breaches).unwrap();
+    let jobs = td.path().join("jobs");
+    let mut custodian = Custodian::new(Some(td.path().to_path_buf()));
+    let delivered = notify_breaches(&mut local, &breaches, &jobs, &mut custodian).unwrap();
     assert_eq!(
         delivered, 1,
         "exactly one redacted notification for the breach"
@@ -80,7 +88,7 @@ fn sla_breach_writes_a_row_and_notifies_once_redacted() {
         boundary: SinkBoundary::OffBox,
         seen: Vec::new(),
     };
-    let delivered_off = notify_breaches(&mut offbox, &breaches).unwrap();
+    let delivered_off = notify_breaches(&mut offbox, &breaches, &jobs, &mut custodian).unwrap();
     assert_eq!(delivered_off, 0, "a restricted breach never leaves the box");
     assert!(offbox.seen.is_empty(), "off-box sink saw no payload");
 }

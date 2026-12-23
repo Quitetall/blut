@@ -36,6 +36,9 @@ fn the_default_jobs_dir_honours_xdg_data_home() {
         .arg(td.path().join("cursor.json"))
         .arg("--sla")
         .arg(td.path().join("sla.jsonl"))
+        // The job is held; its sweep must not run a real `blut`.
+        .arg("--cli")
+        .arg(td.path().join("no-blut"))
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &xdg)
         .env_remove("LAMU_TRAIN_DATA_DIR")

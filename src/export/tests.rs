@@ -1697,7 +1697,8 @@ fn launch_class_follows_tenant_markers_and_reads() {
 /// An SLA breach names its job id and tenant, and notify may post it off
 /// the box. Its class came from the run's tenant only: a research run that
 /// read a clinical record, or whose launch was recorded Restricted, breached
-/// as Internal.
+/// as Internal. A job with no v2 record is the predicate's to withhold
+/// (`allows(Job)`), and the notify sidecar's `of_record` holds it too.
 #[test]
 fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
     use blut_types::trust::DataClass;
@@ -1739,15 +1740,9 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
         "restricted",
     )
     .unwrap();
-    // `legacy` was launched before the marker cutover and records no
-    // custody: the boundary allows it, but nothing judged it yet.
-    let legacy = "20260101-000000-000000045";
-    started(legacy, "research/dev");
-    w.db.record_run_scan(legacy, false, &[]).unwrap();
-    w.job_dir(legacy, Some("research/dev"), None);
-    assert!(w.clean(open) && w.clean(legacy) && !w.clean(tainted) && !w.clean(recorded));
+    assert!(w.clean(open) && !w.clean(tainted) && !w.clean(recorded));
     let class = |stores: Option<&Stores>| {
-        let mut breaches: Vec<crate::sla::SlaBreach> = [open, tainted, recorded, clinical, legacy]
+        let mut breaches: Vec<crate::sla::SlaBreach> = [open, tainted, recorded, clinical]
             .into_iter()
             .map(|job| crate::sla::SlaBreach {
                 rule: "cap".into(),
@@ -1774,23 +1769,10 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
             (tainted.to_string(), DataClass::Restricted),
             (recorded.to_string(), DataClass::Restricted),
             (clinical.to_string(), DataClass::Restricted),
-            (legacy.to_string(), DataClass::Restricted),
         ]
     );
     // No stores to judge by: every breach stays on the box.
     assert!(class(None).iter().all(|(_, c)| *c == DataClass::Restricted));
-    // Once the engine judged the legacy job, its breach may leave.
-    let b = w.boundary();
-    assert_eq!(
-        b.record_legacy_custody(legacy).unwrap(),
-        Some(DataClass::Internal)
-    );
-    drop(b);
-    assert!(
-        class(Some(&w.stores))
-            .iter()
-            .any(|(job, c)| job == legacy && *c == DataClass::Internal)
-    );
 }
 
 /// A job launched before the marker cutover records no custody, and the

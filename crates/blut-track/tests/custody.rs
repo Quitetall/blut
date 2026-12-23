@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! Custody: a clinical, restricted or unparseable tenant never reaches a
-//! remote sink, and is not even linked to one; a loopback sink is allowed.
+//! Custody: a run reaches a remote sink only when its job's v2 record is
+//! Open by `JobCustody::of_record`. A clinical, restricted or unparseable
+//! tenant, a restricted record and a job without a v2 record never reach a
+//! remote sink, and are not even linked to one; a loopback sink is allowed.
 #![cfg(unix)]
 
 mod support;
 
-use blut_track::sinks::{Boundary, Custody, DeliverError, deliver};
+use blut_track::sinks::{Boundary, Custody, DeliverError, RunStatus, deliver_status};
 use serde_json::json;
 use support::{Fixture, Stub};
 
@@ -66,21 +68,35 @@ fn restricted_and_unparseable_tenants_never_reach_a_remote_sink() {
 }
 
 /// A research run whose launch read restricted data: the engine recorded a
-/// Restricted custody in its job directory, and the remote sink gets
+/// Restricted v2 record, or revoked it later, and the remote sink gets
 /// nothing, its tenant notwithstanding; the loopback sink still does.
 #[test]
-fn a_restricted_custody_marker_keeps_a_research_run_off_a_remote_sink() {
+fn a_restricted_record_keeps_a_research_run_off_a_remote_sink() {
+    use blut_types::trust::VerdictWord;
     let stub = Stub::start();
     let fx = Fixture::new();
-    for (job, marker) in [("J-tainted", "restricted"), ("J-garbled", "bogus")] {
+    for job in ["J-tainted", "J-revoked"] {
         fx.ledger(&fx.started(job, "research", json!({})));
         fx.point(job, 1, 1, json!({"loss": 1.0}));
-        std::fs::write(
-            fx.jobs.join(job).join(blut_types::trust::CUSTODY_MARKER),
-            marker,
-        )
-        .unwrap();
     }
+    fx.custody("J-tainted", "research", VerdictWord::Restricted);
+    let revoked = serde_json::to_string(&blut_types::trust::LogEntry::Revoked {
+        at_unix: 2,
+        epoch: 2,
+        reasons: vec![blut_types::trust::Reason {
+            code: blut_types::trust::ReasonCode::RestrictedRecord,
+            origin: None,
+            pointer: String::new(),
+        }],
+    })
+    .unwrap();
+    std::fs::write(
+        fx.jobs
+            .join("J-revoked")
+            .join(blut_types::trust::CUSTODY_LOG),
+        format!("{revoked}\n"),
+    )
+    .unwrap();
     let mut poller = fx.poller(config(&fx, &stub));
     let report = fx.poll(&mut poller);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -88,37 +104,42 @@ fn a_restricted_custody_marker_keeps_a_research_run_off_a_remote_sink() {
     assert_eq!(stub.lock().runs.len(), 2, "the loopback sink still mirrors");
 }
 
-/// A run whose job directory has no custody marker was mirrored off the
+/// A run whose job directory has no v2 custody record was mirrored off the
 /// box: a missing marker read as Internal, for a job minted after the marker
 /// cutover (hpo and k8s launches wrote none) and for every job minted before
-/// it, whatever it read. So was a run whose job directory names another
-/// tenant than its ledger. A legacy run whose custody the engine recorded
-/// is mirrored.
+/// it, whatever it read; and the word `internal` sufficed. So was a run
+/// whose job directory names another tenant than its ledger. Only a run
+/// whose job's v2 record is Open passes.
 #[test]
-fn a_run_missing_a_custody_marker_stays_off_a_remote_sink() {
-    use blut_types::trust::{CUSTODY_MARKER, TENANT_MARKER};
+fn a_run_without_a_v2_record_stays_off_a_remote_sink() {
+    use blut_types::trust::{CUSTODY_MARKER, CUSTODY_RECORD, TENANT_MARKER};
     let fx = Fixture::new();
     let new = "20261223-120000-000000001";
     let other = "20261223-130000-000000001";
     let old = "20261201-120000-000000001";
-    let judged = "20261201-130000-000000001";
-    for job in [new, other, old, judged] {
+    let worded = "20261201-130000-000000001";
+    let open = "20261223-140000-000000001";
+    for job in [new, other, old, worded, open] {
         fx.ledger(&fx.started(job, "research", json!({})));
         fx.point(job, 1, 1, json!({"loss": 1.0}));
     }
-    std::fs::remove_file(fx.jobs.join(new).join(CUSTODY_MARKER)).unwrap();
+    for job in [new, old, worded] {
+        std::fs::remove_file(fx.jobs.join(job).join(CUSTODY_RECORD)).unwrap();
+    }
     std::fs::remove_file(fx.jobs.join(old).join(CUSTODY_MARKER)).unwrap();
+    std::fs::write(fx.jobs.join(worded).join(CUSTODY_MARKER), "internal").unwrap();
     std::fs::write(fx.jobs.join(other).join(TENANT_MARKER), "shared").unwrap();
     let mut poller = fx.poller(fx.config(
         &[("remote", "http://blut-track-test.invalid")],
         "\n[[track.route]]\nname = \"all\"\nsinks = [\"remote\"]\n",
     ));
     let report = fx.poll(&mut poller);
-    assert_eq!(report.refused, 3, "{:?}", report.errors);
-    // The judged legacy run passed custody: it tried, and the host does not
-    // exist.
+    assert_eq!(report.refused, 4, "{:?}", report.errors);
+    // The Open run passed custody: it tried, and the host does not exist.
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-    assert!(report.errors[0].starts_with(judged), "{:?}", report.errors);
+    assert!(report.errors[0].starts_with(open), "{:?}", report.errors);
+    // No held run ran the sweep: the validation is fresh.
+    assert!(fx.links().is_empty(), "{:?}", fx.links());
 }
 
 #[test]
@@ -145,22 +166,17 @@ fn deliver_refuses_before_the_sink_is_called() {
     let mut sink =
         blut_track::sinks::mlflow::MlflowSink::new("remote", REMOTE, None, "blut").unwrap();
     assert_eq!(blut_track::sinks::Sink::boundary(&sink), Boundary::OffBox);
-    let mut called = false;
-    let result: Result<(), DeliverError> =
-        deliver(&mut sink, &Custody::of_tenant("clinical"), |_, _| {
-            called = true;
-            Ok(())
-        });
+    let started = std::time::Instant::now();
+    let result = deliver_status(
+        &mut sink,
+        &Custody::held(),
+        "run1",
+        RunStatus::Running,
+        None,
+    );
     assert_eq!(result, Err(DeliverError::Refused));
-    assert!(!called);
-    let mut local =
-        blut_track::sinks::mlflow::MlflowSink::new("local", "http://127.0.0.1:1", None, "blut")
-            .unwrap();
-    let result: Result<(), DeliverError> =
-        deliver(&mut local, &Custody::of_tenant("clinical"), |_, _| {
-            called = true;
-            Ok(())
-        });
-    assert_eq!(result, Ok(()));
-    assert!(called, "loopback is allowed");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "no connection to the remote sink was tried"
+    );
 }

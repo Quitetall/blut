@@ -221,7 +221,9 @@ fn restricted_tenant_is_threaded_to_executor_and_stage_boundary() {
 #[test]
 fn restricted_mesh_and_notify_boundaries_refuse_cross_node_delivery() {
     use blut::trust::{DataClass, DispatchMatrix, TrustLevel};
-    use blut_notify::{NotificationEnvelope, NotifySink, SinkBoundary, deliver};
+    use blut_notify::{
+        Notification, NotificationEnvelope, NotifySink, Payload, SinkBoundary, deliver,
+    };
 
     let mut matrix = DispatchMatrix::default();
     matrix.set(DataClass::Restricted, TrustLevel::Trusted, true);
@@ -239,7 +241,7 @@ fn restricted_mesh_and_notify_boundaries_refuse_cross_node_delivery() {
             SinkBoundary::OffBox
         }
 
-        fn send(&mut self, _envelope: &NotificationEnvelope) -> Result<(), String> {
+        fn send(&mut self, _payload: Payload<'_>) -> Result<(), String> {
             self.calls += 1;
             Ok(())
         }
@@ -251,7 +253,7 @@ fn restricted_mesh_and_notify_boundaries_refuse_cross_node_delivery() {
         data_class: DataClass::Public,
         summary: "patient-name-must-not-leak".into(),
     };
-    let error = deliver(&mut sink, &envelope).unwrap_err();
+    let error = deliver(&mut sink, &Notification::local(envelope.clone())).unwrap_err();
     assert_eq!(
         sink.calls, 0,
         "refusal must happen before the sink sees PHI"

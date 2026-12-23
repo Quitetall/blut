@@ -2415,11 +2415,13 @@ time (`track.lock`).
    set the final status (`completed` is `FINISHED`, `killed` is `KILLED`,
    anything else `FAILED`).
 
-**Custody.** `sinks::deliver` is the one chokepoint: every `Sink` method takes a
-`Cleared` token that only `deliver` makes, after `custody_allows_off_box` for an
-off-box sink. A sink is local only for a loopback address. A tenant that does
-not parse, or is not in canonical form, is restricted. A refused (run, sink) is
-neither opened nor linked, and is not tried again.
+**Custody.** The `sinks` module is the one chokepoint: every `Sink` method
+takes a `Cleared` token that only its `deliver*` functions make. An off-box
+sink is reached only for a run whose job `JobCustody::of_record` admits, and
+gets only what docs/EXPORT_BOUNDARY.md §8 lets a tracker hold. A sink is
+local only for a loopback address. A refused (run, sink) is neither opened
+nor linked, and is judged again at the next poll (docs/TRACKING.md,
+"Custody").
 
 **`blut exp link`** (engine; the sidecar calls it): appends `TrackerLinked` under the ledger
 lock (`ExpLedger::update`). The same (tenant, root run, sink, external id) is a
@@ -2564,9 +2566,9 @@ Trackio's `log` takes `step` (the bridge checks the signature), else without
 it; `finish` on close. `dir` is `TRACKIO_DIR`. A `server_url` or a `space_id`
 makes the sink off-box.
 
-**Custody** is the same `deliver` check as every sink: a clinical, restricted
-or unparseable tenant never opens a run in an off-box W&B or Trackio sink, and
-is not linked to one.
+**Custody** is the same check as every sink: a run whose job `of_record` does
+not admit never opens a run in an off-box W&B or Trackio sink, and is not
+linked to one.
 
 ### EX-sdk-exp: SDK experiments
 
