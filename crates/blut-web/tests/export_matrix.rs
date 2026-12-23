@@ -2157,11 +2157,12 @@ fn normalize(text: &str, root: &Path) -> String {
             }
             None => line.to_string(),
         };
-        const LAUNCH_ID: &str = "\"launch_id\":\"";
-        if let Some(at) = line.find(LAUNCH_ID) {
-            let start = at + LAUNCH_ID.len();
-            if let Some(len) = line[start..].find('"') {
-                line.replace_range(start..start + len, "<launch>");
+        for key in ["\"launch_id\":\"", "\"launch\":\""] {
+            if let Some(at) = line.find(key) {
+                let start = at + key.len();
+                if let Some(len) = line[start..].find('"') {
+                    line.replace_range(start..start + len, "<launch>");
+                }
             }
         }
         lines.push(line);
@@ -2433,7 +2434,6 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 "hash:f11\"".into(),
             ),
             (o.model.clone(), "WebModelPointer", OPEN_MODEL_NAME.into()),
-            ("digits".into(), "WebExp", "\"/api/exp\"".into()),
             (
                 repeated(EXP_CTRL)[..12].to_string(),
                 "CliExpCard",
@@ -2462,14 +2462,9 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 "CliLineageCard",
                 o.model.clone(),
             ),
-            // A trial's role is a word of the board's type, whatever a
-            // restricted record is called.
-            (
-                "\"role\":\"eval\"".into(),
-                "WebExp",
-                "/api/exp/digits\"".into(),
-            ),
         ];
+        // The web's experiment and lineage views refuse until their typed
+        // forms land (`REFUSING_EXPORTS`), so nothing of them is wanted.
         // An open card whose recipe names a hash withheld by name shows it
         // redacted.
         if overlays[0].shown.contains(&down_hash()) {
@@ -2507,37 +2502,20 @@ fn run_shape(shape: Shape) -> Vec<String> {
         // An artifact downstream of a hash withheld by name: its graph,
         // card and trace cross the withheld hop.
         for down in &overlays[0].shown {
-            for surface in [
-                "CliLineageGraph",
-                "WebLineageGraph",
-                "CliLineageCard",
-                "CliLineageTrace",
-            ] {
+            for surface in ["CliLineageGraph", "CliLineageCard", "CliLineageTrace"] {
                 wanted.push((down.clone(), surface, down.clone()));
             }
         }
-        // A hold naming a withheld job is shown, without naming it.
+        // A hold on a withheld job is shown as its kind, with no text (an
+        // `ExportLine`).
         if shape == Shape::S20HeldOnWithheldJob {
             let held = old_job(41);
             for surface in ["WebJobStatus", "WebJobEvents"] {
-                wanted.push(("waits for job [withheld]".into(), surface, held.clone()));
-                wanted.push(("after:[withheld]".into(), surface, held.clone()));
-                wanted.push(("behind higher-priority work".into(), surface, held.clone()));
+                wanted.push(("\"kind\":\"stage_held\"".into(), surface, held.clone()));
             }
         }
-        // The open experiment's preflight; and, where its champion is open,
-        // its verdicts, which list a scorecard of it by an open eval job.
-        wanted.push((
-            "\"preflight\":\"passed\"".into(),
-            "WebExp",
-            "/api/exp/digits".into(),
-        ));
-        if !overlays[0].champion_withheld {
-            wanted.push(("d1d1d1d1".into(), "WebExp", "/verdicts".into()));
-            wanted.push(("d2d2d2d2".into(), "WebExp", "/verdicts".into()));
-        }
         // The GUI runs an open plan, and shows an open launch with its job
-        // and its log, the line naming a withheld job scrubbed.
+        // and no line of its log.
         wanted.push((
             "\"state\":\"exited\"".into(),
             "WebPlanRun",
@@ -2545,12 +2523,7 @@ fn run_shape(shape: Shape) -> Vec<String> {
         ));
         wanted.push(("202 Accepted".into(), "WebPlanRun", "open.json".into()));
         wanted.push((
-            format!("\"job_id\":\"{}\"", o.o2),
-            "WebPlanRun",
-            LAUNCH_OPEN.into(),
-        ));
-        wanted.push((
-            "stage load waits for job [withheld] of [withheld]".into(),
+            format!("\"job\":\"{}\"", o.o2),
             "WebPlanRun",
             LAUNCH_OPEN.into(),
         ));
@@ -2569,8 +2542,10 @@ fn run_shape(shape: Shape) -> Vec<String> {
         // where the champion is a hash the shape withholds, a verdict
         // against it (`ctrl`'s, which no champion move rests on) and the
         // champion's scorecard and scores.
-        let mut unwanted: Vec<(&str, &str, &str)> =
-            vec![("resolving", "WebPlanRun", LAUNCH_STARTING)];
+        let mut unwanted: Vec<(&str, &str, &str)> = vec![
+            ("resolving", "WebPlanRun", LAUNCH_STARTING),
+            ("stage load waits", "WebPlanRun", LAUNCH_OPEN),
+        ];
         if overlays[0].champion_withheld {
             unwanted.extend([
                 ("d2d2d2d2", "WebExp", "/api/exp/digits"),
@@ -2989,6 +2964,93 @@ fn routes_in(text: &str) -> Vec<String> {
     out
 }
 
+/// The web sidecar's route table, from which its router is built.
+const ROUTE_TABLE: &str = "crates/blut-web/src/routes.rs";
+
+/// The one route registration whose path is not a literal: the router is
+/// built by iterating the table (`.route(route.path, method)`), whose
+/// entries name their paths as literals.
+const TABLE_REGISTRATION: &str = ".route(route.path,";
+
+/// The entries of the route table `text` holds (`static ROUTES`): each
+/// path, with the handlers its entry names (`api("PATH", || get(m::f))`).
+/// A handler is named from the crate root (`crate::` dropped). An `off`
+/// entry is served by `gui::off`, read as `gui::mod::off`.
+fn table_routes_with_handlers(text: &str) -> Vec<(String, Vec<String>)> {
+    const START: &str = "static ROUTES: &[Route] = &[";
+    let Some(start) = text.find(START) else {
+        return Vec::new();
+    };
+    let body = &text[start + START.len()..];
+    let body = &body[..body.find("\n];").unwrap_or(body.len())];
+    let mut starts: Vec<(usize, &str)> = Vec::new();
+    for ctor in ["api(\"", "open(\"", "gui(\"", "off(\""] {
+        for (at, _) in body.match_indices(ctor) {
+            let before = body[..at].chars().last();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '.') {
+                continue;
+            }
+            starts.push((at, ctor));
+        }
+    }
+    starts.sort();
+    let mut out = Vec::new();
+    for (k, (at, ctor)) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map_or(body.len(), |(next, _)| *next);
+        let entry = &body[at + ctor.len()..end];
+        let Some(path) = entry.split('"').next() else {
+            continue;
+        };
+        let mut handlers = Vec::new();
+        if *ctor == "off(\"" {
+            // `any(gui::off)`: the fn of `gui/mod.rs`, so the guard reads
+            // that file and not the whole `gui` package.
+            handlers.push("gui::mod::off".to_string());
+        }
+        for method in ["get(", "post(", "put(", "patch(", "delete(", "any("] {
+            let mut tail = entry;
+            while let Some(m) = tail.find(method) {
+                let before = tail[..m].chars().last();
+                tail = &tail[m + method.len()..];
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let name: String = tail
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                    .collect();
+                let name = name.strip_prefix("crate::").unwrap_or(&name).to_string();
+                if !name.is_empty() {
+                    handlers.push(name);
+                }
+            }
+        }
+        out.push((path.to_string(), handlers));
+    }
+    out
+}
+
+/// The route paths the web source `rel` registers: its `.route("…")`
+/// literals and, for the route table, its entries in place of the
+/// iteration over them.
+fn registered_routes(rel: &str, code: &str) -> Vec<String> {
+    if rel != ROUTE_TABLE {
+        return routes_in(code);
+    }
+    assert_eq!(
+        code.matches(TABLE_REGISTRATION).count(),
+        3,
+        "{ROUTE_TABLE} builds its router by iterating the table, once per state"
+    );
+    let mut out = routes_in(&code.replace(TABLE_REGISTRATION, ""));
+    out.extend(
+        table_routes_with_handlers(code)
+            .into_iter()
+            .map(|(path, _)| path),
+    );
+    out
+}
+
 /// The router calls that add routes some other way than `.route("…")`: each
 /// must be listed, with why it adds no unclassified route.
 const ROUTER_COMBINATORS: &[&str] = &[
@@ -3000,10 +3062,14 @@ const ROUTER_COMBINATORS: &[&str] = &[
     ".merge(",
 ];
 
-/// Where a combinator may appear: the web sidecar merges the plan editor's
-/// router (or its off switch), whose routes are in `src/gui`, scanned with
-/// the rest.
-const ALLOWED_COMBINATORS: &[(&str, &str)] = &[("crates/blut-web/src/lib.rs", ".merge(")];
+/// Where a combinator may appear: the route table merges the GUI's routes
+/// (or the routes that say it is off), each an entry of the table, and
+/// gives each method router and the whole server a stamped fallback
+/// (`stamp::method_not_allowed`, `stamp::not_found`), which adds no path.
+const ALLOWED_COMBINATORS: &[(&str, &str)] = &[
+    ("crates/blut-web/src/routes.rs", ".merge("),
+    ("crates/blut-web/src/routes.rs", ".fallback("),
+];
 
 /// The non-test code of every source file of the sidecar crates that
 /// serves HTTP (it names `axum`), by path relative to the repository.
@@ -3047,7 +3113,11 @@ fn every_web_route_is_classified() {
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
         let code = text.split("#[cfg(test)]").next().unwrap_or(&text);
-        found.extend(routes_in(code));
+        let rel = format!(
+            "crates/blut-web/src/{}",
+            file.strip_prefix(web_src()).unwrap().display()
+        );
+        found.extend(registered_routes(&rel, code));
     }
     found.sort();
     found.dedup();
@@ -3128,6 +3198,38 @@ fn every_web_route_is_classified() {
         routes_in("x.route(ROUTE, get(h))"),
         [NON_LITERAL.to_string()]
     );
+    // The table's entries are its routes, with their handlers; any other
+    // registration in its file is read as one too.
+    let table = "static ROUTES: &[Route] = &[\n    api(\"/api/a\", || get(crate::a).post(m::b)),\n    \
+                 gui(\"/api/g\", || {\n        get(x::y)\n    }),\n    off(\"/api/o/{*rest}\"),\n];\n";
+    assert_eq!(
+        table_routes_with_handlers(table),
+        [
+            (
+                "/api/a".to_string(),
+                vec!["a".to_string(), "m::b".to_string()]
+            ),
+            ("/api/g".to_string(), vec!["x::y".to_string()]),
+            (
+                "/api/o/{*rest}".to_string(),
+                vec!["gui::mod::off".to_string()]
+            ),
+        ]
+    );
+    let built = format!(
+        "{table}fn f() {{ a.route(route.path, m); b.route(route.path, m); \
+         c.route(route.path, m); d.route(\"/api/new\", m); e.route(PATH, m) }}"
+    );
+    let found = registered_routes(ROUTE_TABLE, &built);
+    for route in [
+        "/api/a",
+        "/api/g",
+        "/api/o/{*rest}",
+        "/api/new",
+        NON_LITERAL,
+    ] {
+        assert!(found.iter().any(|f| f == route), "{route} not in {found:?}");
+    }
 }
 
 /// What reaches a store of tenant data from the web sidecar's code (the
@@ -3870,12 +3972,21 @@ fn store_reads_in(index: &CodeIndex<'_>, class_of: &dyn Fn(&str) -> Option<Class
     let sources = index.sources;
     let mut by_module: BTreeMap<String, Vec<Use>> = BTreeMap::new();
     for (rel, code) in sources {
-        for (route, handlers) in routes_with_handlers(code) {
+        // The route table names its handlers from the crate root.
+        let (from, registered) = if rel == ROUTE_TABLE {
+            let root = format!("{}lib.rs", rel.trim_end_matches("routes.rs"));
+            let mut registered = routes_with_handlers(code);
+            registered.extend(table_routes_with_handlers(code));
+            (root, registered)
+        } else {
+            (rel.clone(), routes_with_handlers(code))
+        };
+        for (route, handlers) in registered {
             let Some(class) = class_of(&route) else {
                 continue;
             };
             for handler in handlers {
-                let module = handler_module(sources, rel, &handler);
+                let module = handler_module(sources, &from, &handler);
                 let function = handler.rsplit("::").next().unwrap_or(&handler).to_string();
                 by_module
                     .entry(module)
@@ -4055,11 +4166,14 @@ fn no_tenant_data_route_reaches_a_store() {
 
     // Every route the registry classifies as an export reaches a store:
     // classified as reading no tenant data instead, each fails here. The
-    // board (`/api/exp/{exp}`) reaches one only by `view`, a name its module
-    // imports, and by helpers.
-    let registered: Vec<String> = sources.values().flat_map(|code| routes_in(code)).collect();
+    // routes that only refuse until their typed forms land reach none.
+    let registered: Vec<String> = sources
+        .iter()
+        .flat_map(|(rel, code)| registered_routes(rel, code))
+        .collect();
     let index = CodeIndex::new(&sources);
     let mut exports = 0;
+    let mut refusing = 0;
     for &(route, class) in WEB_ROUTES {
         if !matches!(class, Class::Export(_)) || !registered.iter().any(|r| r == route) {
             continue;
@@ -4072,16 +4186,46 @@ fn no_tenant_data_route_reaches_a_store() {
             }
         };
         let problems = store_reads_in(&index, &reclassified);
+        let caught = problems
+            .iter()
+            .any(|p| p.starts_with(&format!("{route} is classified")));
+        if REFUSING_EXPORTS.contains(&route) {
+            assert!(
+                !caught,
+                "{route} reaches a store, so it no longer only refuses: take it out of \
+                 REFUSING_EXPORTS, and the matrix shows what it serves"
+            );
+            refusing += 1;
+            continue;
+        }
         assert!(
-            problems
-                .iter()
-                .any(|p| p.starts_with(&format!("{route} is classified"))),
+            caught,
             "{route}, classified as reading no tenant data, passes: {problems:?}"
         );
         exports += 1;
     }
-    assert!(exports >= 18, "{exports} export routes");
+    assert_eq!(
+        refusing,
+        REFUSING_EXPORTS.len(),
+        "a refusing route is not registered"
+    );
+    assert!(exports >= 9, "{exports} export routes");
 }
+
+/// The export routes that answer only the one fixed refusal until the
+/// views' typed forms are wired in (docs/EXPORT_BOUNDARY.md §8; the
+/// experiment and lineage views): each reaches no store.
+const REFUSING_EXPORTS: &[&str] = &[
+    "/api/lineage/graph/{hash}",
+    "/api/lineage/card/{hash}",
+    "/api/lineage/diff/{a}/{b}",
+    "/api/exp",
+    "/api/exp/{exp}",
+    "/api/exp/{exp}/runs",
+    "/api/exp/{exp}/arms/{arm}/curves",
+    "/api/exp/{exp}/arms/{arm}/scorecard",
+    "/api/exp/{exp}/verdicts",
+];
 
 /// The guard's code scan sees code, not text: comments and the contents of
 /// string and character literals are blanked, offsets kept.

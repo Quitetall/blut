@@ -547,13 +547,16 @@ mod tests {
             // What an export line names its job by.
             ("impl AdmittedJob", &[CLASSES, TOKEN]),
             // A label's vocabulary: the sidecars' own, each read from its
-            // configuration or a job's recorded tokens.
+            // configuration or a job's recorded tokens; the queue's
+            // configured pools and resources, and the web's providers.
             (
                 "impl Vocabulary",
                 &[
                     "crates/blut-metrics/src/lib.rs",
                     "crates/blut-notify/src/lib.rs",
                     "crates/blut-track/src/sinks/mod.rs",
+                    "crates/blut-types/src/cloud/queue.rs",
+                    "crates/blut-web/src/lib.rs",
                 ],
             ),
         ];

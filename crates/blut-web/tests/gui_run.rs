@@ -44,10 +44,12 @@ const JOB: &str = "20261222-000000-7";
 ///   and `pgid`;
 /// - `plan run SNAPSHOT --dry-run` prints what a dry run prints and exits
 ///   with the code in `dry-exit` (default 0);
-/// - `plan run SNAPSHOT --json` prints `job    <id>` on stderr, waits for
-///   `release` (20 s at most), copies the snapshot it was given to
-///   `snapshot-seen`, prints the `blut.run-result/v1` line and exits with the
-///   code in `exit-code` (default 0).
+/// - `plan run SNAPSHOT --json` refuses as the CLI refuses a launch that is
+///   not Open (its `custody: restricted` line, exit 77) when `refuse` is
+///   there; else it prints `custody: open` and `job    <id>` on stderr,
+///   waits for `release` (20 s at most), copies the snapshot it was given
+///   to `snapshot-seen`, prints the `blut.run-result/v1` line and exits
+///   with the code in `exit-code` (default 0).
 const FAKE_CLI: &str = r#"#!/bin/sh
 fx=$(cd .. && pwd)
 for a in "$@"; do printf '%s\n' "$a"; done > "$fx/argv.tmp"
@@ -60,6 +62,11 @@ if [ "$4" = "--dry-run" ]; then
   echo "would launch p  (0 node(s), fingerprint abc)  — nothing was run"
   exit "$(cat "$fx/dry-exit" 2>/dev/null || echo 0)"
 fi
+if [ -e "$fx/refuse" ]; then
+  echo "custody: restricted (unknown-path; blut export why 20261222-000000-7)" >&2
+  exit 77
+fi
+echo "custody: open" >&2
 echo "recipe p" >&2
 echo "job    20261222-000000-7" >&2
 i=0
@@ -336,15 +343,19 @@ async fn a_run_answers_202_then_reports_its_job_and_its_exit_code() {
     std::fs::write(fx.root.join("exit-code"), "3").unwrap();
     let (status, accepted) = run(&fx, json!({"path": "plans/p.json", "sha256": plan_sha()})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
-    let launch = accepted["launch_id"].as_str().unwrap().to_string();
+    let launch = accepted["launch"].as_str().unwrap().to_string();
     assert!(blut_web::gui::run::valid_launch_id(&launch), "{launch}");
-    let pid = accepted["pid"].as_u64().expect("the CLI's pid");
+    assert_eq!(
+        accepted.as_object().unwrap().len(),
+        1,
+        "the launch id only: {accepted}"
+    );
 
     // The CLI named its job and waits: the launch is running.
-    let running = wait_for(&fx, &launch, |s| s["job_id"] == JOB).await;
+    let running = wait_for(&fx, &launch, |s| s["job"] == JOB).await;
     assert_eq!(running["state"], "running", "{running}");
-    assert_eq!(running["launch_id"], launch.as_str());
-    assert!(running.get("exit_code").is_none(), "{running}");
+    assert_eq!(running["launch"], launch.as_str());
+    assert!(running["exit_code"].is_null(), "{running}");
 
     // Edit the file while it runs: the run keeps the version that was
     // checked.
@@ -352,17 +363,12 @@ async fn a_run_answers_202_then_reports_its_job_and_its_exit_code() {
     std::fs::write(fx.root.join("release"), "").unwrap();
     let exited = wait_for(&fx, &launch, |s| s["state"] == "exited").await;
     assert_eq!(exited["exit_code"], 3, "{exited}");
-    assert_eq!(exited["job_id"], JOB);
-    let tail: Vec<&str> = exited["log_tail"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| l.as_str().unwrap())
-        .collect();
-    assert!(tail.contains(&"job    20261222-000000-7"), "{tail:?}");
-    assert!(
-        tail.last().unwrap().contains("blut.run-result/v1"),
-        "{tail:?}"
+    assert_eq!(exited["job"], JOB);
+    // No line of the CLI's output is in a status (X9).
+    assert_eq!(
+        exited.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["exit_code", "job", "launch", "state"],
+        "{exited}"
     );
 
     // The CLI ran `plan run` on the snapshot, which holds the checked bytes.
@@ -370,7 +376,7 @@ async fn a_run_answers_202_then_reports_its_job_and_its_exit_code() {
     assert_eq!(
         fx.file("argv").unwrap(),
         format!(
-            "plan\nrun\n{}\n--json\n--tenant\ndefault\n",
+            "plan\nrun\n{}\n--json\n--tenant\ndefault\n--require-open\n",
             snapshot.display()
         )
     );
@@ -383,11 +389,11 @@ async fn a_run_answers_202_then_reports_its_job_and_its_exit_code() {
         fx.file("cwd").unwrap().trim(),
         fx.workspace.display().to_string()
     );
-    assert_eq!(fx.file("pid").unwrap().trim(), pid.to_string());
+    let pid = fx.file("pid").unwrap();
     if cfg!(target_os = "linux") {
         assert_eq!(
             fx.file("pgid").unwrap().trim(),
-            pid.to_string(),
+            pid.trim(),
             "the run leads its own process group"
         );
     }
@@ -417,8 +423,8 @@ async fn a_stale_sha_is_409_and_nothing_is_spawned() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let message = body["error"].as_str().unwrap();
     assert!(
-        message.contains(&plan_sha()),
-        "names the version now: {message}"
+        !message.contains(&plan_sha()) && !message.contains("p.json"),
+        "fixed text, naming nothing: {message}"
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!fx.spawned(), "a stale run started the CLI");
@@ -458,20 +464,14 @@ async fn a_dry_run_calls_plan_run_dry_run_and_answers_with_its_end() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "exited");
     assert_eq!(body["exit_code"], 0);
-    assert!(body.get("job_id").is_none(), "a dry run starts no job");
-    assert!(
-        body["log_tail"][0]
-            .as_str()
-            .unwrap()
-            .starts_with("would launch p"),
-        "{body}"
-    );
-    let launch = body["launch_id"].as_str().unwrap();
+    assert!(body.get("job").is_none(), "a dry run starts no job");
+    assert!(body.get("log_tail").is_none(), "no output: {body}");
+    let launch = body["launch"].as_str().unwrap();
     let snapshot = fx.runs().join(format!("{launch}.planspec.json"));
     assert_eq!(
         fx.file("argv").unwrap(),
         format!(
-            "plan\nrun\n{}\n--dry-run\n--tenant\ndefault\n",
+            "plan\nrun\n{}\n--dry-run\n--tenant\ndefault\n--require-open\n",
             snapshot.display()
         )
     );
@@ -531,7 +531,7 @@ async fn a_viewer_token_is_refused_and_the_denial_is_audited() {
     let rows = fx.audit_rows();
     assert_eq!(rows[2]["allowed"], true);
     assert_eq!(rows[2]["actor"], "op");
-    let launch = answer["launch_id"].as_str().unwrap();
+    let launch = answer["launch"].as_str().unwrap();
     let (status, _) = call(
         &fx,
         "GET",
@@ -602,9 +602,10 @@ async fn a_cli_that_cannot_start_is_a_502_and_recorded() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "exited");
     assert_eq!(body["exit_code"], 127);
+    assert!(body.get("log_tail").is_none(), "{body}");
+    // The reason is in the launch's own log, on this host.
     assert!(
-        body["log_tail"][0]
-            .as_str()
+        std::fs::read_to_string(&logs[0])
             .unwrap()
             .contains("could not start"),
         "{body}"
@@ -623,7 +624,7 @@ async fn a_launch_whose_waiter_is_gone_ends_with_its_result_line() {
     let (status, body) = status_of(&fx, launch).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "running", "{body}");
-    assert_eq!(body["job_id"], "20261222-000000-9");
+    assert_eq!(body["job"], "20261222-000000-9");
     std::fs::write(
         &log,
         "recipe p\njob    20261222-000000-9\nstage ok\n\
@@ -632,7 +633,7 @@ async fn a_launch_whose_waiter_is_gone_ends_with_its_result_line() {
     .unwrap();
     let (_, body) = status_of(&fx, launch).await;
     assert_eq!(body["state"], "exited", "{body}");
-    assert!(body.get("exit_code").is_none(), "nobody recorded one");
+    assert!(body["exit_code"].is_null(), "nobody recorded one: {body}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -713,12 +714,12 @@ async fn a_launch_that_reads_restricted_data_is_refused_before_anything_starts()
     assert!(fx.spawned());
 }
 
-/// E12: a launch's status is an export. A launch whose job, or whose plan,
-/// the boundary withholds reads as a launch that does not exist; an open
-/// one shows its lines, with a withheld job and a clinical record's path
-/// scrubbed; and until the CLI names its job, no line is shown.
+/// E12, X9: a launch's status is an export, `{launch, state, job,
+/// exit_code}` and never a line of the CLI's output. A launch whose job, or
+/// whose plan, the boundary withholds reads as a launch that does not
+/// exist; no job is shown before the CLI names one the boundary admits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_status_is_judged_on_the_export_boundary() {
+async fn plan_run_status_has_no_log_tail() {
     let fx = fixture();
     std::fs::create_dir_all(fx.runs()).unwrap();
     let leave = |launch: &str, plan: &str, log: &str, exit: Option<i32>| {
@@ -734,6 +735,7 @@ async fn a_status_is_judged_on_the_export_boundary() {
     };
     let path = clinical_path().display().to_string();
     let (_, unknown) = status_of(&fx, "1766400000-00000000000000c9").await;
+    assert_eq!(unknown, json!({"error": "no such launch"}));
     // Its job is withheld.
     leave(
         "1766400000-00000000000000c1",
@@ -754,7 +756,7 @@ async fn a_status_is_judged_on_the_export_boundary() {
     let (status, body) = status_of(&fx, "1766400000-00000000000000c2").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body, unknown);
-    // An open job: its lines, scrubbed.
+    // An admitted job: named, with the exit code, and no line.
     leave(
         "1766400000-00000000000000c3",
         PLAN,
@@ -763,17 +765,16 @@ async fn a_status_is_judged_on_the_export_boundary() {
     );
     let (status, body) = status_of(&fx, "1766400000-00000000000000c3").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["job_id"], JOB);
     assert_eq!(
-        body["log_tail"],
-        json!([
-            "recipe p",
-            format!("job    {JOB}"),
-            "stage waits for job [withheld]",
-            "reading [withheld]",
-        ])
+        body,
+        json!({
+            "launch": "1766400000-00000000000000c3",
+            "state": "exited",
+            "job": JOB,
+            "exit_code": 0,
+        })
     );
-    // No job named yet: the state, no line.
+    // No job named yet: the state, no job, no line.
     leave(
         "1766400000-00000000000000c4",
         PLAN,
@@ -782,8 +783,10 @@ async fn a_status_is_judged_on_the_export_boundary() {
     );
     let (status, body) = status_of(&fx, "1766400000-00000000000000c4").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["state"], "starting");
-    assert_eq!(body["log_tail"], json!([]));
+    assert_eq!(
+        body,
+        json!({"launch": "1766400000-00000000000000c4", "state": "starting", "exit_code": null})
+    );
     // A launch whose snapshot is gone cannot be judged: withheld.
     std::fs::write(
         fx.runs().join("1766400000-00000000000000c5.log"),
@@ -792,6 +795,180 @@ async fn a_status_is_judged_on_the_export_boundary() {
     .unwrap();
     let (status, _) = status_of(&fx, "1766400000-00000000000000c5").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// `to`, named relative to `from` (both absolute): up through `..` to the
+/// folder they share, then down. Read from any other folder it names
+/// another file.
+fn relative_to(from: &Path, to: &Path) -> PathBuf {
+    let shared = from
+        .components()
+        .zip(to.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up: PathBuf = from.components().skip(shared).map(|_| "..").collect();
+    up.join(to.components().skip(shared).collect::<PathBuf>())
+}
+
+/// E13, X8: a plan is judged with the workspace as the base its relative
+/// paths name files under: a `../` path that leads to a clinical record,
+/// and a workspace symlink to one, are refused (403) before anything is
+/// copied or started, as the absolute path is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_run_is_judged_in_the_workspace() {
+    let fx = fixture();
+    std::fs::write(fx.root.join("release"), "").unwrap();
+    let ward = clinical_path();
+    std::fs::create_dir_all(ward.parent().unwrap()).unwrap();
+    std::fs::write(&ward, "0").unwrap();
+    std::fs::create_dir_all(fx.workspace.join("data")).unwrap();
+    std::os::unix::fs::symlink(&ward, fx.workspace.join("data/ward.edf")).unwrap();
+    let dotted = relative_to(&fx.workspace, &ward).display().to_string();
+    assert!(dotted.starts_with("../"), "{dotted}");
+    for (name, args) in [
+        ("dotted.json", json!({"data": dotted})),
+        ("linked.json", json!({"data": "data/ward.edf"})),
+    ] {
+        let text = template_plan(args);
+        std::fs::write(fx.workspace.join("plans").join(name), &text).unwrap();
+        for dry_run in [false, true] {
+            let body = json!({
+                "path": format!("plans/{name}"),
+                "sha256": sha256_hex(text.as_bytes()),
+                "dry_run": dry_run,
+            });
+            let (status, answer) = run(&fx, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name} {dry_run}: {answer}");
+            assert_eq!(answer, json!({"error": LAUNCH_REFUSED}));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fx.spawned(), "a refused launch started the CLI");
+    let left = std::fs::read_dir(fx.runs()).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "a refused launch left files");
+}
+
+/// The exec bridge's fake CLI: its argv to `argv`, then by the recipe it
+/// is asked for: `refused` is the CLI's own refusal of a launch that is not
+/// Open (exit 77), `slow-refused` the same refusal after 6 s (a judgement
+/// that takes its time: the judge's deadline is 30 s), `fails` fails at
+/// once, anything else says `custody: open` and runs on.
+fn bridge_fake(dir: &Path) -> PathBuf {
+    let cli = dir.join("bridge-cli.sh");
+    executable(
+        &cli,
+        &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{argv}'\n\
+             echo \"SECRET-OUTPUT {ward}\"\necho \"SECRET-ERROR {clinical}\" >&2\n\
+             case \"$3\" in\n  refused) exit 77 ;;\n  slow-refused) sleep 6; exit 77 ;;\n  \
+             fails) exit 1 ;;\n  *) echo 'custody: open' >&2; sleep 30 ;;\nesac\n",
+            argv = dir.join("argv").display(),
+            ward = clinical_path().display(),
+            clinical = CLINICAL_JOB,
+        ),
+    );
+    cli
+}
+
+/// `POST /api/jobs` judges the launch first (in the folder the CLI runs
+/// in), then runs `recipe run … --require-open`: the CLI's refusal (exit
+/// 77) is a 403 with fixed text, a failure a 502 with fixed text, and no
+/// answer relays a line of the CLI's output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_jobs_passes_require_open_and_maps_the_refusal_to_403() {
+    stores();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let app = blut_web::build_router(blut_web::AppState {
+        tokens: Some(std::sync::Arc::new(store())),
+        lineage_path: None,
+        cli: bridge_fake(&root),
+        audit_path: root.join("state").join("audit.jsonl"),
+        triggers: Default::default(),
+    });
+    let launch = |recipe: &str, args: Value| {
+        let app = app.clone();
+        let body = json!({"recipe": recipe, "args": args}).to_string();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::post("/api/jobs")
+                        .header("authorization", "Bearer op-secret")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let argv = || std::fs::read_to_string(root.join("argv")).ok();
+
+    // Judged first: an argument naming a clinical record is refused
+    // before the CLI starts.
+    let (status, body) = launch(
+        "anything",
+        json!({"data": clinical_path().display().to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}).to_string());
+    assert_eq!(argv(), None, "a refused launch started the CLI");
+
+    // The CLI's own refusal.
+    let (status, body) = launch("refused", json!({"lr": 1})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}).to_string());
+    assert_eq!(
+        argv().unwrap(),
+        "recipe\nrun\nrefused\n--args\n{\"lr\":1}\n--require-open\n"
+    );
+
+    // A refusal that takes longer than a glance (the CLI's judgement may
+    // take up to its 30 s deadline) is still the refusal, never `started`.
+    let (status, body) = launch("slow-refused", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}).to_string());
+
+    let (status, body) = launch("fails", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(
+        body,
+        json!({"error": "the launch failed; its log is on this host"}).to_string()
+    );
+
+    let (status, body) = launch("runs", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body, r#"{"launch":"started"}"#);
+    assert!(argv().unwrap().ends_with("--require-open\n"));
+}
+
+/// A launch the CLI itself refuses (its `--require-open` judgement, exit
+/// 77) is answered as the refusal it is: 403 with fixed text, for a dry run
+/// and for a real run alike, never a dry run's 200 or a run's 202. Its
+/// status, read later, names no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_the_cli_refuses_is_403() {
+    let fx = fixture();
+    std::fs::write(fx.root.join("dry-exit"), "77").unwrap();
+    let (status, body) = run(
+        &fx,
+        json!({"path": "plans/p.json", "sha256": plan_sha(), "dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}));
+
+    std::fs::write(fx.root.join("refuse"), "").unwrap();
+    let (status, body) = run(&fx, json!({"path": "plans/p.json", "sha256": plan_sha()})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, json!({"error": LAUNCH_REFUSED}));
+    assert!(fx.spawned(), "the CLI judged it");
 }
 
 /// `path`, absolute, named from this process's working directory: below
@@ -830,11 +1007,11 @@ async fn a_relative_audit_path_still_hands_the_cli_the_snapshot_by_its_absolute_
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let launch = body["launch_id"].as_str().unwrap();
+    let launch = body["launch"].as_str().unwrap();
     assert_eq!(
         fx.file("argv").unwrap(),
         format!(
-            "plan\nrun\n{}\n--dry-run\n--tenant\ndefault\n",
+            "plan\nrun\n{}\n--dry-run\n--tenant\ndefault\n--require-open\n",
             snapshot_of(launch).display()
         )
     );
@@ -843,8 +1020,8 @@ async fn a_relative_audit_path_still_hands_the_cli_the_snapshot_by_its_absolute_
     std::fs::write(fx.root.join("release"), "").unwrap();
     let (status, body) = run(&fx, json!({"path": "plans/p.json", "sha256": plan_sha()})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let launch = body["launch_id"].as_str().unwrap().to_string();
-    let end = wait_for(&fx, &launch, |b| b.get("exit_code").is_some()).await;
+    let launch = body["launch"].as_str().unwrap().to_string();
+    let end = wait_for(&fx, &launch, |b| !b["exit_code"].is_null()).await;
     assert_eq!(end["exit_code"], 0, "{end}");
     assert_eq!(
         fx.file("argv").unwrap().lines().nth(2).unwrap(),
@@ -1205,19 +1382,29 @@ fn send(port: u16, method: &str, path: &str, token: &str, body: Option<&Value>) 
     (code, serde_json::from_str(json).unwrap_or(Value::Null))
 }
 
-/// A dry run of `plan.json` on the server at `port`, over a real socket:
-/// the lines the CLI printed.
-fn dry_run_output(port: u16, token: &str) -> Vec<String> {
+/// A dry run of `plan.json` on the server at `port` of `home`, over a real
+/// socket: the lines the CLI printed, read from the launch's log on this
+/// host (no answer carries them).
+fn dry_run_output(home: &Home, port: u16, token: &str) -> Vec<String> {
     let body = json!({"path": "plan.json", "sha256": sha256_hex(PLAN.as_bytes()), "dry_run": true});
     let (code, status) = post(port, "/api/plan/run", token, &body);
     assert_eq!(code, 200, "{status}");
     assert_eq!(status["exit_code"], 0, "{status}");
-    status["log_tail"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| l.as_str().unwrap().to_string())
-        .collect()
+    assert!(status.get("log_tail").is_none(), "{status}");
+    let log = format!("{}.log", status["launch"].as_str().unwrap());
+    let mut pending = vec![home.root.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() && !path.is_symlink() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|n| n == log.as_str()) {
+                let text = std::fs::read_to_string(&path).unwrap();
+                return text.lines().map(str::to_string).collect();
+            }
+        }
+    }
+    panic!("no {log} under {}", home.root.display());
 }
 
 #[cfg(unix)]
@@ -1228,7 +1415,7 @@ fn a_relative_cli_is_the_start_directorys_never_the_workspaces() {
     // directory's.
     let home = Home::new();
     let (server, port, token) = home.serve(&["--cli", "bin/blut"], None);
-    let printed = dry_run_output(port, &token);
+    let printed = dry_run_output(&home, port, &token);
     assert_eq!(printed, ["RAN-START"], "{printed:?}");
     drop(server);
 
@@ -1263,7 +1450,7 @@ fn a_bare_cli_is_never_found_through_a_relative_path_entry() {
     ])
     .unwrap();
     let (_server, port, token) = home.serve(&["--cli", "blut"], Some(path.as_os_str()));
-    let printed = dry_run_output(port, &token);
+    let printed = dry_run_output(&home, port, &token);
     assert_eq!(printed, ["RAN-ABSOLUTE"], "{printed:?}");
 }
 
@@ -1333,7 +1520,7 @@ fn a_run_finds_no_program_library_or_module_through_a_relative_search_entry() {
         &root.join("state/web-gui"),
     );
     // Each list keeps its absolute entries; one with none is not set.
-    let printed = dry_run_output(port, &token);
+    let printed = dry_run_output(&home, port, &token);
     assert_eq!(
         printed,
         [
@@ -1372,7 +1559,7 @@ fn a_run_finds_nothing_through_a_search_entry_in_the_workspace() {
         ],
         &root.join("state/web-gui"),
     );
-    let printed = dry_run_output(port, &token);
+    let printed = dry_run_output(&home, port, &token);
     assert_eq!(
         printed,
         [
@@ -1408,7 +1595,7 @@ fn a_search_entry_is_the_directory_it_led_to_at_start_up() {
         &[("PATH", path.as_os_str())],
         &root.join("state/web-gui"),
     );
-    let printed = dry_run_output(port, &token);
+    let printed = dry_run_output(&home, port, &token);
     assert_eq!(printed[0], "RAN-VENDORED-HELPER", "{printed:?}");
     // A checkout then makes `tools` a real directory in the workspace, with
     // a `bin/helper` of its own. A run still searches the directory the
@@ -1418,7 +1605,7 @@ fn a_search_entry_is_the_directory_it_led_to_at_start_up() {
         &root.join("ws/tools/bin/helper"),
         "#!/bin/sh\necho RAN-WORKSPACE-HELPER\n",
     );
-    let printed = dry_run_output(port, &token);
+    let printed = dry_run_output(&home, port, &token);
     assert_eq!(printed[0], "RAN-VENDORED-HELPER", "{printed:?}");
 }
 
@@ -1488,7 +1675,7 @@ fn a_run_gets_no_relative_path_or_loader_entry_from_the_environment() {
         ]
     };
     assert_eq!(
-        dry_run_output(port, &token),
+        dry_run_output(&home, port, &token),
         expected(&root.join("ws"), "unset")
     );
     // The exec bridge runs in the start directory, where the command line
@@ -1550,7 +1737,10 @@ fn with_the_gui_the_exec_bridge_runs_outside_the_workspace_with_the_runs_environ
     // A run starts in the workspace; the bridge, with no directory of its
     // own outside the workspace, in the state dir. Neither finds the
     // workspace's helper.
-    assert_eq!(dry_run_output(port, &token).join("\n") + "\n", printed(&ws));
+    assert_eq!(
+        dry_run_output(&home, port, &token).join("\n") + "\n",
+        printed(&ws)
+    );
     assert_eq!(bridge_cancel(root, port), printed(&state));
     assert_eq!(bridge_launch(root, port), printed(&state));
     drop(server);
@@ -1590,7 +1780,7 @@ fn a_relative_audit_path_still_hands_the_cli_a_snapshot_it_can_read() {
         &[],
         &home.root.join("start/state/web-gui"),
     );
-    let printed = dry_run_output(port, &token);
+    let printed = dry_run_output(&home, port, &token);
     assert_eq!(printed, ["ABSOLUTE", "SNAPSHOT-READ"], "{printed:?}");
 }
 
@@ -1682,12 +1872,12 @@ fn a_symlink_retargeted_after_start_up_changes_nothing_that_runs() {
         ],
         None,
     );
-    assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
+    assert_eq!(dry_run_output(&home, port, &token), ["RAN-ABSOLUTE"]);
     // The link in the workspace is pointed at the workspace's own `blut`.
     // A run, and the exec bridge, still start the file found at start-up.
     std::fs::remove_file(root.join("ws/tools/blut")).unwrap();
     symlink(root.join("ws/bin/blut"), root.join("ws/tools/blut")).unwrap();
-    assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
+    assert_eq!(dry_run_output(&home, port, &token), ["RAN-ABSOLUTE"]);
     assert_eq!(bridge_cancel(root, port), "RAN-ABSOLUTE\n");
 }
 
@@ -1712,7 +1902,7 @@ fn the_exec_bridge_starts_the_cli_resolved_at_start_up() {
         Some(path.as_os_str()),
     );
     // The GUI, a cancel and a recipe launch: one file.
-    assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
+    assert_eq!(dry_run_output(&home, port, &token), ["RAN-ABSOLUTE"]);
     assert_eq!(bridge_cancel(&home.root, port), "RAN-ABSOLUTE\n");
     assert_eq!(bridge_launch(&home.root, port), "RAN-ABSOLUTE\n");
 }
@@ -1850,7 +2040,10 @@ fn started_in_the_workspace_a_run_uses_the_files_blut_web_reads() {
         ws.join("recipes").display(),
         ws.join("ledger.jsonl").display()
     );
-    assert_eq!(dry_run_output(port, &token).join("\n") + "\n", expected);
+    assert_eq!(
+        dry_run_output(&home, port, &token).join("\n") + "\n",
+        expected
+    );
     assert_eq!(bridge_cancel(root, port), expected);
 }
 

@@ -5,10 +5,10 @@
 //! checking and running go through the same CLI a person types.
 //!
 //! It is off unless blut-web is started with `--workspace DIR`. Then
-//! [`router`] serves the routes below, every one behind
-//! [`security::guard`] (host, origin, launch or store token), and the
-//! `/plan` page is the editor. Off, [`off_router`] answers every GUI route
-//! with a 404 that says how to turn it on.
+//! the server's route table (`routes::ROUTES`) serves the routes below,
+//! every one behind [`security::guard`] (host, origin, launch or store
+//! token), and the `/plan` page is the editor. Off, every GUI route answers
+//! a 404 that says how to turn it on.
 //!
 //! | Route | Package | Handler |
 //! |---|---|---|
@@ -29,12 +29,9 @@
 //! this file, [`types`] and [`workspace`] are the seams between them.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
 
 pub mod comfy;
 pub mod editor;
@@ -93,6 +90,10 @@ pub struct GuiState {
     /// working directory here, with `state_dir` where a program runs when
     /// blut-web was started in the workspace.
     pub launcher: crate::program::Launcher,
+    /// Whether the server is bound to an address other machines reach
+    /// (`--allow-remote-gui`): then every answer of a workspace route is
+    /// judged before it leaves (`crate::stamp::mint_workspace`, O9).
+    pub remote: bool,
 }
 
 impl GuiState {
@@ -149,6 +150,7 @@ impl GuiState {
             state_dir,
             editor: editor::slots::Capacity::default(),
             launcher,
+            remote: !cfg.bind.ip().is_loopback(),
         })
     }
 }
@@ -269,41 +271,11 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// The GUI routes, behind the guard. See the module documentation.
-pub fn router(gui: Arc<GuiState>) -> Router {
-    Router::new()
-        .route("/api/gui/session", get(security::session))
-        .route("/api/plan/files", get(editor::list_files))
-        .route(
-            "/api/plan/file",
-            get(editor::open_file).put(editor::save_file),
-        )
-        .route("/api/plan/apply", post(editor::apply))
-        .route("/api/plan/check", post(editor::check))
-        .route("/api/plan/catalog", get(editor::catalog))
-        .route("/api/plan/star", post(editor::star))
-        .route("/api/plan/run", post(run::start))
-        .route("/api/plan/runs/{launch}", get(run::status))
-        .route("/api/comfy/import", post(comfy::import))
-        .route("/api/comfy/export", post(comfy::export))
-        .route_layer(axum::middleware::from_fn_with_state(
-            gui.clone(),
-            security::guard,
-        ))
-        .with_state(gui)
-}
-
 /// The message every GUI route answers with when the GUI is off.
 pub const OFF: &str = "the editor is off: start blut-web with --workspace DIR (docs/GUI.md)";
 
-async fn off() -> Response {
+/// What every GUI route answers when the GUI is off ([`OFF`]); the route
+/// table mounts it ([`crate::routes`]).
+pub(crate) async fn off() -> Response {
     ApiError::new(StatusCode::NOT_FOUND, OFF).into_response()
-}
-
-/// Every GUI route, answering [`OFF`].
-pub fn off_router() -> Router {
-    Router::new()
-        .route("/api/gui/{*rest}", any(off))
-        .route("/api/plan/{*rest}", any(off))
-        .route("/api/comfy/{*rest}", any(off))
 }

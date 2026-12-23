@@ -2,19 +2,18 @@
 // Copyright (C) 2026 Brian Lam
 //! blut-web (ADR 0083 M2, increment 1) — the READ-ONLY web sidecar.
 //!
-//! Serves JSON views over exactly the stores the TUI reads: the job registry,
-//! per-job `status.jsonl`, the lineage SQLite (provenance graphs, model cards,
-//! run diffs — via the wasm-safe `blut-types` wire types the future Leptos UI
-//! shares), the model registry, and the dataset catalog.
+//! Serves views over the stores the TUI reads: the job registry, per-job
+//! `status.jsonl`, the model registry, the cost ledger and the host queue.
 //!
-//! Custody posture (fail-closed, ADR 0061/0095):
-//! * **The web is an EXPORT surface**: every read passes the one export
-//!   boundary, [`blut::export::ExportBoundary`], built for the request from
-//!   this host's stores ([`with_boundary`] — one function, not a knob). Every
-//!   job, artifact, run, model, experiment and cost row a response names has
-//!   passed `allows`, and the JSON passes `redact` on the way out. Unknown
-//!   and withheld read alike (one 404 text per route), and a store that
-//!   cannot be read refuses the response with one fixed text (503).
+//! Custody posture (docs/EXPORT_BOUNDARY.md §7, §8):
+//! * **The web is an EXPORT surface, on an allowlist.** Every route is in
+//!   one table (`routes::ROUTES`) with the class `WEB_ROUTES` gives it,
+//!   and every answer carries a stamp ([`stamp`]): an export's comes only from
+//!   [`CloudResponse`], over a value whose type is a cloud class, drawn from
+//!   ids and rows the boundary admitted ([`with_boundary`]). An answer
+//!   without a stamp is 500 `export refused`. Unknown and withheld read
+//!   alike (one 404 text per route), nothing counts what was withheld, and
+//!   a store that cannot be read refuses with one fixed text (503).
 //! * **Auth**: with a token store (`$XDG_CONFIG_HOME/blut/web-tokens.toml`, the ADR 0095
 //!   sha256-hashed store), every request needs `Authorization: Bearer <token>`
 //!   resolving to a principal — else 401. Without a store the server refuses
@@ -23,49 +22,53 @@
 //!   recipe) and `POST /api/jobs/{id}/cancel` pass `rbac::enforce` (Operator
 //!   floor, allow AND deny audited to `audit.jsonl` BEFORE dispatch) and then
 //!   shell out to the CLI — one enforcement path for human and API, never a
-//!   reach into engine internals (ADR 0083 §4). Without a token store every
-//!   mutation is anonymous ⇒ denied (viewer-only), even on loopback.
+//!   reach into engine internals (ADR 0083 §4). A launch is judged first and
+//!   run with `--require-open`; no CLI output is relayed. Without a token
+//!   store every mutation is anonymous ⇒ denied (viewer-only), even on
+//!   loopback.
 //! * **The plan editor (0.5, [`gui`], docs/GUI.md)**: off unless the server
 //!   is started with `--workspace`. Its routes sit behind their own guard
 //!   (host, origin, the per-launch token or a store token); it writes only
 //!   inside the workspace and checks and runs plans through the same CLI.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use axum::{Json, Router};
+use blut::export::token::{self, Open};
+use blut::export::{Admissible, ExportBoundary, Stores, Subject};
+use blut_types::cloud::queue::Stages;
+use blut_types::cloud::{
+    Admitted, Agg, ExportLine, Grammar, Ident, Label, Measure, Name, Template, Vocabulary, Word,
+};
 
 mod exp;
-mod exp_render;
 pub mod gui;
 mod pages;
 pub mod program;
 mod queue;
+mod routes;
+pub mod stamp;
+
+pub use stamp::{CloudResponse, Rendered};
+
+use stamp::CloudEvent;
 
 /// The stores this server reads: this host's, as every command resolves
 /// them ([`blut::export::Stores::from_env`]), with the lineage index at
 /// `lineage_path` when the state names one.
 #[allow(clippy::result_large_err)] // an axum Response IS the error surface here
-fn stores(state: &AppState) -> Result<blut::export::Stores, Response> {
-    let mut stores = blut::export::Stores::from_env().map_err(|_| refused())?;
+fn stores(state: &AppState) -> Result<Stores, Response> {
+    let mut stores = Stores::from_env().map_err(|_| CloudResponse::refused())?;
     if let Some(path) = &state.lineage_path {
         stores.lineage = path.clone();
     }
     Ok(stores)
-}
-
-/// The one response of a refused export: a store could not be read, or a
-/// judgement failed. Details stay in local tracing.
-fn refused() -> Response {
-    err(
-        StatusCode::SERVICE_UNAVAILABLE,
-        blut::export::EXPORT_REFUSED,
-    )
 }
 
 /// Run `view` with the export boundary of this request. The web is an
@@ -73,98 +76,159 @@ fn refused() -> Response {
 /// function, not a knob, so "make it configurable" has to touch, and justify
 /// itself against, ADR 0061 here.
 pub fn with_boundary<T>(
-    stores: &blut::export::Stores,
-    view: impl FnOnce(&blut::export::ExportBoundary<'_>) -> blut::error::Result<T>,
+    stores: &Stores,
+    view: impl FnOnce(&ExportBoundary<'_>) -> blut::error::Result<T>,
 ) -> blut::error::Result<T> {
     let lineage = match stores.open_lineage()? {
         Some(db) => db,
         None => blut::lineage_db::LineageDb::empty()?,
     };
-    let boundary = blut::export::ExportBoundary::open(&lineage, stores)?;
+    let boundary = ExportBoundary::open(&lineage, stores)?;
     view(&boundary)
 }
 
 /// [`with_boundary`] for a handler, on a blocking thread (a boundary reads
 /// the registries and the index and judges what the view names; none of
-/// that belongs on the async runtime): a refusal is [`refused`].
-async fn exported<T: Send + 'static>(
+/// that belongs on the async runtime): a refusal is
+/// [`CloudResponse::refused`].
+async fn on_boundary<T: Send + 'static>(
     state: &AppState,
-    view: impl FnOnce(&blut::export::ExportBoundary<'_>) -> blut::error::Result<T> + Send + 'static,
+    view: impl FnOnce(&Stores, &ExportBoundary<'_>) -> blut::error::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
     let stores = stores(state)?;
-    match tokio::task::spawn_blocking(move || with_boundary(&stores, view)).await {
+    match tokio::task::spawn_blocking(move || with_boundary(&stores, |b| view(&stores, b))).await {
         Ok(Ok(value)) => Ok(value),
-        _ => Err(refused()),
-    }
-}
-
-/// `value` as JSON, through the boundary's redaction of it as its type
-/// serializes it ([`blut::export::ExportBoundary::export_json`]): the CLI's
-/// `--json` of the same view, compact.
-fn export_json<T: serde::Serialize>(
-    boundary: &blut::export::ExportBoundary<'_>,
-    value: &T,
-) -> blut::error::Result<Response> {
-    let text = boundary.export_json(value)?;
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        text,
-    )
-        .into_response())
-}
-
-/// `text` as plain text, through the boundary's scrub.
-fn export_text(
-    boundary: &blut::export::ExportBoundary<'_>,
-    text: &str,
-    content_type: &'static str,
-) -> blut::error::Result<Response> {
-    let text = boundary.scrub(text)?;
-    Ok(([(axum::http::header::CONTENT_TYPE, content_type)], text).into_response())
-}
-
-/// The rank of each waiting node of this host's queue among the waiting
-/// nodes of the jobs the boundary allows (the first is 1): an exported queue
-/// position, which counts no withheld job (D7).
-pub(crate) fn visible_ranks(
-    b: &blut::export::ExportBoundary<'_>,
-) -> blut::error::Result<std::collections::HashMap<(String, u32), u32>> {
-    let mut ranks = std::collections::HashMap::new();
-    let mut rank = 0u32;
-    for (job, node) in blut::queue::waiting_order()? {
-        if b.allows(blut::export::Subject::Job(&job))? {
-            rank += 1;
-            ranks.insert((job, node), rank);
+        Ok(Err(error)) => {
+            tracing::warn!("export refused: {error}");
+            Err(CloudResponse::refused())
         }
+        Err(_) => Err(CloudResponse::refused()),
     }
-    Ok(ranks)
 }
+
+/// The launch judge (docs/EXPORT_BOUNDARY.md §3) as the web asks it:
+/// whether a launch in `default` with the inputs `inputs`, whose relative
+/// paths name files under `base`, is Open. The one place the web judges a
+/// launch (`POST /api/jobs`, the GUI's runs, a remote GUI's workspace
+/// answers); it asks the boundary's launch judge, which
+/// `custody::judge_launch` replaces when it lands.
+pub(crate) fn launch_is_open(
+    boundary: &ExportBoundary<'_>,
+    inputs: &serde_json::Value,
+    base: &Path,
+) -> blut::error::Result<bool> {
+    Ok(!boundary.launch_restricted_in_dir(&blut::tenant::Tenant::default(), inputs, base)?)
+}
+
+/// The exit code `recipe run` and `plan run` refuse a launch that is not
+/// Open with, when given `--require-open` (docs/EXPORT_BOUNDARY.md §4.1):
+/// `EX_NOPERM`.
+pub(crate) const EXIT_NOT_OPEN: i32 = 77;
+
+/// The flag that makes the CLI refuse a launch that is not Open.
+pub(crate) const REQUIRE_OPEN: &str = "--require-open";
+
+/// How long a launch is watched for the CLI's verdict ([`cli_verdict`])
+/// before it is answered as not judged yet: the judge's own deadline
+/// (docs/EXPORT_BOUNDARY.md §3.6, 30 s) and the CLI's start and compile
+/// before it.
+pub(crate) const LAUNCH_VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How often a launch's exit and log are looked at while it is judged.
+const VERDICT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How much of a launch's log, from its start, is searched for the verdict
+/// line: the CLI prints it before anything runs.
+const VERDICT_WINDOW: u64 = 64 * 1024;
+
+/// What the CLI said of a launch it judged with `--require-open`
+/// (docs/EXPORT_BOUNDARY.md §3.5, §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliVerdict {
+    /// It printed `custody: open`, or it ended with success.
+    Open,
+    /// It printed `custody: restricted …`, or exited [`EXIT_NOT_OPEN`].
+    Refused,
+    /// It exited with another code, or by a signal, before it said.
+    Failed,
+    /// It said nothing within the wait, and runs on.
+    Pending,
+}
+
+/// Wait at most `limit` for the CLI started as `child`, whose stdout and
+/// stderr go to `log`, to give its verdict on the launch: its `custody:`
+/// line (every launch prints one on stderr before anything runs), or its
+/// exit, which decides when it came first. The answer of a launch is this
+/// verdict, never a guess that it started: a refusal that takes the judge
+/// its whole deadline is still a refusal.
+pub(crate) async fn cli_verdict(
+    child: &mut tokio::process::Child,
+    log: &Path,
+    limit: std::time::Duration,
+) -> std::io::Result<CliVerdict> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(match status.code() {
+                Some(0) => CliVerdict::Open,
+                Some(EXIT_NOT_OPEN) => CliVerdict::Refused,
+                _ => CliVerdict::Failed,
+            });
+        }
+        if let Some(verdict) = verdict_line(log).await {
+            return Ok(verdict);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(CliVerdict::Pending);
+        }
+        tokio::time::sleep(VERDICT_POLL).await;
+    }
+}
+
+/// The verdict line the CLI has printed in `log` (`custody: open` or
+/// `custody: restricted (…)`), if it has printed one.
+async fn verdict_line(log: &Path) -> Option<CliVerdict> {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::open(log).await.ok()?;
+    let mut head = Vec::new();
+    file.take(VERDICT_WINDOW)
+        .read_to_end(&mut head)
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&head).lines().find_map(|line| {
+        let line = line.trim_end();
+        if line == "custody: open" {
+            Some(CliVerdict::Open)
+        } else if line.starts_with("custody: restricted") {
+            Some(CliVerdict::Refused)
+        } else {
+            None
+        }
+    })
+}
+
+/// The refusal of a launch that is not Open: it names nothing.
+pub(crate) const LAUNCH_REFUSED: Template =
+    blut_types::template!("this launch reads restricted data; run it on this host's CLI");
 
 /// One 404 text per kind of thing, for what is unknown and what is withheld.
-const NO_SUCH_JOB: &str = "no such job";
-const UNKNOWN_ARTIFACT: &str = "unknown artifact";
-const UNKNOWN_RUN: &str = "unknown run";
-const NO_SUCH_POINTER: &str = "no such pointer";
+const NO_SUCH_JOB: Template = blut_types::template!("no such job");
+const NO_STATUS: Template = blut_types::template!("no status stream for job");
+const NO_SUCH_POINTER: Template = blut_types::template!("no such pointer");
+const INVALID_JOB_ID: Template = blut_types::template!("invalid job id");
+const INVALID_QUERY: Template = blut_types::template!("invalid query");
+const NOT_PERMITTED: Template = blut_types::template!("not permitted");
+const NOT_STARTED: Template = blut_types::template!("the launch could not be started");
 
-/// Hard cap on `?tail=` for status streams (bounded responses, no file slurp).
+/// Cap on the `?tail=` of a status read.
 const STATUS_TAIL_CAP: usize = 1000;
 
-/// Poll cadence for the SSE live-tail of `status.jsonl` (ADR 0093). The file
-/// IS the bus: we re-read it and emit only newly-appended complete lines, so a
-/// writer that appends whole JSON lines can never hand a subscriber a partial
-/// record. Kept modest — a dashboard tail, not a low-latency data path.
+/// How often the event stream looks for appended lines.
 const SSE_POLL: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Cap on an unterminated trailing line held by the SSE tail. A status writer
-/// emits whole JSON lines, so this only trips on a pathological producer; the
-/// cap keeps one bad stream from growing a subscriber's buffer without bound.
+/// A status record longer than this is abandoned whole.
 const MAX_SSE_PENDING_LINE: usize = 1024 * 1024;
 
-/// The embedded dashboard (ADR 0083: one binary, zero deploy steps) — the
-/// Leptos+WASM bundle staged by build.rs (`ui/dist` when built via
-/// `scripts/build_ui.sh`, else a self-describing stub page). Static assets
-/// carry no data, so they are served without auth; every data read/mutation
-/// still goes through the token-gated `/api`.
 static UI: include_dir::Dir<'_> = include_dir::include_dir!("$OUT_DIR/ui_dist");
 
 #[derive(Clone)]
@@ -198,22 +262,14 @@ pub struct AppState {
 /// [`AppState::cli`] by the name given, in blut-web's own directory and
 /// environment, as in 0.4: there is no workspace to keep it out of.
 #[derive(Clone, Default)]
-struct Bridge(Option<Arc<BridgeGui>>);
+pub(crate) struct Bridge(Option<Arc<BridgeGui>>);
 
-struct BridgeGui {
+pub(crate) struct BridgeGui {
     cli: PathBuf,
     launcher: program::Launcher,
 }
 
 impl Bridge {
-    /// The program the bridge starts.
-    fn cli<'a>(&'a self, state: &'a AppState) -> &'a std::path::Path {
-        match &self.0 {
-            Some(gui) => &gui.cli,
-            None => &state.cli,
-        }
-    }
-
     /// A command for the CLI (see [`Bridge`]).
     fn command(&self, state: &AppState) -> std::io::Result<std::process::Command> {
         match &self.0 {
@@ -228,6 +284,8 @@ impl Bridge {
 #[derive(Clone)]
 struct MaybePrincipal(Option<blut::rbac::Principal>);
 
+/// An error answer of a route that holds no tenant data (the webhook, the
+/// static assets), stamped by its route's class.
 fn err(status: StatusCode, msg: impl std::fmt::Display) -> Response {
     (
         status,
@@ -236,7 +294,7 @@ fn err(status: StatusCode, msg: impl std::fmt::Display) -> Response {
         .into_response()
 }
 
-async fn require_token(
+pub(crate) async fn require_token(
     State(state): State<AppState>,
     headers: HeaderMap,
     mut request: axum::extract::Request,
@@ -249,7 +307,12 @@ async fn require_token(
             .and_then(|v| v.strip_prefix("Bearer "));
         match presented.and_then(|secret| store.resolve(secret)) {
             Some(p) => Some(p), // any resolved principal may READ (Viewer floor)
-            None => return err(StatusCode::UNAUTHORIZED, "missing or unknown bearer token"),
+            None => {
+                return stamp::no_tenant_error(
+                    StatusCode::UNAUTHORIZED,
+                    blut_types::template!("missing or unknown bearer token"),
+                );
+            }
         }
     } else {
         None // loopback dev mode: anonymous = viewer scope (mutations denied)
@@ -263,7 +326,8 @@ async fn require_token(
 /// deny BEFORE anything is dispatched, and an audit write failure is itself
 /// a deny. A launch targets `default`, the tenant the launched `recipe run`
 /// runs under; a cancel targets the job's own tenant, and only a job the
-/// export boundary allows can be named at all (ADR 0061/0096).
+/// export boundary admits can be named at all (ADR 0061/0096). A denial is
+/// 403 with fixed text: the reason stays in the audit row.
 #[allow(clippy::result_large_err)] // an axum Response IS the error surface here
 fn enforce_bridge(
     state: &AppState,
@@ -279,33 +343,122 @@ fn enforce_bridge(
     if decision.allowed {
         Ok(())
     } else {
-        Err(err(StatusCode::FORBIDDEN, decision.reason))
+        Err(CloudResponse::error(StatusCode::FORBIDDEN, NOT_PERMITTED))
     }
 }
 
-async fn healthz() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "service": "blut-web" }))
+pub(crate) async fn healthz() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        r#"{"ok":true,"service":"blut-web"}"#,
+    )
+        .into_response()
 }
 
-/// Whether the export boundary allows the job `id`: refused (400) when the
-/// id could not name a job directory, a 404 when the job is unknown or
-/// withheld.
-pub(crate) async fn exportable_job(state: &AppState, id: &str) -> Result<PathBuf, Response> {
-    if !valid_name(id) {
-        return Err(err(StatusCode::BAD_REQUEST, "invalid job id"));
+// ── the readers no export calls (docs/EXPORT_BOUNDARY.md §7.1) ─────
+
+/// The jobs on this host, each admitted by `boundary` or left out: the
+/// one place the web reads the job list, which is local
+/// (`clippy.toml`'s `disallowed-methods`).
+fn admitted_jobs(
+    boundary: &ExportBoundary<'_>,
+) -> blut::error::Result<Vec<(Open<token::Job>, Admitted<JobRow>)>> {
+    #[allow(clippy::disallowed_methods)] // each summary is admitted here
+    let summaries = blut::jobs::list_jobs()?;
+    let mut out = Vec::new();
+    for summary in summaries {
+        let Some(job) = boundary.admit_job(&summary.id)? else {
+            continue;
+        };
+        if let Some(row) = boundary.admit(JobRow(summary))? {
+            out.push((job, row));
+        }
     }
-    let dir = stores(state)?.jobs.join(id);
-    let job = id.to_string();
-    let allowed = exported(state, move |b| b.allows(blut::export::Subject::Job(&job))).await?;
-    if !allowed || !dir.is_dir() {
-        return Err(err(StatusCode::NOT_FOUND, NO_SUCH_JOB));
+    Ok(out)
+}
+
+/// The stage names an export may show. Empty until a vocabulary is drawn
+/// from the stage catalog: until then no stage name leaves.
+fn stage_vocabulary() -> Stages {
+    Stages::default()
+}
+
+// ── jobs ───────────────────────────────────────────────────────────
+
+/// A job's summary: admitted for its job.
+struct JobRow(blut::jobs::JobSummary);
+
+impl Admissible for JobRow {
+    fn subjects(&self) -> Vec<Subject<'_>> {
+        vec![Subject::Job(&self.0.id)]
     }
-    Ok(dir)
+}
+
+/// `GET /api/jobs`.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct JobList {
+    jobs: Vec<JobEntry>,
+}
+
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct JobEntry {
+    id: Open<token::Job>,
+    state: Word,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_step: Option<Measure<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_loss: Option<Measure<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_loss: Option<Measure<f32>>,
+}
+
+impl JobEntry {
+    fn of(id: Open<token::Job>, row: &Admitted<JobRow>) -> Self {
+        let summary = &row.row().0;
+        Self {
+            id,
+            state: job_state_word(summary.state),
+            last_step: summary
+                .last_step
+                .map(|_| row.measure(|r: &JobRow| r.0.last_step.unwrap_or_default())),
+            last_loss: summary
+                .last_loss
+                .map(|_| row.measure(|r: &JobRow| r.0.last_loss.unwrap_or_default())),
+            final_loss: summary
+                .final_loss
+                .map(|_| row.measure(|r: &JobRow| r.0.final_loss.unwrap_or_default())),
+        }
+    }
+}
+
+fn job_state_word(state: blut::jobs::JobState) -> Word {
+    use blut::jobs::JobState;
+    match state {
+        JobState::Running => blut_types::word!("running"),
+        JobState::Done => blut_types::word!("done"),
+        JobState::Failed => blut_types::word!("failed"),
+        JobState::Cancelled => blut_types::word!("cancelled"),
+        JobState::Queued => blut_types::word!("queued"),
+        JobState::Paused => blut_types::word!("paused"),
+        _ => blut_types::word!("unknown"),
+    }
+}
+
+pub(crate) async fn jobs(State(state): State<AppState>) -> Response {
+    on_boundary(&state, |_, b| {
+        let jobs = admitted_jobs(b)?
+            .into_iter()
+            .map(|(id, row)| JobEntry::of(id, &row))
+            .collect();
+        Ok(CloudResponse::json(&JobList { jobs }))
+    })
+    .await
+    .unwrap_or_else(|refused| refused)
 }
 
 /// Whether a status line says it carries restricted data: a `data_class`
-/// that is `Restricted`, or that names no class (fail closed). `Public` and
-/// `Internal` may leave the box, as `custody_allows_off_box` rules.
+/// that is `Restricted`, or that names no class (fail closed). Such a line
+/// is withheld whole.
 fn restricted_line(line: &serde_json::Value) -> bool {
     line.get("data_class").is_some_and(|class| {
         class
@@ -315,266 +468,282 @@ fn restricted_line(line: &serde_json::Value) -> bool {
     })
 }
 
-async fn jobs(State(state): State<AppState>) -> Response {
-    let listed = exported(&state, |b| {
-        let mut list = blut::jobs::list_jobs()?;
-        let mut kept = Vec::new();
-        for job in list.drain(..) {
-            if b.allows(blut::export::Subject::Job(&job.id))? {
-                kept.push(job);
-            }
-        }
-        export_json(b, &kept)
-    })
-    .await;
-    listed.unwrap_or_else(|response| response)
+/// The export lines of the status lines `lines` of the admitted `job`.
+fn export_lines<'a>(
+    job: &Open<token::Job>,
+    lines: impl Iterator<Item = &'a str>,
+    stages: &Stages,
+) -> Vec<ExportLine<Open<token::Job>, Stages>> {
+    lines
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|line| !restricted_line(line))
+        .filter_map(|line| ExportLine::of(job.clone(), &line, stages))
+        .collect()
 }
 
 #[derive(serde::Deserialize)]
-struct TailQuery {
+pub(crate) struct TailQuery {
     tail: Option<usize>,
 }
 
-async fn job_status(
-    State(state): State<AppState>,
-    AxPath(id): AxPath<String>,
-    Query(q): Query<TailQuery>,
-) -> Response {
-    let dir = match exportable_job(&state, &id).await {
-        Ok(d) => d,
-        Err(response) => return response,
-    };
-    let path = dir.join("status.jsonl");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return err(StatusCode::NOT_FOUND, "no status stream for job"),
-    };
-    let n = q.tail.unwrap_or(100).min(STATUS_TAIL_CAP);
-    let lines: Vec<serde_json::Value> = text
-        .lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .filter(|line| !restricted_line(line))
-        .take(n)
-        .collect();
-    let lines: Vec<_> = lines.into_iter().rev().collect();
-    exported(&state, move |b| {
-        export_json(b, &serde_json::json!({ "job": id, "events": lines }))
-    })
-    .await
-    .unwrap_or_else(|response| response)
+/// `GET /api/jobs/{id}/status`.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct JobStatus {
+    job: Open<token::Job>,
+    events: Vec<ExportLine<Open<token::Job>, Stages>>,
 }
 
-/// SSE live-tail of a job's `status.jsonl` (ADR 0093 read-only v1). Emits every
-/// complete line already present, then each newly-appended line as it lands, as
-/// `text/event-stream` `data:` frames. Purely a reader — it opens no write path
-/// into the engine; the client dropping the connection drops the stream.
-async fn job_events(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Response {
-    let dir = match exportable_job(&state, &id).await {
-        Ok(d) => d,
-        Err(response) => return response,
+pub(crate) async fn job_status(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+    query: Result<Query<TailQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(q)) = query else {
+        return CloudResponse::error(StatusCode::BAD_REQUEST, INVALID_QUERY);
     };
-    let Ok(stores) = stores(&state) else {
-        return refused();
-    };
-    let path = dir.join("status.jsonl");
-    if !path.is_file() {
-        return err(StatusCode::NOT_FOUND, "no status stream for job");
+    if !valid_name(&id) {
+        return CloudResponse::error(StatusCode::BAD_REQUEST, INVALID_JOB_ID);
     }
-    let stream = async_stream::stream! {
-        // INCREMENTAL byte-offset tail. The previous line-count approach
-        // re-read the WHOLE file every poll: a long run's status.jsonl reaches
-        // several MB, so a single subscriber cost tens of MB/s of pure re-read
-        // forever (measured ~19 MB/s against a 5.8 MB file at this cadence),
-        // and it never stopped once the job finished. Now we seek to the last
-        // position and read only what was appended.
-        //
-        // `carry` holds bytes AFTER the last newline — a writer caught
-        // mid-append never hands a subscriber half a JSON record. Bytes are
-        // only decoded once a line is complete, so a multi-byte character
-        // split across two reads is reassembled rather than mangled. A file
-        // that SHRANK (rotated/truncated) resets to the top, as before.
-        let mut offset: u64 = 0;
-        let mut carry: Vec<u8> = Vec::new();
-        // Set when a record exceeded the cap: its remaining bytes, up to and
-        // including the next newline, belong to a record already abandoned.
-        let mut oversized = false;
+    let n = q.tail.unwrap_or(100).min(STATUS_TAIL_CAP);
+    on_boundary(&state, move |stores, b| {
+        let dir = stores.jobs.join(&id);
+        let Some(job) = b.admit_job(&id)?.filter(|_| dir.is_dir()) else {
+            return Ok(CloudResponse::not_found(NO_SUCH_JOB));
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join("status.jsonl")) else {
+            return Ok(CloudResponse::not_found(NO_STATUS));
+        };
+        let mut events = export_lines(&job, text.lines().rev(), &stage_vocabulary());
+        events.truncate(n);
+        events.reverse();
+        Ok(CloudResponse::json(&JobStatus { job, events }))
+    })
+    .await
+    .unwrap_or_else(|refused| refused)
+}
+
+/// The incremental tail of one job's `status.jsonl` behind
+/// `GET /api/jobs/{id}/events`.
+struct Tail {
+    stores: Stores,
+    id: String,
+    path: PathBuf,
+    /// Bytes read so far.
+    offset: u64,
+    /// Bytes after the last newline: a writer caught mid-append never hands
+    /// a subscriber half a record.
+    carry: Vec<u8>,
+    /// Set when a record exceeded the cap: its remaining bytes, up to and
+    /// including the next newline, belong to a record already abandoned.
+    oversized: bool,
+}
+
+impl Tail {
+    /// The complete lines appended since the last read.
+    fn read_appended(&mut self) -> Vec<String> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut complete = Vec::new();
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return complete;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            self.offset = 0; // rotated/truncated — re-emit from the top
+            self.carry.clear();
+        }
+        if len <= self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return complete;
+        }
+        let mut buf = Vec::new();
+        let Ok(n) = f.take(len - self.offset).read_to_end(&mut buf) else {
+            return complete;
+        };
+        self.offset += n as u64;
+        self.carry.extend_from_slice(&buf);
+        while let Some(nl) = self.carry.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = self.carry.drain(..=nl).collect();
+            if self.oversized {
+                self.oversized = false;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end_matches(['\n', '\r']);
+            if !line.is_empty() {
+                complete.push(line.to_string());
+            }
+        }
+        if self.carry.len() > MAX_SSE_PENDING_LINE {
+            self.oversized = true;
+            self.carry.clear();
+        }
+        complete
+    }
+
+    /// The events of the next batch of appended lines, the job admitted
+    /// again for it by a boundary built from the stores as they are now:
+    /// `None`, which ends the stream, once it is withheld or a judgement
+    /// fails.
+    async fn next_batch(mut self) -> Option<(Self, Vec<CloudEvent>)> {
         loop {
-            if let Ok(mut f) = std::fs::File::open(&path) {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                if len < offset {
-                    offset = 0; // rotated/truncated — re-emit from the top
-                    carry.clear();
-                }
-                if len > offset {
-                    use std::io::{Read as _, Seek as _, SeekFrom};
-                    if f.seek(SeekFrom::Start(offset)).is_ok() {
-                        let mut buf = Vec::new();
-                        if let Ok(n) = f.take(len - offset).read_to_end(&mut buf) {
-                            offset += n as u64;
-                            carry.extend_from_slice(&buf);
-                            let mut complete = Vec::new();
-                            while let Some(nl) = carry.iter().position(|&b| b == b'\n') {
-                                let raw: Vec<u8> = carry.drain(..=nl).collect();
-                                // The tail of a record we already abandoned for
-                                // exceeding the cap: drop it WHOLE. Emitting it
-                                // would hand the subscriber a fragment — exactly
-                                // what carrying bytes exists to prevent.
-                                if oversized {
-                                    oversized = false;
-                                    continue;
-                                }
-                                let line = String::from_utf8_lossy(&raw);
-                                let line = line.trim_end_matches(['\n', '\r']);
-                                if !line.is_empty() {
-                                    complete.push(line.to_string());
-                                }
-                            }
-                            // Every batch is judged by a boundary built for it,
-                            // from the stores as they are now, on a blocking
-                            // thread: a job withheld since the stream began
-                            // ends it. The boundary is dropped before anything
-                            // is yielded.
-                            let judged = if complete.is_empty() {
-                                Ok(Vec::new())
-                            } else {
-                                let (stores, id) = (stores.clone(), id.clone());
-                                let batch = tokio::task::spawn_blocking(move || {
-                                    with_boundary(&stores, |b| {
-                                        if !b.allows(blut::export::Subject::Job(&id))? {
-                                            return Ok(None);
-                                        }
-                                        let mut out = Vec::new();
-                                        for line in &complete {
-                                            let Ok(value) =
-                                                serde_json::from_str::<serde_json::Value>(line)
-                                            else {
-                                                continue;
-                                            };
-                                            if restricted_line(&value) {
-                                                continue;
-                                            }
-                                            out.push(b.redact_json_text(line)?);
-                                        }
-                                        Ok(Some(out))
-                                    })
-                                })
-                                .await;
-                                match batch {
-                                    Ok(Ok(Some(lines))) => Ok(lines),
-                                    _ => Err(()),
-                                }
-                            };
-                            match judged {
-                                Ok(lines) => {
-                                    for line in lines {
-                                        yield Ok::<_, std::convert::Infallible>(
-                                            axum::response::sse::Event::default().data(line),
-                                        );
-                                    }
-                                }
-                                Err(()) => return,
-                            }
-                            // A writer that never terminates a line must not
-                            // grow this buffer without bound. Abandon the record
-                            // and skip through its terminator.
-                            if carry.len() > MAX_SSE_PENDING_LINE {
-                                oversized = true;
-                                carry.clear();
-                            }
-                        }
-                    }
-                }
+            let complete = self.read_appended();
+            if !complete.is_empty() {
+                let (stores, id) = (self.stores.clone(), self.id.clone());
+                let batch = tokio::task::spawn_blocking(move || {
+                    with_boundary(&stores, |b| {
+                        let Some(job) = b.admit_job(&id)? else {
+                            return Ok(None);
+                        };
+                        let lines = export_lines(
+                            &job,
+                            complete.iter().map(String::as_str),
+                            &stage_vocabulary(),
+                        );
+                        Ok(Some(
+                            lines
+                                .iter()
+                                .filter_map(|line| CloudEvent::of(line).ok())
+                                .collect::<Vec<_>>(),
+                        ))
+                    })
+                })
+                .await;
+                return match batch {
+                    Ok(Ok(Some(events))) => Some((self, events)),
+                    _ => None,
+                };
             }
             tokio::time::sleep(SSE_POLL).await;
         }
-    };
-    axum::response::sse::Sse::new(stream)
-        .keep_alive(axum::response::sse::KeepAlive::default())
-        .into_response()
+    }
 }
+
+/// SSE live-tail of a job's `status.jsonl` (ADR 0093 read-only v1): every
+/// complete line already present, then each appended line as it lands, as
+/// export lines. INCREMENTAL byte-offset tail: a long run's status file
+/// reaches several MB, and a re-read per poll cost tens of MB/s.
+pub(crate) async fn job_events(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if !valid_name(&id) {
+        return CloudResponse::error(StatusCode::BAD_REQUEST, INVALID_JOB_ID);
+    }
+    let opened = on_boundary(&state, move |stores, b| {
+        let path = stores.jobs.join(&id).join("status.jsonl");
+        if b.admit_job(&id)?.is_none() || !stores.jobs.join(&id).is_dir() {
+            return Ok(Err(CloudResponse::not_found(NO_SUCH_JOB)));
+        }
+        if !path.is_file() {
+            return Ok(Err(CloudResponse::not_found(NO_STATUS)));
+        }
+        Ok(Ok(Tail {
+            stores: stores.clone(),
+            id,
+            path,
+            offset: 0,
+            carry: Vec::new(),
+            oversized: false,
+        }))
+    })
+    .await;
+    match opened {
+        Ok(Ok(tail)) => CloudResponse::events(tail, Tail::next_batch),
+        Ok(Err(answer)) | Err(answer) => answer,
+    }
+}
+
+// ── lineage ────────────────────────────────────────────────────────
+
+/// `GET /api/lineage/{graph,card,diff}/…`: the lineage views' typed forms
+/// are the views' builders (docs/EXPORT_BOUNDARY.md §7.4). Until they are
+/// here, nothing of a lineage view leaves: its local form is no cloud type.
+pub(crate) async fn lineage_view() -> Response {
+    CloudResponse::refused()
+}
+
+// ── model pointers ─────────────────────────────────────────────────
 
 #[derive(serde::Deserialize)]
-struct GraphQuery {
-    format: Option<String>,
-}
-
-async fn lineage_graph(
-    State(state): State<AppState>,
-    AxPath(hash): AxPath<String>,
-    Query(q): Query<GraphQuery>,
-) -> Response {
-    exported(&state, move |b| {
-        Ok(match b.graph(&hash)? {
-            blut::export::Found::Shown(graph) => match q.format.as_deref() {
-                Some("dot") => export_text(b, &graph.to_dot(), "text/plain; charset=utf-8")?,
-                _ => export_json(b, &graph)?,
-            },
-            _ => err(StatusCode::NOT_FOUND, UNKNOWN_ARTIFACT),
-        })
-    })
-    .await
-    .unwrap_or_else(|response| response)
-}
-
-/// `GET /api/lineage/card/{hash}`: the card `blut lineage card` exports,
-/// licences included (one builder, [`blut::export::ExportBoundary::card`]).
-async fn lineage_card(State(state): State<AppState>, AxPath(hash): AxPath<String>) -> Response {
-    exported(&state, move |b| {
-        Ok(match b.card(&hash)? {
-            blut::export::Found::Shown(card) => export_json(b, &card)?,
-            _ => err(StatusCode::NOT_FOUND, UNKNOWN_ARTIFACT),
-        })
-    })
-    .await
-    .unwrap_or_else(|response| response)
-}
-
-async fn lineage_diff(
-    State(state): State<AppState>,
-    AxPath((a, b_id)): AxPath<(String, String)>,
-) -> Response {
-    exported(&state, move |b| {
-        Ok(match b.diff(&a, &b_id)? {
-            blut::export::Found::Shown(diff) => export_json(b, &diff)?,
-            _ => err(StatusCode::NOT_FOUND, UNKNOWN_RUN),
-        })
-    })
-    .await
-    .unwrap_or_else(|response| response)
-}
-
-#[derive(serde::Deserialize)]
-struct ModelQuery {
+pub(crate) struct ModelQuery {
     tenant: Option<String>,
+}
+
+/// The grammar of a model pointer: `model://NAME@ALIAS`, each part an
+/// [`Ident`].
+struct PointerUri;
+
+impl Grammar for PointerUri {
+    fn admits(text: &str) -> bool {
+        text.strip_prefix("model://")
+            .and_then(|rest| rest.split_once('@'))
+            .is_some_and(|(name, alias)| Ident::admits(name) && Ident::admits(alias))
+    }
+}
+
+/// A move of a pointer: admitted for the model it moved to.
+struct Moved {
+    tenant: String,
+    entry: blut::model_registry::HistoryEntry,
+}
+
+impl Admissible for Moved {
+    fn subjects(&self) -> Vec<Subject<'_>> {
+        vec![Subject::Model {
+            tenant: &self.tenant,
+            hash: &self.entry.model_hash,
+        }]
+    }
+}
+
+/// `GET /api/models/{name}/{alias}`.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct Pointer {
+    pointer: Name<PointerUri>,
+    tenant: Open<token::Tenant>,
+    hash: Open<token::Model>,
+    history: Vec<PointerMove>,
+}
+
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct PointerMove {
+    hash: Open<token::Model>,
+    moved_at: Measure<i64>,
 }
 
 /// `GET /api/models/{name}/{alias}[?tenant=<t>]` — the pointer's hash + audit
 /// trail. The tenant defaults to `default`, the tenant `blut model` writes to;
 /// records from the older `shared` default stay reachable with
-/// `?tenant=shared`. The pointer is served only when the export boundary
-/// allows its model in that tenant, and each history entry likewise; else the
-/// same 404 as an absent pointer (ADR 0061/0096).
-async fn model_pointer(
+/// `?tenant=shared`. The pointer is served only when the boundary admits its
+/// tenant and its model, and each history entry likewise; else the same 404
+/// as an absent pointer (ADR 0061/0096).
+pub(crate) async fn model_pointer(
     State(state): State<AppState>,
     AxPath((name, alias)): AxPath<(String, String)>,
-    Query(q): Query<ModelQuery>,
+    query: Result<Query<ModelQuery>, QueryRejection>,
 ) -> Response {
+    let Ok(Query(q)) = query else {
+        return CloudResponse::error(StatusCode::BAD_REQUEST, INVALID_QUERY);
+    };
     let tenant = match q.tenant.as_deref() {
         None => blut::tenant::Tenant::default(),
         Some(raw) => match blut::tenant::Tenant::parse(raw) {
             Some(t) => t,
-            None => return err(StatusCode::BAD_REQUEST, "invalid tenant"),
+            None => {
+                return CloudResponse::error(
+                    StatusCode::BAD_REQUEST,
+                    blut_types::template!("invalid tenant"),
+                );
+            }
         },
-    };
-    let tenant = tenant.to_string();
-    let Ok(stores) = stores(&state) else {
-        return refused();
-    };
-    let shown = exported(&state, move |b| {
-        if !b.allows(blut::export::Subject::Tenant(&tenant))? {
+    }
+    .to_string();
+    let shown = on_boundary(&state, move |stores, b| {
+        let Some(pointer) = Name::<PointerUri>::parse(&format!("model://{name}@{alias}")) else {
             return Ok(None);
-        }
+        };
+        let Some(open_tenant) = b.admit_tenant(&tenant) else {
+            return Ok(None);
+        };
         // READ-ONLY: a GET never creates `registry.db` or adds tables to it.
         // No file, or a file only the plan registry has used, has no pointers.
         let Some(conn) = blut::model_registry::open_read_only(&stores.models)? else {
@@ -591,91 +760,240 @@ async fn model_pointer(
         else {
             return Ok(None);
         };
-        let model = |hash: &str| {
-            b.allows(blut::export::Subject::Model {
-                tenant: &tenant,
-                hash,
-            })
-        };
-        if !model(&resolved)? {
+        let Some(hash) = b.admit_model(&tenant, &resolved)? else {
             return Ok(None);
-        }
+        };
         let mut history = Vec::new();
-        for h in blut::model_registry::history(&conn, &tenant, &name, &alias)? {
-            if model(&h.model_hash)? {
-                history.push(serde_json::json!({ "hash": h.model_hash, "moved_at": h.moved_at }));
+        for entry in blut::model_registry::history(&conn, &tenant, &name, &alias)? {
+            let Some(moved_to) = b.admit_model(&tenant, &entry.model_hash)? else {
+                continue;
+            };
+            let moved = Moved {
+                tenant: tenant.clone(),
+                entry,
+            };
+            if let Some(row) = b.admit(moved)? {
+                history.push(PointerMove {
+                    hash: moved_to,
+                    moved_at: row.measure(|m: &Moved| m.entry.moved_at),
+                });
             }
         }
-        export_json(
-            b,
-            &serde_json::json!({
-                "pointer": format!("model://{name}@{alias}"),
-                "tenant": tenant,
-                "hash": resolved,
-                "history": history,
-            }),
-        )
-        .map(Some)
+        Ok(Some(Pointer {
+            pointer,
+            tenant: open_tenant,
+            hash,
+            history,
+        }))
     })
     .await;
     match shown {
-        Ok(Some(response)) => response,
-        Ok(None) => err(StatusCode::NOT_FOUND, NO_SUCH_POINTER),
-        Err(response) => response,
+        Ok(Some(pointer)) => CloudResponse::json(&pointer),
+        Ok(None) => CloudResponse::not_found(NO_SUCH_POINTER),
+        Err(refused) => refused,
     }
 }
 
 // ── cost dashboards (ADR 0098) ─────────────────────────────────────
 
+/// The providers a cost row may name on an export.
+struct Providers;
+
+impl Providers {
+    const KNOWN: &'static [&'static str] = &[
+        blut::cost::LOCAL_PROVIDER,
+        "aws",
+        "gcp",
+        "azure",
+        "lambda",
+        "runpod",
+        "vast",
+        "modal",
+        "slurm",
+        "k8s",
+        "ray",
+    ];
+}
+
+impl Vocabulary for Providers {
+    fn contains(&self, word: &str) -> bool {
+        Self::KNOWN.contains(&word)
+    }
+}
+
+/// A ledger row: admitted for its tenant and its job.
+struct CostLine(blut::cost::CostRow);
+
+impl Admissible for CostLine {
+    fn subjects(&self) -> Vec<Subject<'_>> {
+        vec![
+            Subject::Tenant(&self.0.tenant),
+            Subject::Job(&self.0.run_id),
+        ]
+    }
+}
+
+fn micros(line: &CostLine) -> i64 {
+    line.0.micros.0
+}
+
+/// The spend a forecast is drawn from: every admitted line, so it is
+/// admitted for every one of their subjects.
+struct Spend {
+    lines: Vec<(String, String)>,
+    forecast: blut::cost::Forecast,
+}
+
+impl Admissible for Spend {
+    fn subjects(&self) -> Vec<Subject<'_>> {
+        self.lines
+            .iter()
+            .flat_map(|(tenant, run)| [Subject::Tenant(tenant), Subject::Job(run)])
+            .collect()
+    }
+}
+
+/// `GET /api/cost`.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct Cost {
+    rollup: CostRollup,
+    forecast: Option<CostForecast>,
+}
+
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct CostRollup {
+    by_run: std::collections::BTreeMap<Open<token::Job>, Agg<i64>>,
+    by_tenant: std::collections::BTreeMap<Open<token::Tenant>, Agg<i64>>,
+    by_provider: std::collections::BTreeMap<Label<Providers>, Agg<i64>>,
+    total: Agg<i64>,
+    rows: Agg<u64>,
+}
+
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct CostForecast {
+    spent: Measure<i64>,
+    projected_total: Option<Measure<i64>>,
+    progress: Measure<f64>,
+    projected_over_cap: Measure<bool>,
+}
+
+/// Sums of `rows`, sorted by `key`, per run of equal keys: each named by
+/// `name` of its first row, and left out when that is `None`.
+fn grouped<K: Ord + Clone, N: Ord>(
+    rows: &mut [Admitted<CostLine>],
+    key: fn(&CostLine) -> K,
+    mut name: impl FnMut(&CostLine) -> blut::error::Result<Option<N>>,
+) -> blut::error::Result<std::collections::BTreeMap<N, Agg<i64>>> {
+    rows.sort_by_key(|row| key(row.row()));
+    let mut out = std::collections::BTreeMap::new();
+    let mut start = 0;
+    while start < rows.len() {
+        let first = key(rows[start].row());
+        let end = start
+            + rows[start..]
+                .iter()
+                .take_while(|row| key(row.row()) == first)
+                .count();
+        if let Some(named) = name(rows[start].row())? {
+            out.insert(named, Agg::sum(&rows[start..end], micros));
+        }
+        start = end;
+    }
+    Ok(out)
+}
+
 /// `GET /api/cost` — spend rolled up per run, per tenant, and per provider,
 /// plus a linear burn forecast when `?progress=` is supplied.
 ///
-/// Custody: this is an EXPORT surface, so a row is summed only when the
-/// export boundary allows its tenant and, when the row names a job, that
-/// job. Nothing says how many rows were left out. The rollup ARITHMETIC comes
-/// from `blut_types::cost`, the implementation the engine's budget guard
-/// uses, but over the rows an export may show: where the boundary withholds
-/// a job of an open tenant (a run that read restricted data, or one it
-/// cannot judge), the dashboard's total for that tenant is below the spend
-/// the guard (ADR 0098) counts, which includes it.
-async fn cost_report(State(state): State<AppState>, Query(q): Query<CostQuery>) -> Response {
-    exported(&state, move |b| {
+/// Custody: an EXPORT, so a row is summed only when the boundary admits its
+/// tenant and its job; a row whose run id is not a job's names nothing the
+/// boundary can admit, and is dropped. Nothing says how many rows were left
+/// out. The arithmetic is `blut_types::cost`'s, the engine's budget guard's,
+/// over the admitted rows: where the boundary withholds a job of an open
+/// tenant, the dashboard's total for that tenant is below the spend the
+/// guard (ADR 0098) counts.
+pub(crate) async fn cost_report(
+    State(state): State<AppState>,
+    query: Result<Query<CostQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(q)) = query else {
+        return CloudResponse::error(StatusCode::BAD_REQUEST, INVALID_QUERY);
+    };
+    on_boundary(&state, move |_, b| {
         let ledger = blut::cost::default_ledger_path();
-        let rows = blut::cost::read_ledger(&ledger);
-        let mut exportable = Vec::new();
-        for row in rows {
-            let names_job = blut::export::looks_like_job_id(&row.run_id);
-            if b.allows(blut::export::Subject::Tenant(&row.tenant))?
-                && (!names_job || b.allows(blut::export::Subject::Job(&row.run_id))?)
-            {
-                exportable.push(row);
+        let mut rows = Vec::new();
+        for row in blut::cost::read_ledger(&ledger) {
+            if !blut::export::looks_like_job_id(&row.run_id) {
+                continue;
+            }
+            if let Some(admitted) = b.admit(CostLine(row))? {
+                rows.push(admitted);
             }
         }
-        let summary = blut::cost::rollup(&exportable);
-        let cap = match q.cap_cents {
-            Some(cents) if cents > 0 => {
-                blut::cost::BudgetCap(blut::cost::Micros::from_cents(cents))
+        let total = Agg::sum(&rows, micros);
+        let count = Agg::count(&rows, |_| true);
+        let by_run = grouped(
+            &mut rows,
+            |l| l.0.run_id.clone(),
+            |l| b.admit_job(&l.0.run_id),
+        )?;
+        let by_tenant = grouped(
+            &mut rows,
+            |l| l.0.tenant.clone(),
+            |l| Ok(b.admit_tenant(&l.0.tenant)),
+        )?;
+        let by_provider = grouped(
+            &mut rows,
+            |l| l.0.provider.clone(),
+            |l| Ok(Label::lookup(&Providers, &l.0.provider)),
+        )?;
+        let forecast = match q.progress {
+            Some(progress) if !rows.is_empty() => {
+                let cap = match q.cap_cents {
+                    Some(cents) if cents > 0 => {
+                        blut::cost::BudgetCap(blut::cost::Micros::from_cents(cents))
+                    }
+                    // Absent cap reads as REFUSE_ALL, matching the guard (ADR 0098).
+                    _ => blut::cost::BudgetCap::REFUSE_ALL,
+                };
+                let spent = blut::cost::Micros(total.get());
+                let spend = Spend {
+                    lines: rows
+                        .iter()
+                        .map(|r| (r.row().0.tenant.clone(), r.row().0.run_id.clone()))
+                        .collect(),
+                    forecast: blut::cost::forecast(spent, progress, cap),
+                };
+                b.admit(spend)?.map(|spend| CostForecast {
+                    spent: spend.measure(|s: &Spend| s.forecast.spent.0),
+                    projected_total: spend.row().forecast.projected_total.map(|_| {
+                        spend.measure(|s: &Spend| {
+                            s.forecast.projected_total.map(|m| m.0).unwrap_or_default()
+                        })
+                    }),
+                    progress: spend.measure(|s: &Spend| s.forecast.progress),
+                    projected_over_cap: spend.measure(|s: &Spend| s.forecast.projected_over_cap),
+                })
             }
-            // Absent cap reads as REFUSE_ALL, matching the guard (ADR 0098).
-            _ => blut::cost::BudgetCap::REFUSE_ALL,
+            _ => None,
         };
-        let forecast = q
-            .progress
-            .map(|p| blut::cost::forecast(summary.total, p, cap));
-        export_json(
-            b,
-            &serde_json::json!({
-                "rollup": summary,
-                "forecast": forecast,
-            }),
-        )
+        Ok(CloudResponse::json(&Cost {
+            rollup: CostRollup {
+                by_run,
+                by_tenant,
+                by_provider,
+                total,
+                rows: count,
+            },
+            forecast,
+        }))
     })
     .await
-    .unwrap_or_else(|response| response)
+    .unwrap_or_else(|refused| refused)
 }
 
 #[derive(serde::Deserialize)]
-struct CostQuery {
+pub(crate) struct CostQuery {
     progress: Option<f64>,
     cap_cents: Option<i64>,
 }
@@ -686,7 +1004,7 @@ struct CostQuery {
 /// covers `<unix-seconds>.<raw-body>` and arrives as
 /// `X-Blut-Signature: sha256=<hex>` plus `X-Blut-Timestamp`. The trigger's key
 /// is a `SecretRef` in the same configuration sensord consumes.
-async fn webhook_event(
+pub(crate) async fn webhook_event(
     State(state): State<AppState>,
     AxPath(trigger): AxPath<String>,
     headers: HeaderMap,
@@ -874,18 +1192,32 @@ fn valid_name(s: &str) -> bool {
 }
 
 #[derive(serde::Deserialize)]
-struct RunRequest {
+pub(crate) struct RunRequest {
     recipe: String,
     /// Recipe args, forwarded verbatim as `--args <json>`. Must be an object.
     #[serde(default)]
     args: Option<serde_json::Value>,
 }
 
-async fn run_recipe(
+/// What a launch answers: fixed text, never the CLI's output.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct Launched {
+    launch: Template,
+}
+
+/// `POST /api/jobs`: run a recipe. Judged first, with the folder the CLI
+/// runs in as the base its relative paths name files under, then run as
+/// `recipe run --require-open`, so the CLI's own judgement is the authority:
+/// the answer waits for its verdict ([`cli_verdict`]), and its refusal
+/// ([`EXIT_NOT_OPEN`]) is 403 with fixed text. A CLI that says nothing
+/// within [`LAUNCH_VERDICT_WAIT`] is answered 202 `judging`, never
+/// `started`. No CLI output is relayed (its log stays beside the audit
+/// trail).
+pub(crate) async fn run_recipe(
     State(state): State<AppState>,
     axum::Extension(MaybePrincipal(principal)): axum::Extension<MaybePrincipal>,
     axum::Extension(bridge): axum::Extension<Bridge>,
-    Json(req): Json<RunRequest>,
+    request: Result<Json<RunRequest>, JsonRejection>,
 ) -> Response {
     if let Err(deny) = enforce_bridge(
         &state,
@@ -895,81 +1227,83 @@ async fn run_recipe(
     ) {
         return deny;
     }
+    let Ok(Json(req)) = request else {
+        return CloudResponse::error(
+            StatusCode::BAD_REQUEST,
+            blut_types::template!("not a run request"),
+        );
+    };
     if !valid_name(&req.recipe) {
-        return err(StatusCode::BAD_REQUEST, "invalid recipe name");
+        return CloudResponse::error(
+            StatusCode::BAD_REQUEST,
+            blut_types::template!("invalid recipe name"),
+        );
     }
     let args = req.args.unwrap_or_else(|| serde_json::json!({}));
     if !args.is_object() {
-        return err(StatusCode::BAD_REQUEST, "args must be a JSON object");
+        return CloudResponse::error(
+            StatusCode::BAD_REQUEST,
+            blut_types::template!("args must be a JSON object"),
+        );
     }
-    // The launch custody: a launch from the web runs in `default`, and may
-    // not carry a restriction marker or read restricted data (an argument
-    // naming a restricted record's path or bytes, or a withheld run). A
-    // relative path names one in the folder the CLI runs in: the GUI's
-    // launcher's, else this server's.
-    let launch_dir = match bridge.command(&state) {
-        Ok(cmd) => cmd.get_current_dir().map(std::path::Path::to_path_buf),
-        Err(e) => {
-            return err(
-                StatusCode::BAD_GATEWAY,
-                format!("exec {} failed: {e}", bridge.cli(&state).display()),
-            );
-        }
+    let Ok(mut cmd) = bridge.command(&state) else {
+        return CloudResponse::error(StatusCode::BAD_GATEWAY, NOT_STARTED);
     };
-    let judged = args.clone();
-    let restricted = exported(&state, move |b| match &launch_dir {
-        Some(dir) => b.launch_restricted_in_dir(&blut::tenant::Tenant::default(), &judged, dir),
-        None => b.launch_restricted(&judged),
-    })
-    .await;
-    match restricted {
-        Ok(false) => {}
-        Ok(true) => {
-            return err(
-                StatusCode::FORBIDDEN,
-                "this launch reads restricted data; run it on this host's CLI",
-            );
-        }
-        Err(response) => return response,
+    // The base: the folder the CLI runs in, the GUI's launcher's or this
+    // server's.
+    let base = match cmd.get_current_dir() {
+        Some(dir) => dir.to_path_buf(),
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(_) => return CloudResponse::refused(),
+        },
+    };
+    let judged = serde_json::json!({ "recipe": req.recipe, "args": args });
+    match on_boundary(&state, move |_, b| launch_is_open(b, &judged, &base)).await {
+        Ok(true) => {}
+        Ok(false) => return CloudResponse::error(StatusCode::FORBIDDEN, LAUNCH_REFUSED),
+        Err(refused) => return refused,
     }
     // Launch DETACHED through the CLI — the run must outlive this server, and
     // args travel as one argv element (never a shell), so there is nothing to
     // inject into. Output goes to a per-launch log beside the audit trail.
-    let launch_dir = state
+    let logs = state
         .audit_path
         .parent()
         .map(|d| d.join("web-launches"))
         .unwrap_or_else(|| PathBuf::from("web-launches"));
-    if let Err(e) = std::fs::create_dir_all(&launch_dir) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    let stamp = std::time::SystemTime::now()
+    let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let log_path = launch_dir.join(format!("{stamp}-{}.log", req.recipe));
-    let log = match std::fs::File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let log_err = match log.try_clone() {
-        Ok(f) => f,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let mut cmd = match bridge.command(&state) {
-        Ok(cmd) => cmd,
-        Err(e) => {
-            return err(
-                StatusCode::BAD_GATEWAY,
-                format!("exec {} failed: {e}", bridge.cli(&state).display()),
-            );
-        }
+    // A log of its own, never one another launch writes to: the verdict is
+    // read from it.
+    let mut nonce = [0u8; 8];
+    if getrandom::getrandom(&mut nonce).is_err() {
+        return CloudResponse::error(StatusCode::INTERNAL_SERVER_ERROR, NOT_STARTED);
+    }
+    let log_path = logs.join(format!(
+        "{started}-{}-{}.log",
+        faster_hex::hex_string(&nonce),
+        req.recipe
+    ));
+    let log = std::fs::create_dir_all(&logs)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&log_path)
+        })
+        .and_then(|log| Ok((log.try_clone()?, log)));
+    let Ok((log, log_err)) = log else {
+        return CloudResponse::error(StatusCode::INTERNAL_SERVER_ERROR, NOT_STARTED);
     };
     cmd.arg("recipe")
         .arg("run")
         .arg(&req.recipe)
         .arg("--args")
         .arg(args.to_string())
+        .arg(REQUIRE_OPEN)
         .stdin(std::process::Stdio::null())
         .stdout(log)
         .stderr(log_err);
@@ -978,27 +1312,48 @@ async fn run_recipe(
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0); // survive this server's exit / signals
     }
-    match cmd.spawn() {
-        Ok(child) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({
-                "spawned": true,
-                "recipe": req.recipe,
-                "pid": child.id(),
-            })),
-        )
-            .into_response(),
-        Err(_) => err(StatusCode::BAD_GATEWAY, "the launch could not be started"),
+    let Ok(mut child) = tokio::process::Command::from(cmd).spawn() else {
+        return CloudResponse::error(StatusCode::BAD_GATEWAY, NOT_STARTED);
+    };
+    // The CLI judges the launch before it starts anything, and says so.
+    let verdict = cli_verdict(&mut child, &log_path, LAUNCH_VERDICT_WAIT).await;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        // Reap it when it ends; it outlives this answer.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+    let launched =
+        |launch: Template| CloudResponse::json_with(StatusCode::ACCEPTED, &Launched { launch });
+    match verdict {
+        Ok(CliVerdict::Refused) => CloudResponse::error(StatusCode::FORBIDDEN, LAUNCH_REFUSED),
+        Ok(CliVerdict::Failed) => CloudResponse::error(
+            StatusCode::BAD_GATEWAY,
+            blut_types::template!("the launch failed; its log is on this host"),
+        ),
+        Err(_) => CloudResponse::error(StatusCode::BAD_GATEWAY, NOT_STARTED),
+        Ok(CliVerdict::Open) => launched(blut_types::template!("started")),
+        Ok(CliVerdict::Pending) => launched(blut_types::template!("judging")),
     }
 }
 
 #[derive(serde::Deserialize)]
-struct CancelRequest {
+pub(crate) struct CancelRequest {
     /// Grace period before SIGKILL, e.g. `"10s"` (the CLI's default).
     grace: Option<String>,
 }
 
-async fn cancel_job(
+/// What a cancel answers: the admitted job and fixed text.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct Cancelled {
+    job: Open<token::Job>,
+    message: Template,
+}
+
+/// `POST /api/jobs/{id}/cancel`: the job is resolved among the jobs the
+/// boundary admits (its id, or a prefix of exactly one): the CLI's own
+/// matching would see the withheld jobs too, and its errors name them.
+pub(crate) async fn cancel_job(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
     axum::Extension(MaybePrincipal(principal)): axum::Extension<MaybePrincipal>,
@@ -1006,45 +1361,39 @@ async fn cancel_job(
     body: Option<Json<CancelRequest>>,
 ) -> Response {
     if !valid_name(&id) {
-        return err(StatusCode::BAD_REQUEST, "invalid job id");
+        return CloudResponse::error(StatusCode::BAD_REQUEST, INVALID_JOB_ID);
     }
     let grace = body.and_then(|Json(b)| b.grace);
     if let Some(g) = &grace
         && (g.is_empty() || !g.chars().all(|c| c.is_ascii_alphanumeric()))
     {
-        return err(StatusCode::BAD_REQUEST, "invalid grace duration");
+        return CloudResponse::error(
+            StatusCode::BAD_REQUEST,
+            blut_types::template!("invalid grace duration"),
+        );
     }
-    // The job is resolved here, among the jobs the boundary allows: its id,
-    // or a prefix of exactly one. The CLI's own matching would see the
-    // withheld jobs too, and its errors name them.
-    let wanted = id.clone();
-    let resolved = exported(&state, move |b| {
-        let id = wanted;
+    let resolved = on_boundary(&state, move |_, b| {
         let mut matches = Vec::new();
-        for job in blut::jobs::list_jobs()? {
-            if (job.id == id || job.id.starts_with(&id))
-                && b.allows(blut::export::Subject::Job(&job.id))?
-            {
-                if job.id == id {
-                    matches = vec![job.id];
-                    break;
-                }
-                matches.push(job.id);
+        for (job, _) in admitted_jobs(b)? {
+            if job.as_str() == id {
+                matches = vec![job];
+                break;
+            }
+            if job.as_str().starts_with(&id) {
+                matches.push(job);
             }
         }
         // The tenant the one match runs in.
         let tenant = match matches.as_slice() {
-            [one] => b.job_tenant(one)?,
+            [one] => b.job_tenant(one.as_str())?,
             _ => None,
         };
         Ok((matches, tenant))
     })
     .await;
     let (job, target) = match resolved {
-        Ok((matches, Some(tenant))) if matches.len() == 1 => {
-            (matches.into_iter().next().unwrap_or_default(), tenant)
-        }
-        Ok((matches, _)) if matches.len() > 1 => {
+        Ok((mut matches, Some(tenant))) if matches.len() == 1 => (matches.remove(0), tenant),
+        Ok((matches, _)) => {
             // Audited like every attempt, then refused.
             if let Err(deny) = enforce_bridge(
                 &state,
@@ -1054,26 +1403,18 @@ async fn cancel_job(
             ) {
                 return deny;
             }
-            return err(
-                StatusCode::BAD_REQUEST,
-                "that is a prefix of several jobs; give more of the id",
-            );
+            return if matches.len() > 1 {
+                CloudResponse::error(
+                    StatusCode::BAD_REQUEST,
+                    blut_types::template!("that is a prefix of several jobs; give more of the id"),
+                )
+            } else {
+                CloudResponse::not_found(NO_SUCH_JOB)
+            };
         }
-        Ok(_) => {
-            // Unknown or withheld: the attempt is audited, then the same 404.
-            if let Err(deny) = enforce_bridge(
-                &state,
-                principal.as_ref(),
-                blut::rbac::Action::Cancel,
-                &blut::tenant::Tenant::default(),
-            ) {
-                return deny;
-            }
-            return err(StatusCode::NOT_FOUND, NO_SUCH_JOB);
-        }
-        Err(response) => return response,
+        Err(refused) => return refused,
     };
-    // Authorised against the job's own tenant (an allowed job's is never
+    // Authorised against the job's own tenant (an admitted job's is never
     // restricted).
     if let Err(deny) = enforce_bridge(
         &state,
@@ -1083,40 +1424,31 @@ async fn cancel_job(
     ) {
         return deny;
     }
-    // The CLI the bridge starts, as a launch does (see [`Bridge`]).
-    let mut cmd = match bridge.command(&state) {
-        Ok(cmd) => tokio::process::Command::from(cmd),
-        Err(e) => {
-            return err(
-                StatusCode::BAD_GATEWAY,
-                format!("exec {} failed: {e}", bridge.cli(&state).display()),
-            );
-        }
+    let Ok(cmd) = bridge.command(&state) else {
+        return CloudResponse::error(StatusCode::BAD_GATEWAY, NOT_STARTED);
     };
-    cmd.arg("cancel").arg(&job);
+    let mut cmd = tokio::process::Command::from(cmd);
+    cmd.arg("cancel").arg(job.as_str());
     if let Some(g) = grace {
         cmd.arg("--grace").arg(g);
     }
     // The CLI's output is never relayed: it is a local view (C7).
     match cmd.output().await {
-        Ok(out) => {
-            let ok = out.status.success();
-            let status = if ok {
-                StatusCode::OK
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            (
-                status,
-                Json(serde_json::json!({
-                    "ok": ok,
-                    "job": job,
-                    "message": if ok { "cancel requested" } else { "the cancel did not complete" },
-                })),
-            )
-                .into_response()
-        }
-        Err(_) => err(StatusCode::BAD_GATEWAY, "the cancel could not be started"),
+        Ok(out) if out.status.success() => CloudResponse::json(&Cancelled {
+            job,
+            message: blut_types::template!("cancel requested"),
+        }),
+        Ok(_) => CloudResponse::json_with(
+            StatusCode::BAD_GATEWAY,
+            &Cancelled {
+                job,
+                message: blut_types::template!("the cancel did not complete"),
+            },
+        ),
+        Err(_) => CloudResponse::error(
+            StatusCode::BAD_GATEWAY,
+            blut_types::template!("the cancel could not be started"),
+        ),
     }
 }
 
@@ -1132,11 +1464,11 @@ static DASHBOARD: std::sync::LazyLock<pages::Page> = std::sync::LazyLock::new(||
     pages::Page::new(shell, pages::Scripts::SelfWasm)
 });
 
-async fn ui_index() -> Response {
+pub(crate) async fn ui_index() -> Response {
     DASHBOARD.respond()
 }
 
-async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
+pub(crate) async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
     if path == "index.html" {
         return ui_index().await;
     }
@@ -1156,51 +1488,17 @@ async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
 }
 
 /// The read side and the exec bridge, which starts [`AppState::cli`] by the
-/// name given, as in 0.4 (no GUI: see [`build_app`]).
+/// name given, as in 0.4 (no GUI: its routes say it is off; see
+/// [`build_app`]).
 pub fn build_router(state: AppState) -> Router {
-    router(state, Bridge::default())
-}
-
-fn router(state: AppState, bridge: Bridge) -> Router {
-    Router::new()
-        .route("/api/jobs", get(jobs).post(run_recipe))
-        .route("/api/jobs/{id}/status", get(job_status))
-        .route("/api/jobs/{id}/events", get(job_events))
-        .route("/api/jobs/{id}/cancel", post(cancel_job))
-        .route("/api/events/{trigger}", post(webhook_event))
-        .route("/api/cost", get(cost_report))
-        .route("/events/{trigger}", post(webhook_event))
-        .route("/api/lineage/graph/{hash}", get(lineage_graph))
-        .route("/api/lineage/card/{hash}", get(lineage_card))
-        .route("/api/lineage/diff/{a}/{b}", get(lineage_diff))
-        .route("/api/models/{name}/{alias}", get(model_pointer))
-        .route("/api/queue", get(queue::api_queue))
-        .route("/api/exp", get(exp::api_list))
-        .route("/api/exp/{exp}", get(exp::api_board))
-        .route("/api/exp/{exp}/runs", get(exp::api_runs))
-        .route("/api/exp/{exp}/arms/{arm}/curves", get(exp::api_curves))
-        .route(
-            "/api/exp/{exp}/arms/{arm}/scorecard",
-            get(exp::api_scorecard),
-        )
-        .route("/api/exp/{exp}/verdicts", get(exp::api_verdicts))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
-        // Unauthenticated below: liveness + the embedded dashboard SHELL
-        // (static assets carry no data; every read/mutation is `/api`).
-        .route("/healthz", get(healthz))
-        .route("/", get(ui_index))
-        .route("/queue", get(queue::page))
-        .route("/exp", get(exp::page))
-        .route("/plan", get(gui::editor::page))
-        .route("/{*path}", get(ui_asset))
-        .layer(axum::Extension(bridge))
-        .with_state(state)
+    routes::app(state, Bridge::default(), None)
 }
 
 /// The whole server: [`build_router`]'s read side and exec bridge, plus the
 /// 0.5 GUI routes when `gui` is given (`--workspace`), or the routes that
 /// say the GUI is off (docs/GUI.md). With the GUI, the exec bridge starts
-/// the GUI's CLI through the GUI's launcher, as the GUI's runs do.
+/// the GUI's CLI through the GUI's launcher, as the GUI's runs do. Every
+/// route is `routes::ROUTES`'s.
 pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
     match gui {
         Some(gui) => {
@@ -1208,19 +1506,20 @@ pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
                 cli: gui.cli.clone(),
                 launcher: gui.launcher.clone(),
             })));
-            router(state, bridge).merge(gui::router(Arc::new(gui)))
+            routes::app(state, bridge, Some(Arc::new(gui)))
         }
-        None => build_router(state).merge(gui::off_router()),
+        None => build_router(state),
     }
 }
 
 /// Serve `app` on `listener`, recording each connection's peer address for
 /// the GUI guard, which accepts a loopback host name only from a loopback
-/// peer (docs/GUI.md §2).
+/// peer (docs/GUI.md §2). An answer without a stamp is refused here too,
+/// whatever was added to `app` after it was built.
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        routes::served(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
 }
@@ -1232,7 +1531,7 @@ mod tests {
     use axum::http::Request;
     use tower::util::ServiceExt;
 
-    fn state(tokens: Option<blut::rbac::TokenStore>) -> AppState {
+    pub(crate) fn state(tokens: Option<blut::rbac::TokenStore>) -> AppState {
         AppState {
             tokens: tokens.map(Arc::new),
             lineage_path: None,
@@ -1260,20 +1559,59 @@ mod tests {
         )
     }
 
+    /// The local readers fail clippy in this crate: each is in
+    /// `clippy.toml`'s `disallowed-methods`, and every `#[allow]` of one
+    /// sits at an admission site, beside a call it admits row by row.
     #[test]
-    fn every_read_passes_the_one_boundary() {
-        // ADR 0061 tripwire: making this configurable must consciously edit
-        // this test and argue with the clinical hard-block. A boundary over
-        // an empty home allows an unknown artifact by name (D9) and shows it
-        // nowhere: every view finds nothing.
-        let td = tempfile::tempdir().unwrap();
-        let stores = blut::export::Stores::under(td.path());
-        let found = with_boundary(&stores, |b| {
-            assert!(b.allows(blut::export::Subject::Hash(&"a".repeat(64)))?);
-            b.graph(&"a".repeat(64))
-        })
-        .unwrap();
-        assert_eq!(found, blut::export::Found::NotFound);
+    fn local_only_readers_fail_clippy_in_blut_web() {
+        let toml = include_str!("../clippy.toml");
+        for reader in [
+            "blut::jobs::list_jobs",
+            "blut::jobs::read_status",
+            "blut::jobs::read_status_lines",
+            "blut::jobs::tail_log",
+            "blut::jobs::read_tenant",
+            "blut::queue::snapshot",
+            "blut::queue::snapshot_with",
+            "blut::queue::waiting_order",
+            "blut::lineage_db::LineageDb::runs_for_experiment_tenant",
+            "blut::lineage_db::LineageDb::top_runs_by_metric",
+            "blut::lineage_db::LineageDb::metric_series",
+            "blut::lineage_db::LineageDb::final_metrics",
+            "blut::lineage_db::LineageDb::params",
+            "blut::lineage_db::LineageDb::graph_upstream",
+            "blut::lineage_db::LineageDb::model_card",
+            "blut::lineage_db::LineageDb::run_diff",
+            "blut::lineage_db::LineageDb::all_runs",
+        ] {
+            assert!(
+                toml.contains(&format!("path = \"{reader}\"")),
+                "{reader} is not disallowed"
+            );
+        }
+        let sites: Vec<(&str, &str)> = vec![
+            ("lib.rs", include_str!("lib.rs")),
+            ("queue.rs", include_str!("queue.rs")),
+        ];
+        let mut allows = 0;
+        for (file, text) in sites {
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            let lines: Vec<&str> = code.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                if line.contains("allow(clippy::disallowed_methods)") {
+                    allows += 1;
+                    let next = lines.get(i + 1).copied().unwrap_or_default();
+                    assert!(
+                        next.contains("list_jobs()")
+                            || next.contains("snapshot_with(")
+                            || next.contains("waiting_order()"),
+                        "{file}:{}: an allow that admits nothing: {next}",
+                        i + 1
+                    );
+                }
+            }
+        }
+        assert_eq!(allows, 3, "the admission sites");
     }
 
     #[tokio::test]
@@ -1328,7 +1666,7 @@ tenant = "shared"
     }
 
     #[tokio::test]
-    async fn unknown_artifact_is_404_not_500() {
+    async fn a_lineage_view_refuses_until_it_has_a_cloud_type() {
         let td = tempfile::tempdir().unwrap();
         let mut st = state(None);
         st.lineage_path = Some(td.path().join("lineage.db"));
@@ -1341,7 +1679,13 @@ tenant = "shared"
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // No lineage view has a cloud type yet: each refuses, with the one
+        // fixed text, never a 500.
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], br#"{"error":"export refused"}"#);
     }
 
     #[tokio::test]

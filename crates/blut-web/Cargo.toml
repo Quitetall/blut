@@ -55,3 +55,6 @@ http-body-util = "0.1"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+# The route table's guard (routes.rs) reads the crate's sources as code.
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }

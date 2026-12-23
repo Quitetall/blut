@@ -359,11 +359,13 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
     ("/api/plan/runs/{launch}", Export(S::WebPlanRun)),
     (
         "/api/comfy/import",
-        NoTenantData("converts a workflow file; gui/comfy reads no store"),
+        Workspace(
+            "answers the workspace workflow file it is named, converted; gui/comfy reads no store",
+        ),
     ),
     (
         "/api/comfy/export",
-        NoTenantData("converts a workflow file; gui/comfy reads no store"),
+        NoTenantData("converts the PlanSpec it is sent; gui/comfy reads no store and no file"),
     ),
     ("/api/gui/{*rest}", NoTenantData("the GUI is off")),
     ("/api/plan/{*rest}", NoTenantData("the GUI is off")),

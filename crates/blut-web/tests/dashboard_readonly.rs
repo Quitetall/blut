@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The ADR 0093 acceptance gate: boot the read-only sidecar against fixtures and
 // prove the three properties the ADR names — (1) the SSE stream reflects a live
-// node-state transition in `status.jsonl`, (2) every GET is side-effect-free on
+// node-state transition in `status.jsonl` (as an export line: its kind and
+// numbers, docs/EXPORT_BOUNDARY.md §8), (2) every GET is side-effect-free on
 // the engine's on-disk state, and (3) a `restricted` artifact is never served
 // (with a shared control that IS served, so the exclusion isn't vacuous).
 //
@@ -175,7 +176,7 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
     // Let the stream emit line 1 and enter its poll loop, then append the
     // transition line (running → succeeded) with a unique marker.
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let marker = "STATE_TRANSITION_ZY99";
+    let marker = "990001";
     {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -184,7 +185,7 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
             .unwrap();
         writeln!(
             f,
-            "{{\"event\":\"done\",\"state\":\"succeeded\",\"m\":\"{marker}\"}}"
+            "{{\"kind\":\"step\",\"step\":{marker},\"m\":\"text never leaves\"}}"
         )
         .unwrap();
     }
@@ -196,14 +197,14 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
     // The incremental tail must never hand a subscriber HALF a JSON record:
     // write a line with no terminating newline, prove it is withheld, then
     // complete it and prove it arrives whole.
-    let partial_marker = "PARTIAL_RECORD_QX41";
+    let partial_marker = "990002";
     {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&status)
             .unwrap();
-        write!(f, "{{\"event\":\"mid\",\"m\":\"{partial_marker}\"").unwrap();
+        write!(f, "{{\"kind\":\"step\",\"step\":{partial_marker}").unwrap();
     }
     assert!(
         !read_until(&mut sock, partial_marker, Duration::from_millis(1200)).await,
@@ -253,14 +254,14 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
         "the tail of an abandoned oversized record must never be emitted"
     );
     // The stream stays healthy: a normal line after the abandoned record arrives.
-    let recovery_marker = "RECOVERED_AFTER_OVERSIZE";
+    let recovery_marker = "990003";
     {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&status)
             .unwrap();
-        writeln!(f, "{{\"event\":\"ok\",\"m\":\"{recovery_marker}\"}}").unwrap();
+        writeln!(f, "{{\"kind\":\"step\",\"step\":{recovery_marker}}}").unwrap();
     }
     assert!(
         read_until(&mut sock, recovery_marker, Duration::from_secs(8)).await,
@@ -315,35 +316,26 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
         .unwrap();
     assert!(!String::from_utf8_lossy(&listed_body).contains("clinical-job"));
 
-    // ── property (3): restricted excluded, shared control served ───────
-    let served = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/api/lineage/graph/{shared_hash}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        served.status(),
-        StatusCode::OK,
-        "the shared control artifact must be served"
-    );
-    let excluded = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/api/lineage/graph/{restricted_hash}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        excluded.status(),
-        StatusCode::NOT_FOUND,
-        "a restricted artifact must never be served (ADR 0061)"
-    );
+    // ── property (3): restricted excluded ──────────────────────────────
+    // The lineage view refuses every artifact until its typed form lands
+    // (docs/EXPORT_BOUNDARY.md §7.4): the shared control and the restricted
+    // artifact get the one refusal, which names neither.
+    for hash in [shared_hash, restricted_hash] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/lineage/graph/{hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], br#"{"error":"export refused"}"#);
+    }
 
     // ── webhook ingress (ADR 0094): POST an event → spooled for sensord ─
     let events_dir = td.path().join("events");

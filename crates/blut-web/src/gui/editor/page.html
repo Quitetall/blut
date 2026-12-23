@@ -603,8 +603,8 @@ async function runPlan() {
   const out = $("run-out");
   out.replaceChildren(el("span", { class: "note" }, dry ? "dry run..." : "starting..."));
   const r = await api("POST", "/api/plan/run", { path: st.file.path, sha256: st.file.sha256, dry_run: dry });
-  if (r.status === 202 && r.data && r.data.launch_id) {
-    pollRun(r.data.launch_id);
+  if (r.status === 202 && r.data && r.data.launch) {
+    pollRun(r.data.launch);
   } else if (r.ok) {
     out.replaceChildren(el("pre", {}, JSON.stringify(r.data, null, 2)));
   } else {
@@ -631,10 +631,9 @@ async function pollRun(launch, misses = 0) {
     return;
   }
   const s = r.data;
-  const parts = [el("div", {}, "launch " + s.launch_id + ": " + s.state +
+  const parts = [el("div", {}, "launch " + s.launch + ": " + s.state +
     (Number.isInteger(s.exit_code) ? ", exit " + s.exit_code : ""))];
-  if (s.job_id) parts.push(el("div", {}, "job " + s.job_id + ", in ", el("a", { href: "/queue" }, "the queue")));
-  if (s.log_tail && s.log_tail.length) parts.push(el("pre", {}, s.log_tail.join("\n")));
+  if (s.job) parts.push(el("div", {}, "job " + s.job + ", in ", el("a", { href: "/queue" }, "the queue")));
   out.replaceChildren(...parts);
   if (s.state !== "exited") st.runTimer = setTimeout(pollRun, 1500, launch);
 }

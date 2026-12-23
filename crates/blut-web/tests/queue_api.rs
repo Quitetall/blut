@@ -6,10 +6,13 @@
 //! directory is pointed there, and the ledger entries are kept live by holding
 //! their `.lock` files, as the engine's own queue tests do.
 //!
-//! The handler must serve what `blut queue status --json` prints for the same
-//! records: the golden tests/fixtures/queue/snapshot.json, up to the time it
-//! is read at. A fifth job, a copy of the running one whose tenant is
-//! restricted, must never appear (the web is an export surface).
+//! The handler serves the queue as an export shows it
+//! (docs/EXPORT_BOUNDARY.md §8, `QueueCloud`): the admitted jobs, typed. A
+//! fifth job, a copy of the running one whose tenant is restricted, holds a
+//! pool slot and waits ahead of every other node; job A's ticket is also
+//! held by a fair cap that names a restricted project and by dependencies on
+//! the restricted job and on job B. None of the restricted job, its slot,
+//! its place in the order, the project or the rules' text may appear.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -25,7 +28,6 @@ use tower::util::ServiceExt;
 /// One test at a time: they share the process environment.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-const GOLDEN: &str = include_str!("../../../tests/fixtures/queue/snapshot.json");
 const JOB_A: &str = "20261201-100000-000000001";
 const JOB_B: &str = "20261201-100500-000000002";
 const JOB_C: &str = "20261201-101000-000000003";
@@ -33,6 +35,9 @@ const JOB_D: &str = "20261130-090000-000000004";
 /// A copy of job B under a restricted tenant, submitted a second after it, so
 /// that the two share every id prefix down to `20261201-10050`.
 const RESTRICTED: &str = "20261201-100501-000000005";
+/// A copy of the finished job D under a restricted tenant: one more past
+/// run of D's workload in the duration history.
+const RESTRICTED_DONE: &str = "20261130-090001-000000006";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/queue")
@@ -48,16 +53,30 @@ struct Sandbox {
 }
 
 impl Sandbox {
+    /// World A: the fixtures and everything [`plant`] adds.
     fn new() -> Self {
+        Self::world(true)
+    }
+
+    /// The fixtures with job A's planted holds, and with `restricted` the
+    /// restricted jobs, their lease and their ticket too (world A); without
+    /// it, the open-only world Ø.
+    fn world(restricted: bool) -> Self {
         let lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         copy_tree(&fixtures().join("jobs"), &root.join("jobs"));
         copy_tree(&fixtures().join("admission"), &root.join("admission"));
         std::fs::copy(fixtures().join("broker.toml"), root.join("broker.toml")).unwrap();
-        let restricted = root.join("jobs").join(RESTRICTED);
-        copy_tree(&root.join("jobs").join(JOB_B), &restricted);
-        std::fs::write(restricted.join("tenant"), "clinical/prod").unwrap();
+        if restricted {
+            for (job, copy) in [(JOB_B, RESTRICTED), (JOB_D, RESTRICTED_DONE)] {
+                let to = root.join("jobs").join(copy);
+                copy_tree(&root.join("jobs").join(job), &to);
+                std::fs::write(to.join("tenant"), "clinical/prod").unwrap();
+            }
+            plant_restricted(root);
+        }
+        plant_holds(root);
         let vars: Vec<(&'static str, std::ffi::OsString)> = vec![
             ("BLUT_ADMISSION_DIR", root.join("admission").into()),
             ("BLUT_BROKER_CONFIG", root.join("broker.toml").into()),
@@ -80,7 +99,7 @@ impl Sandbox {
             // SAFETY: TEST_LOCK serialises every test in this binary.
             unsafe { std::env::set_var(key, value) };
         }
-        let entry_locks = hold_entry_locks(&root.join("admission"));
+        let entry_locks = hold_entry_locks(&root.join("admission"), if restricted { 5 } else { 3 });
         Self {
             dir,
             saved,
@@ -123,7 +142,7 @@ fn copy_tree(from: &Path, to: &Path) {
 
 /// Lock every ledger entry's `<stem>.lock`, as the live process that filed it
 /// would: the ledger counts an entry alive while its lock is held.
-fn hold_entry_locks(admission: &Path) -> Vec<File> {
+fn hold_entry_locks(admission: &Path, entries: usize) -> Vec<File> {
     let mut held = Vec::new();
     for sub in ["tickets", "leases"] {
         for entry in std::fs::read_dir(admission.join(sub)).unwrap() {
@@ -141,7 +160,7 @@ fn hold_entry_locks(admission: &Path) -> Vec<File> {
             }
         }
     }
-    assert_eq!(held.len(), 3, "two tickets and a lease");
+    assert_eq!(held.len(), entries, "the tickets and leases planted");
     held
 }
 
@@ -192,100 +211,244 @@ async fn get(uri: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
-/// The states whose elapsed time runs on with the clock.
-fn running_clock(state: &str) -> bool {
-    matches!(state, "running" | "held" | "paused" | "queued")
+/// Plant what an export must not show: the restricted job's lease on the
+/// licence pool and its ticket ahead of every waiting node.
+fn plant_restricted(root: &Path) {
+    let admission = root.join("admission");
+    let lease = admission.join("leases").join("1796119501500-4243-0.json");
+    let mut restricted: Value = serde_json::from_slice(&std::fs::read(&lease).unwrap()).unwrap();
+    restricted["job_id"] = RESTRICTED.into();
+    restricted["pid"] = 4244.into();
+    restricted["lease_id"] = "1796119501600-4244-0".into();
+    restricted["label"] = "ward 7 sweep".into();
+    std::fs::write(
+        admission.join("leases").join("1796119501600-4244-0.json"),
+        serde_json::to_vec_pretty(&restricted).unwrap(),
+    )
+    .unwrap();
+
+    let tickets = admission.join("tickets");
+    let ticket_a = tickets.join("1796119205000-20261201-100000-000000001-1.json");
+    let mut ahead: Value = serde_json::from_slice(&std::fs::read(&ticket_a).unwrap()).unwrap();
+    ahead["job_id"] = RESTRICTED.into();
+    ahead["pid"] = 4244.into();
+    ahead["enqueued_ms"] = 1796119200000u64.into();
+    ahead["holds"] = Value::Array(Vec::new());
+    std::fs::write(
+        tickets.join(format!("1796119200000-{RESTRICTED}-1.json")),
+        serde_json::to_vec_pretty(&ahead).unwrap(),
+    )
+    .unwrap();
 }
 
-/// `snap` without what depends on when and where it was read: the host, the
-/// time, and the elapsed time of a node whose clock still runs (returned, by
-/// job and node, so the caller can compare them).
-fn normalize(snap: &mut Value) -> BTreeMap<(String, u64), u64> {
-    snap["host"] = Value::Null;
-    snap["generated_unix_ms"] = Value::Null;
-    let mut running = BTreeMap::new();
-    for job in snap["jobs"].as_array_mut().unwrap() {
-        let id = job["job_id"].as_str().unwrap().to_string();
-        for node in job["nodes"].as_array_mut().unwrap() {
-            if running_clock(node["state"].as_str().unwrap())
-                && let Some(ms) = node["elapsed_ms"].as_u64()
-            {
-                running.insert((id.clone(), node["idx"].as_u64().unwrap()), ms);
-                node["elapsed_ms"] = Value::Null;
+/// Job A's holds, in its status stream: a fair cap that names a restricted
+/// project, dependencies on the restricted job and on job B, a capacity and
+/// a presence cap whose readings sum every live lease (the restricted
+/// job's included), and a remote host's fair cap relabelled `host`.
+fn plant_holds(root: &Path) {
+    // Job A's node 1 is held, by its status stream's `stage_held` line.
+    let status = root.join("jobs").join(JOB_A).join("status.jsonl");
+    let text = std::fs::read_to_string(&status).unwrap();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut value: Value = serde_json::from_str(line).unwrap();
+        if value["kind"] == "stage_held" {
+            let holds = value["hold"].as_array_mut().unwrap();
+            holds.push(serde_json::json!({
+                "rule": "fair.cap",
+                "kind": "queue",
+                "resource": "gpu",
+                "current": 75.0,
+                "limit": 50.0,
+                "cmp": "<",
+                "unit": "%",
+                "reason": "project clinical-ward7 holds 75% of gpu in class ci; this project waits",
+            }));
+            for job in [RESTRICTED, JOB_B] {
+                holds.push(serde_json::json!({
+                    "rule": format!("after:{job}"),
+                    "kind": "dependency",
+                    "resource": "job",
+                    "cmp": "",
+                    "unit": "",
+                    "reason": format!("waits for job {job} (running)"),
+                }));
             }
+            holds.push(serde_json::json!({
+                "rule": "capacity.gpu",
+                "kind": "capacity",
+                "resource": "gpu",
+                "current": 2.0,
+                "limit": 2.0,
+                "cmp": "<=",
+                "unit": "",
+                "reason": "needs 1",
+            }));
+            holds.push(serde_json::json!({
+                "rule": "presence.gpu",
+                "kind": "presence",
+                "resource": "gpu",
+                "current": 3.0,
+                "limit": 4.0,
+                "cmp": "<=",
+                "unit": "",
+                "reason": "needs 2; present (live): the desk profile caps batch",
+            }));
+            holds.push(serde_json::json!({
+                "rule": "fair.cap",
+                "kind": "host",
+                "resource": "gpu",
+                "current": 75.0,
+                "limit": 50.0,
+                "cmp": "<",
+                "unit": "%",
+                "host": "builder-1",
+                "reason": "project clinical-ward7 holds 75% of gpu in class ci; this project waits",
+            }));
         }
+        lines.push(serde_json::to_string(&value).unwrap());
     }
-    running
+    std::fs::write(&status, lines.join("\n") + "\n").unwrap();
 }
 
-fn job_ids(snap: &Value) -> Vec<String> {
-    snap["jobs"]
+/// What no answer may hold: the restricted job, the restricted project, a
+/// rule's or a reason's text, the names, labels and host of the fixture.
+const NEVER: &[&str] = &[
+    RESTRICTED,
+    "clinical",
+    "ward",
+    "fair.cap",
+    "after:",
+    "waits for job",
+    "gpu_trainer_resident",
+    "train fold",
+    "make test",
+    "nightly",
+    "builder-1",
+    "partial",
+    "withheld",
+];
+
+fn assert_never(body: &str) {
+    for needle in NEVER {
+        assert!(!body.contains(needle), "`{needle}` leaked:\n{body}");
+    }
+}
+
+fn job_ids(queue: &Value) -> Vec<String> {
+    queue["jobs"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|job| job["job_id"].as_str().unwrap().to_string())
+        .map(|job| job["job"].as_str().unwrap().to_string())
         .collect()
 }
 
-#[tokio::test]
-async fn api_queue_serves_the_fixture_snapshot_without_the_restricted_job() {
-    let sb = Sandbox::new();
-    // The restricted job is in the engine's snapshot, so leaving it out is
-    // the web's doing.
-    let engine = blut::queue::snapshot_with(blut::queue::SnapshotOptions::new().with_all(true))
-        .expect("the fixture queue reads");
-    assert!(
-        engine.jobs.iter().any(|job| job.job_id == RESTRICTED),
-        "the control: the engine shows the restricted job"
-    );
-
-    let (status, body) = get("/api/queue?all=true").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let mut served: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(served["schema"], "blut.queue/v1");
-    assert_eq!(job_ids(&served), [JOB_A, JOB_B, JOB_C, JOB_D]);
-
-    let mut golden: Value = serde_json::from_str(GOLDEN).unwrap();
-    let then = normalize(&mut golden);
-    let now = normalize(&mut served);
-    assert_eq!(
-        served, golden,
-        "the served snapshot is the golden one, up to the read time"
-    );
-    assert_eq!(
-        now.keys().collect::<Vec<_>>(),
-        then.keys().collect::<Vec<_>>()
-    );
-    for (node, ms) in &now {
-        assert!(
-            *ms >= then[node],
-            "{node:?}: elapsed {ms} ms now, {} ms in the golden",
-            then[node]
-        );
-    }
-    drop(sb);
+fn node<'a>(queue: &'a Value, job: &str, idx: u64) -> &'a Value {
+    queue["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job"] == job)
+        .and_then(|j| {
+            j["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["idx"] == idx)
+        })
+        .unwrap_or_else(|| panic!("{job} node {idx} in {queue}"))
 }
 
 #[tokio::test]
-async fn the_text_form_is_the_queue_view_frame() {
+async fn the_queue_is_the_admitted_jobs_typed() {
     let _sb = Sandbox::new();
-    let (status, body) = get("/api/queue?format=text").await;
+    // The control: the engine's own snapshot has the restricted job.
+    #[allow(clippy::disallowed_methods)] // the control reads the local view
+    let engine = blut::queue::snapshot_with(blut::queue::SnapshotOptions::new().with_all(true))
+        .expect("the fixture queue reads");
+    assert!(engine.jobs.iter().any(|job| job.job_id == RESTRICTED));
+
+    let (status, body) = get("/api/queue?all=true").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.starts_with("blut queue on "), "{body}");
+    let served: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(served["schema"], "blut.queue-cloud/v1");
+    assert_eq!(job_ids(&served), [JOB_A, JOB_B, JOB_C, JOB_D]);
+    assert_never(&body);
+    let b0 = node(&served, JOB_B, 0);
+    assert_eq!(b0["state"], "running");
+    assert_eq!(b0["needs"]["cpu_millis"], 2000, "{b0}");
+}
+
+/// X18, E1, X21: a fair cap that names a restricted project and a
+/// dependency on a withheld job leave as their kind and resource only; a
+/// dependency on a shown job names it; the text frame is drawn from that
+/// value. AL-W1, AL-W2: a capacity or presence cap leaves its limit but
+/// not its reading, a sum over every live lease, and a remote host's hold
+/// relabelled `host` leaves neither.
+#[tokio::test]
+async fn queue_holds_are_typed_and_name_no_rival_project() {
+    let _sb = Sandbox::new();
+    let (status, body) = get("/api/queue").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_never(&body);
+    let served: Value = serde_json::from_str(&body).unwrap();
+    let held = node(&served, JOB_A, 1)["held_by"].clone();
+    assert_eq!(
+        held,
+        serde_json::json!([
+            {"kind": "ambient", "current": 9800.0, "cmp": "<=", "limit": 6144.0, "unit": "MiB"},
+            {"kind": "queue", "resource": "gpu", "unit": "%"},
+            {"kind": "dependency", "resource": "job", "waits": "waits for an earlier job"},
+            {"kind": "dependency", "resource": "job", "after": JOB_B},
+            {"kind": "capacity", "resource": "gpu", "cmp": "<=", "limit": 2.0},
+            {"kind": "presence", "resource": "gpu", "cmp": "<=", "limit": 4.0},
+            {"kind": "host", "resource": "gpu", "unit": "%"},
+        ]),
+        "{body}"
+    );
+
+    let (status, text) = get("/api/queue?format=text").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_never(&text);
+    assert!(text.starts_with("blut queue\n"), "{text}");
     for needle in [
-        "JOB",
         "HELD BY",
-        "RESOURCES",
-        "held by gpu_trainer_resident: 9800MiB (limit <= 6144MiB)",
-        "paused #2",
+        "ambient; queue gpu; dependency job (waits for an earlier job); dependency job after",
         blut::queue::render::FOOTER,
         JOB_A,
         JOB_C,
     ] {
-        assert!(body.contains(needle), "`{needle}` is in\n{body}");
+        assert!(text.contains(needle), "`{needle}` is in\n{text}");
     }
-    assert!(!body.contains(JOB_D), "a finished job needs all=true");
-    assert!(!body.contains(RESTRICTED), "{body}");
+    assert!(!text.contains(JOB_D), "a finished job needs all=true");
+}
+
+/// G11: a pool's `used` counts the slots of the jobs shown, a position
+/// ranks among the waiting nodes shown, and no list says what was left
+/// out.
+#[tokio::test]
+async fn pool_used_counts_shown_jobs_only() {
+    let _sb = Sandbox::new();
+    // The control: the host's own count holds the restricted job's slot.
+    #[allow(clippy::disallowed_methods)]
+    let engine = blut::queue::snapshot_with(blut::queue::SnapshotOptions::new())
+        .expect("the fixture queue reads");
+    let licence = engine.pools.iter().find(|p| p.name == "licence").unwrap();
+    assert_eq!(licence.used, 2, "the control: two leases hold the licence");
+
+    let (status, body) = get("/api/queue").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_never(&body);
+    let served: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        served["pools"],
+        serde_json::json!([{"name": "licence", "capacity": 2, "used": 1}])
+    );
+    assert_eq!(node(&served, JOB_A, 1)["position"], 1, "{body}");
+    assert_eq!(node(&served, JOB_C, 1)["position"], 2, "{body}");
+    let keys: Vec<&String> = served.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["jobs", "pools", "schema"], "{body}");
 }
 
 #[tokio::test]
@@ -301,14 +464,14 @@ async fn one_job_by_id_or_prefix_and_never_a_restricted_one() {
 
     let (status, body) = get(&format!("/api/queue?job={RESTRICTED}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert!(!body.contains("nightly"), "nothing of it leaks: {body}");
+    assert_eq!(body, r#"{"error":"no such job"}"#);
 
     // The restricted job is the only one under this prefix, so for the web it
     // names nothing.
     let (status, body) = get("/api/queue?job=20261201-100501").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
-    // Job B is the only exportable job under this prefix, which the
+    // Job B is the only admitted job under this prefix, which the
     // restricted job shares: the prefix names job B.
     let (status, body) = get("/api/queue?job=20261201-1005").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -344,4 +507,46 @@ async fn reading_leaves_the_jobs_tree_unchanged() {
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     }
     assert!(tree(&sb.jobs()) == before, "a GET changed the jobs tree");
+}
+
+/// `value` without its `elapsed_ms` members, which read the clock.
+fn without_elapsed(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("elapsed_ms");
+            map.values_mut().for_each(without_elapsed);
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_elapsed),
+        _ => {}
+    }
+}
+
+/// G11: the queue answers world A (a restricted job running ahead,
+/// holding a pool slot and a lease, and a restricted job that finished,
+/// one more past run of a shown workload) as it answers the open-only
+/// world Ø: no estimate, count or reading draws on what is withheld. The
+/// clock's own `elapsed_ms` aside, the two answers are the same bytes.
+#[tokio::test]
+async fn the_queue_answers_as_if_the_withheld_jobs_were_not_there() {
+    let answer = |restricted: bool| async move {
+        let sb = Sandbox::world(restricted);
+        let (status, body) = get("/api/queue?all=true").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, text) = get("/api/queue?all=true&format=text").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        drop(sb);
+        let mut served: Value = serde_json::from_str(&body).unwrap();
+        without_elapsed(&mut served);
+        (served, body, text)
+    };
+    let (empty, _, _) = answer(false).await;
+    let (a, body, text) = answer(true).await;
+    assert_never(&body);
+    assert_never(&text);
+    assert!(!body.contains("estimate"), "{body}");
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&empty).unwrap(),
+        "world A differs from world Ø"
+    );
 }

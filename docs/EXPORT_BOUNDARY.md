@@ -844,7 +844,9 @@ Aggregates are computed only over admitted rows (`Agg`). Nothing carries a
 count, flag or total of withheld rows: no `partial`, `withheld_*`, `hidden_*`
 or `legacy_used`. A queue position ranks a node among the nodes shown. A
 pool's `used` counts the grants of shown jobs only (O6). Capacity is a host
-fact.
+fact; the use a capacity or presence hold reads is not, since it sums every
+live lease. No queue estimate leaves: a finish time is simulated over every
+live job, and a duration is drawn from every past run of the workload.
 
 ### 7.5 Cards
 
@@ -893,12 +895,12 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `/api/jobs` | Admitted jobs: id, state, last loss and step |
 | Web `/api/jobs/{id}/status`, `/events` (SSE) | An admitted job. Lines go out as `ExportLine` (§9). SSE admits the job again for each batch |
 | Web `POST /api/jobs/{id}/cancel` | An admitted job. Fixed text |
-| Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority. A refusal is 403 with fixed text. No CLI output is relayed |
+| Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority: the answer waits for its verdict (its `custody:` line or its exit, at most 45 s, past the judge's 30 s deadline). A refusal is 403 with fixed text; a CLI that has not said is 202 `judging`, never `started`. No CLI output is relayed |
 | Web `/api/queue` (JSON and text) | Admitted jobs, with typed holds and ranks among shown nodes. Pools show capacity, and `used` over shown jobs only. The text frame is drawn from the cloud type |
 | Web `/api/cost` | Rows of admitted jobs in open tenants. A row whose run id is not a job id is dropped. Totals and the forecast are `Agg` |
-| Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text |
+| Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text; the answer waits for the CLI's verdict as `POST /api/jobs` does, and a dry run the CLI refuses (exit 77) is 403 too |
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
-| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open |
+| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged |
 | notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate marks the breach `admitted` (§5.4), then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
 | notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`, and a line naming a job that is not admitted is held. A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
@@ -918,10 +920,18 @@ The experiment routes use the engine's export forms (`view::*_export`):
 - A refusal is a kind plus fixed text.
 - Budget limits are numbers; `spent` is an `Agg` over the trials shown.
 
-A queue hold is `{kind, resource Label, current, limit, unit}`. A dependency
-hold names its job only as an `Open<Job>`; otherwise it reads "waits for an
-earlier job". A project appears only as the job's own, and only for an
-admitted job.
+Until those forms and the lineage builders are wired into blut-web, its
+`/api/exp*` and `/api/lineage/*` routes answer only the one fixed refusal
+(503), for open data too, and the export matrix holds them to reaching no
+store (`REFUSING_EXPORTS`).
+
+A queue hold is `{kind, resource Label, current, limit, unit}`. `current`
+leaves only for an ambient reading of this host (load, memory, a metric);
+`limit` for an ambient rule and for the cap of a capacity or presence hold.
+A `host` hold is another host's hold relabelled, so neither leaves for it.
+A dependency hold names its job only as an `Open<Job>`; otherwise it reads
+"waits for an earlier job". A project appears only as the job's own, and
+only for an admitted job.
 
 ## 9. Sidecars and the restriction epoch
 

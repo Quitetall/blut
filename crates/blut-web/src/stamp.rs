@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! Stamps (docs/EXPORT_BOUNDARY.md §7.1): every answer this server gives
+//! carries one, and a middleware over the whole app (`require`) turns an
+//! answer without one into 500 `export refused`.
+//!
+//! - [`CloudStamp`]: an export. Only [`CloudResponse`] makes one, from a
+//!   value whose type is [`Classified`] (checked by the Gatekeeper in debug
+//!   builds), from [`Rendered`] text drawn from such a value, or from fixed
+//!   text ([`Template`]).
+//! - [`WorkspaceStamp`]: an answer of the GUI's workspace routes (class
+//!   `Workspace`, O9), from `mint_workspace`: local on a loopback bind,
+//!   and judged by the launch judge with `--allow-remote-gui`.
+//! - [`NoTenantStamp`]: an answer that holds no tenant data: a route the
+//!   table classifies `NoTenantData` (`mint_no_tenant`), an
+//!   authentication refusal (`mint_guarded`), or fixed text.
+//!
+//! The stamps have no public constructor: only this module mints one, so a
+//! handler that answers with anything else (`axum::Json` of a store's rows)
+//! is refused by `require`, wherever it is mounted. The middleware that
+//! mint a stamp for whatever a route answers (`mint_*`) are the crate's
+//! own, and only the route table layers them: a test reads every other
+//! source file as code and refuses one that builds, merges or layers a
+//! router or names a `mint_*` middleware
+//! (`routes::tests::every_route_comes_from_the_table`).
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use blut_types::cloud::gatekeeper::{self, EmitError};
+use blut_types::cloud::{Classified, Template};
+
+/// Only this module makes a stamp.
+#[derive(Clone, Copy, Debug)]
+struct Minted;
+
+/// An export: drawn from cloud types ([`CloudResponse`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CloudStamp(Minted);
+
+/// An answer of the GUI's workspace (class `Workspace`, O9).
+#[derive(Clone, Copy, Debug)]
+pub struct WorkspaceStamp(Minted);
+
+/// An answer that holds no tenant data.
+#[derive(Clone, Copy, Debug)]
+pub struct NoTenantStamp(Minted);
+
+/// Whether `response` carries a stamp.
+pub fn stamped(response: &Response) -> bool {
+    let ext = response.extensions();
+    ext.get::<CloudStamp>().is_some()
+        || ext.get::<WorkspaceStamp>().is_some()
+        || ext.get::<NoTenantStamp>().is_some()
+}
+
+fn with<S: Clone + Send + Sync + 'static>(mut response: Response, stamp: S) -> Response {
+    response.extensions_mut().insert(stamp);
+    response
+}
+
+/// The body of every error answer: fixed text.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct ErrorBody {
+    error: Template,
+}
+
+fn error_body(status: StatusCode, text: Template) -> Response {
+    // An `ErrorBody` holds one class: it always serializes.
+    let body = gatekeeper::to_string(&ErrorBody { error: text }).unwrap_or_default();
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// The text of a refused export, as the engine words it.
+pub const EXPORT_REFUSED: Template = Template::EXPORT_REFUSED;
+
+/// How an export answers.
+pub struct CloudResponse;
+
+impl CloudResponse {
+    /// `value` as JSON, 200.
+    pub fn json<T: Classified + ?Sized>(value: &T) -> Response {
+        Self::json_with(StatusCode::OK, value)
+    }
+
+    /// `value` as JSON with `status`. A value the Gatekeeper refuses (a
+    /// naked leaf, in a debug build) is [`CloudResponse::refused`].
+    pub fn json_with<T: Classified + ?Sized>(status: StatusCode, value: &T) -> Response {
+        match gatekeeper::to_string(value) {
+            Ok(body) => with(
+                (
+                    status,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    body,
+                )
+                    .into_response(),
+                CloudStamp(Minted),
+            ),
+            Err(error) => {
+                tracing::warn!("export refused: {error}");
+                Self::refused()
+            }
+        }
+    }
+
+    /// Text drawn from a cloud value ([`Rendered`]), 200.
+    pub fn rendered(rendered: Rendered) -> Response {
+        with(
+            (
+                [
+                    (header::CONTENT_TYPE, rendered.media.content_type()),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                rendered.text,
+            )
+                .into_response(),
+            CloudStamp(Minted),
+        )
+    }
+
+    /// A 404 with fixed text: what an export answers for what is unknown
+    /// and for what it withholds alike.
+    pub fn not_found(text: Template) -> Response {
+        Self::error(StatusCode::NOT_FOUND, text)
+    }
+
+    /// An error with fixed text.
+    pub fn error(status: StatusCode, text: Template) -> Response {
+        with(error_body(status, text), CloudStamp(Minted))
+    }
+
+    /// The one answer of a refused export (503): a store could not be read,
+    /// or a judgement failed. Details stay in local tracing.
+    pub fn refused() -> Response {
+        Self::error(StatusCode::SERVICE_UNAVAILABLE, EXPORT_REFUSED)
+    }
+
+    /// A server-sent event stream of cloud values. `step` is called with
+    /// the stream's state and answers the events of its next batch and the
+    /// next state, or `None` to end the stream.
+    pub fn events<T, F, Fut>(state: T, mut step: F) -> Response
+    where
+        T: Send + 'static,
+        F: FnMut(T) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Option<(T, Vec<CloudEvent>)>> + Send + 'static,
+    {
+        let stream = async_stream::stream! {
+            let mut state = state;
+            while let Some((next, events)) = step(state).await {
+                state = next;
+                for event in events {
+                    yield Ok::<_, Infallible>(event.0);
+                }
+            }
+        };
+        with(
+            axum::response::sse::Sse::new(stream)
+                .keep_alive(axum::response::sse::KeepAlive::default())
+                .into_response(),
+            CloudStamp(Minted),
+        )
+    }
+}
+
+/// One server-sent event: a cloud value's JSON.
+pub struct CloudEvent(axum::response::sse::Event);
+
+impl CloudEvent {
+    /// The event of `value`.
+    pub fn of<T: Classified + ?Sized>(value: &T) -> Result<Self, EmitError> {
+        let json = gatekeeper::to_string(value)?;
+        Ok(Self(axum::response::sse::Event::default().data(json)))
+    }
+}
+
+/// What a rendered answer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Media {
+    Html,
+    Text,
+}
+
+impl Media {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Html => "text/html; charset=utf-8",
+            Self::Text => "text/plain; charset=utf-8",
+        }
+    }
+}
+
+/// Text drawn from a cloud value by a function pointer: the HTML fragment
+/// of an experiment view, the queue's text frame. A function pointer
+/// captures nothing, so the text holds only what the value and the code's
+/// own literals hold.
+pub struct Rendered {
+    text: String,
+    media: Media,
+}
+
+impl Rendered {
+    /// HTML drawn from `value` by `render`.
+    pub fn html<T: Classified + ?Sized>(
+        value: &T,
+        render: fn(&T) -> String,
+    ) -> Result<Self, EmitError> {
+        Self::of(value, render, Media::Html)
+    }
+
+    /// Plain text drawn from `value` by `render`.
+    pub fn text<T: Classified + ?Sized>(
+        value: &T,
+        render: fn(&T) -> String,
+    ) -> Result<Self, EmitError> {
+        Self::of(value, render, Media::Text)
+    }
+
+    fn of<T: Classified + ?Sized>(
+        value: &T,
+        render: fn(&T) -> String,
+        media: Media,
+    ) -> Result<Self, EmitError> {
+        if cfg!(debug_assertions) {
+            gatekeeper::check(value).map_err(EmitError::Naked)?;
+        }
+        Ok(Self {
+            text: render(value),
+            media,
+        })
+    }
+}
+
+/// An answer with no tenant data in it, with fixed text: an authentication
+/// refusal, this server's fallback.
+pub fn no_tenant_error(status: StatusCode, text: Template) -> Response {
+    with(error_body(status, text), NoTenantStamp(Minted))
+}
+
+/// The middleware of a route the table classifies `NoTenantData`: its
+/// answer is stamped as the class says. The class is held to the code by
+/// the export matrix (no such handler reaches a store). Only the route
+/// table layers it (`routes::tests::every_route_comes_from_the_table`).
+pub(crate) async fn mint_no_tenant(request: Request, next: Next) -> Response {
+    with(next.run(request).await, NoTenantStamp(Minted))
+}
+
+/// The answer of a route this server does not have.
+pub(crate) async fn not_found() -> Response {
+    no_tenant_error(
+        StatusCode::NOT_FOUND,
+        blut_types::template!("no such route"),
+    )
+}
+
+/// The answer of a method a route does not take.
+pub(crate) async fn method_not_allowed() -> Response {
+    no_tenant_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        blut_types::template!("method not allowed"),
+    )
+}
+
+/// The middleware over the whole app: an answer without a stamp is 500
+/// `export refused`. A handler outside the route table, or one that
+/// answers with anything but [`CloudResponse`] on an export route, never
+/// reaches the client. Its own refusal is fixed text, stamped so: the
+/// middleware may wrap an app it already wraps (`serve` does).
+pub(crate) async fn require(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if stamped(&response) {
+        response
+    } else {
+        tracing::warn!("an unstamped answer was refused (docs/EXPORT_BOUNDARY.md §7.1)");
+        let mut refused = error_body(StatusCode::INTERNAL_SERVER_ERROR, EXPORT_REFUSED);
+        refused
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        with(refused, NoTenantStamp(Minted))
+    }
+}
+
+/// Whether a request reached its route past an authentication guard: a
+/// guard's own refusal never does (`mint_guarded`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reached(Arc<AtomicBool>);
+
+/// The middleware just inside a guard: marks the request as having reached
+/// its route.
+pub(crate) async fn reached(request: Request, next: Next) -> Response {
+    if let Some(reached) = request.extensions().get::<Reached>() {
+        reached.0.store(true, Ordering::SeqCst);
+    }
+    next.run(request).await
+}
+
+/// Run `guard` with a [`Reached`] probe: an answer of a request that never
+/// reached its route is the guard's own refusal, which holds no tenant
+/// data, and is stamped so. An answer of a route is left as it is, for
+/// `require` to judge. Only the route table calls it.
+pub(crate) async fn mint_guarded<F, Fut>(mut request: Request, guard: F) -> Response
+where
+    F: FnOnce(Request) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    let probe = Reached::default();
+    request.extensions_mut().insert(probe.clone());
+    let response = guard(request).await;
+    if probe.0.load(Ordering::SeqCst) {
+        response
+    } else {
+        with(response, NoTenantStamp(Minted))
+    }
+}
+
+/// The largest workspace answer judged; a larger one is refused.
+const MAX_WORKSPACE_ANSWER: usize = 16 * 1024 * 1024;
+
+/// The middleware of a route the table classifies `Workspace` (O9). On a
+/// loopback bind every peer is this machine's, and the answer is local.
+/// Otherwise (`--allow-remote-gui`) the answer is judged by the launch
+/// judge over the file it is of and its content ([`workspace_judged`]),
+/// with the workspace as base, and is refused (403) unless Open.
+pub(crate) async fn mint_workspace(
+    State(gui): State<Arc<crate::gui::GuiState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !gui.remote {
+        return with(next.run(request).await, WorkspaceStamp(Minted));
+    }
+    // The request names the file: its query, and its body, which is read
+    // here and handed on as it came.
+    let (parts, body) = request.into_parts();
+    let Ok(sent) = axum::body::to_bytes(body, MAX_WORKSPACE_ANSWER).await else {
+        return workspace_refused();
+    };
+    let asked = parts.uri.clone();
+    let request = Request::from_parts(parts, axum::body::Body::from(sent.clone()));
+    let response = next.run(request).await;
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_WORKSPACE_ANSWER).await else {
+        return workspace_refused();
+    };
+    let judged = workspace_judged(&asked, &sent, &bytes);
+    let root = gui.workspace.root().to_path_buf();
+    let open = tokio::task::spawn_blocking(move || {
+        let stores = blut::export::Stores::from_env()?;
+        crate::with_boundary(&stores, |b| crate::launch_is_open(b, &judged, &root))
+    })
+    .await;
+    match open {
+        Ok(Ok(true)) => with(
+            Response::from_parts(parts, axum::body::Body::from(bytes)),
+            WorkspaceStamp(Minted),
+        ),
+        _ => workspace_refused(),
+    }
+}
+
+fn workspace_refused() -> Response {
+    with(
+        error_body(StatusCode::FORBIDDEN, crate::LAUNCH_REFUSED),
+        WorkspaceStamp(Minted),
+    )
+}
+
+/// What a remote GUI's workspace answer is judged over (O9): the file it is
+/// of, named by the request's query (`query`) and its JSON body (`body`,
+/// when it has one), and its content (`answer`). Each is judged as JSON
+/// leaves, and a string that holds a JSON document (a plan file's text, a
+/// converted workflow) as that document's own leaves ([`parsed_leaves`]):
+/// the launch judge classifies leaves (docs/EXPORT_BOUNDARY.md §3.3), and a
+/// whole document in one leaf is a run of words that are not tokens. The
+/// route's own path names no file and is not judged.
+fn workspace_judged(asked: &axum::http::Uri, sent: &[u8], answer: &[u8]) -> serde_json::Value {
+    let query = match axum::extract::Query::<Vec<(String, String)>>::try_from_uri(asked) {
+        Ok(axum::extract::Query(pairs)) => {
+            let mut query = serde_json::Map::new();
+            for (key, value) in pairs {
+                let value = parsed_leaves(serde_json::Value::String(value), 0);
+                match query.get_mut(&key) {
+                    Some(serde_json::Value::Array(values)) => values.push(value),
+                    Some(first) => *first = serde_json::Value::Array(vec![first.take(), value]),
+                    None => {
+                        query.insert(key, value);
+                    }
+                }
+            }
+            serde_json::Value::Object(query)
+        }
+        Err(_) => serde_json::Value::String(asked.query().unwrap_or_default().to_string()),
+    };
+    let mut judged = serde_json::Map::new();
+    judged.insert("query".into(), query);
+    if !sent.is_empty() {
+        judged.insert("body".into(), leaves(sent));
+    }
+    judged.insert("answer".into(), leaves(answer));
+    serde_json::Value::Object(judged)
+}
+
+/// `bytes` as JSON leaves ([`parsed_leaves`]), or as one text leaf when
+/// they are not JSON.
+fn leaves(bytes: &[u8]) -> serde_json::Value {
+    match serde_json::from_slice(bytes) {
+        Ok(value) => parsed_leaves(value, 0),
+        Err(_) => serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+/// How many documents deep a text inside a text is opened.
+const MAX_NESTED_DOCUMENTS: usize = 8;
+
+/// `value`, with every string that holds a JSON object or array replaced by
+/// that document, opened the same way, `depth` documents deep so far.
+fn parsed_leaves(value: serde_json::Value, depth: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) if depth < MAX_NESTED_DOCUMENTS => {
+            let lead = text.trim_start();
+            if (lead.starts_with('{') || lead.starts_with('['))
+                && let Ok(document) = serde_json::from_str::<Value>(&text)
+            {
+                return parsed_leaves(document, depth + 1);
+            }
+            Value::String(text)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| parsed_leaves(item, depth))
+                .collect(),
+        ),
+        Value::Object(members) => Value::Object(
+            members
+                .into_iter()
+                .map(|(key, member)| (key, parsed_leaves(member, depth)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Finding 5 (O9): a remote GUI's workspace answer is judged as the
+    /// file it names (the request's query and body) and its content, each
+    /// as JSON leaves: a string that holds a JSON document (a plan file's
+    /// text) is judged as that document's own leaves, and the route's own
+    /// path is no file and is not judged.
+    #[test]
+    fn a_workspace_answer_is_judged_as_its_name_and_its_parsed_leaves() {
+        let prompt = json!({"1": {"class_type": "LoadEEG", "inputs": {"file": "/srv/ward.edf"}}});
+        let uri: axum::http::Uri = "/api/plan/file?path=plans%2Fwf.json".parse().unwrap();
+        let answer = json!({
+            "path": "plans/wf.json",
+            "text": format!("{prompt}\n"),
+            "sha256": "ab".repeat(32),
+        });
+        assert_eq!(
+            workspace_judged(&uri, b"", answer.to_string().as_bytes()),
+            json!({
+                "query": {"path": "plans/wf.json"},
+                "answer": {"path": "plans/wf.json", "text": prompt, "sha256": "ab".repeat(32)},
+            })
+        );
+
+        // A POST: its JSON body names the file, and a text it carries is
+        // judged as the document it holds.
+        let uri: axum::http::Uri = "/api/comfy/import".parse().unwrap();
+        let sent = json!({"path": "wf.json", "text": prompt.to_string()}).to_string();
+        let imported = json!({"spec": {"nodes": [{"args": {"prompt": prompt}}]}, "text": "[1, {\"a\": \"b c\"}]"});
+        assert_eq!(
+            workspace_judged(&uri, sent.as_bytes(), imported.to_string().as_bytes()),
+            json!({
+                "query": {},
+                "body": {"path": "wf.json", "text": prompt},
+                "answer": {"spec": {"nodes": [{"args": {"prompt": prompt}}]}, "text": [1, {"a": "b c"}]},
+            })
+        );
+
+        // An answer that is not JSON is one text leaf; text that only
+        // looks like JSON stays text.
+        assert_eq!(
+            workspace_judged(&uri, b"", b"{not json"),
+            json!({"query": {}, "answer": "{not json"})
+        );
+    }
+}
