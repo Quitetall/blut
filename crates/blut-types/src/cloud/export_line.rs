@@ -11,90 +11,90 @@
 
 use serde::Serialize;
 
-use super::classes::{Classified, Label, Measure, Vocabulary, Word};
+use super::classes::{AdmittedJob, Label, Measure, Vocabulary, Word};
 
 /// Every kind of status line that may leave, as its code literal: the
 /// engine's stage events and the trainer protocol's updates.
 pub const KINDS: &[Word] = &[
-    Word::new("stage_io_configured"),
-    Word::new("stage_begin"),
-    Word::new("stage_end"),
-    Word::new("stage_skipped"),
-    Word::new("stage_failed"),
-    Word::new("stage_pruned"),
-    Word::new("stage_blocked"),
-    Word::new("stage_step"),
-    Word::new("step_gap"),
-    Word::new("stage_retrying"),
-    Word::new("stage_checkpoint"),
-    Word::new("stage_held"),
-    Word::new("stage_admitted"),
-    Word::new("stage_paused"),
-    Word::new("stage_resumed"),
-    Word::new("stage_upstream_failed"),
-    Word::new("stage_placed"),
-    Word::new("step"),
-    Word::new("eval"),
-    Word::new("saved"),
-    Word::new("done"),
-    Word::new("failed"),
-    Word::new("heartbeat"),
+    crate::word!("stage_io_configured"),
+    crate::word!("stage_begin"),
+    crate::word!("stage_end"),
+    crate::word!("stage_skipped"),
+    crate::word!("stage_failed"),
+    crate::word!("stage_pruned"),
+    crate::word!("stage_blocked"),
+    crate::word!("stage_step"),
+    crate::word!("step_gap"),
+    crate::word!("stage_retrying"),
+    crate::word!("stage_checkpoint"),
+    crate::word!("stage_held"),
+    crate::word!("stage_admitted"),
+    crate::word!("stage_paused"),
+    crate::word!("stage_resumed"),
+    crate::word!("stage_upstream_failed"),
+    crate::word!("stage_placed"),
+    crate::word!("step"),
+    crate::word!("eval"),
+    crate::word!("saved"),
+    crate::word!("done"),
+    crate::word!("failed"),
+    crate::word!("heartbeat"),
 ];
 
 /// One status line of the admitted job `J`, typed. `V` is the vocabulary
-/// of stage names.
+/// of stage names. Only [`ExportLine::of`] makes one, from a status line.
 #[derive(Debug, Serialize, blut_export_derive::Classified)]
 #[serde(bound(serialize = "J: Serialize"))]
-pub struct ExportLine<J, V> {
+pub struct ExportLine<J: AdmittedJob, V> {
     /// The job: an admitted id (`Open<Job>`, or a sidecar's `SidecarJob`).
-    pub job: J,
+    job: J,
     /// The line's kind.
-    pub kind: Word,
+    kind: Word,
     /// The plan node it is about.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub node: Option<Measure<u64>>,
+    node: Option<Measure<u64>>,
     /// The node's stage, when the vocabulary holds its name.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Label<V>>,
+    stage: Option<Label<V>>,
     /// The training step.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub step: Option<Measure<u64>>,
+    step: Option<Measure<u64>>,
     /// The steps in all.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub total: Option<Measure<u64>>,
+    total: Option<Measure<u64>>,
     /// The training loss.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub loss: Option<Measure<f64>>,
+    loss: Option<Measure<f64>>,
     /// The evaluation loss.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub eval_loss: Option<Measure<f64>>,
+    eval_loss: Option<Measure<f64>>,
     /// The learning rate.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lr: Option<Measure<f64>>,
+    lr: Option<Measure<f64>>,
     /// The attempt of a retried or checkpointed stage.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub attempt: Option<Measure<u64>>,
+    attempt: Option<Measure<u64>>,
     /// The attempts allowed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_attempts: Option<Measure<u64>>,
+    max_attempts: Option<Measure<u64>>,
     /// The upstream node a failure came from.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub upstream: Option<Measure<u64>>,
+    upstream: Option<Measure<u64>>,
     /// How long the stage ran, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<Measure<u64>>,
+    elapsed_ms: Option<Measure<u64>>,
     /// How long the stage waited for admission, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub waited_ms: Option<Measure<u64>>,
+    waited_ms: Option<Measure<u64>>,
     /// How long the stage was paused, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub paused_ms: Option<Measure<u64>>,
+    paused_ms: Option<Measure<u64>>,
     /// The backoff before a retry, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub backoff_ms: Option<Measure<u64>>,
+    backoff_ms: Option<Measure<u64>>,
 }
 
-impl<J: Classified, V: Vocabulary> ExportLine<J, V> {
+impl<J: AdmittedJob, V: Vocabulary> ExportLine<J, V> {
     /// The status line `line` of the admitted job `job`: `None` unless it is
     /// a JSON object whose `kind` is one of [`KINDS`]. Its stage is shown
     /// when `stages` holds the name; any field that is not one of the
@@ -155,7 +155,11 @@ impl<J: Classified, V: Vocabulary> ExportLine<J, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::Word;
+    use crate::trust::SidecarJob;
+
+    fn job() -> SidecarJob {
+        SidecarJob::for_tests("job")
+    }
 
     struct Stages;
     impl Vocabulary for Stages {
@@ -171,7 +175,7 @@ mod tests {
             "error": "could not read /srv/clinical/ward7/rec.edf",
             "failure": {"message": "patient Alice"}
         });
-        let out = ExportLine::of(Word::new("job"), &line, &Stages).unwrap();
+        let out = ExportLine::of(job(), &line, &Stages).unwrap();
         let json = crate::cloud::gatekeeper::to_string(&out).unwrap();
         assert_eq!(
             json,
@@ -183,7 +187,7 @@ mod tests {
             "update": {"kind": "step", "step": 3, "total": 10, "loss": 0.5, "lr": 1e-4,
                        "phase": "patient Alice"}
         });
-        let out = ExportLine::of(Word::new("job"), &step, &Stages).unwrap();
+        let out = ExportLine::of(job(), &step, &Stages).unwrap();
         let json = serde_json::to_value(&out).unwrap();
         assert_eq!(
             json,
@@ -192,7 +196,7 @@ mod tests {
         );
         let end = serde_json::json!({"kind": "stage_end", "elapsed": {"secs": 2, "nanos": 5_000_000},
                                      "content_id": "ab"});
-        let out = ExportLine::of(Word::new("job"), &end, &Stages).unwrap();
+        let out = ExportLine::of(job(), &end, &Stages).unwrap();
         assert_eq!(out.elapsed_ms.map(Measure::get), Some(2005));
         for unknown in [
             serde_json::json!({"kind": "patient_note", "text": "x"}),
@@ -200,7 +204,7 @@ mod tests {
             serde_json::json!(["stage_end"]),
             serde_json::json!("stage_end"),
         ] {
-            assert!(ExportLine::of(Word::new("job"), &unknown, &Stages).is_none());
+            assert!(ExportLine::of(job(), &unknown, &Stages).is_none());
         }
     }
 }

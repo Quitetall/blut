@@ -39,7 +39,6 @@ mod redact;
 mod snapshot;
 #[doc(hidden)]
 pub mod surfaces;
-pub mod token;
 mod tree;
 mod views;
 
@@ -47,6 +46,9 @@ mod views;
 mod tests;
 
 pub use crate::custody::markers::marked as args_marked;
+/// `token` is a child of `admit`, so only the boundary's admissions reach
+/// its minting functions; it is public here, at `export::token`.
+pub use admit::{Admissible, token};
 pub(crate) use judge::minted_before_cutover;
 pub(crate) use launch_legacy::{LaunchCustody, plan_judged_args, resume_custody};
 pub use launch_legacy::{launch_custody, require_off_box, require_placeable};

@@ -744,17 +744,26 @@ Every value that leaves the box has one of these types, from
 |---|---|---|
 | `Open<K>` (K: `Job`, `Hash`, `Record`, `Model`, `Tenant`, `Experiment`, `Path`) | An id the predicate allowed | Only `ExportBoundary::admit_*`. No public constructor |
 | `SidecarJob` | A job id | Only `JobCustody::of_record` (§9) |
-| `Word` | A code literal or an enum variant | Code |
-| `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds; configured hosts, pools, sinks and providers | Vocabulary lookup |
+| `Word` | A code literal or an enum variant | `word!("…")`, or `Word::of::<L: Literal>()`: a `const`, which no run-time text can become, leaked or not |
+| `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds; configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
 | `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer, metric name, parameter key (O10) | Grammar check |
 | `Measure<T>` | A number of one admitted row | `Admitted<R>::measure(fn(&R) -> T)` |
 | `Agg<T>` | A count, sum, max or rank over admitted rows | `Agg::sum/count/max/rank(&[Admitted<R>], fn(&R) -> T)` |
-| `Digest` | A hash over emitted content, or an admitted run's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<RunRow>::digest(fn)` |
-| `Template` | Fixed text (`held`, `failed`, `refused`, `text`, `withheld`, ...): a `&'static str` | Code |
+| `Digest` | A hash over emitted content, or an admitted row's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<R: Fingerprinted>::digest()`, the one fingerprint the row's type declares |
+| `Template` | Fixed text (`held`, `failed`, `refused`, `text`, `withheld`, ...) | A constant, `template!("…")` or `Template::of::<L: Literal>()` |
 
-`Admitted<R>` is minted only by `ExportBoundary::admit` (through
-`export::token`) and is no class itself: classes are drawn from it. `Agg::count`
-takes `fn(&R) -> bool` and `Agg::rank` a key `fn(&R) -> K` and the row's index.
+`Admitted<R>` is minted only by `ExportBoundary::admit(row)`, which admits a
+row only when the boundary allows every subject its type names
+(`Admissible::subjects`; a row about nothing is not admitted), so no caller
+admits a withheld job's row under an open tenant. It mints through
+`export::token`, a child module of `export::admit`, whose minting functions
+only that parent reaches. `Admitted` itself is no class: classes are drawn
+from it. `Agg::count` takes `fn(&R) -> bool` and `Agg::rank` a key
+`fn(&R) -> K` and the row's index.
+
+An `ExportLine` names its job by an admitted id only (`AdmittedJob`:
+`Open<Job>` or `SidecarJob`), and only `ExportLine::of` makes one, from a
+status line.
 The grammar of metric names and parameter keys (`Ident`) is O10 with no
 id-shaped part: no run of 8 or more digits, nor of 12 or more hex digits. No
 class implements `Deserialize`.
@@ -762,12 +771,17 @@ class implements `Deserialize`.
 `Measure`, `Agg` and `Digest` take function pointers, not closures. A summary
 therefore cannot capture a value from outside the admitted rows.
 
-Two mechanisms enforce these types:
+Three mechanisms enforce these types:
 
 - `#[derive(Classified)]` (crate `blut-export-derive`) refuses to compile a
-  field without a class. Every emitter is generic over `T: Classified`.
+  field without a class, and every serde attribute that routes a value
+  through a function or type of its own (`with`, `serialize_with`, `getter`,
+  `into`, `remote`). Every emitter is generic over `T: Classified`.
 - In tests and debug builds, the `Gatekeeper` serializer fails on any scalar
   or string leaf that is not inside a class.
+- What visibility cannot hold across crates, the source guard holds to listed
+  files (§15): `Admitted::admitted_by_the_boundary` is public in blut-types
+  only because the engine is another crate.
 
 The routes and commands that export enforce them too:
 
@@ -1160,8 +1174,16 @@ These risks remain:
     non-literal program may be used only in the files `EGRESS` lists. Clippy
     `disallowed-types` and `disallowed-methods` enforce this across the
     workspace.
-  - `Open<K>` may be constructed only in `src/export/token.rs`, and a manual
-    `impl Classified` only in listed files.
+  - `Open<K>` may be constructed only in `src/export/token.rs`, and only
+    `export::admit`, its parent, reaches its minting function.
+  - The typed emission's guard (`the_typed_emission_is_held_to_its_files`,
+    over every shipped source, test code left out):
+    `Admitted::admitted_by_the_boundary` is called only in
+    `src/export/token.rs`; `serialize_class` and `ClassTag` appear only in
+    the class files and there; a manual `impl Classified` or
+    `impl AdmittedJob` only in `cloud/classes.rs` and there; an
+    `impl Vocabulary` only in the files it lists (none ships yet). A file
+    that needs one adds itself to the list, where review sees it.
   - Every `Authorities` implementation passes
     `custody::conformance::names_in_misses`: it finds a record by each of
     `custody::record_spellings` (§3.3 item 5).

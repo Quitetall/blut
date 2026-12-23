@@ -5,7 +5,8 @@
 //! Every value an export or a sidecar sends off the box is a class
 //! ([`Word`], [`Template`], [`Label`], [`Name`], [`Measure`], [`Agg`],
 //! [`Digest`], an admitted id), or a structure `#[derive(Classified)]` built
-//! of classes.
+//! of classes. A [`Word`] or a [`Template`] is a literal of the code
+//! ([`word!`](crate::word), [`template!`](crate::template)).
 //! The [`gatekeeper`] checks values at run time in tests and debug builds;
 //! the derive checks types at compile time. [`ExportLine`] is the typed
 //! status line the web and the sidecars share.
@@ -16,8 +17,8 @@ pub mod gatekeeper;
 
 pub use blut_export_derive::Classified;
 pub use classes::{
-    Admitted, Agg, Classified, Digest, Grammar, Ident, Label, Measure, Name, Number, Template,
-    Vocabulary, Word, id_shaped,
+    Admitted, AdmittedJob, Agg, Classified, Digest, Fingerprinted, Grammar, Ident, Label, Literal,
+    Measure, Name, Number, Template, Vocabulary, Word, id_shaped,
 };
 #[doc(hidden)]
 pub use classes::{ClassTag, serialize_class};
@@ -46,7 +47,7 @@ mod tests {
             Point { x: f64 },
         }
         let row = Row {
-            job: Word::new("x"),
+            job: crate::word!("x"),
             note: "patient Alice".into(),
         };
         let naked = check(&row).unwrap_err();
@@ -65,7 +66,7 @@ mod tests {
             "/Point/x"
         );
         assert_eq!(check(&vec![Some(3i8)]).unwrap_err().path, "/0");
-        let keyed: BTreeMap<String, Word> = [("Ward 7".to_string(), Word::new("x"))].into();
+        let keyed: BTreeMap<String, Word> = [("Ward 7".to_string(), crate::word!("x"))].into();
         assert_eq!(check(&keyed).unwrap_err().path, "/<key>");
         assert_eq!(check(&b"bytes"[..]).unwrap_err().what, "number");
         // A naked value inside an ordinary newtype struct is still naked.
@@ -106,7 +107,7 @@ mod tests {
             agg: Agg<u64>,
             digest: Digest,
             sidecar: crate::trust::SidecarJob,
-            line: ExportLine<Word, Stages>,
+            line: ExportLine<crate::trust::SidecarJob, Stages>,
             nested: Vec<Option<BTreeMap<Word, Vec<Measure<u32>>>>>,
             holds: Vec<Hold>,
             none: Option<Word>,
@@ -114,17 +115,17 @@ mod tests {
         }
         let rows = [Admitted::admitted_by_the_boundary((2.5f64, true, 7u32))];
         let all = All {
-            word: Word::new("held"),
+            word: crate::word!("held"),
             template: Template::WITHHELD,
             label: Label::lookup(&Stages, "train").unwrap(),
             name: Name::parse("eval/loss").unwrap(),
             measure: rows[0].measure(|r| r.0),
             flag: rows[0].measure(|r| r.1),
             agg: Agg::count(&rows, |r| r.1),
-            digest: Digest::of(&Word::new("x")).unwrap(),
+            digest: Digest::of(&crate::word!("x")).unwrap(),
             sidecar: crate::trust::SidecarJob::for_tests("20270101-000000-000000001"),
             line: ExportLine::of(
-                Word::new("job"),
+                crate::trust::SidecarJob::for_tests("20270101-000000-000000002"),
                 &serde_json::json!({"kind": "stage_step", "stage_name": "train",
                                     "update": {"step": 1, "loss": 0.25}}),
                 &Stages,
@@ -132,7 +133,7 @@ mod tests {
             .unwrap(),
             nested: vec![
                 None,
-                Some([(Word::new("k"), vec![rows[0].measure(|r| r.2)])].into()),
+                Some([(crate::word!("k"), vec![rows[0].measure(|r| r.2)])].into()),
             ],
             holds: vec![
                 Hold::Earlier,

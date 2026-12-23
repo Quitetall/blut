@@ -3,11 +3,18 @@
 //! The boundary's admissions (docs/EXPORT_BOUNDARY.md §6.1, §7.1): the only
 //! way to an `Open<K>` or an [`Admitted`] row. Each asks the predicate
 //! ([`ExportBoundary::allows`]) first and mints only what it allows.
+//!
+//! [`token`] is this module's child, so its minting functions, visible to
+//! their parent only, are reachable from here and nowhere else in
+//! `export`.
 
 use std::path::Path;
 
+#[path = "token.rs"]
+pub mod token;
+
+use self::token::{Admitted, Open};
 use super::snapshot::canonical;
-use super::token::{self, Admitted, Open};
 use super::{ExportBoundary, Subject, judge};
 use crate::datasets_db::DatasetRecord;
 use crate::error::Result;
@@ -74,17 +81,96 @@ impl ExportBoundary<'_> {
         Ok(Some(Open::mint(text.to_string())))
     }
 
-    /// `row`, when an export may name `subject`: the only way to an
-    /// [`Admitted`] row, from which a `Measure`, `Agg` or `Digest` draws.
-    pub fn admit<R>(&self, subject: Subject<'_>, row: R) -> Result<Option<Admitted<R>>> {
-        Ok(self.allows(subject)?.then(|| token::admit(row)))
+    /// `row`, when an export may name every subject it is about
+    /// ([`Admissible::subjects`]): the only way to an [`Admitted`] row, from
+    /// which a `Measure`, `Agg` or `Digest` draws. A row about nothing is
+    /// not admitted.
+    pub fn admit<R: Admissible>(&self, row: R) -> Result<Option<Admitted<R>>> {
+        let subjects = row.subjects();
+        if subjects.is_empty() {
+            return Ok(None);
+        }
+        for subject in subjects {
+            if !self.allows(subject)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(token::admit(row)))
     }
+}
+
+/// A row an export draws numbers or a digest from, bound to what it is
+/// about: the row's type names its subjects once, so no caller admits it
+/// under another (a run row under an open tenant).
+pub trait Admissible {
+    /// Every subject the row is about: its job, its hashes, its tenant.
+    /// [`ExportBoundary::admit`] admits the row only when there is one and
+    /// the boundary allows each.
+    fn subjects(&self) -> Vec<Subject<'_>>;
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Admissible;
     use crate::export::{ExportBoundary, Stores, Subject, token};
     use crate::lineage_db::LineageDb;
+
+    /// A run's row: about its job, and its tenant.
+    struct RunRow {
+        job: &'static str,
+        tenant: &'static str,
+    }
+
+    impl Admissible for RunRow {
+        fn subjects(&self) -> Vec<Subject<'_>> {
+            vec![Subject::Job(self.job), Subject::Tenant(self.tenant)]
+        }
+    }
+
+    /// A tenant's row: about its tenant only.
+    struct TenantRow(&'static str, u64);
+
+    impl Admissible for TenantRow {
+        fn subjects(&self) -> Vec<Subject<'_>> {
+            vec![Subject::Tenant(self.0)]
+        }
+    }
+
+    struct Nothing;
+
+    impl Admissible for Nothing {
+        fn subjects(&self) -> Vec<Subject<'_>> {
+            Vec::new()
+        }
+    }
+
+    /// A row is admitted under the subjects its type names, every one of
+    /// them: a withheld job's run row is not admitted because its tenant is
+    /// open, and a row about nothing is not admitted at all.
+    #[test]
+    fn a_row_is_admitted_under_its_own_subjects() {
+        let dir = tempfile::tempdir().unwrap();
+        let lineage = LineageDb::empty().unwrap();
+        let boundary = ExportBoundary::open(&lineage, &Stores::under(dir.path())).unwrap();
+        let withheld = RunRow {
+            job: "20270101-000000-000000001",
+            tenant: "research/dev",
+        };
+        assert!(boundary.admit(withheld).unwrap().is_none());
+        assert!(boundary.admit(Nothing).unwrap().is_none());
+        assert!(
+            boundary
+                .admit(TenantRow("clinical/ward", 1))
+                .unwrap()
+                .is_none()
+        );
+        let row = boundary
+            .admit(TenantRow("research/dev", 2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.row().1, 2);
+        assert_eq!(row.measure(|r| r.1).get(), 2);
+    }
 
     /// Admission mints only what the predicate allows, and logs it.
     #[test]
@@ -115,16 +201,5 @@ mod tests {
                 .is_none()
         );
         assert!(boundary.admit_path(dir.path()).unwrap().is_none());
-        assert!(
-            boundary
-                .admit(Subject::Tenant("clinical/ward"), 1u64)
-                .unwrap()
-                .is_none()
-        );
-        let row = boundary
-            .admit(Subject::Tenant("research/dev"), 2u64)
-            .unwrap()
-            .unwrap();
-        assert_eq!(*row.row(), 2);
     }
 }

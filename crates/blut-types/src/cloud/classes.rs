@@ -6,15 +6,26 @@
 //! of them that `#[derive(Classified)]` checked field by field. None can be
 //! built from text a store or a run handed over:
 //!
-//! - [`Word`] and [`Template`] hold `&'static str`: code literals only;
-//! - [`Label`] is a lookup in a [`Vocabulary`] its owner built;
+//! - [`Word`] and [`Template`] hold a [`Literal`]'s text, a `const` fixed
+//!   when the code is compiled ([`word!`](crate::word),
+//!   [`template!`](crate::template)): no run-time text, leaked or not;
+//! - [`Label`] is a lookup in a [`Vocabulary`] its owner built, of a single
+//!   word that is not id-shaped;
 //! - [`Name`] is a text its [`Grammar`] admits;
 //! - [`Measure`], [`Agg`] and [`Digest`] are numbers and hashes drawn from
 //!   [`Admitted`] rows through function pointers, so a summary cannot
-//!   capture a value from outside the admitted rows;
+//!   capture a value from outside the admitted rows; a row's digest is the
+//!   one fingerprint its type declares ([`Fingerprinted`]);
 //! - the admitted ids, `Open<K>` (`blut::export::token`) and
 //!   [`SidecarJob`](crate::trust::SidecarJob), are minted by the boundary
-//!   and by `JobCustody::of_record` only.
+//!   and by `JobCustody::of_record` only; an [`ExportLine`](super::ExportLine)
+//!   names its job by one of them ([`AdmittedJob`]).
+//!
+//! What the types cannot hold to one crate, the source guard in
+//! `blut::export::token` does (docs/EXPORT_BOUNDARY.md §15): only that
+//! module mints an [`Admitted`] row, and only the listed files implement
+//! [`Classified`], [`AdmittedJob`] or [`Vocabulary`], or serialize a class
+//! by its tag.
 //!
 //! No class implements `Deserialize`: a class is minted, never read back,
 //! so a reader cannot launder text into one. Each serializes as the JSON of
@@ -111,14 +122,48 @@ where
     serializer.serialize_newtype_struct(tag.name(), value)
 }
 
-/// A code literal: an enum variant's name, a field's fixed value.
+/// Text fixed when the code is compiled: the only source of a [`Word`] or a
+/// [`Template`]. `TEXT` is a `const`, which no run-time text can become,
+/// leaked to `'static` or not; [`word!`](crate::word) and
+/// [`template!`](crate::template) implement it for a string literal.
+pub trait Literal {
+    /// The text.
+    const TEXT: &'static str;
+}
+
+/// The [`Word`](crate::cloud::Word) of a string literal.
+#[macro_export]
+macro_rules! word {
+    ($text:literal) => {{
+        struct WordText;
+        impl $crate::cloud::Literal for WordText {
+            const TEXT: &'static str = $text;
+        }
+        $crate::cloud::Word::of::<WordText>()
+    }};
+}
+
+/// The [`Template`](crate::cloud::Template) of a string literal.
+#[macro_export]
+macro_rules! template {
+    ($text:literal) => {{
+        struct TemplateText;
+        impl $crate::cloud::Literal for TemplateText {
+            const TEXT: &'static str = $text;
+        }
+        $crate::cloud::Template::of::<TemplateText>()
+    }};
+}
+
+/// A code literal: an enum variant's name, a field's fixed value
+/// ([`word!`](crate::word)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Word(&'static str);
 
 impl Word {
-    /// The literal `text`.
-    pub const fn new(text: &'static str) -> Self {
-        Self(text)
+    /// The word `L` fixes.
+    pub const fn of<L: Literal>() -> Self {
+        Self(L::TEXT)
     }
 
     /// Its text.
@@ -156,9 +201,9 @@ impl Template {
     /// A dependency hold whose job is not shown (§8).
     pub const EARLIER_JOB: Self = Self("waits for an earlier job");
 
-    /// The fixed `text`.
-    pub const fn new(text: &'static str) -> Self {
-        Self(text)
+    /// The template `L` fixes ([`template!`](crate::template)).
+    pub const fn of<L: Literal>() -> Self {
+        Self(L::TEXT)
     }
 
     /// Its text.
@@ -177,27 +222,43 @@ impl Classified for Template {}
 
 /// A closed set of words its owner built from configuration or the
 /// catalog: the stages, recipes and kinds of the catalog; the configured
-/// hosts, pools, sinks and providers. The type is also the [`Label`]'s
-/// meaning, so build one only from such a source.
+/// hosts, pools, sinks and providers; an Open run's recorded tokens. The
+/// type is also the [`Label`]'s meaning, so build one only from such a
+/// source; the source guard holds implementations to the files it lists.
 pub trait Vocabulary {
     /// Whether `word` is in the vocabulary.
     fn contains(&self, word: &str) -> bool;
 }
 
-/// A word of the vocabulary `V`.
+/// A word of the vocabulary `V`: one word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`,
+/// at most 64 bytes) with no id-shaped part ([`id_shaped`]), whatever the
+/// vocabulary holds.
 pub struct Label<V> {
     text: String,
     vocabulary: PhantomData<fn() -> V>,
 }
 
 impl<V: Vocabulary> Label<V> {
-    /// `text` as a label of `vocabulary`, when it holds it.
+    /// `text` as a label of `vocabulary`, when it is one word that is not
+    /// id-shaped and the vocabulary holds it.
     pub fn lookup(vocabulary: &V, text: &str) -> Option<Self> {
-        vocabulary.contains(text).then(|| Self {
+        (label_word(text) && vocabulary.contains(text)).then(|| Self {
             text: text.to_string(),
             vocabulary: PhantomData,
         })
     }
+}
+
+/// One word a label may be: `[A-Za-z0-9_][A-Za-z0-9_.+-]*`, 1 to 64 bytes,
+/// no id-shaped part. Text with a space, a path or an id never is.
+fn label_word(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+        && !id_shaped(text)
 }
 
 impl<V> Label<V> {
@@ -403,16 +464,28 @@ numbers!(
     u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64, bool
 );
 
-/// A row an admission let through: the boundary's `admit` (the engine's
-/// `blut::export::token`) or `JobCustody::of_record` mints it. Numbers and
-/// digests leave only from such rows.
+/// A row the boundary let through: only the engine's export boundary
+/// (`ExportBoundary::admit`, through `blut::export::token`) mints one, after
+/// it allowed every subject the row names. Numbers and digests leave only
+/// from such rows.
 pub struct Admitted<R> {
     row: R,
 }
 
+/// A row that records one fingerprint of its own (an admitted run's
+/// recorded content id): the only digest [`Admitted::digest`] draws from it.
+/// The row's type picks the field once, so no caller picks another hash of
+/// the row.
+pub trait Fingerprinted {
+    /// The fingerprint, when the row records one.
+    fn fingerprint(&self) -> Option<&str>;
+}
+
 impl<R> Admitted<R> {
-    /// Mint an admitted row. For the export boundary's token module only;
-    /// the source guard holds its callers to the listed files.
+    /// Mint an admitted row. For `blut::export::token` only, which mints
+    /// one for `ExportBoundary::admit` after the predicate allowed the
+    /// row's subjects; the source guard holds every other caller out
+    /// (docs/EXPORT_BOUNDARY.md §15).
     #[doc(hidden)]
     pub fn admitted_by_the_boundary(row: R) -> Self {
         Self { row }
@@ -427,11 +500,14 @@ impl<R> Admitted<R> {
     pub fn measure<T: Number>(&self, of: fn(&R) -> T) -> Measure<T> {
         Measure(of(&self.row))
     }
+}
 
-    /// The fingerprint this row recorded, as a [`Digest`]: `None` unless
-    /// `of` gives 64 lowercase hex digits.
-    pub fn digest(&self, of: fn(&R) -> Option<&str>) -> Option<Digest> {
-        of(&self.row)
+impl<R: Fingerprinted> Admitted<R> {
+    /// The fingerprint the row recorded ([`Fingerprinted`]), as a
+    /// [`Digest`]: `None` unless it is 64 lowercase hex digits.
+    pub fn digest(&self) -> Option<Digest> {
+        self.row
+            .fingerprint()
             .filter(|hex| is_sha256_hex(hex))
             .map(|hex| Digest(hex.to_string()))
     }
@@ -570,6 +646,14 @@ impl Serialize for crate::trust::SidecarJob {
 
 impl Classified for crate::trust::SidecarJob {}
 
+/// An admitted job id: `Open<Job>` (the engine's boundary) or a
+/// [`SidecarJob`](crate::trust::SidecarJob) (`JobCustody::of_record`). What
+/// an [`ExportLine`](super::ExportLine) names its job by; the source guard
+/// holds its implementations to those two.
+pub trait AdmittedJob: Classified {}
+
+impl AdmittedJob for crate::trust::SidecarJob {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +708,59 @@ mod tests {
             Some("train".into())
         );
         assert!(Label::lookup(&Stages, "patient-001").is_none());
+        // Whatever a vocabulary holds, a label is one word that is no id.
+        struct Anything;
+        impl Vocabulary for Anything {
+            fn contains(&self, _: &str) -> bool {
+                true
+            }
+        }
+        for good in [
+            "train",
+            "eval_lml",
+            "tinyclf.fit_and_score",
+            "a100-80gb",
+            "1e-4",
+        ] {
+            assert!(Label::lookup(&Anything, good).is_some(), "{good}");
+        }
+        for bad in [
+            "patient Alice ward 7",
+            "Ward 7",
+            "",
+            "/srv/data/ward7",
+            "ward7/rec.edf",
+            "20261223-000000-000000001",
+            "deadbeefcafe00",
+            "run_12345678",
+            "-flag",
+            "a\tb",
+            &"x".repeat(65),
+        ] {
+            assert!(Label::lookup(&Anything, bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn words_and_templates_are_literals() {
+        const KIND: Word = crate::word!("stage_end");
+        assert_eq!(KIND.as_str(), "stage_end");
+        assert_eq!(crate::template!("withheld"), Template::WITHHELD);
+        struct Fixed;
+        impl Literal for Fixed {
+            const TEXT: &'static str = "held";
+        }
+        assert_eq!(Word::of::<Fixed>().as_str(), "held");
+    }
+
+    struct Run {
+        content_id: String,
+        input: String,
+    }
+    impl Fingerprinted for Run {
+        fn fingerprint(&self) -> Option<&str> {
+            Some(&self.content_id)
+        }
     }
 
     #[test]
@@ -640,22 +777,34 @@ mod tests {
         assert_eq!(rows[1].measure(|r| r.0).get(), 1);
         let empty: Vec<Admitted<(u64, f64)>> = Vec::new();
         assert_eq!(Agg::max(&empty, |r| r.1), None);
-        let fingerprint = Admitted::admitted_by_the_boundary("a".repeat(64));
-        assert!(fingerprint.digest(|s| Some(s.as_str())).is_some());
-        let text = Admitted::admitted_by_the_boundary("patient alice".to_string());
-        assert!(text.digest(|s| Some(s.as_str())).is_none());
+        // A row's digest is the fingerprint its type declares, never
+        // another hash it holds.
+        let run = Admitted::admitted_by_the_boundary(Run {
+            content_id: "a".repeat(64),
+            input: "b".repeat(64),
+        });
+        assert_eq!(
+            run.digest().map(|d| d.as_str().to_string()),
+            Some("a".repeat(64))
+        );
+        assert_eq!(run.row().input.len(), 64);
+        let text = Admitted::admitted_by_the_boundary(Run {
+            content_id: "patient alice".into(),
+            input: String::new(),
+        });
+        assert!(text.digest().is_none());
     }
 
     #[test]
     fn classes_serialize_as_their_content() {
         let json = serde_json::to_string(&(
-            Word::new("held"),
+            crate::word!("held"),
             Template::WITHHELD,
             Agg::count(&[Admitted::admitted_by_the_boundary(1u8)], |_| true),
         ))
         .unwrap();
         assert_eq!(json, r#"["held","withheld",1]"#);
-        let digest = Digest::of(&Word::new("x")).unwrap();
+        let digest = Digest::of(&crate::word!("x")).unwrap();
         assert_eq!(digest.as_str().len(), 64);
     }
 }

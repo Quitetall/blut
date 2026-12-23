@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 
 use blut_types::cloud::{Admitted, Agg, Classified, Digest, Measure, Template, Word};
+use blut_types::word;
 
 #[derive(serde::Serialize, Classified)]
 enum Hold {
@@ -32,10 +33,10 @@ struct Row<J> {
 fn main() {
     let rows = vec![Admitted::admitted_by_the_boundary((1u64, 0.5f64))];
     let row = Row {
-        job: Word::new("job"),
-        kind: Word::new("stage_end"),
+        job: word!("job"),
+        kind: word!("stage_end"),
         loss: Some(rows[0].measure(|r| r.1)),
-        holds: vec![Hold::Earlier, Hold::Rank { at: Agg::sum(&rows, |r| r.0) }, Hold::Shown(Word::new("x"))],
+        holds: vec![Hold::Earlier, Hold::Rank { at: Agg::sum(&rows, |r| r.0) }, Hold::Shown(word!("x"))],
         counts: BTreeMap::new(),
         digest: None,
         local: String::from("stays"),

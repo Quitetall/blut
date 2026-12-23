@@ -3,11 +3,17 @@
 //! Admitted ids (docs/EXPORT_BOUNDARY.md §7.1): `Open<K>` is an id of kind
 //! `K` the boundary allowed, and [`Admitted`] a row it let through.
 //!
-//! Only this module mints either, for the boundary's `admit_*` methods
-//! (`export::admit`); the source guard holds construction to this file. A
-//! surface that emits an id takes an `Open<K>`, so an id the boundary did
-//! not judge cannot reach an export, and a `Measure`, `Agg` or `Digest`
-//! draws only on admitted rows.
+//! Only this module mints either, for the boundary's admissions
+//! (`export::admit`, this module's parent: the minting functions are
+//! visible to it alone). A surface that emits an id takes an `Open<K>`, so
+//! an id the boundary did not judge cannot reach an export, and a
+//! `Measure`, `Agg` or `Digest` draws only on admitted rows.
+//!
+//! What visibility cannot hold across crates, the source guard test
+//! (`source_guard`, in this file) does: only this file calls `Admitted::admitted_by_the_boundary`, and
+//! only the listed files implement `Classified`, `AdmittedJob` or
+//! `Vocabulary`, or serialize a class by its tag (docs/EXPORT_BOUNDARY.md
+//! §15).
 //!
 //! In tests and debug builds every minted id is also recorded in the
 //! approval log ([`approved`]), so a property test can check that every id
@@ -18,7 +24,7 @@ use std::marker::PhantomData;
 use serde::{Serialize, Serializer};
 
 pub use blut_types::cloud::Admitted;
-use blut_types::cloud::{ClassTag, Classified, serialize_class};
+use blut_types::cloud::{AdmittedJob, ClassTag, Classified, serialize_class};
 
 mod sealed {
     pub trait Sealed {}
@@ -136,7 +142,10 @@ impl<K: Kind> Serialize for Open<K> {
 
 impl<K: Kind> Classified for Open<K> {}
 
-/// Admit `row`: for `export::admit` only, after the boundary allowed it.
+impl AdmittedJob for Open<Job> {}
+
+/// Admit `row`: for `export::admit` only, after the boundary allowed every
+/// subject it names.
 pub(super) fn admit<R>(row: R) -> Admitted<R> {
     Admitted::admitted_by_the_boundary(row)
 }
@@ -170,6 +179,330 @@ mod approval_log {
     }
 }
 
+/// The source guard (docs/EXPORT_BOUNDARY.md §15): a scan of every Rust
+/// source of the repository that ships, for what the types cannot hold to
+/// one crate or one file. Test code is left out: a crate's own `tests/`
+/// directory, every item under `#[cfg(test)]`, and every module file (and
+/// its folder) declared under `#[cfg(test)]`.
+#[cfg(test)]
+pub(crate) mod source_guard {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    use syn::visit::{self, Visit};
+
+    /// What a scan looks for.
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Watch<'a> {
+        /// A path segment, a method or an imported name.
+        pub(crate) idents: &'a [&'a str],
+        /// A trait implemented (`impl Trait for`), by its last segment.
+        pub(crate) traits: &'a [&'a str],
+        /// A string literal, equal in full, macro arguments included.
+        pub(crate) literals: &'a [&'a str],
+    }
+
+    /// Every Rust source of the repository that ships, by its path from
+    /// the root (`/`-separated), parsed. A file that does not parse fails.
+    pub(crate) fn sources() -> Vec<(String, syn::File)> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        let mut parsed = Vec::new();
+        let mut test_only: Vec<PathBuf> = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let ast = syn::parse_file(&text)
+                .unwrap_or_else(|e| panic!("{} does not parse: {e}", file.display()));
+            test_only.extend(test_modules(&file, &ast));
+            parsed.push((file, ast));
+        }
+        parsed
+            .into_iter()
+            .filter(|(file, _)| !test_only.iter().any(|skip| file.starts_with(skip)))
+            .map(|(file, ast)| {
+                let relative = file.strip_prefix(&root).unwrap();
+                let relative = relative
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                (relative, ast)
+            })
+            .collect()
+    }
+
+    /// Every use `watch` names in `ast`, outside test code.
+    pub(crate) fn uses(ast: &syn::File, watch: Watch<'_>) -> BTreeSet<String> {
+        let mut scan = Scan {
+            watch,
+            found: BTreeSet::new(),
+        };
+        scan.visit_file(ast);
+        scan.found
+    }
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let crate_root = dir.join("Cargo.toml").is_file();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                // Build output, version control, and a crate's own tests.
+                if name == "target" || name.starts_with('.') || (crate_root && name == "tests") {
+                    continue;
+                }
+                rust_files(&entry.path(), out);
+            } else if kind.is_file() && name.ends_with(".rs") {
+                out.push(entry.path());
+            }
+        }
+    }
+
+    /// The files and folders of the modules `file` declares under
+    /// `#[cfg(test)]` (`mod tests;`, with or without `#[path]`).
+    fn test_modules(file: &Path, ast: &syn::File) -> Vec<PathBuf> {
+        let dir = file.parent().unwrap();
+        let name = file.file_name().unwrap().to_string_lossy();
+        let base = if matches!(name.as_ref(), "lib.rs" | "main.rs" | "mod.rs") {
+            dir.to_path_buf()
+        } else {
+            dir.join(file.file_stem().unwrap())
+        };
+        let mut out = Vec::new();
+        for item in &ast.items {
+            let syn::Item::Mod(module) = item else {
+                continue;
+            };
+            if module.content.is_some() || !cfg_test(&module.attrs) {
+                continue;
+            }
+            let explicit = module.attrs.iter().find_map(|attr| {
+                let syn::Meta::NameValue(meta) = &attr.meta else {
+                    return None;
+                };
+                let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(path),
+                    ..
+                }) = &meta.value
+                else {
+                    return None;
+                };
+                meta.path.is_ident("path").then(|| dir.join(path.value()))
+            });
+            let module_dir = base.join(module.ident.to_string());
+            match explicit {
+                Some(path) => {
+                    out.push(path.with_extension(""));
+                    out.push(path);
+                }
+                None => {
+                    out.push(module_dir.with_extension("rs"));
+                    out.push(module_dir);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `attrs` hold the item to test builds: `#[cfg(test)]`, or
+    /// `#[cfg(all(.., test, ..))]`.
+    fn cfg_test(attrs: &[syn::Attribute]) -> bool {
+        fn test_only(meta: &syn::Meta) -> bool {
+            match meta {
+                syn::Meta::Path(path) => path.is_ident("test"),
+                syn::Meta::List(list) if list.path.is_ident("all") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|all| all.iter().any(test_only)),
+                _ => false,
+            }
+        }
+        attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg") && attr.parse_args::<syn::Meta>().is_ok_and(|m| test_only(&m))
+        })
+    }
+
+    fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+        match item {
+            syn::Item::Const(i) => &i.attrs,
+            syn::Item::Enum(i) => &i.attrs,
+            syn::Item::ExternCrate(i) => &i.attrs,
+            syn::Item::Fn(i) => &i.attrs,
+            syn::Item::ForeignMod(i) => &i.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Macro(i) => &i.attrs,
+            syn::Item::Mod(i) => &i.attrs,
+            syn::Item::Static(i) => &i.attrs,
+            syn::Item::Struct(i) => &i.attrs,
+            syn::Item::Trait(i) => &i.attrs,
+            syn::Item::TraitAlias(i) => &i.attrs,
+            syn::Item::Type(i) => &i.attrs,
+            syn::Item::Union(i) => &i.attrs,
+            syn::Item::Use(i) => &i.attrs,
+            _ => &[],
+        }
+    }
+
+    struct Scan<'a> {
+        watch: Watch<'a>,
+        found: BTreeSet<String>,
+    }
+
+    impl Scan<'_> {
+        fn ident(&mut self, ident: &str) {
+            if self.watch.idents.contains(&ident) {
+                self.found.insert(ident.to_string());
+            }
+        }
+
+        fn literal(&mut self, text: &str) {
+            if self.watch.literals.contains(&text) {
+                self.found.insert(format!("{text:?}"));
+            }
+        }
+
+        fn tokens(&mut self, tokens: proc_macro2::TokenStream) {
+            for token in tokens {
+                match token {
+                    proc_macro2::TokenTree::Group(group) => self.tokens(group.stream()),
+                    proc_macro2::TokenTree::Ident(ident) => self.ident(&ident.to_string()),
+                    proc_macro2::TokenTree::Literal(literal) => {
+                        if let Ok(syn::Lit::Str(text)) =
+                            syn::parse_str::<syn::Lit>(&literal.to_string())
+                        {
+                            self.literal(&text.value());
+                        }
+                    }
+                    proc_macro2::TokenTree::Punct(_) => {}
+                }
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Scan<'_> {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if !cfg_test(item_attrs(item)) {
+                visit::visit_item(self, item);
+            }
+        }
+
+        fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+            let attrs = match item {
+                syn::ImplItem::Const(i) => &i.attrs,
+                syn::ImplItem::Fn(i) => &i.attrs,
+                syn::ImplItem::Type(i) => &i.attrs,
+                syn::ImplItem::Macro(i) => &i.attrs,
+                _ => return visit::visit_impl_item(self, item),
+            };
+            if !cfg_test(attrs) {
+                visit::visit_impl_item(self, item);
+            }
+        }
+
+        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+            if let Some((_, path, _)) = &item.trait_
+                && let Some(last) = path.segments.last()
+                && self.watch.traits.contains(&last.ident.to_string().as_str())
+            {
+                self.found.insert(format!("impl {}", last.ident));
+            }
+            visit::visit_item_impl(self, item);
+        }
+
+        fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
+            self.ident(&segment.ident.to_string());
+            visit::visit_path_segment(self, segment);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.ident(&call.method.to_string());
+            visit::visit_expr_method_call(self, call);
+        }
+
+        fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+            self.ident(&name.ident.to_string());
+        }
+
+        fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+            self.ident(&rename.ident.to_string());
+        }
+
+        fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+            self.literal(&literal.value());
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.tokens(mac.tokens.clone());
+            visit::visit_macro(self, mac);
+        }
+    }
+
+    /// The scan finds what it watches, and leaves test code out: a guard
+    /// that cannot fail proves nothing.
+    #[test]
+    fn the_scan_sees_what_it_watches() {
+        let ast = syn::parse_file(
+            r#"
+            use blut_types::cloud::serialize_class as tag;
+            fn leak() { let _ = Admitted::admitted_by_the_boundary(1); }
+            impl blut_types::cloud::Vocabulary for Everything {}
+            fn keys() { let _ = json!({"data_class": 1}); let _ = "access_class"; }
+            #[cfg(test)]
+            mod tests { impl AdmittedJob for Fake {} fn f() { x.serialize_class(); } }
+            #[cfg(all(test, unix))]
+            fn unix() { let _ = "classification"; }
+            #[cfg(any(test, unix))]
+            fn shipped() -> &'static str { "security_class" }
+            "#,
+        )
+        .unwrap();
+        let watch = Watch {
+            idents: &["admitted_by_the_boundary", "serialize_class"],
+            traits: &["Vocabulary", "AdmittedJob"],
+            literals: &["data_class", "access_class", "security_class", "classification"],
+        };
+        let found: Vec<String> = uses(&ast, watch).into_iter().collect();
+        assert_eq!(
+            found,
+            [
+                "\"access_class\"",
+                "\"data_class\"",
+                "\"security_class\"",
+                "admitted_by_the_boundary",
+                "impl Vocabulary",
+                "serialize_class",
+            ]
+        );
+        let module = Path::new("/r/src/export/mod.rs");
+        let declared = syn::parse_file(
+            "#[cfg(test)] mod tests; #[cfg(all(test, unix))] #[path = \"x_tests.rs\"] mod x; \
+             mod shipped; #[cfg(unix)] mod unix;",
+        )
+        .unwrap();
+        assert_eq!(
+            test_modules(module, &declared),
+            [
+                PathBuf::from("/r/src/export/tests.rs"),
+                PathBuf::from("/r/src/export/tests"),
+                PathBuf::from("/r/src/export/x_tests"),
+                PathBuf::from("/r/src/export/x_tests.rs"),
+            ]
+        );
+        let leaf = Path::new("/r/src/framework/executor.rs");
+        assert_eq!(
+            test_modules(leaf, &syn::parse_file("#[cfg(test)] mod tests;").unwrap()),
+            [
+                PathBuf::from("/r/src/framework/executor/tests.rs"),
+                PathBuf::from("/r/src/framework/executor/tests"),
+            ]
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +519,63 @@ mod tests {
         );
         let row = admit((1u64, id.clone()));
         assert_eq!(row.row().1, id);
+    }
+
+    /// §15: what the types cannot hold to one crate, the shipped sources
+    /// hold to the files listed here. A file that needs one of these adds
+    /// itself to the list, where review sees it.
+    #[test]
+    fn the_typed_emission_is_held_to_its_files() {
+        const CLASSES: &str = "crates/blut-types/src/cloud/classes.rs";
+        const CLOUD: &str = "crates/blut-types/src/cloud/mod.rs";
+        const GATEKEEPER: &str = "crates/blut-types/src/cloud/gatekeeper.rs";
+        const TOKEN: &str = "src/export/token.rs";
+        let allowed: [(&str, &[&str]); 6] = [
+            // Minting an admitted row: only `admit`, through this module.
+            ("admitted_by_the_boundary", &[TOKEN]),
+            // Serializing a value as a class, by its tag.
+            ("serialize_class", &[CLASSES, CLOUD, TOKEN]),
+            ("ClassTag", &[CLASSES, CLOUD, GATEKEEPER, TOKEN]),
+            // A class by hand rather than `#[derive(Classified)]`.
+            ("impl Classified", &[CLASSES, TOKEN]),
+            // What an export line names its job by.
+            ("impl AdmittedJob", &[CLASSES, TOKEN]),
+            // A label's vocabulary: none ships yet.
+            ("impl Vocabulary", &[]),
+        ];
+        let watch = source_guard::Watch {
+            idents: &["admitted_by_the_boundary", "serialize_class", "ClassTag"],
+            traits: &["Classified", "AdmittedJob", "Vocabulary"],
+            literals: &[],
+        };
+        let sources = source_guard::sources();
+        assert!(sources.len() > 500, "{} sources", sources.len());
+        let mut wrong = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (file, ast) in &sources {
+            for what in source_guard::uses(ast, watch) {
+                seen.insert((what.clone(), file.clone()));
+                let files = allowed
+                    .iter()
+                    .find(|(name, _)| *name == what)
+                    .map_or(&[][..], |(_, files)| *files);
+                if !files.contains(&file.as_str()) {
+                    wrong.push(format!("{file}: {what}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "outside the listed files: {wrong:#?}");
+        // The scan reached the files it allows: it is not silent.
+        for (what, file) in [
+            ("admitted_by_the_boundary", TOKEN),
+            ("impl Classified", CLASSES),
+            ("impl AdmittedJob", TOKEN),
+            ("ClassTag", GATEKEEPER),
+        ] {
+            assert!(
+                seen.contains(&(what.to_string(), file.to_string())),
+                "{what} not seen in {file}"
+            );
+        }
     }
 }

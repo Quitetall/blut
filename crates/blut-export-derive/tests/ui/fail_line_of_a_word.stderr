@@ -1,0 +1,38 @@
+error[E0277]: the trait bound `Word: AdmittedJob` is not satisfied
+  --> tests/ui/fail_line_of_a_word.rs:13:28
+   |
+13 |     let _ = ExportLine::of(blut_types::word!("job"), &Default::default(), &Stages);
+   |             -------------- ^^^^^^^^^^^^^^^^^^^^^^^^ the trait `AdmittedJob` is not implemented for `Word`
+   |             |
+   |             required by a bound introduced by this call
+   |
+help: the trait `AdmittedJob` is implemented for `SidecarJob`
+  --> $WORKSPACE/crates/blut-types/src/cloud/classes.rs
+   |
+   | impl AdmittedJob for crate::trust::SidecarJob {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `ExportLine::<J, V>::of`
+  --> $WORKSPACE/crates/blut-types/src/cloud/export_line.rs
+   |
+   | impl<J: AdmittedJob, V: Vocabulary> ExportLine<J, V> {
+   |         ^^^^^^^^^^^ required by this bound in `ExportLine::<J, V>::of`
+...
+   |     pub fn of(job: J, line: &serde_json::Value, stages: &V) -> Option<Self> {
+   |
+
+error[E0277]: the trait bound `Word: AdmittedJob` is not satisfied
+  --> tests/ui/fail_line_of_a_word.rs:13:13
+   |
+13 |     let _ = ExportLine::of(blut_types::word!("job"), &Default::default(), &Stages);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `AdmittedJob` is not implemented for `Word`
+   |
+help: the trait `AdmittedJob` is implemented for `SidecarJob`
+  --> $WORKSPACE/crates/blut-types/src/cloud/classes.rs
+   |
+   | impl AdmittedJob for crate::trust::SidecarJob {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `ExportLine`
+  --> $WORKSPACE/crates/blut-types/src/cloud/export_line.rs
+   |
+   | pub struct ExportLine<J: AdmittedJob, V> {
+   |                          ^^^^^^^^^^^ required by this bound in `ExportLine`
