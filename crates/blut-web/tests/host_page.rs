@@ -416,6 +416,38 @@ fn states() -> Vec<(&'static str, Value)> {
                 ],
             ),
         ),
+        // What the GPU-release engine prints (docs/PARTICIPATION.md P12).
+        (
+            "engine-p12",
+            view(
+                "present",
+                json!({
+                    "source": "override",
+                    "override_until_unix_ms": NOW + 3_600_000,
+                    "override": {"state": "present", "since_unix_ms": NOW - 60_000,
+                                 "until_unix_ms": NOW + 3_600_000, "by": "brian",
+                                 "release": "next-checkpoint", "reason": "games"},
+                    "release": {"mode": "next-checkpoint", "source": "override"},
+                    "profiles": [
+                        {"name": "present", "caps_gpu": true, "summary": "batch, ci: gpu 0"},
+                        {"name": "away", "caps_gpu": false, "summary": "no caps"}
+                    ],
+                    "drain_max_secs": 1800,
+                    "preempt_grace_secs": 30,
+                    "participation": {"x": 1}
+                }),
+                vec![job(
+                    OPEN_A,
+                    "stopping",
+                    json!({
+                        "node": 0, "gpus": 1, "drain": false, "release": "graceful",
+                        "release_asked": "next-checkpoint",
+                        "release_fallback": "the command cannot drain",
+                        "release_deadline_unix_ms": NOW + 30_000
+                    }),
+                )],
+            ),
+        ),
     ]
 }
 
@@ -571,6 +603,40 @@ async fn the_page_renders_every_state_from_fixture_json() {
     assert!(text(&mixed["jobs"][1]["loss"]).contains("cannot be stopped for you"));
     assert!(text(&mixed["jobs"][1]["facts"]).contains("no checkpoint reported yet"));
     assert_eq!(mixed["jobs"][1]["stopNow"], false);
+
+    let p12 = m("engine-p12");
+    let facts = text(&p12["facts"]);
+    assert!(
+        facts.contains("present until 22:00 (1 h left), set by brian: games"),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("training stops at its next checkpoint (override)"),
+        "{facts}"
+    );
+    assert!(facts.contains(r#"["caps","batch, ci: gpu 0"]"#), "{facts}");
+    let job = &p12["jobs"][0];
+    assert_eq!(job["title"], format!("{OPEN_A} / node 0"));
+    let jf = text(&job["facts"]);
+    assert!(
+        jf.contains("it stops at the end of its current step instead: the command cannot drain"),
+        "{jf}"
+    );
+    assert!(
+        jf.contains("stops harder at 21:00 if still running"),
+        "{jf}"
+    );
+    assert!(!jf.contains("cannot wait for a checkpoint"), "{jf}");
+    assert_eq!(job["stopNow"], true);
+    assert!(
+        text(&p12["takeNextNote"]).contains("if none comes within 30 min, it is asked to stop"),
+        "{}",
+        p12["takeNextNote"]
+    );
+    assert_eq!(
+        m("away-training")["takeNextNote"],
+        "training stops at its next checkpoint: no work lost"
+    );
 }
 
 #[tokio::test]

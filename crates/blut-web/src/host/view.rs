@@ -318,6 +318,70 @@ string_enum! {
     }
 }
 
+/// The release mode in force: `{mode, source}` (the GPU-release engine,
+/// docs/PARTICIPATION.md P12) or the mode alone. Served as `{mode, source}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "InForceWire")]
+pub struct InForce {
+    pub mode: Release,
+    /// Where the mode came from: the override, a trigger, the profile or
+    /// the config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Text>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InForceWire {
+    Mode(Release),
+    Full {
+        mode: Release,
+        #[serde(default)]
+        source: Option<Text>,
+    },
+}
+
+impl From<InForceWire> for InForce {
+    fn from(wire: InForceWire) -> Self {
+        match wire {
+            InForceWire::Mode(mode) => Self { mode, source: None },
+            InForceWire::Full { mode, source } => Self { mode, source },
+        }
+    }
+}
+
+/// The override in force, as a whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverrideView {
+    pub state: Presence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_unix_ms: Option<u64>,
+    /// The account that set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Text>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Text>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Text>,
+}
+
+/// One profile of the config: its name, whether it caps the GPU, a summary
+/// of its caps, and the release it asks for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileView {
+    pub name: Text,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps_gpu: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Text>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+}
+
 /// The last checkpoint-status record of a job (`blut.checkpoint-status/v1`):
 /// numbers only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -371,6 +435,15 @@ pub struct GpuJob {
     pub release: Option<Release>,
     #[serde(default)]
     pub release_requested_unix_ms: Option<u64>,
+    /// The mode asked, when the job got another; `release_fallback` says why.
+    #[serde(default)]
+    pub release_asked: Option<Release>,
+    #[serde(default)]
+    pub release_fallback: Option<Text>,
+    /// When the release becomes stronger by itself (a drain at
+    /// `drain_max_secs`, a graceful stop at the end of its grace).
+    #[serde(default)]
+    pub release_deadline_unix_ms: Option<u64>,
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
     #[serde(default)]
@@ -435,9 +508,19 @@ pub struct PresenceView {
     pub override_until_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<Trigger>,
+    #[serde(rename = "override", default, skip_serializing_if = "Option::is_none")]
+    pub overridden: Option<OverrideView>,
     /// The release mode in force when nothing else names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<Release>,
+    pub release: Option<InForce>,
+    #[serde(default)]
+    pub profiles: Bounded<ProfileView, MAX_LIST>,
+    /// How long a drain may wait for its checkpoint before it is asked to
+    /// stop, and how long a graceful stop may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_max_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preempt_grace_secs: Option<u64>,
     /// The caps applied now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Map<CapValue>>,
@@ -771,6 +854,71 @@ mod tests {
         assert!(!safe.contains('<') && !safe.contains('>'));
         let again: serde_json::Value = serde_json::from_str(&safe).unwrap();
         assert_eq!(again["why"], "<script>alert(1)</script>");
+    }
+
+    /// The view the GPU-release engine prints (docs/PARTICIPATION.md P12):
+    /// the release in force with its source, the override as a whole, the
+    /// profiles with their summaries, the drain and grace limits, and each
+    /// job's fallback and deadline. A v1 answer's bare release still reads.
+    #[test]
+    fn the_engines_p12_view_reads() {
+        let text = serde_json::json!({
+            "schema": "blut.presence-show/v1",
+            "configured": true,
+            "state": "present",
+            "source": "override",
+            "profile": "present",
+            "why": "override by brian: games",
+            "frozen": 2,
+            "override_until_unix_ms": 99,
+            "override": {"state": "present", "since_unix_ms": 1, "until_unix_ms": 99,
+                         "by": "brian", "release": "now", "reason": "games",
+                         "profile": "game"},
+            "release": {"mode": "next-checkpoint", "source": "override"},
+            "profiles": [
+                {"name": "present", "caps_gpu": true, "summary": "batch, ci: gpu 0",
+                 "release": "graceful"},
+                {"name": "away", "caps_gpu": false, "summary": "no caps"}
+            ],
+            "drain_max_secs": 1800,
+            "preempt_grace_secs": 30,
+            "participation": {"anything": [1, 2, {"x": "y"}]},
+            "gpu_jobs": [{
+                "job": "20261223-010203-000000001", "node": 0, "gpus": 1,
+                "class": "batch", "preemptible": true, "drain": false,
+                "state": "stopping", "release": "graceful",
+                "release_requested_unix_ms": 5, "release_asked": "next-checkpoint",
+                "release_fallback": "the command cannot drain",
+                "release_deadline_unix_ms": 35,
+                "checkpoint": {"schema": "blut.checkpoint-status/v1", "step": 9},
+                "lose_if_now_secs": 60, "next_checkpoint_in_secs": null
+            }]
+        })
+        .to_string();
+        let view = parse_show(text.as_bytes()).unwrap();
+        let back: serde_json::Value = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            back["release"],
+            serde_json::json!({"mode": "next-checkpoint", "source": "override"})
+        );
+        assert_eq!(back["override"]["by"], "brian");
+        assert_eq!(back["override"]["release"], "now");
+        assert_eq!(back["override"]["until_unix_ms"], 99);
+        assert_eq!(back["profiles"][0]["summary"], "batch, ci: gpu 0");
+        assert_eq!(back["drain_max_secs"], 1800);
+        assert_eq!(back["preempt_grace_secs"], 30);
+        let job = &back["gpu_jobs"][0];
+        assert_eq!(job["release_asked"], "next-checkpoint");
+        assert_eq!(job["release_fallback"], "the command cannot drain");
+        assert_eq!(job["release_deadline_unix_ms"], 35);
+        assert!(back.get("participation").is_none() && back.get("frozen").is_none());
+        // The 0.4 form: the mode alone.
+        let old = serde_json::json!({
+            "schema": "blut.presence-show/v1", "configured": true, "release": "now"
+        })
+        .to_string();
+        let back = serde_json::to_value(parse_show(old.as_bytes()).unwrap()).unwrap();
+        assert_eq!(back["release"], serde_json::json!({"mode": "now"}));
     }
 
     #[test]

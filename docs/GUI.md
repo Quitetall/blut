@@ -668,11 +668,13 @@ it does, a person can type.
 
 **What it shows.** Whether you count as present, away or unknown; the
 profile in force and why (the live readings, a trigger such as a game, or an
-override and when it ends); the caps applied; and each GPU job: its state
+override, who set it and when it ends); the release mode in force and where
+it came from; the caps applied; and each GPU job: its state
 (training, stopping at its next checkpoint, stopping, paused waiting for the
 GPU, resuming), its last checkpoint ("12 min ago"), its next one ("in ~6
-min") and what stopping it now would lose. A job that cannot be stopped for
-you says so. The page refreshes itself every 15 s, every 3 s while a job is
+min") and what stopping it now would lose; a job that got another release
+than the one asked says why, and one whose release grows stronger by itself
+says when. A job that cannot be stopped for you says so. The page refreshes itself every 15 s, every 3 s while a job is
 stopping or resuming, backs off to 2 min on errors, pauses in a hidden tab,
 and stops after 30 minutes without a click or a key.
 

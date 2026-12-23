@@ -230,8 +230,13 @@ function jobModel(job, nowMs) {
     }
     facts.push(line);
   }
-  if (job.release === "next-checkpoint" && !job.drain) {
+  if (job.release_fallback) {
+    facts.push("it stops " + (RELEASE[job.release] || RELEASE.other) + " instead: " + job.release_fallback);
+  } else if (job.release === "next-checkpoint" && !job.drain) {
     facts.push("it cannot wait for a checkpoint, so it stops at the end of its current step");
+  }
+  if (typeof job.release_deadline_unix_ms === "number") {
+    facts.push("stops harder at " + clock(job.release_deadline_unix_ms) + " if still running");
   }
   if (job.class) facts.push("class " + job.class);
   return {
@@ -277,6 +282,7 @@ function model(view) {
       fast: false,
       worstLoss: 0,
       overrideLeftSecs: null,
+      takeNextNote: "training stops at its next checkpoint: no work lost",
     };
   }
   const presence = PRESENCE[view.state] || PRESENCE.other;
@@ -286,10 +292,15 @@ function model(view) {
   if (view.profile) facts.push(["profile", view.profile]);
   if (view.why) facts.push(["why", view.why]);
   let overrideLeftSecs = null;
-  if (typeof view.override_until_unix_ms === "number") {
-    overrideLeftSecs = Math.max(0, Math.ceil((view.override_until_unix_ms - nowMs) / 1000));
-    facts.push(["override", (view.state || "set") + " until " + clock(view.override_until_unix_ms)
-      + " (" + span(overrideLeftSecs) + " left)"]);
+  const ov = view.override || null;
+  const until = typeof view.override_until_unix_ms === "number" ? view.override_until_unix_ms
+    : ov && typeof ov.until_unix_ms === "number" ? ov.until_unix_ms : null;
+  if (until !== null) {
+    overrideLeftSecs = Math.max(0, Math.ceil((until - nowMs) / 1000));
+    let line = (view.state || "set") + " until " + clock(until) + " (" + span(overrideLeftSecs) + " left)";
+    if (ov && ov.by) line += ", set by " + ov.by;
+    if (ov && ov.reason) line += ": " + ov.reason;
+    facts.push(["override", line]);
   } else if (view.source) {
     facts.push(["from", view.source === "live" ? "what BLUT sees (idle time, screen lock, triggers)" : view.source]);
   }
@@ -298,9 +309,14 @@ function model(view) {
     if (view.trigger.why) t += ": " + view.trigger.why;
     facts.push(["trigger", t]);
   }
-  if (view.release) facts.push(["sitting down", "training stops " + (RELEASE[view.release] || RELEASE.other)]);
+  if (view.release && view.release.mode) {
+    facts.push(["sitting down", "training stops " + (RELEASE[view.release.mode] || RELEASE.other)
+      + (view.release.source ? " (" + view.release.source + ")" : "")]);
+  }
   const caps = capsLines(view.caps);
+  const inForce = (view.profiles || []).find((p) => p.name === view.profile);
   if (caps.length) facts.push(["caps", caps.join("; ")]);
+  else if (inForce && inForce.summary) facts.push(["caps", inForce.summary]);
 
   let gpu;
   const has = (s) => raw.some((j) => j.state === s);
@@ -325,6 +341,10 @@ function model(view) {
     fast: raw.some((j) => j.state === "draining" || j.state === "stopping" || j.state === "resuming"),
     worstLoss: worstLoss(raw, nowMs),
     overrideLeftSecs: overrideLeftSecs,
+    takeNextNote: typeof view.drain_max_secs === "number"
+      ? "training stops at its next checkpoint: no work lost (if none comes within "
+        + span(view.drain_max_secs) + ", it is asked to stop)"
+      : "training stops at its next checkpoint: no work lost",
   };
 }
 
@@ -471,6 +491,7 @@ function render(m) {
   }
   if (!jobs.length) jobs.push(item("p", "No GPU job this page can name.", "note"));
   el("jobs").replaceChildren(...jobs);
+  el("take-next-note").textContent = m.takeNextNote;
   const loss = m.worstLoss;
   el("take-now-note").textContent = !m.jobs.length ? "nothing to stop"
     : loss === null ? "training stops at once and loses its work since its last checkpoint"
