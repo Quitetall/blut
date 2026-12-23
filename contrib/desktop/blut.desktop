@@ -1,0 +1,17 @@
+# BLUT's Computer page as a desktop app (docs/GUI.md, "Use it as an app").
+# Install it as ~/.local/share/applications/blut.desktop, with blut.svg as
+# ~/.local/share/icons/hicolor/scalable/apps/blut.svg; nothing installs it
+# for you. `blut-web open` starts blut-web on 127.0.0.1:7838 when it is not
+# running and opens the page in the default browser.
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=BLUT
+GenericName=GPU handoff
+Comment=See who has this computer's GPU; take it from training or give it back
+Exec=blut-web open
+Icon=blut
+Terminal=false
+StartupNotify=false
+Categories=System;Monitor;
+Keywords=GPU;training;presence;

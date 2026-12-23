@@ -43,6 +43,7 @@ use axum::{Json, Router};
 mod exp;
 mod exp_render;
 pub mod gui;
+pub mod host;
 mod pages;
 pub mod program;
 mod queue;
@@ -1192,6 +1193,7 @@ fn router(state: AppState, bridge: Bridge) -> Router {
         .route("/queue", get(queue::page))
         .route("/exp", get(exp::page))
         .route("/plan", get(gui::editor::page))
+        .route("/host", get(host::page::page))
         .route("/{*path}", get(ui_asset))
         .layer(axum::Extension(bridge))
         .with_state(state)
@@ -1202,15 +1204,36 @@ fn router(state: AppState, bridge: Bridge) -> Router {
 /// say the GUI is off (docs/GUI.md). With the GUI, the exec bridge starts
 /// the GUI's CLI through the GUI's launcher, as the GUI's runs do.
 pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
+    build_app_with(state, gui, None)
+}
+
+/// [`build_app`], and the Computer page's controls ([`host`]): on with the
+/// GUI, behind its guard, or on alone when `computer` is given
+/// (`--computer`); else the routes that say they are off.
+pub fn build_app_with(
+    state: AppState,
+    gui: Option<gui::GuiState>,
+    computer: Option<host::Computer>,
+) -> Router {
     match gui {
         Some(gui) => {
             let bridge = Bridge(Some(Arc::new(BridgeGui {
                 cli: gui.cli.clone(),
                 launcher: gui.launcher.clone(),
             })));
-            router(state, bridge).merge(gui::router(Arc::new(gui)))
+            let gui = Arc::new(gui);
+            let computer = computer.unwrap_or_else(|| host::Computer::of_gui(&state, gui.clone()));
+            router(state, bridge)
+                .merge(gui::router(gui))
+                .merge(host::router(Arc::new(computer)))
         }
-        None => build_router(state).merge(gui::off_router()),
+        None => {
+            let host = match computer {
+                Some(computer) => host::router(Arc::new(computer)),
+                None => host::off_router(),
+            };
+            build_router(state).merge(gui::off_router()).merge(host)
+        }
     }
 }
 

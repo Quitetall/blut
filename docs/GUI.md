@@ -658,3 +658,112 @@ packages.
 
 Status: design and seams landed; gui-editor, gui-run and gui-comfy
 landed.
+
+## 8. The Computer page
+
+`/host` (the nav's "computer") says who has this machine's GPU and has the
+buttons that take it from training or give it back. It is the GUI side of
+the GPU handoff (`blut host presence`, docs/HOST_SCHEDULING.md); everything
+it does, a person can type.
+
+**What it shows.** Whether you count as present, away or unknown; the
+profile in force and why (the live readings, a trigger such as a game, or an
+override and when it ends); the caps applied; and each GPU job: its state
+(training, stopping at its next checkpoint, stopping, paused waiting for the
+GPU, resuming), its last checkpoint ("12 min ago"), its next one ("in ~6
+min") and what stopping it now would lose. A job that cannot be stopped for
+you says so. The page refreshes itself every 15 s, every 3 s while a job is
+stopping or resuming, backs off to 2 min on errors, pauses in a hidden tab,
+and stops after 30 minutes without a click or a key.
+
+**The buttons**, each for the duration picked (1 hour, 3 hours, or until a
+time; at most 24 hours):
+
+| Button | Runs |
+|---|---|
+| Use the GPU at the next checkpoint | `<cli> host presence set present --for DUR --release next-checkpoint --reason "blut-web Computer page (TOKEN-ID)" --json` |
+| Use the GPU now | the same with `--release now`, after a confirmation in the page that says what it loses |
+| Stop now instead (on a job stopping at its next checkpoint) | `set present --for REST --release now`, REST being what is left of the override |
+| Give it back to training | `<cli> host presence set away --for DUR --reason … --json` |
+| Let BLUT decide (end the override) | `<cli> host presence clear --json` |
+
+**Routes.** All under the GUI's guard (§2): the host and origin checks,
+then the launch token or a store token.
+
+| Route | Does |
+|---|---|
+| `GET /host` | the page; static, always served |
+| `GET /api/host/session` | who the token is and whether it may change presence |
+| `GET /api/host/presence` | `<cli> host presence show --json`, read into typed structs and served through the export boundary |
+| `POST /api/host/presence` | one change, as JSON: `{"action":"take","release":"next-checkpoint"\|"now"\|"graceful","for_secs":N}`, `{"action":"give-back","for_secs":N}` or `{"action":"automatic"}` |
+
+**Security.**
+
+- The `/api/host` routes are off unless asked for: on with the editor
+  (`--workspace`, its launch token), or alone with `--computer` (loopback
+  only, a launch token of its own). Off, they answer 404 saying how to turn
+  them on.
+- A change is `rbac::Action::HostPresence` (operator), audited allowed or
+  denied as `host_presence` before its body is read. A viewer's token sees
+  the page with its buttons off.
+- A change takes its slot (one at a time) before it reads at most 1 KiB of
+  `application/json`; the request is typed (`deny_unknown_fields`), its
+  duration 60 s to 24 h, and becomes one fixed argv. Nothing goes through a
+  shell. Reads take one of four slots. A request that finds none is refused
+  (503), not queued.
+- The CLI's answer is untrusted: read within 20 s and 1 MiB, parsed into
+  typed, bounded structs (unknown fields dropped, strings at most 2 KiB, job
+  ids checked), re-serialized, with `<`, `>` and `&` escaped. A CLI that
+  fails, hangs or prints something else answers a fixed text (502); its
+  stderr stays in blut-web's log.
+- The view is an export: a job the boundary withholds (one that read
+  restricted data, such as TUH) is left out, uncounted. The page says, in a
+  fixed sentence, that `blut host presence show` on the machine lists every
+  job. The buttons act on the whole machine either way.
+- The page builds every element with `textContent`; it never parses data as
+  HTML, and it asks for confirmation in the page, never with `confirm()`.
+
+## 9. Use it as an app
+
+**Install.** Put `blut-web` and `blut` on `PATH` (`cargo install --path
+crates/blut-web`, and the engine's `blut` or a cookbook's binary). Then, as
+your user:
+
+```
+install -Dm644 contrib/desktop/blut.desktop ~/.local/share/applications/blut.desktop
+install -Dm644 contrib/desktop/blut.svg ~/.local/share/icons/hicolor/scalable/apps/blut.svg
+```
+
+"BLUT" is then in the desktop's application menu.
+
+**Start.** `blut-web open` (what the menu entry runs) asks
+`http://127.0.0.1:7838`. If nothing answers, it starts `blut-web --computer`
+there in the background (its log is `web-gui/open.log` beside the audit log,
+`~/.local/state/blut/` by default) and waits for it. Then it opens the
+Computer page in the default browser with `xdg-open`. Another blut-web
+already there is used as it is. `--print-url` prints the URL instead,
+`--bind` and `--cli` choose another address or CLI (`--cli lqt` for a
+cookbook), and something other than blut-web on the address is an error.
+
+**Autostart.** To have the server up from login, without the browser:
+
+```
+install -Dm644 contrib/systemd/blut-web.service ~/.config/systemd/user/blut-web.service
+systemctl --user daemon-reload
+systemctl --user enable --now blut-web.service
+```
+
+The unit runs `blut-web --computer --bind 127.0.0.1:7838`, loopback only.
+`blut-web open` then finds it and only opens the page. To start the
+browser at login as well, copy `blut.desktop` to `~/.config/autostart/`.
+
+**The token.** A server makes a new launch token each time it starts. It
+writes the page's URL, token included, to
+`~/.local/state/blut/web-gui/computer-7838.url` (mode 0600; with
+`--workspace`, the editor's `gui-7838.url` carries the same token), and
+prints it only when stderr is a terminal, never into the journal.
+`blut-web open` reads that file and checks that the server takes the token
+before it opens the page. The token is in the URL's fragment, which the
+browser never sends to a server; the page moves it into the nav's token box,
+in memory only. A store token (`web-tokens.toml`) pasted in that box works
+too: an operator's may change presence, a viewer's only look.

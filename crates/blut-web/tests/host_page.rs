@@ -1,0 +1,1282 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The Computer page (docs/GUI.md, "The Computer page") against a fake CLI:
+//! `GET /api/host/presence` serves `blut host presence show --json` read
+//! into typed structs, its GPU jobs through the export boundary; `POST
+//! /api/host/presence` turns one typed request into one argv; the page's
+//! scripts render every state and send the body each button names (run
+//! under node); and `blut-web open` starts a server and prints the page's
+//! URL with a token that server takes.
+//!
+//! The fake CLI is one script, hard-linked into each fixture's directory as
+//! `blut`: it finds its fixture from `$0`, records every call there, and
+//! answers from the files the test puts there (`show.json`, `set.json`,
+//! `show-exit`, `sleep`). A hard link is the same file, so no test writes an
+//! executable another thread might be starting.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use blut_web::gui::security::LaunchToken;
+use blut_web::gui::{GuiConfig, GuiState};
+use serde_json::{Value, json};
+use tower::util::ServiceExt;
+
+const HEX: &str = "c0ffee00112233445566778899aabbccddeeff00112233445566778899aabbcc";
+const HOST: &str = "127.0.0.1:7838";
+
+/// Jobs of [`stores`]: two open, two in a clinical tenant (withheld).
+const OPEN_A: &str = "20261222-010000-000000001";
+const OPEN_B: &str = "20261222-010000-000000002";
+const CLINICAL_A: &str = "20261222-010000-000000008";
+const CLINICAL_B: &str = "20261222-010000-000000009";
+
+/// A clock for the page's tests: 2026-12-23 21:00:00 UTC.
+const NOW: u64 = 1_798_059_600_000;
+
+const FAKE_CLI: &str = r#"#!/bin/sh
+fx=$(dirname "$0")
+{ echo "---"; for a in "$@"; do printf '%s\n' "$a"; done; } >> "$fx/calls"
+if [ -e "$fx/sleep" ]; then sleep "$(cat "$fx/sleep")"; fi
+case "$3" in
+  show)
+    cat "$fx/show.json" 2>/dev/null
+    exit "$(cat "$fx/show-exit" 2>/dev/null || echo 0)" ;;
+  set)
+    if [ -e "$fx/set.json" ]; then cat "$fx/set.json"; else
+      printf '{"schema":"blut.presence-set-result/v1","state":"%s","since_unix_ms":1,"until_unix_ms":%s}\n' "$4" "1798070400000"
+    fi
+    exit "$(cat "$fx/set-exit" 2>/dev/null || echo 0)" ;;
+  clear)
+    echo '{"schema":"blut.presence-clear-result/v1","cleared":true}' ;;
+esac
+"#;
+
+/// The stores the export boundary reads in this test binary, set before any
+/// test builds an app: [`OPEN_A`] and [`OPEN_B`] in `default`, the clinical
+/// ones in `clinical/icu`.
+fn stores() -> &'static Path {
+    static STORES: OnceLock<PathBuf> = OnceLock::new();
+    STORES.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("host-page-stores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (job, tenant) in [
+            (OPEN_A, "default"),
+            (OPEN_B, "default"),
+            (CLINICAL_A, "clinical/icu"),
+            (CLINICAL_B, "clinical/icu"),
+        ] {
+            let job_dir = dir.join("train-jobs").join(job);
+            std::fs::create_dir_all(&job_dir).unwrap();
+            std::fs::write(job_dir.join("tenant"), tenant).unwrap();
+        }
+        for (key, value) in [
+            ("BLUT_TRAIN_DATA_DIR", dir.clone()),
+            ("BLUT_TRAIN_JOBS_DIR", dir.join("train-jobs")),
+            ("BLUT_REGISTRY_DB", dir.join("registry.db")),
+            ("BLUT_MEMORY_DB", dir.join("conversations.db")),
+        ] {
+            // SAFETY: set once, by the first fixture, before any test of
+            // this binary builds an app or reads these.
+            unsafe { std::env::set_var(key, value) };
+        }
+        dir
+    })
+}
+
+/// The fake CLI, written once, in the directory the fixtures are made in.
+fn fake_cli() -> &'static Path {
+    static CLI: OnceLock<PathBuf> = OnceLock::new();
+    CLI.get_or_init(|| {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("host-page-fake-cli-{}.sh", std::process::id()));
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, FAKE_CLI).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::rename(&tmp, &path).unwrap();
+        path
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `--computer`: the controls alone.
+    Alone,
+    /// `--workspace`: with the GUI.
+    Gui,
+    /// Neither: the controls are off.
+    Off,
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    audit: PathBuf,
+    app: axum::Router,
+}
+
+/// A store with a viewer and an operator token.
+fn store() -> blut::rbac::TokenStore {
+    blut::rbac::TokenStore::parse(&format!(
+        "[[token]]\nid=\"viewer\"\nhash=\"{}\"\nrole=\"viewer\"\ntenant=\"default\"\n\
+         [[token]]\nid=\"op\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n",
+        blut::rbac::hash_token("viewer-secret"),
+        blut::rbac::hash_token("op-secret"),
+    ))
+    .unwrap()
+}
+
+fn fixture_with(mode: Mode, timeout: Option<Duration>) -> Fixture {
+    stores();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cli = root.join("blut");
+    std::fs::hard_link(fake_cli(), &cli).unwrap();
+    let audit = root.join("state").join("audit.jsonl");
+    let state = blut_web::AppState {
+        tokens: Some(std::sync::Arc::new(store())),
+        lineage_path: None,
+        cli,
+        audit_path: audit.clone(),
+        triggers: Default::default(),
+    };
+    let token = LaunchToken::from_hex(HEX).unwrap();
+    let app = match mode {
+        Mode::Alone => {
+            let mut computer =
+                blut_web::host::Computer::standalone(&state, HOST.parse().unwrap(), token).unwrap();
+            if let Some(t) = timeout {
+                computer = computer.with_timeout(t);
+            }
+            blut_web::build_app_with(state, None, Some(computer))
+        }
+        Mode::Gui => {
+            let workspace = root.join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let gui = GuiState::new(
+                &state,
+                GuiConfig {
+                    workspace,
+                    bind: HOST.parse().unwrap(),
+                    allow_remote: false,
+                    public_origin: None,
+                    dsl: PathBuf::from("blut-dsl"),
+                },
+                token,
+            )
+            .unwrap();
+            blut_web::build_app(state, Some(gui))
+        }
+        Mode::Off => blut_web::build_app(state, None),
+    };
+    Fixture {
+        _dir: dir,
+        root,
+        audit,
+        app,
+    }
+}
+
+fn fixture(mode: Mode) -> Fixture {
+    fixture_with(mode, None)
+}
+
+impl Fixture {
+    fn put(&self, name: &str, text: &str) {
+        std::fs::write(self.root.join(name), text).unwrap();
+    }
+
+    /// Every call the fake CLI got, each as its argv.
+    fn calls(&self) -> Vec<Vec<String>> {
+        let text = std::fs::read_to_string(self.root.join("calls")).unwrap_or_default();
+        text.split("---\n")
+            .filter(|c| !c.is_empty())
+            .map(|c| c.lines().map(String::from).collect())
+            .collect()
+    }
+
+    fn audit_rows(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.audit)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    async fn send(&self, req: Request<Body>) -> (StatusCode, String) {
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 8 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains(HEX), "an answer carries the launch token");
+        (status, text)
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+        bearer: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", HOST)
+            .header("origin", "http://127.0.0.1:7838")
+            .header("sec-fetch-site", "same-origin");
+        if let Some(b) = bearer {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
+        }
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        self.send(req).await
+    }
+
+    async fn show(&self) -> (StatusCode, Value) {
+        let (status, text) = self
+            .call("GET", "/api/host/presence", None, Some(HEX))
+            .await;
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn change(&self, body: Value) -> (StatusCode, Value) {
+        let (status, text) = self
+            .call(
+                "POST",
+                "/api/host/presence",
+                Some(&body.to_string()),
+                Some(HEX),
+            )
+            .await;
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+// ── fixture views ──────────────────────────────────────────────────
+
+fn job(id: &str, state: &str, extra: Value) -> Value {
+    let mut j = json!({
+        "job": id,
+        "node": "train",
+        "gpus": [0],
+        "class": "batch",
+        "preemptible": true,
+        "drain": true,
+        "state": state,
+        "release": null,
+        "release_requested_unix_ms": null,
+        "checkpoint": {
+            "schema": "blut.checkpoint-status/v1",
+            "step": 1200,
+            "last_checkpoint_step": 1000,
+            "last_checkpoint_unix_ms": NOW - 12 * 60 * 1000,
+            "next_checkpoint_step": 1500,
+            "next_checkpoint_eta_unix_ms": NOW + 6 * 60 * 1000,
+            "updated_unix_ms": NOW - 5000
+        },
+        "lose_if_now_secs": 720,
+        "next_checkpoint_in_secs": 360
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        j[k] = v.clone();
+    }
+    j
+}
+
+fn view(state: &str, extra: Value, jobs: Vec<Value>) -> Value {
+    let mut v = json!({
+        "schema": "blut.presence-show/v1",
+        "configured": true,
+        "state": state,
+        "source": "live",
+        "since_unix_ms": NOW - 3_600_000,
+        "profile": state,
+        "why": "idle 2s, unlocked",
+        "frozen": 0,
+        "next": {"state": state, "why": "same"},
+        "gpu_jobs": jobs
+    });
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    v
+}
+
+/// Every state the page shows, by name.
+fn states() -> Vec<(&'static str, Value)> {
+    let override_until = NOW + 3 * 3_600_000;
+    vec![
+        (
+            "off",
+            json!({"schema": "blut.presence-show/v1", "configured": false}),
+        ),
+        (
+            "unknown",
+            view("unknown", json!({"why": "no reading yet"}), vec![]),
+        ),
+        (
+            "away-training",
+            view("away", json!({}), vec![job(OPEN_A, "running", json!({}))]),
+        ),
+        (
+            "present-draining",
+            view(
+                "present",
+                json!({
+                    "source": "override",
+                    "override_until_unix_ms": override_until,
+                    "release": "next-checkpoint",
+                    "caps": {"classes": ["batch"], "gpu": 0, "batch": {"gpu": 0}}
+                }),
+                vec![job(
+                    OPEN_A,
+                    "draining",
+                    json!({
+                        "release": "next-checkpoint",
+                        "release_requested_unix_ms": NOW - 60_000
+                    }),
+                )],
+            ),
+        ),
+        (
+            "game-stopping",
+            view(
+                "present",
+                json!({
+                    "profile": "game",
+                    "trigger": {"trigger": "gamemode", "profile": "game",
+                                "since_unix_ms": NOW - 30_000, "seen_unix_ms": NOW,
+                                "why": "gamemoded reports a game"}
+                }),
+                vec![job(OPEN_A, "stopping", json!({"release": "now"}))],
+            ),
+        ),
+        (
+            "present-waiting",
+            view(
+                "present",
+                json!({}),
+                vec![job(
+                    OPEN_A,
+                    "waiting_for_gpu",
+                    json!({"lose_if_now_secs": null}),
+                )],
+            ),
+        ),
+        (
+            "away-resuming",
+            view("away", json!({}), vec![job(OPEN_A, "resuming", json!({}))]),
+        ),
+        (
+            "present-mixed",
+            view(
+                "present",
+                json!({}),
+                vec![
+                    job(
+                        OPEN_A,
+                        "draining",
+                        json!({"release": "next-checkpoint", "drain": false}),
+                    ),
+                    job(
+                        OPEN_B,
+                        "running",
+                        json!({
+                            "preemptible": false, "checkpoint": null,
+                            "lose_if_now_secs": null, "next_checkpoint_in_secs": null
+                        }),
+                    ),
+                ],
+            ),
+        ),
+    ]
+}
+
+/// The served view of `fixture` for `shown`, with the clock set to [`NOW`]
+/// for the page.
+async fn served(fx: &Fixture, shown: &Value) -> Value {
+    fx.put("show.json", &shown.to_string());
+    let (status, mut body) = fx.show().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["now_unix_ms"].as_u64().unwrap() > NOW - 86_400_000 * 365);
+    body["now_unix_ms"] = json!(NOW);
+    body
+}
+
+// ── the page's scripts, under node ─────────────────────────────────
+
+/// The page's first inline script: the pure functions.
+fn pure_script() -> String {
+    let page = blut_web::host::page::template();
+    let start = page.find("<script>").unwrap() + "<script>".len();
+    let end = start + page[start..].find("</script>").unwrap();
+    let script = &page[start..end];
+    assert!(!script.contains("document"), "the first script has no DOM");
+    script.to_string()
+}
+
+/// Run `code` after the page's pure script under node (in UTC), and parse
+/// what it prints. node is a test dependency of this crate, as for
+/// pages.rs; `BLUT_WEB_SKIP_JS=1` skips these on a machine without it.
+fn node(code: &str) -> Option<Value> {
+    if std::env::var_os("BLUT_WEB_SKIP_JS").is_some() {
+        eprintln!("BLUT_WEB_SKIP_JS is set: the page's scripts are not run");
+        return None;
+    }
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(format!("{}\n{code}", pure_script()))
+        .env("TZ", "UTC")
+        .output()
+        .unwrap_or_else(|e| panic!("node is needed ({e}); set BLUT_WEB_SKIP_JS=1 to skip"));
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(serde_json::from_slice(&out.stdout).unwrap())
+}
+
+#[tokio::test]
+async fn the_page_renders_every_state_from_fixture_json() {
+    let fx = fixture(Mode::Alone);
+    let mut views = serde_json::Map::new();
+    for (name, shown) in states() {
+        views.insert(name.into(), served(&fx, &shown).await);
+    }
+    let Some(models) = node(&format!(
+        "const views = {};\nconst out = {{}};\n\
+         for (const k of Object.keys(views)) {{ const m = model(views[k]); m.confirm = confirmText(m); out[k] = m; }}\n\
+         console.log(JSON.stringify(out));",
+        Value::Object(views)
+    )) else {
+        return;
+    };
+    let m = |name: &str| &models[name];
+    let text = |v: &Value| v.to_string();
+
+    assert_eq!(m("off")["configured"], false);
+    assert_eq!(m("off")["presence"][0], "Presence is off");
+    assert!(text(&m("off")["gpu"]).contains("no [presence]"));
+
+    assert_eq!(m("unknown")["presence"], json!(["Unknown", "tone-muted"]));
+    assert!(text(&m("unknown")["gpu"]).contains("No training"));
+    assert_eq!(m("unknown")["jobs"], json!([]));
+
+    let away = m("away-training");
+    assert_eq!(away["presence"], json!(["Away", "tone-info"]));
+    assert_eq!(away["gpu"], "Training has the GPU.");
+    let j = &away["jobs"][0];
+    assert_eq!(j["title"], format!("{OPEN_A} / train"));
+    assert_eq!(j["state"], "training");
+    assert_eq!(
+        j["facts"],
+        json!([
+            "last checkpoint 12 min ago (20:48)",
+            "next checkpoint in ~6 min",
+            "class batch"
+        ])
+    );
+    assert_eq!(j["loss"], "Now would lose about 12 min of work.");
+    assert_eq!(j["stopNow"], false);
+    assert_eq!(away["worstLoss"], 720);
+    assert!(text(&away["confirm"]).contains("about 12 min of work"));
+
+    let draining = m("present-draining");
+    assert_eq!(draining["presence"], json!(["Present", "tone-ok"]));
+    assert_eq!(
+        draining["gpu"],
+        "Training gives the GPU back at its next checkpoint, in ~6 min."
+    );
+    let facts = text(&draining["facts"]);
+    assert!(facts.contains("present until 00:00 (3 h left)"), "{facts}");
+    assert!(
+        facts.contains("training stops at its next checkpoint"),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("batch: gpu 0; classes batch; gpu 0"),
+        "{facts}"
+    );
+    assert_eq!(
+        draining["jobs"][0]["state"],
+        "stopping at its next checkpoint"
+    );
+    assert_eq!(draining["jobs"][0]["stopNow"], true);
+    assert!(
+        text(&draining["jobs"][0]["facts"])
+            .contains("giving the GPU up at its next checkpoint, asked 1 min ago")
+    );
+    assert_eq!(draining["overrideLeftSecs"], 3 * 3600);
+    assert_eq!(draining["fast"], true);
+
+    let game = m("game-stopping");
+    assert!(text(&game["facts"]).contains("gamemode selects game: gamemoded reports a game"));
+    assert_eq!(
+        game["gpu"],
+        "Training is stopping: the GPU is nearly yours."
+    );
+    assert_eq!(game["jobs"][0]["state"], "stopping");
+    assert_eq!(
+        game["jobs"][0]["stopNow"], false,
+        "already stopping at once"
+    );
+
+    let waiting = m("present-waiting");
+    assert_eq!(waiting["gpu"], "The GPU is yours: training waits for it.");
+    assert_eq!(waiting["jobs"][0]["state"], "paused: waiting for the GPU");
+    assert_eq!(
+        waiting["jobs"][0]["loss"],
+        "It is not using the GPU: nothing to lose."
+    );
+    assert_eq!(waiting["worstLoss"], 0);
+
+    let resuming = m("away-resuming");
+    assert_eq!(resuming["gpu"], "Training is taking the GPU back.");
+    assert_eq!(
+        resuming["jobs"][0]["state"],
+        "resuming from its last checkpoint"
+    );
+
+    let mixed = m("present-mixed");
+    assert!(text(&mixed["jobs"][0]["facts"]).contains("cannot wait for a checkpoint"));
+    assert_eq!(mixed["jobs"][1]["title"], format!("{OPEN_B} / train"));
+    assert!(text(&mixed["jobs"][1]["loss"]).contains("cannot be stopped for you"));
+    assert!(text(&mixed["jobs"][1]["facts"]).contains("no checkpoint reported yet"));
+    assert_eq!(mixed["jobs"][1]["stopNow"], false);
+}
+
+#[tokio::test]
+async fn the_page_has_every_control_and_no_confirm_dialog() {
+    let fx = fixture(Mode::Off);
+    let (status, html) = fx.call("GET", "/host", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    for id in [
+        "take-next",
+        "take-now",
+        "give-back",
+        "automatic",
+        "confirm-yes",
+        "confirm-no",
+        "until",
+    ] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    for label in [
+        "Use the GPU at the next checkpoint",
+        "Use the GPU now",
+        "Give it back to training",
+        "Stop now instead",
+        "1 hour",
+        "3 hours",
+        "at most 24 hours",
+    ] {
+        assert!(html.contains(label), "{label}");
+    }
+    assert!(
+        !html.contains("confirm("),
+        "the page asks in the page, never with confirm()"
+    );
+    assert!(!html.contains("innerHTML"), "data is never parsed as HTML");
+    assert!(!html.contains("alert("));
+}
+
+#[test]
+fn the_duration_picker_stays_within_a_day() {
+    let Some(out) = node(&format!(
+        "const now = {NOW};\nconsole.log(JSON.stringify([\
+           forSecs('1h', '', now), forSecs('3h', '', now),\
+           forSecs('until', '23:30', now), forSecs('until', '07:00', now),\
+           forSecs('until', '21:00', now), forSecs('until', '20:59', now),\
+           forSecs('until', '21:00', now + 30000), forSecs('until', '25:00', now),\
+           forSecs('until', '', now), forSecs('soon', '', now)]));"
+    )) else {
+        return;
+    };
+    assert_eq!(
+        out,
+        json!([
+            3600, 10800, 9000, 36000, 86400, 86340, 86370, null, null, null
+        ])
+    );
+}
+
+#[tokio::test]
+async fn every_button_sends_its_argv() {
+    let Some(bodies) = node(
+        "console.log(JSON.stringify(['take-next', 'take-now', 'give-back', 'automatic', 'nope']\
+           .map((k) => changeBody(k, 10800))));",
+    ) else {
+        return;
+    };
+    let fx = fixture(Mode::Alone);
+    let reason = "blut-web Computer page (gui-launch)";
+    let want: [&[&str]; 4] = [
+        &[
+            "host",
+            "presence",
+            "set",
+            "present",
+            "--for",
+            "10800s",
+            "--release",
+            "next-checkpoint",
+            "--reason",
+            reason,
+            "--json",
+        ],
+        &[
+            "host",
+            "presence",
+            "set",
+            "present",
+            "--for",
+            "10800s",
+            "--release",
+            "now",
+            "--reason",
+            reason,
+            "--json",
+        ],
+        &[
+            "host", "presence", "set", "away", "--for", "10800s", "--reason", reason, "--json",
+        ],
+        &["host", "presence", "clear", "--json"],
+    ];
+    for (i, argv) in want.iter().enumerate() {
+        let (status, answer) = fx.change(bodies[i].clone()).await;
+        assert_eq!(status, StatusCode::OK, "{} {answer}", bodies[i]);
+        assert_eq!(answer["ok"], true);
+        let calls = fx.calls();
+        assert_eq!(calls.last().unwrap(), argv, "{}", bodies[i]);
+    }
+    assert_eq!(bodies[4], Value::Null, "an unknown button sends nothing");
+    let (_, answer) = fx
+        .change(json!({"action": "take", "release": "now", "for_secs": 3600}))
+        .await;
+    assert_eq!(answer["state"], "present");
+    assert_eq!(answer["until_unix_ms"], 1_798_070_400_000u64);
+    assert_eq!(answer["release"], "now");
+    // Every change is on the audit record as `host_presence`.
+    let rows = fx.audit_rows();
+    assert_eq!(rows.len(), 5);
+    assert!(
+        rows.iter()
+            .all(|r| r["action"] == "host_presence" && r["allowed"] == true)
+    );
+}
+
+#[tokio::test]
+async fn a_pending_drain_can_be_stopped_now() {
+    let fx = fixture(Mode::Alone);
+    let draining = states()
+        .into_iter()
+        .find(|(n, _)| *n == "present-draining")
+        .unwrap()
+        .1;
+    let shown = served(&fx, &draining).await;
+    // What the page does on "Stop now instead": the rest of the override,
+    // at once.
+    let Some(body) = node(&format!(
+        "const m = model({shown});\n\
+         if (!m.jobs[0].stopNow) throw new Error('no stop-now button');\n\
+         console.log(JSON.stringify(changeBody('take-now', m.overrideLeftSecs)));"
+    )) else {
+        return;
+    };
+    assert_eq!(
+        body,
+        json!({"action": "take", "release": "now", "for_secs": 10800})
+    );
+    let (status, _) = fx.change(body).await;
+    assert_eq!(status, StatusCode::OK);
+    let last = fx.calls().last().unwrap().clone();
+    assert_eq!(
+        last[..8],
+        [
+            "host",
+            "presence",
+            "set",
+            "present",
+            "--for",
+            "10800s",
+            "--release",
+            "now"
+        ]
+    );
+}
+
+// ── refusals ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn no_token_is_refused_and_runs_nothing() {
+    let fx = fixture(Mode::Alone);
+    fx.put("show.json", &states()[1].1.to_string());
+    let body = json!({"action": "automatic"}).to_string();
+    for (method, uri, body) in [
+        ("GET", "/api/host/presence", None),
+        ("GET", "/api/host/session", None),
+        ("POST", "/api/host/presence", Some(body.as_str())),
+    ] {
+        let (status, _) = fx.call(method, uri, body, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        let (status, _) = fx.call(method, uri, body, Some("not-a-token")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+    // Another site's page, holding the token, is refused too.
+    let req = Request::post("/api/host/presence")
+        .header("host", HOST)
+        .header("origin", "https://evil.example")
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.clone()))
+        .unwrap();
+    assert_eq!(fx.send(req).await.0, StatusCode::FORBIDDEN);
+    let req = Request::post("/api/host/presence")
+        .header("host", "evil.example:7838")
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(fx.send(req).await.0, StatusCode::FORBIDDEN);
+    assert!(fx.calls().is_empty(), "nothing ran: {:?}", fx.calls());
+}
+
+#[tokio::test]
+async fn a_viewer_may_look_but_not_change_and_the_deny_is_audited() {
+    let fx = fixture(Mode::Alone);
+    fx.put("show.json", &states()[1].1.to_string());
+    let (status, text) = fx
+        .call("GET", "/api/host/session", None, Some("viewer-secret"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let session: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(session["role"], "viewer");
+    assert_eq!(session["may_change"], false);
+    let (status, _) = fx
+        .call("GET", "/api/host/presence", None, Some("viewer-secret"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "a viewer may look");
+    let (status, _) = fx
+        .call(
+            "POST",
+            "/api/host/presence",
+            Some(&json!({"action": "take", "release": "now", "for_secs": 3600}).to_string()),
+            Some("viewer-secret"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let rows = fx.audit_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["action"], "host_presence");
+    assert_eq!(rows[0]["allowed"], false);
+    assert_eq!(rows[0]["actor"], "viewer");
+    assert!(
+        fx.calls().iter().all(|c| c[2] == "show"),
+        "the CLI was never asked to change anything: {:?}",
+        fx.calls()
+    );
+    // The store's operator may.
+    let (status, text) = fx
+        .call("GET", "/api/host/session", None, Some("op-secret"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["may_change"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn bad_bodies_and_durations_are_refused_before_the_cli_runs() {
+    let fx = fixture(Mode::Alone);
+    let huge = format!(
+        "{{\"action\":\"automatic\",\"pad\":\"{}\"}}",
+        "x".repeat(blut_web::host::BODY_LIMIT)
+    );
+    let (status, _) = fx
+        .call("POST", "/api/host/presence", Some(&huge), Some(HEX))
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    for (body, want) in [
+        (
+            json!({"action": "take", "release": "now", "for_secs": 0}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "take", "release": "now", "for_secs": 59}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "take", "release": "now", "for_secs": 86401}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "give-back", "for_secs": 999999999}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "take", "release": "now", "for_secs": "25h"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "take", "release": "now", "for_secs": -1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "take", "release": "now"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"action": "take", "release": "--force", "for_secs": 60}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"action": "rm -rf /"}), StatusCode::BAD_REQUEST),
+        (
+            json!({"action": "automatic", "extra": 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, answer) = fx.change(body.clone()).await;
+        assert_eq!(status, want, "{body}: {answer}");
+        // The refusal names nothing the client sent.
+        assert!(!answer.to_string().contains("force") && !answer.to_string().contains("rm -rf"));
+    }
+    let req = Request::post("/api/host/presence")
+        .header("host", HOST)
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(json!({"action": "automatic"}).to_string()))
+        .unwrap();
+    assert_eq!(fx.send(req).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(fx.calls().is_empty(), "nothing ran: {:?}", fx.calls());
+}
+
+/// The slot is taken before the body is read: while one change runs, a
+/// second is refused busy (503) before its body, oversize here, is looked
+/// at.
+#[tokio::test]
+async fn a_change_takes_its_slot_before_its_body_is_read() {
+    let fx = fixture(Mode::Alone);
+    fx.put("sleep", "2");
+    let slow = fx.change(json!({"action": "automatic"}));
+    let second = async {
+        // Wait until the first change is inside the CLI.
+        for _ in 0..200 {
+            if !fx.calls().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let huge = "x".repeat(blut_web::host::BODY_LIMIT * 4);
+        fx.call("POST", "/api/host/presence", Some(&huge), Some(HEX))
+            .await
+    };
+    let ((first, _), (busy, text)) = tokio::join!(slow, second);
+    assert_eq!(first, StatusCode::OK);
+    assert_eq!(busy, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(fx.calls().len(), 1);
+}
+
+// ── the CLI's answer is untrusted ──────────────────────────────────
+
+#[tokio::test]
+async fn hostile_cli_output_is_refused_or_escaped() {
+    let fx = fixture_with(Mode::Alone, Some(Duration::from_millis(500)));
+    let html = "<img src=x onerror=alert(1)>&amp;</script>";
+    let mut shown = states()[2].1.clone();
+    shown["why"] = json!(html);
+    shown["gpu_jobs"][0]["node"] = json!(html);
+    shown["trigger"] = json!({"trigger": html, "profile": "<b>game</b>"});
+    fx.put("show.json", &shown.to_string());
+    let (status, text) = fx.call("GET", "/api/host/presence", None, Some(HEX)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        !text.contains('<') && !text.contains('>') && !text.contains('&'),
+        "{text}"
+    );
+    let back: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(back["why"], html, "escaped, not changed");
+    assert_eq!(back["gpu_jobs"][0]["node"], html);
+    assert!(back.get("next").is_none(), "an unknown field is dropped");
+
+    let refused = [
+        ("not json at all".to_string(), "not a JSON object"),
+        ("x".repeat(2 * 1024 * 1024), "more than blut-web reads"),
+        (
+            json!({"schema": "blut.presence-show/v1", "configured": true,
+                   "why": "y".repeat(5000)})
+            .to_string(),
+            "not one blut-web reads",
+        ),
+        (
+            json!({"schema": "blut.presence-show/v1", "configured": true,
+                   "gpu_jobs": [{"job": "<script>", "state": "running"}]})
+            .to_string(),
+            "not one blut-web reads",
+        ),
+        (
+            json!({"schema": "evil/v1", "configured": true}).to_string(),
+            "not one blut-web reads",
+        ),
+        (String::new(), "printed nothing"),
+    ];
+    for (out, why) in refused {
+        fx.put("show.json", &out);
+        let (status, text) = fx.call("GET", "/api/host/presence", None, Some(HEX)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{why}");
+        assert!(text.contains(why), "{why}: {text:.300}");
+        assert!(
+            !text.contains("<script>") && text.len() < 400,
+            "{text:.300}"
+        );
+    }
+    // A CLI that fails, or hangs.
+    fx.put("show.json", &shown.to_string());
+    fx.put("show-exit", "3");
+    let (status, text) = fx.call("GET", "/api/host/presence", None, Some(HEX)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    std::fs::remove_file(fx.root.join("show-exit")).unwrap();
+    fx.put("sleep", "5");
+    let started = std::time::Instant::now();
+    let (status, text) = fx.call("GET", "/api/host/presence", None, Some(HEX)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    assert!(text.contains("in time"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    std::fs::remove_file(fx.root.join("sleep")).unwrap();
+    // A change the CLI answers with something else.
+    fx.put("set.json", "<html>oops</html>");
+    let (status, answer) = fx
+        .change(json!({"action": "give-back", "for_secs": 3600}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!answer.to_string().contains("oops"));
+}
+
+// ── the export boundary ────────────────────────────────────────────
+
+/// A job the boundary withholds is left out, uncounted: a host with one
+/// clinical job and a host with two answer byte for byte the same.
+#[tokio::test]
+async fn withheld_jobs_are_left_out_uncounted() {
+    let mut answers = Vec::new();
+    for clinical in [vec![CLINICAL_A], vec![CLINICAL_A, CLINICAL_B]] {
+        let fx = fixture(Mode::Alone);
+        let mut jobs = vec![job(OPEN_A, "running", json!({}))];
+        jobs.extend(
+            clinical
+                .iter()
+                .map(|id| job(id, "draining", json!({"release": "now"}))),
+        );
+        jobs.push(job(OPEN_B, "waiting_for_gpu", json!({})));
+        let mut shown = view("away", json!({}), jobs);
+        shown["why"] = json!(format!("stopping {}", clinical[0]));
+        fx.put("show.json", &shown.to_string());
+        let (status, mut body) = fx.show().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["now_unix_ms"] = json!(0);
+        let text = body.to_string();
+        for id in [CLINICAL_A, CLINICAL_B] {
+            assert!(!text.contains(id), "{id} leaked: {text}");
+        }
+        assert!(text.contains(OPEN_A) && text.contains(OPEN_B), "{text}");
+        answers.push(text);
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "the answer counts what it withholds"
+    );
+}
+
+// ── on and off ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_controls_are_off_unless_asked_for() {
+    let fx = fixture(Mode::Off);
+    let (status, html) = fx.call("GET", "/host", None, None).await;
+    assert_eq!(status, StatusCode::OK, "the page is always served");
+    assert!(html.contains("Use the GPU now"));
+    for (method, uri) in [
+        ("GET", "/api/host/presence"),
+        ("GET", "/api/host/session"),
+        ("POST", "/api/host/presence"),
+    ] {
+        let (status, text) = fx.call(method, uri, Some("{}"), Some(HEX)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert!(text.contains("--computer"), "{text}");
+    }
+    assert!(fx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn with_the_gui_the_controls_use_its_token_and_its_cli() {
+    let fx = fixture(Mode::Gui);
+    fx.put("show.json", &states()[2].1.to_string());
+    let (status, body) = fx.show().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["gpu_jobs"][0]["job"], OPEN_A);
+    let (status, _) = fx
+        .change(json!({"action": "take", "release": "next-checkpoint", "for_secs": 3600}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fx.calls().len(), 2);
+    let (status, _) = fx.call("GET", "/api/host/presence", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn standalone_controls_refuse_an_address_that_is_not_loopback() {
+    let state = blut_web::AppState {
+        tokens: None,
+        lineage_path: None,
+        cli: PathBuf::from("blut"),
+        audit_path: std::env::temp_dir()
+            .join("host-page-refuse")
+            .join("audit.jsonl"),
+        triggers: Default::default(),
+    };
+    let why = blut_web::host::Computer::standalone(
+        &state,
+        "0.0.0.0:7838".parse().unwrap(),
+        LaunchToken::from_hex(HEX).unwrap(),
+    )
+    .unwrap_err();
+    assert!(why.contains("loopback"), "{why}");
+}
+
+// ── blut-web open ──────────────────────────────────────────────────
+
+/// A port nothing listens on now.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A blut-web process a test started, stopped however the test ends: one
+/// it spawned itself (reaped), or one `blut-web open` started (by its pid).
+enum Server {
+    Child(std::process::Child),
+    Pid(Option<u32>),
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        match self {
+            Server::Child(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Server::Pid(Some(pid)) => {
+                let _ = std::process::Command::new("kill")
+                    .arg(pid.to_string())
+                    .status();
+            }
+            Server::Pid(None) => {}
+        }
+    }
+}
+
+/// A home for a blut-web binary: its own XDG dirs, a fake CLI, and the
+/// test binary's stores.
+struct OpenHome {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    bind: String,
+}
+
+impl OpenHome {
+    fn new() -> Self {
+        stores();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::hard_link(fake_cli(), root.join("blut")).unwrap();
+        std::fs::write(root.join("show.json"), states()[2].1.to_string()).unwrap();
+        let bind = format!("127.0.0.1:{}", free_port());
+        Self {
+            _dir: dir,
+            root,
+            bind,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_blut-web"));
+        cmd.args(args)
+            .arg("--bind")
+            .arg(&self.bind)
+            .arg("--cli")
+            .arg(self.root.join("blut"))
+            .arg("--audit")
+            .arg(self.root.join("state/audit.jsonl"))
+            .env("XDG_STATE_HOME", self.root.join("xdg-state"))
+            .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
+            .env("XDG_DATA_HOME", self.root.join("xdg-data"))
+            .env("HOME", self.root.join("home"))
+            .env("RUST_LOG", "warn");
+        cmd
+    }
+
+    fn open(&self) -> std::process::Output {
+        self.command(&["open", "--print-url", "--wait", "30"])
+            .output()
+            .unwrap()
+    }
+
+    /// A GET on the server, with `bearer` when given: its status and text.
+    fn get(&self, path: &str, bearer: Option<&str>) -> (u16, String) {
+        use std::io::{Read as _, Write as _};
+        let mut s = std::net::TcpStream::connect(&self.bind).unwrap();
+        let auth = bearer
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: {}\r\n{auth}Connection: close\r\n\r\n",
+            self.bind
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        (out[9..12].parse().unwrap(), out)
+    }
+
+    /// The token of `url`, a Computer page URL for this home's server.
+    fn token_of(&self, url: &str) -> String {
+        let prefix = format!("http://{}/host#token=", self.bind);
+        let token = url.strip_prefix(&prefix).unwrap_or_else(|| panic!("{url}"));
+        assert_eq!(token.len(), 64, "{url}");
+        token.to_string()
+    }
+}
+
+#[test]
+fn open_starts_blut_web_and_prints_a_url_its_token_works_for() {
+    let home = OpenHome::new();
+    let first = home.open();
+    let stderr = String::from_utf8_lossy(&first.stderr).into_owned();
+    let pid = stderr
+        .split("(pid ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|pid| pid.parse::<u32>().ok());
+    let _server = Server::Pid(pid);
+    assert!(first.status.success(), "{stderr}");
+    assert!(pid.is_some(), "it says what it started: {stderr}");
+    let url = String::from_utf8(first.stdout).unwrap().trim().to_string();
+    let token = home.token_of(&url);
+    // The URL file is private.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let port = home.bind.rsplit(':').next().unwrap();
+        let file = home.root.join(format!("state/web-gui/computer-{port}.url"));
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // The token works on the server it started, and the page reads presence
+    // through the fake CLI.
+    assert_eq!(home.get("/api/host/session", Some(&token)).0, 200);
+    assert_eq!(home.get("/api/host/session", None).0, 401);
+    let (status, body) = home.get("/api/host/presence", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(OPEN_A), "{body}");
+    // A second open finds it running and starts nothing.
+    let second = home.open();
+    let stderr = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert!(second.status.success(), "{stderr}");
+    assert!(!stderr.contains("started blut-web"), "{stderr}");
+    assert_eq!(String::from_utf8(second.stdout).unwrap().trim(), url);
+}
+
+/// With the editor on (`--workspace`), `open` takes the editor's launch
+/// URL: one token opens both pages.
+#[test]
+fn open_uses_the_editors_token_when_the_gui_serves() {
+    let home = OpenHome::new();
+    let workspace = home.root.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let log = std::fs::File::create(home.root.join("server.log")).unwrap();
+    let mut serve = home.command(&["--workspace", workspace.to_str().unwrap()]);
+    serve
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let _server = Server::Child(serve.spawn().unwrap());
+    let port = home.bind.rsplit(':').next().unwrap();
+    let gui_url = home.root.join(format!("state/web-gui/gui-{port}.url"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&gui_url).is_ok_and(|t| t.ends_with('\n')) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the GUI never wrote its URL: {}",
+            std::fs::read_to_string(home.root.join("server.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = home.open();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("started blut-web"), "{stderr}");
+    let url = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let token = home.token_of(&url);
+    let gui_token = std::fs::read_to_string(&gui_url).unwrap();
+    assert!(gui_token.trim().ends_with(&format!("/plan#token={token}")));
+    assert_eq!(home.get("/api/host/session", Some(&token)).0, 200);
+    assert!(
+        !home
+            .root
+            .join(format!("state/web-gui/computer-{port}.url"))
+            .exists(),
+        "one launch URL file per server"
+    );
+}
+
+#[test]
+fn open_refuses_an_address_that_is_not_loopback() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_blut-web"))
+        .args(["open", "--print-url", "--bind", "0.0.0.0:7838"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
+}
+
+/// Something other than blut-web on the address: `open` starts nothing and
+/// says so.
+#[test]
+fn open_refuses_an_address_another_program_holds() {
+    let home = OpenHome::new();
+    let listener = std::net::TcpListener::bind(&home.bind).unwrap();
+    let answer = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+        }
+    });
+    let out = home.open();
+    answer.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("something other than blut-web"), "{stderr}");
+    assert!(!stderr.contains("started blut-web"), "{stderr}");
+}

@@ -10,6 +10,11 @@
 //! `--allow-remote-gui` is given with a token store and an https
 //! `--public-origin`, and every GUI request needs the launch token this
 //! prints (or a store token). `blut-web comfy …` are the ComfyUI commands.
+//!
+//! `--computer` turns on the Computer page's controls without the editor
+//! (who has this machine's GPU; docs/GUI.md), loopback only, with a launch
+//! token of its own. `blut-web open` starts a server with it when none is
+//! up and opens the page in the browser.
 
 use std::process::ExitCode;
 
@@ -37,6 +42,9 @@ enum Command {
         #[command(subcommand)]
         cmd: blut_web::gui::comfy::cli::ComfyCommand,
     },
+    /// Open the Computer page (who has this machine's GPU) in the browser,
+    /// starting `blut-web --computer` first when nothing serves the address.
+    Open(blut_web::host::open::OpenArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -83,6 +91,12 @@ struct Serve {
     /// resolved like --cli. Not found, `.star` files are not evaluated.
     #[arg(long, default_value = "blut-dsl")]
     dsl: std::path::PathBuf,
+    /// Turn on the Computer page's controls (`/host`: take the GPU from
+    /// training, or give it back) without the editor. Loopback only; the
+    /// page is opened with the launch URL this writes, as the editor's is.
+    /// With --workspace they are on already.
+    #[arg(long)]
+    computer: bool,
 }
 
 #[tokio::main]
@@ -90,13 +104,22 @@ async fn main() -> Result<ExitCode> {
     let Args { command, serve } = Args::parse();
     let filter =
         || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    if let Some(Command::Comfy { cmd }) = command {
-        // A `comfy` command prints its result on stdout: logs go to stderr.
-        tracing_subscriber::fmt()
-            .with_env_filter(filter())
-            .with_writer(std::io::stderr)
-            .init();
-        return Ok(blut_web::gui::comfy::cli::main(cmd).await);
+    match command {
+        Some(Command::Comfy { cmd }) => {
+            // A `comfy` command prints its result on stdout: logs go to stderr.
+            tracing_subscriber::fmt()
+                .with_env_filter(filter())
+                .with_writer(std::io::stderr)
+                .init();
+            return Ok(blut_web::gui::comfy::cli::main(cmd).await);
+        }
+        Some(Command::Open(args)) => {
+            let audit = default_audit_path();
+            return blut_web::host::open::run(args, audit)
+                .await
+                .map(|()| ExitCode::SUCCESS);
+        }
+        None => {}
     }
     tracing_subscriber::fmt().with_env_filter(filter()).init();
     run_server(serve).await.map(|()| ExitCode::SUCCESS)
@@ -155,10 +178,7 @@ async fn run_server(args: Serve) -> Result<()> {
         }
     };
 
-    let audit_path = args.audit.unwrap_or_else(|| {
-        blut::paths::store_path(blut::paths::Store::WebAudit)
-            .unwrap_or_else(|| std::path::PathBuf::from("audit.jsonl"))
-    });
+    let audit_path = args.audit.unwrap_or_else(default_audit_path);
     let trigger_from_env = std::env::var_os("BLUT_TRIGGERS").map(std::path::PathBuf::from);
     let trigger_explicit = args.triggers.is_some() || trigger_from_env.is_some();
     let trigger_path = args
@@ -215,6 +235,25 @@ async fn run_server(args: Serve) -> Result<()> {
             Some(token)
         }
     };
+    // The Computer page's controls without the editor: a launch token of
+    // their own, refused before anything listens on an address that is not
+    // loopback.
+    let computer_token = match (&launch_token, args.computer) {
+        (None, true) => {
+            if !args.bind.ip().is_loopback() {
+                bail!(
+                    "refusing --computer on {}: the Computer page's controls change who has \
+                     this machine's GPU, and serve loopback only",
+                    args.bind
+                );
+            }
+            Some(
+                blut_web::gui::security::LaunchToken::generate()
+                    .context("make the Computer page's launch token")?,
+            )
+        }
+        _ => None,
+    };
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .with_context(|| format!("bind {}", args.bind))?;
@@ -258,8 +297,28 @@ async fn run_server(args: Serve) -> Result<()> {
         }
         _ => None,
     };
-    let app = blut_web::build_app(state, gui);
+    let computer = match computer_token {
+        Some(token) => Some(
+            blut_web::host::Computer::standalone(&state, local, token).map_err(|e| anyhow!(e))?,
+        ),
+        None => None,
+    };
+    // The Computer page's launch URL, for `blut-web open`. With the editor
+    // its launch URL serves (`gui-PORT.url`): the same token opens both.
+    if let Some(computer) = &computer {
+        computer
+            .announce(local.port())
+            .context("write the Computer page's launch URL")?;
+    }
+    let app = blut_web::build_app_with(state, gui, computer);
     tracing::info!("blut-web serving on http://{local}");
     blut_web::serve(listener, app).await.context("serve")?;
     Ok(())
+}
+
+/// `$XDG_STATE_HOME/blut/audit.jsonl` (or its legacy place), the audit log
+/// when `--audit` is not given.
+fn default_audit_path() -> std::path::PathBuf {
+    blut::paths::store_path(blut::paths::Store::WebAudit)
+        .unwrap_or_else(|| std::path::PathBuf::from("audit.jsonl"))
 }

@@ -32,6 +32,7 @@ pub enum ExportSurface {
     WebRun,
     WebCost,
     WebPlanRun,
+    WebHostPresence,
 }
 
 /// Every [`ExportSurface`], once.
@@ -54,6 +55,7 @@ pub const EXPORT_SURFACES: &[ExportSurface] = &[
     ExportSurface::WebRun,
     ExportSurface::WebCost,
     ExportSurface::WebPlanRun,
+    ExportSurface::WebHostPresence,
 ];
 
 /// How a command, route or primitive is classified.
@@ -335,6 +337,21 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
         "/api/comfy/export",
         NoTenantData("converts a workflow file; gui/comfy reads no store"),
     ),
+    (
+        "/host",
+        NoTenantData("a static page; its data is /api/host/presence"),
+    ),
+    (
+        "/api/host/session",
+        NoTenantData("who the Computer page's token is; reads no store"),
+    ),
+    // A GPU job names a job: the view is an export, and a change (POST) is
+    // classified with it.
+    ("/api/host/presence", Export(S::WebHostPresence)),
+    (
+        "/api/host/{*rest}",
+        NoTenantData("the Computer page's controls are off"),
+    ),
     ("/api/gui/{*rest}", NoTenantData("the GUI is off")),
     ("/api/plan/{*rest}", NoTenantData("the GUI is off")),
     ("/api/comfy/{*rest}", NoTenantData("the GUI is off")),
@@ -403,6 +420,10 @@ pub const PROGRAMS: &[(&str, Class)] = &[
     ("nvidia-smi", Local("this host's GPUs")),
     ("rocm-smi", Local("this host's GPUs")),
     ("df", Local("this host's disks")),
+    (
+        "xdg-open",
+        Local("`blut-web open`: this box's own blut-web page, in this desktop's browser"),
+    ),
 ];
 
 /// Every off-box primitive, by the file that calls it and the call, and
@@ -411,6 +432,14 @@ pub const PROGRAMS: &[(&str, Class)] = &[
 /// the boundary judged (docs/EXPORT_BOUNDARY.md, "Launch custody"); an entry
 /// that says something is owed names what is not yet gated.
 pub const EGRESS: &[(&str, &str, Class)] = &[
+    (
+        "crates/blut-web/src/host/open.rs",
+        "TcpStream::connect",
+        Local(
+            "`blut-web open` asks the loopback address it was given (refused unless loopback) \
+             whether this box's own blut-web is up and takes its token; never another host",
+        ),
+    ),
     (
         "crates/blut-web/src/lib.rs",
         "Command::new(&state.cli)",

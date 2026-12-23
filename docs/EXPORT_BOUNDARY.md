@@ -393,6 +393,13 @@ launch whose plan the boundary would refuse, or whose job it withholds,
 reads as one that does not exist; the log's lines pass the scrub, and none
 is shown before the CLI names its job unless it already exited.
 
+The Computer page's view (`GET /api/host/presence`, docs/GUI.md §8) is an
+export too: it serves `blut host presence show --json`, whose GPU jobs name
+jobs. A job the boundary withholds is left out, uncounted, and the rest of
+the view passes the boundary's redaction; when the stores refuse, the view
+is refused whatever the CLI said. Its changes (`POST`) carry no tenant data
+back; they are audited as `host_presence`.
+
 ## Surfaces
 
 `blut::export::surfaces` classifies every CLI command (`CLI_COMMANDS`), every
