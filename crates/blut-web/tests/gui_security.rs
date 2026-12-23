@@ -1072,3 +1072,48 @@ async fn remote_gui_workspace_answers_are_judged() {
     assert_eq!(served.status, StatusCode::OK, "{}", served.text);
     assert!(served.text.contains("ward.edf"), "{}", served.text);
 }
+
+/// G3: `POST /api/comfy/import` reads the workspace file it is named and
+/// answers it converted (an API-format prompt is taken as it is), so it is
+/// a workspace route: with `--allow-remote-gui` an import of a workflow
+/// that names a clinical record is refused, as `GET /api/plan/file` of it
+/// is (and so is any 422 of it, whose diagnostics quote the file: every
+/// answer of the route is judged). On a loopback bind the same import is
+/// local and served.
+#[tokio::test]
+async fn remote_gui_comfy_import_is_judged() {
+    let stores = clinical_stores();
+    let ward = stores.join("sources").join("ward.edf");
+    let fx = fixture();
+    std::fs::write(
+        fx.workspace.join("wf.json"),
+        format!(
+            "{{\"1\":{{\"class_type\":\"LoadEEG\",\"inputs\":{{\"file\":\"{}\"}}}}}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    let body = json!({ "path": "wf.json" }).to_string();
+    let refused = send(&remote, "POST", "/api/comfy/import", Some(&body), headers).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+    assert_eq!(
+        refused.text,
+        r#"{"error":"this launch reads restricted data; run it on this host's CLI"}"#
+    );
+    // The control: the judged file route refuses the same file.
+    let file = send(&remote, "GET", "/api/plan/file?path=wf.json", None, headers).await;
+    assert_eq!(file.status, StatusCode::FORBIDDEN, "{}", file.text);
+
+    // On a loopback bind the same import is local: served.
+    let local = workspace_app(&fx.workspace, &fx.audit, HOST);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let body = json!({ "path": "wf.json" }).to_string();
+    let served = send(&local, "POST", "/api/comfy/import", Some(&body), here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
