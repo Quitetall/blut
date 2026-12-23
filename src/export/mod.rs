@@ -33,8 +33,8 @@ use crate::error::{Result, TrainError};
 use crate::lineage_db::LineageDb;
 
 mod admit;
+pub mod authorities;
 mod judge;
-mod launch_legacy;
 mod redact;
 mod snapshot;
 #[doc(hidden)]
@@ -50,8 +50,6 @@ pub use crate::custody::markers::marked as args_marked;
 /// its minting functions; it is public here, at `export::token`.
 pub use admit::{Admissible, token};
 pub(crate) use judge::minted_before_cutover;
-pub(crate) use launch_legacy::{LaunchCustody, plan_judged_args, resume_custody};
-pub use launch_legacy::{launch_custody, require_off_box, require_placeable};
 pub use redact::WITHHELD;
 pub use views::TraceView;
 
@@ -68,33 +66,10 @@ pub const EXPORT_REFUSED: &str = "export refused";
 /// ([`blut_types::trust::MARKER_CUTOVER`]).
 pub const TENANT_MARKER_CUTOVER: &str = blut_types::trust::MARKER_CUTOVER;
 
-thread_local! {
-    /// The detail of this thread's latest refusal, for a local caller that
-    /// must say why it fell back ([`launch_custody`]). Never part of an
-    /// export.
-    static REFUSAL_DETAIL: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
 /// The refusal of a whole view: [`EXPORT_REFUSED`], with `detail` logged.
 pub(crate) fn refused(detail: impl std::fmt::Display) -> TrainError {
-    let detail = detail.to_string();
     tracing::debug!("export refused: {detail}");
-    // A refusal refused again keeps its first, telling detail.
-    if detail != EXPORT_REFUSED {
-        REFUSAL_DETAIL.with(|slot| *slot.borrow_mut() = Some(detail));
-    }
     TrainError::other(EXPORT_REFUSED)
-}
-
-/// Why `error` refused: the detail its refusal logged when it is one (and
-/// was raised on this thread since [`REFUSAL_DETAIL`] was last cleared),
-/// else its text. For a local view, never an export.
-fn refusal_reason(error: &TrainError) -> String {
-    let detail = REFUSAL_DETAIL.with(|slot| slot.borrow_mut().take());
-    match detail {
-        Some(detail) if error.to_string() == EXPORT_REFUSED => detail,
-        _ => error.to_string(),
-    }
 }
 
 /// Where the stores an export reads live. [`Stores::from_env`] is the one

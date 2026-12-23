@@ -1048,10 +1048,23 @@ fn text(text: &str) -> serde_json::Value {
     serde_json::json!({ "text": text })
 }
 
-/// A context for `job` with SSH hosts `remote`, launched with an Internal
-/// custody (the launcher's verdict, which these tests do not judge).
+/// A context for `job` with SSH hosts `remote`, launched with an Open
+/// custody recorded in its directory (a remote host runs a node only for
+/// an origin that names its record; these tests do not judge).
 fn context(job: &Path, remote: Option<Arc<RemoteExecutor>>) -> ExecCtx {
-    let mut ctx = ExecCtx::new(job.to_path_buf()).with_custody(DataClass::Internal);
+    let job_id = job.file_name().unwrap().to_string_lossy().into_owned();
+    let custody = crate::custody::gate::JudgedLaunch::judge_by(
+        crate::custody::gate::testing::RuleJudge::new(),
+        &job_id,
+        job,
+        &crate::tenant::Tenant::default(),
+        crate::custody::LaunchInputs::default(),
+        None,
+    );
+    custody
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap();
+    let mut ctx = ExecCtx::new(job.to_path_buf()).with_run_custody(custody.run_custody());
     ctx.dag_optimizer = None;
     ctx.remote = remote;
     ctx
@@ -1285,13 +1298,13 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
     assert_eq!(placed[0]["target"], "local");
     assert!(transport.spawned().is_empty(), "no host was asked");
 
-    // No custody given: the executor judges the plan's arguments, and a
-    // restriction marker in them keeps the node here.
+    // No custody record (a library caller): Restricted, so the node stays
+    // here whatever its arguments (O8).
     let job = sandbox.job("job-gr144-custody-judged");
     let mut ctx = context(&job, Some(remote(&transport)));
+    ctx.run_custody = None;
     ctx.custody = None;
-    let marked = serde_json::json!({ "data_class": "clinical" });
-    let (result, lines) = run(plan(marked, ssh(&["gpu"])), ctx).await;
+    let (result, lines) = run(plan(serde_json::json!({ "lr": 1 }), ssh(&["gpu"])), ctx).await;
     assert!(result.is_err(), "{lines:?}");
     assert!(
         failure(&lines, 0).contains("launch custody is restricted"),

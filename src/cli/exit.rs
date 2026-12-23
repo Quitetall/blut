@@ -21,6 +21,9 @@ pub const EXIT_NOT_COMPARABLE: i32 = 3;
 /// Temporarily unavailable (`EX_TEMPFAIL`): the host did not admit the work
 /// in time; try again later.
 pub const EXIT_NOT_ADMITTED: i32 = 75;
+/// Not Open (`EX_NOPERM`): `--require-open` refused a launch whose custody
+/// is not Open, before any job existed (docs/EXPORT_BOUNDARY.md §4.1).
+pub const EXIT_NOT_OPEN: i32 = 77;
 /// A program the command needs is not installed.
 pub const EXIT_NOT_INSTALLED: i32 = 127;
 /// Interrupted: stopped by Ctrl-C, a signal or `blut cancel`.
@@ -39,6 +42,7 @@ pub const EXIT_TABLE: &[(i32, &str)] = &[
         EXIT_NOT_ADMITTED,
         "temporarily unavailable; try again later",
     ),
+    (EXIT_NOT_OPEN, "refused: the launch's custody is not open"),
     (EXIT_NOT_INSTALLED, "a needed program is not installed"),
     (EXIT_INTERRUPTED, "interrupted"),
 ];
@@ -73,6 +77,8 @@ pub enum ErrorCode {
     Moved,
     /// `--json` given to a command that has no JSON output.
     JsonUnsupported,
+    /// `--require-open` refused a launch whose custody is not Open.
+    NotOpen,
 }
 
 impl ErrorCode {
@@ -86,6 +92,7 @@ impl ErrorCode {
         ErrorCode::Interrupted,
         ErrorCode::Moved,
         ErrorCode::JsonUnsupported,
+        ErrorCode::NotOpen,
     ];
 
     /// The code as `blut.error/v1` spells it.
@@ -99,6 +106,7 @@ impl ErrorCode {
             ErrorCode::Interrupted => "interrupted",
             ErrorCode::Moved => "moved",
             ErrorCode::JsonUnsupported => "json_unsupported",
+            ErrorCode::NotOpen => "not_open",
         }
     }
 
@@ -111,6 +119,7 @@ impl ErrorCode {
             ErrorCode::NotAdmitted => EXIT_NOT_ADMITTED,
             ErrorCode::NotInstalled => EXIT_NOT_INSTALLED,
             ErrorCode::Interrupted => EXIT_INTERRUPTED,
+            ErrorCode::NotOpen => EXIT_NOT_OPEN,
         }
     }
 
@@ -122,6 +131,7 @@ impl ErrorCode {
             EXIT_NOT_ADMITTED => ErrorCode::NotAdmitted,
             EXIT_NOT_INSTALLED => ErrorCode::NotInstalled,
             EXIT_INTERRUPTED => ErrorCode::Interrupted,
+            EXIT_NOT_OPEN => ErrorCode::NotOpen,
             _ => ErrorCode::Failed,
         }
     }
@@ -303,7 +313,7 @@ mod tests {
     #[test]
     fn the_table_is_the_constants_once_each() {
         let codes: Vec<i32> = EXIT_TABLE.iter().map(|(c, _)| *c).collect();
-        assert_eq!(codes, [0, 1, 2, 3, 75, 127, 130]);
+        assert_eq!(codes, [0, 1, 2, 3, 75, 77, 127, 130]);
         assert_eq!(
             [
                 EXIT_OK,
@@ -311,6 +321,7 @@ mod tests {
                 EXIT_USAGE,
                 EXIT_NOT_COMPARABLE,
                 EXIT_NOT_ADMITTED,
+                EXIT_NOT_OPEN,
                 EXIT_NOT_INSTALLED,
                 EXIT_INTERRUPTED
             ],
@@ -333,6 +344,7 @@ mod tests {
         "interrupted",
         "moved",
         "json_unsupported",
+        "not_open",
     ];
 
     #[test]

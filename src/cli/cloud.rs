@@ -261,8 +261,8 @@ pub(super) struct CloudRun {
 /// `$BLUT_CLOUD_QUEUE`, with the pickup window and a record of every job it
 /// enqueues in `job_dir`. Opens nothing remote yet ([`CloudRun::probe`] does).
 /// Refused, before anything ran, when the tenant or the launch `custody`
-/// ([`crate::export::launch_custody`]) keeps the run on this machine: every
-/// stage of a cloud run leaves it.
+/// ([`crate::custody::gate::JudgedLaunch`]) keeps the run on this machine:
+/// every stage of a cloud run leaves it.
 #[cfg(feature = "cloud")]
 pub(super) fn install_cloud_launch(
     reg: &crate::framework::Catalog,
@@ -277,7 +277,7 @@ pub(super) fn install_cloud_launch(
     use crate::config::launcher::{CLOUD_QUEUE_ENV, check_cloud_launch, cloud_pickup_window};
     use std::sync::Arc;
 
-    crate::export::require_off_box(
+    crate::custody::gate::require_off_box(
         tenant,
         custody,
         &format!("--launcher cloud cannot place {surface}"),

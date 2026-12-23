@@ -715,7 +715,10 @@ async fn direct_calls_force_inline_for_missing_snapshot_and_unsupported_launcher
             .with_memory_budget(2)
             .with_admitted_workers(3)
             .with_training_io_selection_budget_bytes(2 * 1024 * MIB)
-            .with_launch_target(blut::config::launcher::LaunchTarget::Slurm),
+            .with_launch_target(blut::config::launcher::LaunchTarget::Slurm)
+            // A library run without a custody record is Restricted, which
+            // no cluster takes (docs/EXPORT_BOUNDARY.md §4.2): declare one.
+            .with_custody(blut::trust::DataClass::Internal),
     )
     .await
     .expect("unsupported remote retained-memory contract falls back to Inline");

@@ -81,6 +81,8 @@ pub(in crate::cli) async fn run_recipe_sweep(
     experiment: Option<String>,
     // EX-runrec: why each combo's run was launched (`--intent`).
     intent: crate::run_ledger::Intent,
+    // `--require-open`: refuse each combo whose custody is not Open.
+    require_open: bool,
 ) -> Result<()> {
     // Fail on a bad recipe name before composing anything.
     lookup_recipe(reg, name)?;
@@ -181,6 +183,7 @@ pub(in crate::cli) async fn run_recipe_sweep(
             tenant.clone(),
             experiment.clone(),
             intent,
+            require_open,
         )
         .await
         {

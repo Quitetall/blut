@@ -347,11 +347,13 @@ impl LineageDb {
         let conn = Connection::open(path.as_ref())
             .map_err(|e| TrainError::other(format!("open lineage.db: {e}")))?;
         // WAL: concurrent CLI readers while the run loop writes. busy_timeout:
-        // briefly block rather than error on a transient writer lock.
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| TrainError::other(format!("set WAL: {e}")))?;
+        // briefly block rather than error on a transient writer lock. It is
+        // set first: switching a new file to WAL takes a lock that launches
+        // opening the index at once (each records its custody) contend for.
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| TrainError::other(format!("set WAL: {e}")))?;
         // Migration guard: read the stored version BEFORE stamping. A new file
         // reports 0; a NEWER db (written by a future binary) must error loudly,
         // not get silently re-stamped to this (older) version. Older-than-current

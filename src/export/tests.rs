@@ -1253,81 +1253,6 @@ fn launch_custody_refuses_markers_and_restricted_reads() {
     );
 }
 
-/// Everything an event the warning tests capture writes.
-#[derive(Clone, Default)]
-struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// A launch the stores refuse to judge is Restricted (fail closed), and a
-/// warning names why: such a run is relayed nowhere and gets no remote
-/// cache, whatever it reads, and its operator must be able to tell.
-#[test]
-fn a_launch_the_stores_refuse_is_restricted_with_a_warning_naming_why() {
-    use blut_types::trust::DataClass;
-    let _g = crate::TEST_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    // D6: an indexed run read a pin, and this host has no registry.
-    let w = open_world();
-    w.run_reading("job-pin", "default", &[RunRead::new(ReadKind::Pin, h('1'))]);
-    assert!(ExportBoundary::open(&w.db, &w.stores).is_err());
-    let open = crate::tenant::Tenant::parse("research/dev").unwrap();
-    let logged = Captured::default();
-    let sink = logged.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || sink.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let keys = [
-        "BLUT_TRAIN_DATA_DIR",
-        "LAMU_TRAIN_DATA_DIR",
-        "BLUT_TRAIN_JOBS_DIR",
-        "LAMU_TRAIN_JOBS_DIR",
-        "BLUT_REGISTRY_DB",
-        "BLUT_MEMORY_DB",
-        "LAMU_MEMORY_DB",
-    ];
-    let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-    // SAFETY: TEST_ENV_LOCK serializes env mutation; restored below.
-    unsafe {
-        for key in keys {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("BLUT_TRAIN_DATA_DIR", w._dir.path());
-    }
-    let from_env = Stores::from_env();
-    let class = tracing::subscriber::with_default(subscriber, || {
-        launch_custody(&open, &serde_json::json!({ "lr": 1 }), None)
-    });
-    unsafe {
-        for (key, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-    assert_eq!(from_env.unwrap(), w.stores, "the launch judged this world");
-    assert_eq!(class, DataClass::Restricted);
-    let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
-    assert!(logged.contains("WARN"), "{logged}");
-    assert!(logged.contains("launch custody: Restricted"), "{logged}");
-    assert!(
-        logged.contains("is missing, and an indexed run read a pinned dataset"),
-        "the warning names the refusal's detail: {logged}"
-    );
-}
-
 /// The card hash a local view shows beside its own (`blut model show`): the
 /// exported card's, and none where no card is exported, the stores refusing
 /// to be judged included. A refusal never fails the local view.
@@ -1855,99 +1780,6 @@ fn a_legacy_job_without_a_custody_marker_is_judged_and_recorded() {
     assert_eq!(marker(open).unwrap(), "restricted");
     assert!(!crate::jobs::record_custody_at(&dir, DataClass::Internal).unwrap());
     assert_eq!(marker(open).unwrap(), "restricted");
-}
-
-/// Every path that mints a job writes both job markers before its run
-/// starts, through one function: hpo and k8s wrote the tenant only, and
-/// the sidecars read a missing custody marker as Internal. A new path that
-/// mints a job fails here until it is listed with the call that writes its
-/// markers.
-#[test]
-fn every_path_that_mints_a_job_writes_both_markers() {
-    // Each file that mints a job id, and the call through which the job's
-    // markers are written: itself, or the recipe launch it hands the id to.
-    const MINTERS: &[(&str, &str)] = &[
-        ("src/cli/recipe/launch.rs", "persist_launch_records("),
-        ("src/cli/hpo.rs", "jobs::write_launch_markers("),
-        ("src/cli/k8s_run.rs", "jobs::write_launch_markers("),
-        ("src/exp/driver/run.rs", "launch_trial_plan("),
-        ("src/exp/preflight/smoke.rs", "launch_preflight_plan("),
-    ];
-    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                rust_files(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    rust_files(&root.join("src"), &mut files);
-    let calls = |text: &str, call: &str| {
-        text.lines()
-            .filter(|l| !l.trim_start().starts_with("//") && l.contains(call) && !l.contains("fn "))
-            .count()
-    };
-    let mut minters = Vec::new();
-    let mut problems = Vec::new();
-    for file in &files {
-        let rel = file.strip_prefix(root).unwrap().display().to_string();
-        if rel.contains("test") {
-            continue;
-        }
-        let text = std::fs::read_to_string(file).unwrap();
-        if calls(&text, "new_job_id()") > 0 {
-            minters.push(rel.clone());
-        }
-        // Only the one writer writes a marker on its own.
-        if rel != "src/jobs.rs"
-            && (calls(&text, "write_tenant(") > 0 || calls(&text, "write_custody(") > 0)
-        {
-            problems.push(format!("{rel} writes one job marker without the other"));
-        }
-        // A run starts only where both markers were written first.
-        if rel != "src/run_record.rs" && calls(&text, "run_record::start_run(") > 0 {
-            let first = |call: &str| text.lines().position(|l| l.contains(call));
-            match (
-                first("jobs::write_launch_markers("),
-                first("run_record::start_run("),
-            ) {
-                (Some(markers), Some(start)) if markers < start => {}
-                _ => problems.push(format!("{rel} starts a run before writing its markers")),
-            }
-        }
-    }
-    minters.sort();
-    let mut listed: Vec<String> = MINTERS.iter().map(|(f, _)| f.to_string()).collect();
-    listed.sort();
-    assert_eq!(
-        minters, listed,
-        "list each file that mints a job in MINTERS"
-    );
-    for (file, route) in MINTERS {
-        let text = std::fs::read_to_string(root.join(file)).unwrap();
-        if calls(&text, route) == 0 {
-            problems.push(format!("{file} no longer calls {route}"));
-        }
-    }
-    // The recipe launch writes both, before its run starts.
-    let recipe = std::fs::read_to_string(root.join("src/cli/recipe.rs")).unwrap();
-    let body = recipe
-        .split("fn persist_launch_records(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .unwrap_or_default();
-    match (
-        body.find("jobs::write_launch_markers("),
-        body.find("run_record::start_run("),
-    ) {
-        (Some(markers), Some(start)) if markers < start => {}
-        _ => problems.push("persist_launch_records does not write both markers first".into()),
-    }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 // ── argument scanning (E2, E5, E9) ────────────────────────────────────
@@ -2539,8 +2371,8 @@ fn a_relative_path_is_judged_where_a_stage_may_read_it() {
     );
 }
 
-/// R2: an export judges a run by everything its launch custody judged
-/// (`launch-args.json`: each node's and map template's args, an HPO
+/// R2: an export judges a legacy run by everything its launch custody
+/// judged (`launch-args.json`: each node's and map template's args, an HPO
 /// trial's and its search space), not only by `args.json` (the recipe
 /// args): a clinical read only a search space names, or a marker only a
 /// node carries, withholds the run, with no custody marker.
@@ -2556,14 +2388,14 @@ fn a_run_is_judged_by_what_its_launch_custody_judged() {
             Some("research/dev"),
             Some(serde_json::json!({ "lr": 1 })),
         );
-        let custody =
-            LaunchCustody::judged_by(&w.boundary(), &tenant, args, serde_json::json!({})).unwrap();
+        // What a launch before the v2 custody record wrote: every
+        // argument it judged.
         std::fs::write(
             w.stores.jobs.join(job).join(crate::jobs::LAUNCH_ARGS_FILE),
-            custody.record().to_string(),
+            serde_json::json!({ "args": args, "source": {} }).to_string(),
         )
         .unwrap();
-        custody.class()
+        w.boundary().launch_class(&tenant, &args, None).unwrap()
     };
     let space = serde_json::json!({ "dims": { "data": {
         "dist": "choice", "choices": [ward.source_path, "open"],

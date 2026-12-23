@@ -422,6 +422,9 @@ fn probe_answers_the_remote_hosts_rules() {
     assert_eq!(hold["limit"], 12.0);
 }
 
+/// The custody record digest the exec requests point at.
+const ORIGIN_RECORD: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
+
 #[test]
 fn exec_round_trip_returns_the_output_with_its_bytes() {
     let remote = Remote::new();
@@ -435,6 +438,10 @@ fn exec_round_trip_returns_the_output_with_its_bytes() {
         "stage": "ssh-e2e.write",
         "args": {"text": "over ssh"},
         "class": "batch",
+        // An Open job's node, pointing at its custody record: a node
+        // server refuses any other (docs/EXPORT_BOUNDARY.md §4.3).
+        "custody": "Internal",
+        "origin_record": ORIGIN_RECORD,
     }));
     let mut events = Vec::new();
     let ack = session.until(&remote, &["hello_ack"], &mut events);
@@ -481,6 +488,10 @@ fn exec_held_by_a_remote_rule_is_cancelled_by_closing_stdin() {
         "node_idx": 0,
         "stage": "ssh-e2e.wait",
         "class": "ci",
+        // An Open job's node, pointing at its custody record: a node
+        // server refuses any other (docs/EXPORT_BOUNDARY.md §4.3).
+        "custody": "Internal",
+        "origin_record": ORIGIN_RECORD,
     }));
     let mut events = Vec::new();
     loop {

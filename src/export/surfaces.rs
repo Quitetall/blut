@@ -456,7 +456,7 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "CloudSubmitter",
         Custody(
             "a cloud launch is refused before minting unless its custody is Open \
-             (export::require_placeable), and each stage leaves only when the job's effective \
+             (custody::gate::require_placeable), and each stage leaves only when the job's effective \
              custody allows it (NodeEnv::may_leave_box)",
         ),
     ),
@@ -536,7 +536,7 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "src/config/launcher/slurm.rs",
         "Command::new(\"sbatch\")",
         Custody(
-            "reached only by a launch whose custody is Open (export::require_placeable, refused \
+            "reached only by a launch whose custody is Open (custody::gate::require_placeable, refused \
              before minting) and a stage the executor lets leave",
         ),
     ),
@@ -564,7 +564,7 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "src/config/launcher/ray.rs",
         "Command::new(\"ray\")",
         Custody(
-            "reached only by a launch whose custody is Open (export::require_placeable, refused \
+            "reached only by a launch whose custody is Open (custody::gate::require_placeable, refused \
              before minting) and a stage the executor lets leave",
         ),
     ),

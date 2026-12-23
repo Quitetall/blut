@@ -96,18 +96,19 @@ impl Drop for Stores {
 
 /// A run whose launcher gave no custody (a library caller of
 /// `execute_plan`) ran its stages under an Internal custody unless an
-/// adapter or SSH hosts were installed: `connector_store` put the bytes of
-/// a plan whose arguments carry a restriction marker off the box. A stage
-/// that asks now gets the boundary's judgement of the plan; open data still
-/// leaves.
+/// adapter or SSH hosts were installed, and was later judged lazily by the
+/// plan's arguments: `connector_store` put the bytes of a plan off the box
+/// on a judgement nothing recorded. A run with no custody record is
+/// Restricted for every dispatch now (O8), open arguments or not; what a
+/// launcher (or a test) declares is what the stage sees.
 #[tokio::test]
-async fn a_stage_of_a_run_no_launcher_judged_gets_the_boundarys_judgement() {
+async fn library_execute_plan_without_a_record_is_restricted_for_dispatch() {
     let td = tempfile::tempdir().unwrap();
     let _stores = Stores::under(td.path());
     let ctx = |name: &str| ExecCtx::new(td.path().join(name));
     let marked = serde_json::json!({ "data": { "data_class": "clinical" } });
     assert!(!may_leave(ctx("marked"), marked.clone()).await);
-    assert!(may_leave(ctx("open"), serde_json::json!({ "lr": 1 })).await);
+    assert!(!may_leave(ctx("open"), serde_json::json!({ "lr": 1 })).await);
     // What a launcher gave is what the stage sees.
     assert!(
         !may_leave(
@@ -133,8 +134,8 @@ async fn a_stage_of_a_run_no_launcher_judged_gets_the_boundarys_judgement() {
 /// `--launcher slurm` and `--launcher ray` run the plan's stages on a
 /// cluster, and were gated by the tenant and argument markers only: a run
 /// whose launch custody the boundary judged Restricted (a clinical read by
-/// path) was submitted. Now refused before any stage runs; an open run is
-/// not.
+/// path) was submitted. Now refused before any stage runs, as is one with
+/// no custody record; an open run is not.
 #[tokio::test]
 async fn a_cluster_launch_target_refuses_a_restricted_custody() {
     use crate::config::launcher::LaunchTarget;
@@ -157,20 +158,26 @@ async fn a_cluster_launch_target_refuses_a_restricted_custody() {
             "{error}"
         );
         assert_eq!(ASKED.load(Ordering::SeqCst), before, "a stage ran");
-        // Unjudged and marked: the executor judges it, and refuses.
-        let ctx = ExecCtx::new(td.path().join(format!("{name}-m"))).with_launch_target(target);
-        let marked = serde_json::json!({ "data_class": "restricted" });
-        assert!(execute_plan(asks(marked), ctx).await.is_err());
-        assert_eq!(ASKED.load(Ordering::SeqCst), before, "a stage ran");
-        // Open: it runs.
-        let ctx = ExecCtx::new(td.path().join(format!("{name}-o"))).with_launch_target(target);
+        // No custody record, open arguments or not: Restricted, refused.
+        for args in [
+            serde_json::json!({ "data_class": "restricted" }),
+            serde_json::json!({ "lr": 1 }),
+        ] {
+            let ctx = ExecCtx::new(td.path().join(format!("{name}-u"))).with_launch_target(target);
+            assert!(execute_plan(asks(args), ctx).await.is_err());
+            assert_eq!(ASKED.load(Ordering::SeqCst), before, "a stage ran");
+        }
+        // Declared Internal: it runs.
+        let ctx = ExecCtx::new(td.path().join(format!("{name}-o")))
+            .with_custody(DataClass::Internal)
+            .with_launch_target(target);
         assert!(may_leave(ctx, serde_json::json!({ "lr": 1 })).await);
     }
 }
 
 /// A node of a launch whose custody is Restricted was sent to a p2p peer:
 /// placement asked only whether the tenant was restricted. An open launch
-/// still dispatches, and one no launcher judged is judged.
+/// still dispatches, and one with no custody record does not.
 #[cfg(feature = "p2p")]
 #[tokio::test]
 async fn a_restricted_launch_custody_keeps_every_node_off_the_peers() {
@@ -212,9 +219,9 @@ async fn a_restricted_launch_custody_keeps_every_node_off_the_peers() {
         run("restricted", Some(DataClass::Restricted), open.clone()).await,
         (1000, 0)
     );
-    // No custody given: the boundary judges the plan's arguments.
-    assert_eq!(run("judged-open", None, open).await, (42, 1));
-    assert_eq!(run("judged-marked", None, marked).await, (1000, 0));
+    // No custody given: no record, so Restricted, open arguments or not.
+    assert_eq!(run("unrecorded-open", None, open).await, (1000, 0));
+    assert_eq!(run("unrecorded-marked", None, marked).await, (1000, 0));
 }
 
 /// `--launcher cloud` sends every stage to the workers: a launch whose
@@ -253,4 +260,155 @@ async fn a_cloud_launch_with_a_restricted_custody_submits_nothing() {
         "{error}"
     );
     assert_eq!(submits.load(Ordering::SeqCst), 0);
+}
+
+/// `{ path }`: a node whose argument names a file.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct PathArgs {
+    path: String,
+}
+
+/// `() -> Counter`: 1 when its context lets it leave the machine, else 0.
+struct ReadsPath;
+#[async_trait]
+impl Stage for ReadsPath {
+    const NAME: &'static str = "custody_reads_path";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[Resource::Cpu];
+    type Input = ();
+    type Output = Counter;
+    type Args = PathArgs;
+    async fn run(
+        &self,
+        ctx: &StageContext,
+        _input: (),
+        _args: &PathArgs,
+    ) -> Result<Counter, StageError> {
+        Ok(Counter {
+            n: u32::from(ctx.may_leave_box()),
+        })
+    }
+}
+impl Compatible<LamuTrainerBackend> for ReadsPath {}
+
+/// An Open job `id` under `root`, judged with nothing but `/srv/ward`
+/// restricted, and recorded.
+fn open_run(root: &Path, id: &str) -> Arc<crate::custody::gate::RunCustody> {
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    judge.restrict("/srv/ward");
+    let judged = crate::custody::gate::JudgedLaunch::judge_by(
+        judge,
+        id,
+        &root.join(id),
+        &crate::tenant::Tenant::default(),
+        crate::custody::LaunchInputs::default(),
+        None,
+    );
+    judged
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap();
+    judged.run_custody()
+}
+
+/// The causes the job `id` under `root` was tightened by.
+fn tightened(root: &Path, id: &str) -> Vec<crate::custody::Cause> {
+    crate::custody::record::read_log(&root.join(id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            crate::custody::LogEntry::Tightened { cause, .. } => Some(cause),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The node-start gate, as the executor runs it: a node whose argument
+/// was not judged at launch (the DAG optimizer or training-I/O admission
+/// rewrote it) is judged as it starts. One that names a clinical record
+/// tightens the Open job, and the node runs on under Restricted custody.
+#[tokio::test(flavor = "current_thread")]
+async fn the_executor_gates_each_node_as_it_starts() {
+    let td = tempfile::tempdir().unwrap();
+    let run = open_run(td.path(), "gated");
+    let plan = |path: &str| {
+        Plan::<(), LamuTrainerBackend>::new("custody_gated", serde_json::json!({}))
+            .start(ReadsPath, PathArgs { path: path.into() })
+            .finish()
+            .into_compiled()
+    };
+    let leaves = |plan: CompiledPlan| async {
+        let ctx = ExecCtx::new(td.path().join("gated")).with_run_custody(run.clone());
+        let result = execute_plan(plan, ctx).await.unwrap();
+        let out: Counter = result.final_output.unwrap().into_typed().unwrap();
+        out.n == 1
+    };
+    assert!(leaves(plan("/srv/site/rec.edf")).await, "an open delta");
+    assert!(run.is_open());
+    assert!(!leaves(plan("/srv/ward/rec.edf")).await);
+    assert!(!run.is_open());
+    assert_eq!(
+        tightened(td.path(), "gated"),
+        [crate::custody::Cause::Node { node: "0".into() }]
+    );
+}
+
+/// Spawns, on its first step, a sub-plan whose arguments name a clinical
+/// record.
+struct SpawnsClinical(AtomicBool);
+impl crate::framework::control::ControlPolicy for SpawnsClinical {
+    fn on_step(&self, _m: &StepMetrics) -> Control {
+        if self.0.swap(true, Ordering::SeqCst) {
+            return Control::Continue;
+        }
+        let subplan = Plan::<(), LamuTrainerBackend>::new(
+            "spawned",
+            serde_json::json!({ "data": "/srv/ward/rec.edf" }),
+        )
+        .start(
+            ReadsPath,
+            PathArgs {
+                path: "/srv/site/x".into(),
+            },
+        )
+        .finish()
+        .into_compiled();
+        Control::Spawn(Box::new(crate::framework::control::SpawnDelta::new(
+            subplan,
+            Some("clinical".into()),
+        )))
+    }
+}
+
+/// Spawn admission, as the executor runs it: a sub-plan an HPO or PBT
+/// policy spawns at runtime is judged before it is injected, recorded as
+/// `spawn-N`, and one that names a clinical record tightens the Open job.
+#[tokio::test(flavor = "current_thread")]
+async fn the_executor_admits_each_spawned_subplan() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    let run = open_run(td.path(), "spawning");
+    let ctx = ExecCtx::new(td.path().join("spawning"))
+        .with_run_custody(run.clone())
+        .with_control(Arc::new(SpawnsClinical(AtomicBool::new(false))));
+    let plan = Plan::<(), LamuTrainerBackend>::new("custody_spawns", serde_json::json!({}))
+        .start(MakeOne, EmptyArgs)
+        .then(super::runtime_spawn::StepThenSleep, EmptyArgs)
+        .finish()
+        .into_compiled();
+    tokio::time::timeout(crate::TEST_HANG_GUARD, execute_plan(plan, ctx))
+        .await
+        .expect("the run ends")
+        .unwrap();
+    assert!(!run.is_open());
+    assert_eq!(
+        tightened(td.path(), "spawning"),
+        [crate::custody::Cause::Spawn { seq: 1 }]
+    );
+    assert_eq!(
+        crate::custody::record::read_runtime_inputs(&td.path().join("spawning"))
+            .unwrap()
+            .len(),
+        1,
+        "spawn-1 is recorded"
+    );
 }

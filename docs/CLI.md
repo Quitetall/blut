@@ -284,7 +284,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 
 | Command | What it does | Flags and arguments |
 |---|---|---|
-| `blut run` | Run a command or a command DAG file as a queued job | `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--dry-run` `--json` `--env-pass` `--env-pass-prefix` `--attach` `--label` `--log-max-bytes` `--shared-cache` `<FILE>` `<COMMAND>` |
+| `blut run` | Run a command or a command DAG file as a queued job | `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--require-open` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--dry-run` `--json` `--env-pass` `--env-pass-prefix` `--attach` `--label` `--log-max-bytes` `--shared-cache` `<FILE>` `<COMMAND>` |
 | `blut jobs` | List jobs, running and finished | `--id` `--json` |
 | `blut logs` | Print a job's output, or follow it as it grows | `<ID>` `--tail` `--json` `--stage` `--follow` |
 | `blut cancel` | Stop a running job: SIGTERM, then SIGKILL after a grace period | `<ID>` `--grace` `--json` |
@@ -296,7 +296,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut recipe list` | List the recipes the loaded cookbooks offer | `--json` |
 | `blut recipe show` | Show one recipe and the JSON schema of its arguments | `<NAME>` `--json` |
 | `blut recipe declare` | Compile a recipe file into a checked plan and draw it; `--run` runs it | `<FILE>` `--args` `--run` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--experiment` `--launcher` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` |
-| `blut recipe run` | Run a recipe, or a sweep over its config | `<NAME>` `--args` `--shared-cache` `--no-cache` `--sync-io` `--config-dir` `--config-name` `--config-key` `--set` `--sweep` `--dry-run` `--launcher` `--tenant` `--experiment` `--intent` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` |
+| `blut recipe run` | Run a recipe, or a sweep over its config | `<NAME>` `--args` `--shared-cache` `--no-cache` `--sync-io` `--config-dir` `--config-name` `--config-key` `--set` `--sweep` `--dry-run` `--launcher` `--tenant` `--experiment` `--intent` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` `--require-open` |
 | `blut recipe partition` | Declare a recipe's partitions and backfill them cell by cell |  |
 | `blut recipe partition define` | Declare a set of partitions of a recipe, one axis per `--dim` | `<RECIPE>` `<NAME>` `--dim` `--spec` `--partitions` `--json` |
 | `blut recipe partition list` | List the declared partition sets | `--json` |
@@ -306,7 +306,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut plan resume` | Re-run a job's plan, starting from the stage that failed or stopped | `<ID>` `--shared-cache` `--sync-io` `--json` |
 | `blut plan inspect` | Compile a recipe into a plan and draw its graph, without running it | `<NAME>` `--args` `--json` |
 | `blut plan check` | Check a `.json` plan spec against the loaded stages, without running it | `<SPEC>` `--json` |
-| `blut plan run` | Check a `.json` plan spec, then run it as a job on this machine | `<SPEC>` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--dry-run` `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--intent` `--json` |
+| `blut plan run` | Check a `.json` plan spec, then run it as a job on this machine | `<SPEC>` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--dry-run` `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--require-open` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--intent` `--json` |
 | `blut plan publish` | Store a checked `.json` plan spec in the plan registry, under its hash | `<SPEC>` `--tenant` `--json` |
 | `blut plan promote` | Point a named alias (`registry://plan@NAME`) at a published plan | `<FINGERPRINT>` `<POINTER>` `--tenant` `--json` |
 | `blut plan rollback` | Move an alias back one step through its history | `<POINTER>` `--tenant` `--json` |

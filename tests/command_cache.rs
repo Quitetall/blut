@@ -392,9 +392,16 @@ async fn a_corrupted_payload_is_quarantined_and_the_node_reruns() {
         std::fs::read_to_string(sandbox.work().join("out.txt")).unwrap(),
         "alpha\nbeta\n"
     );
-    let quarantined = std::fs::read_dir(global.join("quarantine"))
-        .map(|entries| entries.count())
-        .unwrap_or(0);
+    // The launch's custody partition (`custody-v2/{open,restricted}`,
+    // docs/EXPORT_BOUNDARY.md §10) holds its quarantine.
+    let quarantined: usize = ["open", "restricted"]
+        .iter()
+        .map(|side| {
+            std::fs::read_dir(global.join("custody-v2").join(side).join("quarantine"))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        })
+        .sum();
     assert!(quarantined > 0, "the corrupt entry was quarantined");
 
     let third = sandbox.plan_run(&spec).await;

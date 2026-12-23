@@ -1056,3 +1056,228 @@ fn cache_a_tier_that_cannot_delete_still_misses_on_corruption() {
         "the tier kept it"
     );
 }
+
+// ── custody partitions (docs/EXPORT_BOUNDARY.md §10) ───────────────────
+
+/// A recorded job `id` under `jobs`, Open (judged by a rule with nothing
+/// restricted), with its runtime custody.
+fn open_job(jobs: &Path, id: &str) -> Arc<crate::custody::gate::RunCustody> {
+    let judged = crate::custody::gate::JudgedLaunch::judge_by(
+        crate::custody::gate::testing::RuleJudge::new(),
+        id,
+        &jobs.join(id),
+        &crate::tenant::Tenant::default(),
+        crate::custody::LaunchInputs::default(),
+        None,
+    );
+    judged
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap();
+    judged.run_custody()
+}
+
+/// A handle of job `run` over the shared cache `global`.
+fn shared(td: &Path, global: &Path, run: &Arc<crate::custody::gate::RunCustody>) -> CacheHandle {
+    CacheHandle::job_local(td.join("local").join(run.job_id()))
+        .with_global(global.to_path_buf())
+        .with_custody(run.clone())
+}
+
+/// An Open launch wrote the same global cache as a Restricted one, so an
+/// Open job could restore what a Restricted one produced. The global cache
+/// is split into `custody-v2/open` and `custody-v2/restricted`; each job
+/// reads and writes its own side, and an Open entry records its writer.
+#[test]
+fn the_global_cache_is_partitioned_by_custody() {
+    let td = tempfile::tempdir().unwrap();
+    let jobs = td.path().join("jobs");
+    let global = td.path().join("global");
+    let writer = open_job(&jobs, "writer");
+    let reader = open_job(&jobs, "reader");
+    let tightened = open_job(&jobs, "tightened");
+    tightened.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new());
+    let producer = td.path().join("producer");
+    let (artifact, _) = file_artifact(&producer, b"open bytes");
+    let key = invocation(b"partitioned");
+    let content = shared(td.path(), &global, &writer)
+        .insert(key, &FileStage, &artifact, &producer)
+        .unwrap();
+    let open_root = global.join("custody-v2").join("open");
+    assert!(record_path(&open_root, key).is_file());
+    assert!(object_path(&open_root, content).is_file());
+    assert!(!record_path(&global, key).exists(), "nothing at the root");
+    assert_eq!(
+        std::fs::read_to_string(open_root.join("v1/cache-writers").join(key.to_hex())).unwrap(),
+        "writer"
+    );
+    let consumer = td.path().join("consumer");
+    assert!(
+        shared(td.path(), &global, &reader)
+            .lookup(key, &FileStage, &consumer)
+            .is_some(),
+        "an Open job reads the Open side"
+    );
+    assert!(
+        shared(td.path(), &global, &tightened)
+            .lookup(key, &FileStage, &consumer)
+            .is_none(),
+        "a Restricted job does not"
+    );
+    // A Restricted job writes the restricted side, which no Open job reads.
+    let (restricted, _) = file_artifact(&td.path().join("r-producer"), b"restricted bytes");
+    let other = invocation(b"restricted");
+    shared(td.path(), &global, &tightened)
+        .insert(
+            other,
+            &FileStage,
+            &restricted,
+            &td.path().join("r-producer"),
+        )
+        .unwrap();
+    assert!(record_path(&global.join("custody-v2").join("restricted"), other).is_file());
+    assert!(
+        shared(td.path(), &global, &reader)
+            .lookup(other, &FileStage, &consumer)
+            .is_none()
+    );
+}
+
+/// An Open entry is taken only while the job that wrote it is still
+/// effectively Open: once the sweep revokes the writer, an Open launch
+/// never hits its entry again.
+#[test]
+fn an_open_launch_never_hits_an_entry_of_a_revoked_writer() {
+    let td = tempfile::tempdir().unwrap();
+    let jobs = td.path().join("jobs");
+    let global = td.path().join("global");
+    let writer = open_job(&jobs, "writer");
+    let reader = open_job(&jobs, "reader");
+    let producer = td.path().join("producer");
+    let (artifact, _) = file_artifact(&producer, b"bytes the writer read");
+    let key = invocation(b"revoked");
+    shared(td.path(), &global, &writer)
+        .insert(key, &FileStage, &artifact, &producer)
+        .unwrap();
+    let consumer = td.path().join("consumer");
+    assert!(
+        shared(td.path(), &global, &reader)
+            .lookup(key, &FileStage, &consumer)
+            .is_some()
+    );
+    crate::custody::record::append_log(
+        &jobs.join("writer"),
+        &crate::custody::LogEntry::Revoked {
+            at_unix: 1,
+            epoch: 2,
+            reasons: vec![crate::custody::Reason {
+                code: crate::custody::ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        },
+    )
+    .unwrap();
+    assert!(
+        shared(td.path(), &global, &reader)
+            .lookup(key, &FileStage, &consumer)
+            .is_none(),
+        "the revoked writer's entry is not taken"
+    );
+    // An entry with no recorded writer is not taken either.
+    std::fs::remove_file(
+        global
+            .join("custody-v2/open/v1/cache-writers")
+            .join(key.to_hex()),
+    )
+    .unwrap();
+    assert!(
+        shared(td.path(), &global, &reader)
+            .lookup(key, &FileStage, &consumer)
+            .is_none()
+    );
+}
+
+/// One argument text (`data/rec.edf`) names other bytes in another folder:
+/// an Open node's key is salted with the digest of what its arguments
+/// resolved to, so the two never share an entry, while the same folder
+/// keeps one.
+#[test]
+fn one_argument_text_in_two_folders_never_shares_an_entry() {
+    let td = tempfile::tempdir().unwrap();
+    let args = serde_json::json!({ "data": "data/rec.edf" });
+    let salt = |folder: &str, body: &[u8]| {
+        let dir = td.path().join(folder);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data").join("rec.edf"), body).unwrap();
+        let plan = crate::framework::plan::CompiledPlan::args_only_for_test(
+            serde_json::json!({}),
+            vec![serde_json::json!({ "cwd": dir }), args.clone()],
+            Vec::new(),
+        );
+        let judged = crate::custody::gate::JudgedLaunch::judge_by(
+            crate::custody::gate::testing::RuleJudge::new(),
+            folder,
+            &td.path().join("jobs").join(folder),
+            &crate::tenant::Tenant::default(),
+            crate::custody::LaunchInputs::of_plan(&plan),
+            Some(&plan),
+        );
+        judged
+            .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+            .unwrap();
+        judged.run_custody().gate_node("1", &args).expect("Open")
+    };
+    let key = invocation(b"same text");
+    let (a, b) = (salt("a", b"one"), salt("b", b"two"));
+    assert_ne!(salted_with_reads(key, &a), salted_with_reads(key, &b));
+    assert_eq!(salted_with_reads(key, &a), salted_with_reads(key, &a));
+    assert_ne!(
+        salted_with_reads(key, &a),
+        key,
+        "an Open node's key is salted"
+    );
+}
+
+/// The remote tier is shared by every host. A custody-partitioned handle
+/// uses it only while the job is Open: a job that tightens stops reading
+/// and writing it. (The launch opens it at the Open partition:
+/// `cli::recipe::remote_cache`'s `the_remote_tier_uses_the_custody_v2_prefix`.)
+#[test]
+fn a_tightened_job_stops_using_the_remote_tier() {
+    let td = tempfile::tempdir().unwrap();
+    let jobs = td.path().join("jobs");
+    let remote_root = td.path().join("remote");
+    let tier: Arc<dyn RemoteTier> = Arc::new(BlockingObjectStore::filesystem(&remote_root));
+    let run = open_job(&jobs, "remote-writer");
+    let handle = |run: &Arc<crate::custody::gate::RunCustody>, name: &str| {
+        CacheHandle::job_local(td.path().join(name))
+            .with_remote_tier(tier.clone())
+            .with_custody(run.clone())
+    };
+    let producer = td.path().join("producer");
+    let (artifact, _) = file_artifact(&producer, b"remote bytes");
+    let key = invocation(b"remote open");
+    let content = handle(&run, "w")
+        .insert(key, &FileStage, &artifact, &producer)
+        .unwrap();
+    assert!(record_path(&remote_root, key).is_file());
+    assert!(object_path(&remote_root, content).is_file());
+    let reader = open_job(&jobs, "remote-reader");
+    let hit = handle(&reader, "r")
+        .lookup(key, &FileStage, &td.path().join("consumer"))
+        .expect("an Open job reads the tier");
+    assert_eq!(hit.tier, CacheTier::Remote);
+    // Tightened: neither read nor written.
+    reader.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new());
+    assert!(
+        handle(&reader, "r2")
+            .lookup(key, &FileStage, &td.path().join("consumer2"))
+            .is_none()
+    );
+    let other = invocation(b"after tightening");
+    let (artifact, _) = file_artifact(&td.path().join("p2"), b"later bytes");
+    handle(&reader, "r3")
+        .insert(other, &FileStage, &artifact, &td.path().join("p2"))
+        .unwrap();
+    assert!(!record_path(&remote_root, other).exists());
+}

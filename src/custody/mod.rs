@@ -18,6 +18,9 @@
 //! The wire types (the v2 record, its log, `effective`) live in
 //! `blut_types::trust`, so the sidecars read records without the engine.
 
+pub mod gate;
+pub mod inputs;
+pub mod judge;
 pub mod markers;
 pub mod record;
 pub mod schema;
