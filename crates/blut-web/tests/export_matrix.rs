@@ -1486,9 +1486,14 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
                 // folder the CLI runs in (the child's, `<root>`), the record
                 // or a folder it lies in, however that folder is written
                 // (`sources`, `./sources/`, a folder with a space), is
-                // refused where the record is.
+                // refused where the record is. The data directory itself
+                // (S24) is `.` there.
                 Probe::Path(path, world) => {
-                    let rel = path.strip_prefix("<root>/").unwrap_or(path).to_string();
+                    let rel = match path.strip_prefix("<root>") {
+                        Some("") => ".".to_string(),
+                        Some(inside) => inside.strip_prefix('/').unwrap_or(path).to_string(),
+                        None => path.clone(),
+                    };
                     let folder = rel.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string();
                     let top = rel.split('/').next().unwrap_or(".").to_string();
                     [
