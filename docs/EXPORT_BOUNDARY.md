@@ -27,9 +27,17 @@ path (or one in a withheld job's directory), a withheld hash, job id or
 12-character hash prefix, a restricted tenant label and the name of a
 withheld registry record are replaced where they stand (`after:[withheld]`,
 `waits for job [withheld]`, `--data=[withheld]`); an object member whose key
-names something withheld is dropped; JSON keeps its key order. Views whose
-HTML is drawn from a value (the experiment fragments) redact the value
-first (`redact_typed`) and render the redacted value.
+names something withheld is dropped; JSON keeps its key order. A path is
+withheld when it is a withheld record's path, lies inside a record whose
+bytes are restricted data whole (the path rule below) or inside a withheld
+record that covers what lies inside it, or lies in a withheld job's
+directory. A directory withheld only for the restricted records it holds
+covers nothing else inside it, unless a binding of its bytes is restricted:
+an open file beside a clinical directory is shown whole, its holder's name
+included where it is that path's own component (the name standing anywhere
+else is replaced). Views whose HTML is drawn from a value (the experiment
+fragments) redact the value first (`redact_typed`) and render the redacted
+value.
 
 `Visibility::Export(&boundary)` is how a lineage view (`graph_upstream`,
 `model_card`, `trace`, `run_diff`, `catalog::build_index`) is put behind the
@@ -68,9 +76,27 @@ name, but reproducible from open data, so they taint nothing downstream.
 The bytes of a hash `H` are `H` itself, the SHA-256 of each of its files,
 and the registry records at its artifact paths.
 
-- **Content restricted** when a registry record of its bytes has restricted
-  metadata (fail closed: metadata that cannot be read or classified counts),
-  or when `H` has producers and none of them is clean.
+A registry record's bytes are **restricted data whole** when its metadata is
+restricted (fail closed: metadata that cannot be read or classified counts),
+when it lies inside a record whose bytes are, when it is a directory at such
+a record's path (the same directory holds the same files), or when a record
+whose bytes are has its SHA-256 (the same bytes under another name or path:
+the registry takes them). Its bytes **hold restricted data** when they are
+restricted data whole, when it lies around (holds inside it) a record whose
+bytes hold restricted data, when it is a directory at such a record's path,
+or when such a record has its SHA-256. A file at a clinical file's path is
+another version of what is there: its own bytes, which a pin checks against
+the live file. Only bytes that are restricted data whole make what lies
+inside them restricted, so an open file beside a clinical directory, in an
+open directory that holds both, stays open.
+
+**The path rule**: reading a path reads restricted data when a record whose
+bytes hold restricted data lies at or inside it, or one whose bytes are
+restricted data whole lies around it.
+
+- **Content restricted** when a registry record of its bytes holds
+  restricted data; when an artifact directory of `H` reads restricted data
+  by the path rule; or when `H` has producers and none of them is clean.
 - **Withheld** when its content is restricted, when any producer is not
   clean, when a binding of its bytes is restricted (a pin into a restricted
   or unparseable tenant, or the clinical bit), when the model registry holds
@@ -92,18 +118,26 @@ A run is **clean** when:
   recorded (a `dataset://` or `model://` handle among them resolved to bytes
   only its lost `recipe.json` named: not clean); any other unscanned run
   with no directory is not clean;
-- **J5** no read is restricted data: a pin by its registry metadata only
-  (D3), a model or 64-hex leaf by its content, a run by whether it is clean,
-  a path by the registry records at, inside or around it and by the run whose
-  job directory holds it;
+- **J5** no read is restricted data: a pin by its registry records only
+  (D3: whether they hold restricted data), a model or 64-hex leaf by its
+  content, a run by whether it is clean, a path by the path rule and by the
+  job directories at, inside or around it: each must be a clean run's (the
+  reader's own is judged by its other reads), and a path around the job
+  directories (the directory that holds them, the data directory) reads
+  every one of them, each judged apart from its own reads of them, which
+  read the same directories;
 - **J6** no edge input it recorded is restricted content (D1).
 
-A **dataset record** may be named when its metadata is not restricted, no
-other record of its bytes is, no binding of its bytes is restricted, every
-artifact holding its bytes may be named, and it is not in the job directory
-of a run that is not clean. A **model** may be named in tenant `t` when `t`
-may, the model registry holds it under exactly `t`, and its hash may be
-named. An **experiment** or a bare **tenant** label follows the tenant rule.
+A **dataset record** may be named when its bytes hold no restricted data
+(above: an open directory that holds a clinical record is clinical data, and
+so is an open record inside a clinical directory, a directory at its path
+and the same bytes under another name; a record the registry does not hold
+is judged by its path alike), no binding of its bytes is restricted, every
+artifact holding its bytes may be named, and no job directory at, inside or
+around its path is that of a run that is not clean (as J5 judges a read). A
+**model** may be named in tenant `t` when `t` may, the model registry holds
+it under exactly `t`, and its hash may be named. An **experiment** or a bare
+**tenant** label follows the tenant rule.
 
 ## The hash bridge
 
@@ -141,7 +175,11 @@ bump), so an older binary still opens the index.
 
 Every launch computes its custody with `export::launch_custody`: the
 boundary over this host's stores judges the launch's arguments as it judges
-a run's reads (a marker, a path, a hash, a job), and the tenant. A recipe
+a run's reads (a marker, a path, a hash, a job), and the tenant. Where the
+stores cannot be read or judged (D6, an unmigrated index, no data
+directory), the launch is Restricted, and a warning names why: such a run
+gets no notification, mirror, scrape or remote cache, and no part of it is
+placed off this machine, whatever it reads. A recipe
 launch judges its compiled and source arguments, an hpo study its merged
 plan (every initial trial's nodes), its arguments and its search space, a
 k8s launch the recipe or file it submits, and a resume (`plan resume`) the
@@ -224,10 +262,14 @@ code in both directions, and the export matrix drives every
   the index contradicts, a model registry tenant, a missing registry, a run
   ledger that contradicts the index, a restricted record inside an artifact
   directory, a job held on a withheld job, a restricted path inside an
-  argument or a key; and, downstream of each hash withheld by name only, an
-  open artifact whose graph crosses it) in two worlds that differ only in
-  their restricted overlay, B always holding more of everything (a job, a
-  record, a pin, a model, an experiment, a trial's curve). Every world has
+  argument or a key, an open record that holds a restricted one (and an open
+  record inside a restricted one, a directory version of it, and a run that
+  pins it), an open record of a restricted record's bytes and a run that
+  read its path, runs that read the job directories and the data directory
+  around a restricted run's; and, downstream of each hash withheld by name
+  only, an open artifact whose graph crosses it) in two worlds that differ
+  only in their restricted overlay, B always holding more of everything (a
+  job, a record, a pin, a model, an experiment, a trial's curve). Every world has
   an open experiment whose champion is a hash the shape withholds and one of
   whose trials ran in a restricted job. It requires no restricted
   identifier in either world, byte-identical answers, a refused launch
@@ -238,7 +280,9 @@ code in both directions, and the export matrix drives every
 The local views (`lineage show`, `catalog show`, `model show`, the TUI, the
 CLI experiment views, ...) are for the box owner, who is trusted with every
 tenant; each names `Visibility::All` or no boundary, and no sidecar relays
-its output.
+its output. A local view that shows something an export computes (`model
+show`'s card hash, `export::exported_card_hash`) leaves it out where the
+boundary withholds it or refuses to judge it; it does not fail.
 
 ## Not yet covered
 

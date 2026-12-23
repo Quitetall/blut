@@ -9,12 +9,14 @@
 //!
 //! The bytes `H` (a content id) are restricted data when a registry record
 //! of any of `B(H)` (H itself, the SHA-256 of each of its files, the
-//! records at its artifact paths) has restricted metadata, or when `H` has
-//! producers and none of them is clean. `H` is withheld when its bytes are
-//! restricted data, when some producer is not clean, when a binding of any
-//! of `B(H)` is restricted, when the model registry holds it under a
-//! restricted tenant, or when its file list is unknown while the registry
-//! withholds a record no artifact accounts for.
+//! records at its artifact paths) holds restricted data (its metadata is
+//! restricted, it lies at, inside or around restricted data, or it is the
+//! same bytes: `RegistrySnapshot`), or when `H` has producers and none of
+//! them is clean. `H` is withheld when its bytes are restricted data, when
+//! some producer is not clean, when a binding of any of `B(H)` is
+//! restricted, when the model registry holds it under a restricted tenant,
+//! or when its file list is unknown while the registry withholds a record no
+//! artifact accounts for.
 //!
 //! A run is clean when every tenant source agrees on one tenant that parses,
 //! is canonical and is not restricted (J1), its arguments carry no
@@ -158,16 +160,20 @@ impl ExportBoundary<'_> {
     }
 
     /// What the registry says of the bytes of `hash`: whether a record of
-    /// them has restricted metadata, and whether a binding of them is
-    /// restricted. `digests` is the hash's file list, when known.
+    /// them holds restricted bytes (`RegistryRecord::bytes_restricted`) or
+    /// an artifact directory of `hash` reads restricted data by the path rule
+    /// (a record whose bytes are or hold restricted data at or inside it, one
+    /// whose bytes are restricted data around it), and whether a binding of
+    /// them, or of a record inside an artifact directory, is restricted.
+    /// `digests` is the hash's file list, when known.
     fn registry_verdict(&self, hash: &str) -> Result<(bool, bool, Option<Vec<String>>)> {
         let (shas, digests) = self.bytes_of(hash)?;
         let dirs = self.artifact_dirs(hash)?;
-        let mut content = shas.iter().any(|s| self.registry.metadata_restricted(s));
+        let mut content = shas.iter().any(|s| self.registry.bytes_restricted(s));
         let mut pinned = shas.iter().any(|s| self.registry.pin_restricted(s));
         for dir in &dirs {
+            content |= self.registry.restricted_near(dir);
             for record in self.registry.records_inside(dir) {
-                content |= record.restricted;
                 pinned |= self.registry.pin_restricted(&record.record.sha256);
             }
         }
@@ -243,23 +249,55 @@ impl ExportBoundary<'_> {
     /// Whether the run `job` is clean (module docs), memoized. A job met
     /// again while it is still being judged is a cycle, which is not clean.
     pub(crate) fn job_clean(&self, job: &str) -> Result<bool> {
-        let job = job.trim();
-        if let Some(clean) = self.memo.borrow().jobs.get(job) {
-            return Ok(*clean);
+        self.job_verdict(job, true)
+    }
+
+    /// Whether the run `job` is clean apart from its reads of a path at or
+    /// around the job directories: how such a read judges each run whose
+    /// directory it reads. Those runs' own reads of the job directories read
+    /// the same directories, which that read judges one by one.
+    fn job_clean_apart(&self, job: &str) -> Result<bool> {
+        if self.memo.borrow().jobs.get(job.trim()) == Some(&true) {
+            return Ok(true);
         }
-        if !self
-            .memo
-            .borrow_mut()
-            .jobs_in_progress
-            .insert(job.to_string())
-        {
+        self.job_verdict(job, false)
+    }
+
+    /// [`job_clean`](Self::job_clean), or `job_clean_apart` when not
+    /// `whole`, memoized each.
+    fn job_verdict(&self, job: &str, whole: bool) -> Result<bool> {
+        let job = job.trim();
+        let known = {
+            let memo = self.memo.borrow();
+            let verdicts = if whole { &memo.jobs } else { &memo.jobs_apart };
+            verdicts.get(job).copied()
+        };
+        if let Some(clean) = known {
+            return Ok(clean);
+        }
+        let started = {
+            let mut memo = self.memo.borrow_mut();
+            let in_progress = if whole {
+                &mut memo.jobs_in_progress
+            } else {
+                &mut memo.jobs_apart_in_progress
+            };
+            in_progress.insert(job.to_string())
+        };
+        if !started {
             return Ok(false);
         }
-        let clean = self.compute_job(job);
+        let clean = self.compute_job(job, whole);
         let mut memo = self.memo.borrow_mut();
-        memo.jobs_in_progress.remove(job);
+        let memo = &mut *memo;
+        let (verdicts, in_progress) = if whole {
+            (&mut memo.jobs, &mut memo.jobs_in_progress)
+        } else {
+            (&mut memo.jobs_apart, &mut memo.jobs_apart_in_progress)
+        };
+        in_progress.remove(job);
         let clean = clean?;
-        memo.jobs.insert(job.to_string(), clean);
+        verdicts.insert(job.to_string(), clean);
         Ok(clean)
     }
 
@@ -377,7 +415,9 @@ impl ExportBoundary<'_> {
         Some(out)
     }
 
-    fn compute_job(&self, job: &str) -> Result<bool> {
+    /// Whether `job` is clean; apart from its reads at or around the job
+    /// directories when not `whole` ([`job_clean_apart`](Self::job_clean_apart)).
+    fn compute_job(&self, job: &str, whole: bool) -> Result<bool> {
         if job.is_empty() {
             return Ok(false);
         }
@@ -448,7 +488,11 @@ impl ExportBoundary<'_> {
         };
         // J5: none of them is restricted data.
         for read in &reads {
-            if self.read_restricted(read, Some(job))? {
+            let restricted = match read.kind {
+                ReadKind::Path => self.path_restricted(Path::new(&read.value), Some(job), whole)?,
+                _ => self.read_restricted(read, Some(job))?,
+            };
+            if restricted {
                 return Ok(false);
             }
         }
@@ -465,35 +509,100 @@ impl ExportBoundary<'_> {
     /// launch, which has no run yet).
     pub(super) fn read_restricted(&self, read: &RunRead, reader: Option<&str>) -> Result<bool> {
         Ok(match read.kind {
-            // D3: a pin alone does not taint; the bytes' metadata does. With
-            // no registry nothing can judge them (D6): the view is refused.
+            // D3: a pin alone does not taint; restricted bytes do (their
+            // metadata, the path rule, the same bytes under another name).
+            // With no registry nothing can judge them (D6): the view is
+            // refused.
             ReadKind::Pin if !self.registry.present => {
                 return Err(refused(
                     "a run read a pinned dataset, and the registry is missing",
                 ));
             }
-            ReadKind::Pin => self.registry.metadata_restricted(&read.value),
+            ReadKind::Pin => self.registry.bytes_restricted(&read.value),
             ReadKind::Model | ReadKind::Hex => self.read_content_restricted(&read.value, reader)?,
             ReadKind::Run => reader != Some(read.value.as_str()) && !self.job_clean(&read.value)?,
-            ReadKind::Path => self.path_restricted(Path::new(&read.value), reader)?,
+            ReadKind::Path => self.path_restricted(Path::new(&read.value), reader, true)?,
         })
     }
 
-    /// Whether reading `path` reads restricted data: a registry record with
-    /// restricted metadata at, inside or around it, or a run that is not
-    /// clean when it is in the job directories (the reader's own directory
-    /// is judged by its other reads).
-    fn path_restricted(&self, path: &Path, reader: Option<&str>) -> Result<bool> {
+    /// Whether reading `path` reads restricted data: the registry's path rule
+    /// (`RegistrySnapshot::restricted_near`), or a job directory at, inside
+    /// or around it of a run that is not clean
+    /// ([`jobs_restricted_near`](Self::jobs_restricted_near); around the job
+    /// directories only when `around`).
+    fn path_restricted(&self, path: &Path, reader: Option<&str>, around: bool) -> Result<bool> {
         let path = canonical(&lexical(path));
-        if self.registry.records_near_path(&path).any(|r| r.restricted) {
+        if self.registry.restricted_near(&path) {
             return Ok(true);
         }
-        if let Some(job) = self.owning_job(&path)
-            && reader != Some(job.as_str())
+        self.jobs_restricted_near(&path, reader, around)
+    }
+
+    /// Whether a job directory at, inside or around `path` (canonical) is
+    /// that of a run that is not clean: reading `path` reads it, as reading
+    /// an open directory that holds a clinical record reads that. The
+    /// reader's own directory is judged by its other reads. Around the job
+    /// directories (the directory that holds them, the data directory, any
+    /// ancestor), every directory in them is read, each judged apart from its
+    /// own reads of them ([`job_clean_apart`](Self::job_clean_apart)); not
+    /// `around` leaves that case out, for a run judged so. A directory there
+    /// whose name is not text cannot be judged: restricted.
+    fn jobs_restricted_near(
+        &self,
+        path: &Path,
+        reader: Option<&str>,
+        around: bool,
+    ) -> Result<bool> {
+        let inside = path
+            .strip_prefix(&self.jobs_dir)
+            .or_else(|_| path.strip_prefix(&self.jobs_dir_given));
+        if let Ok(rel) = inside
+            && let Some(Component::Normal(job)) = rel.components().next()
         {
-            return Ok(!self.job_clean(&job)?);
+            return Ok(match job.to_str() {
+                Some(job) => reader != Some(job) && !self.job_clean(job)?,
+                None => true,
+            });
+        }
+        if !around || !(self.jobs_dir.starts_with(path) || self.jobs_dir_given.starts_with(path)) {
+            return Ok(false);
+        }
+        for job in self.job_dirs()? {
+            match job {
+                None => return Ok(true),
+                Some(job) if reader == Some(job.as_str()) => {}
+                Some(job) => {
+                    if !self.job_clean_apart(&job)? {
+                        return Ok(true);
+                    }
+                }
+            }
         }
         Ok(false)
+    }
+
+    /// The names of the directories in the job directories (`None`: a name
+    /// that is not text), read once.
+    fn job_dirs(&self) -> Result<Vec<Option<String>>> {
+        if let Some(dirs) = &self.memo.borrow().job_dirs {
+            return Ok(dirs.clone());
+        }
+        let mut dirs = Vec::new();
+        match std::fs::read_dir(&self.jobs_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(refused)?;
+                    if entry.path().is_dir() {
+                        dirs.push(entry.file_name().into_string().ok());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(refused(format!("read the job directories: {e}"))),
+        }
+        dirs.sort();
+        self.memo.borrow_mut().job_dirs = Some(dirs.clone());
+        Ok(dirs)
     }
 
     /// The job whose directory `path` is in.
@@ -548,7 +657,11 @@ impl ExportBoundary<'_> {
     pub(crate) fn dataset_allowed(&self, record: &DatasetRecord) -> Result<bool> {
         match self.registry.index_of(record) {
             Some(index) => self.record_allowed(index),
-            None => self.judge_record(record, &canonical(&record.source_path), false),
+            None => {
+                let path = canonical(&record.source_path);
+                let dir = path.is_dir();
+                self.judge_record(record, &path, dir, false)
+            }
         }
     }
 
@@ -558,29 +671,48 @@ impl ExportBoundary<'_> {
             return Ok(*allowed);
         }
         let entry = &self.registry.records[index];
-        let allowed = self.judge_record(&entry.record, &entry.path, entry.restricted)?;
+        let allowed = self.judge_record(&entry.record, &entry.path, entry.dir, entry.restricted)?;
         self.memo.borrow_mut().records.insert(index, allowed);
         Ok(allowed)
     }
 
-    fn judge_record(&self, record: &DatasetRecord, path: &Path, restricted: bool) -> Result<bool> {
+    /// A record at `path` (canonical; a directory when `dir`) holds
+    /// restricted bytes by where it lies, as its own bytes do
+    /// (`RegistrySnapshot::path_holds_restricted`): an open directory that
+    /// holds a clinical record is clinical data, and so is an open file in a
+    /// clinical directory, and a directory at a clinical directory's path.
+    /// A file at a clinical file's path is another version of what is there,
+    /// judged by its own metadata and bytes (a pin checks them against the
+    /// live file).
+    fn judge_record(
+        &self,
+        record: &DatasetRecord,
+        path: &Path,
+        dir: bool,
+        restricted: bool,
+    ) -> Result<bool> {
         let sha = record.sha256.to_ascii_lowercase();
         let mut allowed = !restricted
             && !crate::dataset_registry::metadata_restricted(record.metadata.as_deref())
-            && !self.registry.metadata_restricted(&sha)
+            && !self.registry.path_holds_restricted(path, dir)
+            && !self.registry.bytes_restricted(&sha)
             && !self.registry.pin_restricted(&sha);
         for cid in self.content_ids_at(record, path)? {
             allowed &= self.allows(super::Subject::Hash(&cid))?;
         }
-        if let Some(job) = self.owning_job(path) {
-            allowed &= self.job_clean(&job)?;
-        }
+        // In, at or around a job directory of a run that is not clean.
+        allowed &= !self.jobs_restricted_near(path, None, true)?;
         Ok(allowed)
     }
 
-    /// Whether running text may not show the absolute path `raw`: it is, or
-    /// lies inside, the path of a registry record an export withholds, or it
-    /// lies in the job directory of a run that is not clean. Memoized.
+    /// Whether running text may not show the absolute path `raw`: it is the
+    /// path of a registry record an export withholds; it lies inside a record
+    /// whose bytes are restricted data whole, or inside a withheld record
+    /// whose withholding covers what lies inside it
+    /// ([`covers_inside`](Self::covers_inside)); or it lies in the job
+    /// directory of a run that is not clean. An open file beside a clinical
+    /// directory, in an open directory withheld for holding both, is shown:
+    /// a read of it reads no restricted data. Memoized.
     pub(super) fn path_withheld(&self, raw: &str) -> Result<bool> {
         if let Some(known) = self.memo.borrow().paths.get(raw) {
             return Ok(*known);
@@ -589,9 +721,19 @@ impl ExportBoundary<'_> {
         let canonical = canonical(&lexical);
         let mut withheld = false;
         'candidates: for candidate in [&lexical, &canonical] {
-            for ancestor in candidate.ancestors() {
+            for &index in self.registry.records_at(candidate) {
+                if !self.record_allowed(index)? {
+                    withheld = true;
+                    break 'candidates;
+                }
+            }
+            if self.registry.restricted_around(candidate) {
+                withheld = true;
+                break;
+            }
+            for ancestor in candidate.ancestors().skip(1) {
                 for &index in self.registry.records_at(ancestor) {
-                    if !self.record_allowed(index)? {
+                    if self.covers_inside(index)? {
                         withheld = true;
                         break 'candidates;
                     }
@@ -609,6 +751,32 @@ impl ExportBoundary<'_> {
             .paths
             .insert(raw.to_string(), withheld);
         Ok(withheld)
+    }
+
+    /// Whether the record `index` is withheld, and so is every path inside
+    /// its own: all but an open directory withheld for the restricted data it
+    /// holds at known places inside it (a record the path rule judges), whose
+    /// other paths are judged on their own. Such a directory still covers
+    /// its inside when a binding of its bytes is restricted.
+    fn covers_inside(&self, index: usize) -> Result<bool> {
+        if self.record_allowed(index)? {
+            return Ok(false);
+        }
+        let entry = &self.registry.records[index];
+        Ok(entry.restricted
+            || !self.registry.holds_restricted(&entry.path)
+            || self.registry.pin_restricted(&entry.record.sha256))
+    }
+
+    /// Whether the registry's record `index` lies at the absolute path `raw`
+    /// (as written, or canonical).
+    pub(super) fn record_lies_at(&self, index: usize, raw: &str) -> bool {
+        let lexical = lexical(Path::new(raw));
+        self.registry.records_at(&lexical).contains(&index)
+            || self
+                .registry
+                .records_at(&canonical(&lexical))
+                .contains(&index)
     }
 
     pub(crate) fn model_allowed(&self, tenant: &str, hash: &str) -> Result<bool> {
@@ -634,6 +802,12 @@ impl ExportBoundary<'_> {
                     if record.restricted {
                         out.push(format!(
                             "registry record '{}' holding {sha} is restricted",
+                            record.record.name
+                        ));
+                    } else if record.bytes_restricted {
+                        out.push(format!(
+                            "registry record '{}' holding {sha} holds restricted data: it \
+                             lies at, inside or around a restricted record, or holds its bytes",
                             record.record.name
                         ));
                     }

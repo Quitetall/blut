@@ -418,12 +418,15 @@ pub fn tags_for(conn: &Connection, name: &str) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
+    /// A record `name` of the bytes `hash`, at its own path: two records at
+    /// one path are two versions of what is there, which the export boundary
+    /// judges by that path too.
     fn rec(name: &str, kind: &str, hash: &str, meta: serde_json::Value) -> DatasetRecord {
         DatasetRecord {
             id: name.to_string(),
             name: name.to_string(),
             kind: kind.to_string(),
-            source_path: std::path::PathBuf::from("/x"),
+            source_path: std::path::Path::new("/x").join(name),
             sha256: hash.to_string(),
             n_examples: 1,
             n_tokens: None,

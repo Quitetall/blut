@@ -55,6 +55,32 @@ release has had.
   totals count only the rows an export may show: where the boundary
   withholds a job of an open tenant, the total is below the spend the
   budget guard counts.
+- **`run_ledger::exportable` is the export boundary's tenant rule**
+  (`export::tenant_allowed`): a label must also be canonical, so `"   "`
+  and `" lamquant"`, which were exportable, are not. A behaviour change no
+  lint reports (noted in `scripts/semver_exemptions.tsv`).
+- **blut-web's answers changed with the export boundary.** Every route that
+  reads through it (each route `export::surfaces::WEB_ROUTES` classifies as
+  an export: the job list, a job's status, events and cancel, a launch, the
+  lineage graph, card and run diff, the model pointer, cost, the queue and
+  the experiment views) answers `503 export refused` where the stores cannot
+  be read or judged. In 0.4.0-alpha.1 the job list, a job's status and
+  events, the lineage graph and card, the model pointer, the queue and the
+  experiment views answered 500 with the engine's error there, the run diff
+  404 with the engine's error, and cost, a launch and a cancel judged
+  nothing. `GET /api/cost` drops `withheld_restricted_rows`. `POST
+  /api/jobs/{id}/cancel` answers `message` in place of the CLI's `stdout`
+  and `stderr`, and `404 no such job` for a job it does not know or the
+  boundary withholds. `POST /api/jobs` drops `log`, and answers 403 for a
+  launch that reads restricted data. The job
+  routes answer `no such job` where they answered `job is not exportable`,
+  the lineage card `unknown artifact` where it answered `no card for
+  artifact`, and the run diff `404 unknown run` for a run it does not know
+  or the boundary withholds, where it answered the engine's error. A launch
+  or cancel whose CLI process fails to start answers 502 with a fixed text
+  where it answered `exec <cli> failed: <error>`; in the GUI (`blut-web
+  --workspace`, new in this cycle), a CLI that was not found when blut-web
+  started is still named in that answer.
 - **`p2p::cluster::status` takes a key check, and `StatusRow` gains
   `indirect`, `via` and `age_secs`** (gossip of adverts, see Added). The
   check is `&cluster::KeyChecker`, what this machine makes of a node identity
@@ -518,6 +544,24 @@ release has had.
   graph` and `card` do: only exportable matches are counted or chosen, and a
   prefix that matches only withheld artifacts reads as unknown, echoing the
   prefix as typed.
+- **The export boundary judges a dataset record, and a read of a path, by
+  where its bytes lie and what they are, and says why a launch went
+  Restricted.** The cloud catalog listed an open directory record that holds
+  a clinical record, and a run that pinned it was clean, though a launch
+  reading that directory was refused; such a record, an open file inside a
+  clinical directory, and an open directory at a clinical directory's path
+  are now withheld, with their bytes and the runs that pin them. A launch,
+  or a run, that read an open record holding a clinical record's bytes
+  under another name or path, or the job directories or the data directory
+  around a restricted run's directory, was not restricted; it now is (each
+  run in the job directories judged apart from its own reads of them, so
+  open runs that read them do not taint one another). Running text no
+  longer withholds an open file's path for lying in a directory withheld
+  only for the clinical record it holds. `blut model show`, a local view,
+  failed with `export refused` where the boundary could not judge the card;
+  it now leaves the card hash out. A launch whose stores could not be judged
+  went Restricted (no notifications, mirror, scrape or remote cache)
+  silently; a warning now names the reason.
 - **Lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**

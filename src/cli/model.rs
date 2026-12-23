@@ -577,8 +577,9 @@ struct ShowOut {
     source: Option<String>,
     registered_at: i64,
     status: String,
-    /// The hash of the checkpoint's model card, when the lineage index can
-    /// build one (`blut lineage card`).
+    /// The hash of the checkpoint's model card, when `blut lineage card`
+    /// exports one: none where the export boundary withholds the card or
+    /// cannot judge it (this view is local, and does not fail for that).
     #[serde(skip_serializing_if = "Option::is_none")]
     card_hash: Option<String>,
     pointers: Vec<ShowPointer>,
@@ -629,23 +630,15 @@ fn show(
             updated_at: p.updated_at,
         })
         .collect();
-    let card_hash = match crate::lineage_db::LineageDb::open_read_only_at(lineage_db)
-        .map_err(|e| anyhow!("{e}"))?
-    {
-        Some(db) => {
-            // The hash of the card `blut lineage card` exports: the same
-            // builder, through the same boundary.
-            let mut stores = crate::export::Stores::from_env().map_err(|e| anyhow!("{e}"))?;
+    // The hash of the card `blut lineage card` exports: the same builder,
+    // through the same boundary. This view is local: a card the boundary
+    // does not export, or cannot judge, leaves the hash out.
+    let card_hash = crate::export::Stores::from_env()
+        .ok()
+        .and_then(|mut stores| {
             stores.lineage = lineage_db.to_path_buf();
-            let boundary =
-                crate::export::ExportBoundary::open(&db, &stores).map_err(|e| anyhow!("{e}"))?;
-            match boundary.card(hash).map_err(|e| anyhow!("{e}"))? {
-                crate::export::Found::Shown(card) => Some(card.card.card_hash),
-                _ => None,
-            }
-        }
-        None => None,
-    };
+            crate::export::exported_card_hash(&stores, hash)
+        });
     Ok(ShowOut {
         status: status_of(conn, ledger, hash)?.to_string(),
         origins: mr::origins(conn, hash).map_err(|e| anyhow!("{e}"))?,

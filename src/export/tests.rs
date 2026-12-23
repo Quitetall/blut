@@ -721,6 +721,395 @@ fn a_withheld_record_cannot_be_projected_for_an_export() {
     assert!(b.catalog().unwrap().is_empty());
 }
 
+/// A registry of nested records: `eegall/` (open) holds `eegall/ward7/`
+/// (clinical), which holds `eegall/ward7/x.edf` (open metadata);
+/// `eegall/open/y.edf` (open) lies beside it, and `ward7-v2` is another
+/// version of the directory `eegall/ward7/` (open metadata). Their bytes are
+/// `1`, `2`, `3`, `4` and `7`.
+struct Nested {
+    w: World,
+    all: std::path::PathBuf,
+    ward: std::path::PathBuf,
+    beside: std::path::PathBuf,
+    records: Vec<(crate::datasets_db::DatasetRecord, bool)>,
+}
+
+fn nested() -> Nested {
+    let w = World::new();
+    let all = w._dir.path().join("eegall");
+    let ward = all.join("ward7");
+    let beside = all.join("open");
+    std::fs::create_dir_all(&ward).unwrap();
+    std::fs::create_dir_all(&beside).unwrap();
+    std::fs::write(ward.join("x.edf"), "eeg").unwrap();
+    std::fs::write(beside.join("y.edf"), "eeg").unwrap();
+    let mut records = Vec::new();
+    for (name, path, sha, metadata, allowed) in [
+        (
+            "eegall",
+            all.clone(),
+            '1',
+            Some(r#"{"modality":"eeg"}"#),
+            false,
+        ),
+        (
+            "ward7",
+            ward.clone(),
+            '2',
+            Some(r#"{"clinical":true}"#),
+            false,
+        ),
+        ("x", ward.join("x.edf"), '3', None, false),
+        ("y", beside.join("y.edf"), '4', None, true),
+        ("ward7-v2", ward.clone(), '7', None, false),
+    ] {
+        let record = record_at(name, path, &h(sha), metadata);
+        crate::datasets_db::add(&w.registry(), &record).unwrap();
+        records.push((record, allowed));
+    }
+    Nested {
+        w,
+        all,
+        ward,
+        beside,
+        records,
+    }
+}
+
+fn record_at(
+    name: &str,
+    path: std::path::PathBuf,
+    sha: &str,
+    metadata: Option<&str>,
+) -> crate::datasets_db::DatasetRecord {
+    crate::datasets_db::DatasetRecord {
+        id: format!("id-{name}"),
+        name: name.into(),
+        kind: "edf".into(),
+        source_path: path,
+        sha256: sha.into(),
+        n_examples: 1,
+        n_tokens: None,
+        created_at: 1,
+        metadata: metadata.map(str::to_string),
+    }
+}
+
+/// A record is judged by the path rule a read of its path is: an open
+/// directory that holds a clinical record is clinical data, and so is an
+/// open record inside a clinical directory, and another version of the
+/// clinical directory (the same directory holds the same files). Their names
+/// and bytes are withheld, and a launch reading them is Restricted. An open
+/// record beside them still exports.
+#[test]
+fn a_record_at_inside_or_around_a_restricted_record_is_withheld() {
+    let n = nested();
+    let b = n.w.boundary();
+    for (record, allowed) in &n.records {
+        assert_eq!(
+            b.allows(Subject::Dataset(record)).unwrap(),
+            *allowed,
+            "{}",
+            record.name
+        );
+    }
+    let names: Vec<String> = b.catalog().unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["y"], "the catalog lists the open record");
+    for (sha, allowed) in [
+        ('1', false),
+        ('2', false),
+        ('3', false),
+        ('4', true),
+        ('7', false),
+    ] {
+        assert_eq!(b.allows(Subject::Hash(&h(sha))).unwrap(), allowed, "{sha}");
+    }
+    for (path, restricted) in [
+        (&n.all, true),
+        (&n.ward, true),
+        (&n.ward.join("x.edf"), true),
+        (&n.beside, false),
+    ] {
+        assert_eq!(
+            b.launch_restricted(&serde_json::json!({ "data": path }))
+                .unwrap(),
+            restricted,
+            "{}",
+            path.display()
+        );
+    }
+}
+
+/// A record the registry does not hold is judged by its own path too.
+#[test]
+fn a_record_outside_the_registry_is_judged_by_its_path() {
+    let n = nested();
+    let b = n.w.boundary();
+    let inside = record_at("z", n.ward.join("z.edf"), &h('5'), None);
+    assert!(!b.allows(Subject::Dataset(&inside)).unwrap());
+    let beside = record_at("v", n.beside.join("v.edf"), &h('6'), None);
+    assert!(b.allows(Subject::Dataset(&beside)).unwrap());
+}
+
+/// A run that pins a record holding restricted bytes read clinical data
+/// (J5), as a run that reads its path does; a pin of the open record
+/// beside it does not taint.
+#[test]
+fn a_run_that_pins_a_record_holding_restricted_bytes_is_tainted() {
+    let n = nested();
+    for (job, pinned, clean) in [
+        ("job-all", '1', false),
+        ("job-x", '3', false),
+        ("job-y", '4', true),
+        ("job-v2", '7', false),
+    ] {
+        n.w.run_reading(
+            job,
+            "research/dev",
+            &[RunRead::new(ReadKind::Pin, h(pinned))],
+        );
+        assert_eq!(n.w.clean(job), clean, "{job}");
+    }
+}
+
+/// Clinical bytes under another name and path are clinical data, read by
+/// path as by pin: `datasets_db::add` takes the same bytes under a second
+/// name. So are the bytes of a record inside clinical data under another
+/// name, and an open directory holding the same bytes as one that holds
+/// clinical data, though what lies inside that copy stays open: only bytes
+/// that are restricted data whole make what lies inside them restricted.
+#[test]
+fn the_bytes_of_a_restricted_record_are_restricted_under_any_path() {
+    let n = nested();
+    let copies = n.w._dir.path().join("copies");
+    std::fs::create_dir_all(copies.join("all/open")).unwrap();
+    for file in ["ward.edf", "x.edf", "all/open/z.edf"] {
+        std::fs::write(copies.join(file), "eeg").unwrap();
+    }
+    let mut records = Vec::new();
+    for (name, path, sha, allowed) in [
+        // The clinical directory's bytes, `x`'s and `eegall`'s, elsewhere.
+        ("ward-copy", copies.join("ward.edf"), '2', false),
+        ("x-copy", copies.join("x.edf"), '3', false),
+        ("all-copy", copies.join("all"), '1', false),
+        // Inside that copy of the holder: an open file.
+        ("z", copies.join("all/open/z.edf"), '5', true),
+    ] {
+        let record = record_at(name, path, &h(sha), Some(r#"{"modality":"eeg"}"#));
+        crate::datasets_db::add(&n.w.registry(), &record).unwrap();
+        records.push((record, allowed));
+    }
+    let b = n.w.boundary();
+    for (record, allowed) in &records {
+        assert_eq!(
+            b.allows(Subject::Dataset(record)).unwrap(),
+            *allowed,
+            "{}",
+            record.name
+        );
+        assert_eq!(
+            b.launch_restricted(&serde_json::json!({ "data": record.source_path }))
+                .unwrap(),
+            !allowed,
+            "a launch reading {}",
+            record.name
+        );
+    }
+    for (job, read, clean) in [
+        ("job-ward-copy", copies.join("ward.edf"), false),
+        ("job-x-copy", copies.join("x.edf"), false),
+        ("job-all-copy", copies.join("all"), false),
+        ("job-copies", copies.clone(), false),
+        ("job-z", copies.join("all/open/z.edf"), true),
+    ] {
+        n.w.run_reading(
+            job,
+            "research/dev",
+            &[RunRead::new(ReadKind::Path, read.display().to_string())],
+        );
+        assert_eq!(n.w.clean(job), clean, "{job}");
+    }
+}
+
+/// An artifact whose directory holds clinical bytes under an open name is
+/// restricted content, its files unknown or not.
+#[test]
+fn an_artifact_directory_holding_clinical_bytes_under_another_name_is_restricted() {
+    let n = nested();
+    let stage = n.w._dir.path().join("out/stage-0");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("ward.edf"), "eeg").unwrap();
+    let copy = record_at(
+        "ward-copy",
+        stage.join("ward.edf"),
+        &h('2'),
+        Some(r#"{"modality":"eeg"}"#),
+    );
+    crate::datasets_db::add(&n.w.registry(), &copy).unwrap();
+    n.w.run("job-out", "research/dev");
+    n.w.db
+        .record_artifact(&ArtifactRow {
+            job_id: "job-out".into(),
+            stage_idx: 0,
+            stage_name: "out".into(),
+            content_hash: h('d'),
+            kind: "ckpt".into(),
+            schema_ver: 1,
+            sidecar_path: Some(stage.join("artifact.json").display().to_string()),
+            produced_unix: Some(1),
+        })
+        .unwrap();
+    let verdict = n.w.boundary().hash_verdict(&h('d')).unwrap();
+    assert!(!verdict.name_ok);
+    assert!(verdict.content_restricted);
+}
+
+/// A file at a clinical file's path is another version of what is there:
+/// its own bytes, which a pin checks against the live file. It exports, and
+/// a pin of it does not taint; a launch reading the path reads whatever is
+/// there, and is Restricted.
+#[test]
+fn a_file_version_at_a_clinical_files_path_is_judged_by_its_own_bytes() {
+    let w = World::new();
+    let file = w._dir.path().join("rec.edf");
+    std::fs::write(&file, "de-identified").unwrap();
+    let live = crate::datasets_db::compute_file_sha256(&file).unwrap();
+    let mut versions = Vec::new();
+    for (name, sha, metadata) in [
+        ("rec@v1", h('8'), Some(r#"{"clinical":true}"#)),
+        ("rec@v2", live.clone(), None),
+    ] {
+        let record = record_at(name, file.clone(), &sha, metadata);
+        crate::datasets_db::add(&w.registry(), &record).unwrap();
+        versions.push(record);
+    }
+    let b = w.boundary();
+    assert!(!b.allows(Subject::Dataset(&versions[0])).unwrap());
+    assert!(b.allows(Subject::Dataset(&versions[1])).unwrap());
+    let listed: Vec<(String, Option<String>)> = b
+        .catalog()
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.version))
+        .collect();
+    assert_eq!(listed, [("rec".to_string(), Some("v2".to_string()))]);
+    assert!(
+        b.launch_restricted(&serde_json::json!({ "data": file }))
+            .unwrap()
+    );
+    w.run_reading(
+        "job-v2",
+        "research/dev",
+        &[RunRead::new(ReadKind::Pin, live)],
+    );
+    assert!(w.clean("job-v2"));
+}
+
+/// A read at or around the job directories (the directory that holds them,
+/// the data directory) reads every job directory: restricted when one is a
+/// run's that is not clean, as a read inside it is, and so is a record of
+/// such a directory. Open runs that each read them do not taint one
+/// another.
+#[test]
+fn a_read_at_or_around_the_job_directories_reads_every_run_in_them() {
+    let w = open_world();
+    let jobs = w.stores.jobs.clone();
+    let root = w._dir.path().to_path_buf();
+    for (job, read) in [("job-a", &jobs), ("job-b", &root)] {
+        w.job_dir(job, Some("research/dev"), None);
+        w.run_reading(
+            job,
+            "research/dev",
+            &[RunRead::new(ReadKind::Path, read.display().to_string())],
+        );
+    }
+    // An open run that read nothing.
+    w.job_dir("job-c", Some("research/dev"), None);
+    w.run("job-c", "research/dev");
+    let data_root = record_at("data-root", root.clone(), &h('6'), None);
+    crate::datasets_db::add(&w.registry(), &data_root).unwrap();
+    let launch = |b: &ExportBoundary<'_>, path: &std::path::Path| {
+        b.launch_restricted(&serde_json::json!({ "data": path }))
+            .unwrap()
+    };
+    let b = w.boundary();
+    assert!(b.allows(Subject::Job("job-a")).unwrap());
+    assert!(b.allows(Subject::Job("job-b")).unwrap());
+    assert!(b.allows(Subject::Dataset(&data_root)).unwrap());
+    for path in [&jobs, &root, &jobs.join("job-a")] {
+        assert!(!launch(&b, path), "{}", path.display());
+    }
+    drop(b);
+    // A clinical run's directory among them.
+    w.job_dir("job-clin", Some("clinical/prod"), None);
+    w.run("job-clin", "clinical/prod");
+    let b = w.boundary();
+    for path in [
+        &jobs,
+        &root,
+        &jobs.join("job-clin"),
+        &jobs.join("job-clin/out"),
+    ] {
+        assert!(launch(&b, path), "{}", path.display());
+    }
+    assert!(!launch(&b, &jobs.join("job-c")), "an open run's directory");
+    assert!(!b.allows(Subject::Job("job-a")).unwrap());
+    assert!(!b.allows(Subject::Job("job-b")).unwrap());
+    assert!(!b.allows(Subject::Dataset(&data_root)).unwrap());
+}
+
+/// Running text shows the path of an open file beside a clinical directory,
+/// in an open directory withheld for holding both: a read of it reads no
+/// restricted data, and the holder's name is shown as that path's own
+/// component. What lies in the clinical directory, the holder's own path,
+/// and the holder's name standing anywhere else stay withheld; so does every
+/// path inside a holder whose bytes are bound into a restricted tenant.
+#[test]
+fn running_text_shows_an_open_path_inside_a_directory_withheld_for_what_it_holds() {
+    let n = nested();
+    let b = n.w.boundary();
+    let open = [n.beside.join("y.edf"), n.beside.join("notes.txt")];
+    for path in &open {
+        let text = format!("read {} ok", path.display());
+        assert_eq!(b.scrub(&text).unwrap(), text);
+        assert!(
+            !b.launch_restricted(&serde_json::json!({ "data": path }))
+                .unwrap()
+        );
+    }
+    for path in [
+        n.ward.join("x.edf"),
+        n.ward.join("q.txt"),
+        n.ward.clone(),
+        n.all.clone(),
+    ] {
+        assert_eq!(
+            b.scrub(&format!("read {} ok", path.display())).unwrap(),
+            "read [withheld] ok",
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(b.scrub("holder eegall").unwrap(), "holder [withheld]");
+    let elsewhere = n.w._dir.path().join("scratch/eegall/a.txt");
+    let scrubbed = b.scrub(&format!("read {}", elsewhere.display())).unwrap();
+    assert!(
+        scrubbed.ends_with("/scratch/[withheld]/a.txt"),
+        "{scrubbed}"
+    );
+    drop(b);
+    // The holder's bytes bound into a clinical tenant: its name is withheld
+    // for itself, and so is what lies inside it.
+    n.w.pin("clinical/prod", &h('1'), true);
+    let b = n.w.boundary();
+    for path in &open {
+        assert_eq!(
+            b.scrub(&format!("read {} ok", path.display())).unwrap(),
+            "read [withheld] ok"
+        );
+    }
+}
+
 #[test]
 fn a_view_refuses_a_boundary_over_another_index() {
     let w = open_world();
@@ -795,6 +1184,99 @@ fn launch_custody_refuses_markers_and_restricted_reads() {
         b.launch_restricted(&serde_json::json!({"pin": {"sha256": h('5')}}))
             .unwrap()
     );
+}
+
+/// Everything an event the warning tests capture writes.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A launch the stores refuse to judge is Restricted (fail closed), and a
+/// warning names why: such a run is relayed nowhere and gets no remote
+/// cache, whatever it reads, and its operator must be able to tell.
+#[test]
+fn a_launch_the_stores_refuse_is_restricted_with_a_warning_naming_why() {
+    use blut_types::trust::DataClass;
+    let _g = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // D6: an indexed run read a pin, and this host has no registry.
+    let w = open_world();
+    w.run_reading("job-pin", "default", &[RunRead::new(ReadKind::Pin, h('1'))]);
+    assert!(ExportBoundary::open(&w.db, &w.stores).is_err());
+    let open = crate::tenant::Tenant::parse("research/dev").unwrap();
+    let logged = Captured::default();
+    let sink = logged.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let keys = [
+        "BLUT_TRAIN_DATA_DIR",
+        "LAMU_TRAIN_DATA_DIR",
+        "BLUT_TRAIN_JOBS_DIR",
+        "LAMU_TRAIN_JOBS_DIR",
+        "BLUT_REGISTRY_DB",
+        "BLUT_MEMORY_DB",
+        "LAMU_MEMORY_DB",
+    ];
+    let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+    // SAFETY: TEST_ENV_LOCK serializes env mutation; restored below.
+    unsafe {
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("BLUT_TRAIN_DATA_DIR", w._dir.path());
+    }
+    let from_env = Stores::from_env();
+    let class = tracing::subscriber::with_default(subscriber, || {
+        launch_custody(&open, &serde_json::json!({ "lr": 1 }), None)
+    });
+    unsafe {
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+    assert_eq!(from_env.unwrap(), w.stores, "the launch judged this world");
+    assert_eq!(class, DataClass::Restricted);
+    let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("WARN"), "{logged}");
+    assert!(logged.contains("launch custody: Restricted"), "{logged}");
+    assert!(
+        logged.contains("is missing, and an indexed run read a pinned dataset"),
+        "the warning names the refusal's detail: {logged}"
+    );
+}
+
+/// The card hash a local view shows beside its own (`blut model show`): the
+/// exported card's, and none where no card is exported, the stores refusing
+/// to be judged included. A refusal never fails the local view.
+#[test]
+fn a_local_view_has_no_card_hash_where_the_boundary_refuses() {
+    let w = open_world();
+    let card = match w.boundary().card(&h('b')).unwrap() {
+        Found::Shown(card) => card.card.card_hash,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(exported_card_hash(&w.stores, &h('b')), Some(card));
+    assert_eq!(exported_card_hash(&w.stores, &h('f')), None, "unknown");
+    // D6: the boundary refuses every view.
+    w.run_reading("job-pin", "default", &[RunRead::new(ReadKind::Pin, h('1'))]);
+    assert!(ExportBoundary::open(&w.db, &w.stores).is_err());
+    assert_eq!(exported_card_hash(&w.stores, &h('b')), None);
 }
 
 #[test]
