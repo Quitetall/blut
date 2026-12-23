@@ -240,6 +240,16 @@ async fn run_server(args: Serve) -> Result<()> {
                 "plan editor ON for workspace {}",
                 gui.workspace.root().display()
             );
+            // What the programs it starts do not get from this environment
+            // (docs/GUI.md §2, item 8): a venv or a library directory in
+            // the workspace, say, is worth seeing before a run fails.
+            for note in gui.launcher.notes() {
+                tracing::warn!("programs the editor starts: {note}");
+            }
+            tracing::info!(
+                "programs the editor starts run in {} unless a run gives them the workspace",
+                gui.launcher.dir().display()
+            );
             Some(gui)
         }
         _ => None,

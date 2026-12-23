@@ -468,8 +468,9 @@ depend on this crate.
   GUI nothing changes: the exec bridge starts `--cli` by the name given,
   looked up each time, as in 0.4, and one that does not resolve is a
   warning.
-- **Nothing a plan editor run looks up is found in the workspace (blut-web
-  GUI).** Three gaps were left after `--cli` was resolved at start-up. The
+- **A plan editor run finds nothing in the workspace through a relative
+  search-list entry, a symlink or a relative state dir (blut-web GUI).**
+  Three gaps were left after `--cli` was resolved at start-up. The
   CLI was resolved to its directory, canonical, with its own name kept, so
   a symlink chain that passed through the workspace was followed again on
   every run: pointing that link at a workspace file changed what ran. The
@@ -484,6 +485,34 @@ depend on this crate.
   `LD_LIBRARY_PATH` and `PYTHONPATH` with their absolute entries only (a
   list with none left is unset). The state dir is canonicalized at
   start-up, so every path a run is handed is absolute.
+- **No program blut-web starts with the GUI on finds anything in the
+  workspace through its environment (blut-web GUI).** Four gaps were left
+  in the cut search lists. The dynamic loader splits `LD_LIBRARY_PATH` at
+  `;` as well as `:`, and blut-web split it at `:` only, so `/abs;lib`
+  passed as one absolute entry and the loader then searched the relative
+  `lib` in the workspace (and `/abs;` the workspace itself). An absolute
+  entry that led into the workspace (`PATH=/srv/ws/bin:…`) was kept. With
+  the GUI on, the exec bridge started the CLI with blut-web's environment
+  unchanged and in blut-web's working directory, which could be the
+  workspace. And every other variable reached a program unchanged:
+  `LD_PRELOAD=lib/x.so` was loaded from the workspace into the CLI's
+  shell, and a relative `BLUT_SYSTEMCTL`, `BLUT_TRAIN_PYTHON` or
+  `BLUT_USER_RECIPES_DIR` named a file there. Now one
+  `blut_web::program::Launcher`, made at start-up, starts every program the
+  GUI starts and the exec bridge's. `LD_LIBRARY_PATH` is split at `:` and
+  `;`, and an entry with a `$` token in it is dropped. A search-list entry
+  is kept only when it is absolute and leads to a directory that exists
+  outside the workspace. `LD_PRELOAD` and `LD_AUDIT` keep bare names and
+  absolute files outside the workspace. A variable that names one file,
+  directory or program (the home, temporary, Cargo, rustup and Python
+  directories, and BLUT's own) is made absolute against the directory
+  blut-web was started in, or is not passed when that is in the workspace.
+  A relative XDG base directory is not passed, and a command line
+  (`BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`) reaches only a program that
+  runs in the directory blut-web was started in. The exec bridge and the
+  editor's tools run there, or in the state dir when blut-web was started
+  in the workspace. blut-web logs each entry and variable it drops.
+  Without the GUI the exec bridge is unchanged from 0.4.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

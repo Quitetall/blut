@@ -7,11 +7,12 @@
 //! never in the workspace: created new (mode 0600, in a 0700 directory),
 //! and removed when its [`Scratch`] is dropped, whatever the tool did. Each
 //! argument is one argv element and nothing runs through a shell. A tool
-//! that does not finish within its time is killed. A tool starts as a run
-//! does ([`crate::program::command`], docs/GUI.md §2 item 8): only the
-//! path resolved at start-up, with `PATH`, `LD_LIBRARY_PATH` and
-//! `PYTHONPATH` cut to their absolute entries; a `blut-dsl` that was not
-//! found then is refused, never looked up by name later.
+//! that does not finish within its time is killed. A tool starts through
+//! the GUI's [`Launcher`](crate::program::Launcher), as a run does
+//! (docs/GUI.md §2 item 8): only the path resolved at start-up, in the
+//! launcher's directory (where blut-web was started, unless that is in the
+//! workspace) and with its environment; a `blut-dsl` that was not found then
+//! is refused, never looked up by name later.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -98,19 +99,23 @@ impl Ran {
     }
 }
 
-/// Run `program` with `args`, stdin empty, and collect its output. A
-/// program that cannot be started, or that is not an absolute path (one
-/// that was not found at start-up), is a 502; one that overruns `timeout`
-/// is killed and is a 504.
-pub async fn run(program: &Path, args: &[OsString], timeout: Duration) -> Result<Ran, ApiError> {
+/// Run `program` with `args` through `launcher`, stdin empty, and collect
+/// its output. A program that cannot be started, or that is not an absolute
+/// path (one that was not found at start-up), is a 502; one that overruns
+/// `timeout` is killed and is a 504.
+pub async fn run(
+    launcher: &crate::program::Launcher,
+    program: &Path,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<Ran, ApiError> {
     let not_started = |e: std::io::Error| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!("could not start {}: {e}", program.display()),
         )
     };
-    let mut cmd =
-        tokio::process::Command::from(crate::program::command(program).map_err(not_started)?);
+    let mut cmd = tokio::process::Command::from(launcher.command(program).map_err(not_started)?);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -167,7 +172,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_tool_is_run_without_a_shell_and_stopped_when_late() {
+        let td = tempfile::tempdir().unwrap();
+        let launcher = crate::program::Launcher::new(&td.path().join("ws"), None, td.path(), []);
         let out = run(
+            &launcher,
             Path::new("/bin/sh"),
             &[
                 "-c".into(),
@@ -184,6 +192,7 @@ mod tests {
         assert!(!out.success());
 
         let late = run(
+            &launcher,
             Path::new("/bin/sh"),
             &["-c".into(), "sleep 30".into()],
             Duration::from_millis(200),
@@ -192,14 +201,19 @@ mod tests {
         .unwrap_err();
         assert_eq!(late.status, StatusCode::GATEWAY_TIMEOUT);
 
-        let missing = run(Path::new("/nonexistent/blut"), &[], Duration::from_secs(1))
-            .await
-            .unwrap_err();
+        let missing = run(
+            &launcher,
+            Path::new("/nonexistent/blut"),
+            &[],
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(missing.status, StatusCode::BAD_GATEWAY);
 
         // A bare name (a `blut-dsl` not found at start-up) is never looked
         // up now, even when `PATH` has it.
-        let bare = run(Path::new("sh"), &[], Duration::from_secs(1))
+        let bare = run(&launcher, Path::new("sh"), &[], Duration::from_secs(1))
             .await
             .unwrap_err();
         assert_eq!(bare.status, StatusCode::BAD_GATEWAY);

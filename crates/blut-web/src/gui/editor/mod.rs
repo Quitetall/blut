@@ -413,7 +413,7 @@ pub(crate) async fn check(
         scratch.path().into(),
         "--json".into(),
     ];
-    let ran = tool::run(&gui.cli, &args, tool::CLI_TIMEOUT).await;
+    let ran = tool::run(&gui.launcher, &gui.cli, &args, tool::CLI_TIMEOUT).await;
     drop(scratch);
     let ran = ran?;
     let Ok(verdict) = serde_json::from_slice::<serde_json::Value>(&ran.stdout) else {
@@ -439,7 +439,7 @@ pub(crate) async fn check(
 /// palette.
 pub(crate) async fn catalog(State(gui): State<Arc<GuiState>>) -> Result<Response, ApiError> {
     let args: Vec<OsString> = vec!["catalog".into(), "export".into(), "--json".into()];
-    let ran = tool::run(&gui.cli, &args, tool::CLI_TIMEOUT).await?;
+    let ran = tool::run(&gui.launcher, &gui.cli, &args, tool::CLI_TIMEOUT).await?;
     let manifest = ran
         .success()
         .then(|| serde_json::from_slice::<serde_json::Value>(&ran.stdout).ok())
@@ -514,7 +514,7 @@ pub(crate) async fn star(
         "--args".into(),
         args.to_string().into(),
     ];
-    let ran = tool::run(&gui.dsl, &argv, tool::DSL_TIMEOUT).await;
+    let ran = tool::run(&gui.launcher, &gui.dsl, &argv, tool::DSL_TIMEOUT).await;
     let scratch_name = scratch.path().display().to_string();
     drop(scratch);
     let ran = ran?;

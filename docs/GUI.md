@@ -148,21 +148,59 @@ their own rules unchanged.
    does a symlink in the chain pointed elsewhere later. With the GUI on,
    blut-web refuses to start when `--cli` does not resolve, or when the
    file it leads to lies inside the workspace. `--dsl` is resolved the same
-   way and refused inside the workspace. A program the GUI starts
-   (`blut_web::program::command`) inherits blut-web's environment with
-   `PATH`, `LD_LIBRARY_PATH` and `PYTHONPATH` cut to their absolute
-   entries, and a list with none left is not set: it runs in the
-   workspace, so an empty or relative entry would find a program, a
-   library or a module there. Every path it is handed is absolute: the
-   state dir (`<audit dir>/web-gui`) is canonicalized at start-up, so a
-   relative `--audit` still names the snapshot in it. `blut-dsl` is installed separately, so a
-   bare `--dsl` name that is not found is only a warning: `.star` files
-   are not evaluated until it is installed and blut-web restarted, and
-   `blut_web::program::command` starts no path that is not absolute.
-   Without the GUI there is no workspace to protect, and `--cli` is not
-   resolved: the exec bridge starts it by the name given, looked up each
-   time, as in 0.4, so an upgrade that points a symlink at a new version
-   is followed without a restart. One that does not resolve is a warning.
+   way and refused inside the workspace. Every program blut-web starts
+   with the GUI on (a run, `plan check`, `catalog export`, `blut-dsl`,
+   and the exec bridge's launches and cancels) starts through one
+   `blut_web::program::Launcher`, made at start-up. It runs the program
+   in the directory blut-web was started in, or in the state dir when
+   that directory is inside the workspace; a run is given the workspace.
+   It hands the program blut-web's environment, changed so that nothing
+   in it is found in the workspace by way of a list the program searches,
+   and a relative path in it means what it means to blut-web
+   (`blut_web::program::Kind`):
+   - **Search lists** (`PATH`, `PYTHONPATH`, and `LD_LIBRARY_PATH`, which
+     the dynamic loader splits at `;` as well as `:`) keep the entries
+     that are absolute and lead to a directory that exists outside the
+     workspace. An empty entry (the working directory), a relative one, a
+     missing one and one that leads into the workspace, through a symlink
+     or `..` included, are dropped. An `LD_LIBRARY_PATH` entry with a `$`
+     in it (`$ORIGIN`, `$LIB`, `$PLATFORM`, which the loader expands) is
+     dropped too. A list with nothing left is not set.
+   - **Loader lists** (`LD_PRELOAD`, split at `:` and spaces, and
+     `LD_AUDIT`, split at `:`) keep bare library names, which the loader
+     finds through the library path cut as above, and absolute paths to a
+     file outside the workspace with no `$` in them.
+   - **One file, directory or program** (`HOME`, `TMPDIR`, `CARGO_HOME`,
+     `PYTHONHOME`, BLUT's variables whose names end in `_DIR`, `_DB`,
+     `_PATH`, `_FILE`, `_CONFIG`, `_ROOT`, `_HOME`, `_PY`, `_BIN`,
+     `_PYTHON` or `_PROGRAM`, and `BLUT_SYSTEMCTL`, `BLUT_TRAIN_POLICY`
+     and the others listed in `program.rs`): a relative value is made
+     absolute against the directory blut-web was started in, which is
+     where blut-web itself finds it. When that directory is inside the
+     workspace, the variable is not passed. A bare program name is looked
+     up in the cut `PATH`. An empty value is not passed. An absolute value,
+     or a URL, is passed as it is: the operator named that one file.
+   - **XDG base directories** with a value that is not absolute are not
+     passed: the specification, and BLUT, ignore such a value.
+   - **Command lines** (BLUT's variables ending in `_CMD`:
+     `BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`) are passed only to a
+     program that runs in the directory blut-web was started in. A run
+     gets none: a governed promotion it reaches is refused as not
+     configured.
+
+   blut-web logs at start-up each entry it drops and each variable it
+   does not pass. An entry that does not exist at start-up stays dropped
+   until blut-web is restarted. Every path a program is handed is
+   absolute: the state dir (`<audit dir>/web-gui`) is canonicalized at
+   start-up, so a relative `--audit` still names the snapshot in it.
+   `blut-dsl` is installed separately, so a bare `--dsl` name that is not
+   found is only a warning: `.star` files are not evaluated until it is
+   installed and blut-web restarted, and the launcher starts no path that
+   is not absolute. Without the GUI there is no workspace to protect, and
+   `--cli` is not resolved: the exec bridge starts it by the name given,
+   looked up each time, in blut-web's own directory and environment, as
+   in 0.4, so an upgrade that points a symlink at a new version is
+   followed without a restart. One that does not resolve is a warning.
 
 The threat is a web page or a network peer, not a local account. A local user
 who can already write inside the workspace can race a path check. That is out
@@ -260,9 +298,9 @@ Byte-stability rules:
    and 64 random bits (`1766400000-0123456789abcdef`); the status route
    accepts nothing else.
 4. Run the CLI (the canonical path resolved at start-up, §2 item 8) from
-   the workspace root, with the search lists of §2 item 8 cut to their
-   absolute entries, stdin closed, stdout and stderr in `<launch_id>.log`
-   (0600). `SNAPSHOT` is an absolute path:
+   the workspace root, with the environment of §2 item 8, stdin closed,
+   stdout and stderr in `<launch_id>.log` (0600). `SNAPSHOT` is an
+   absolute path:
    - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default`,
      waited for (killed after 120 s, 504), and answered 200 with the
      launch's `RunStatus` (state `exited`, its exit code and output).

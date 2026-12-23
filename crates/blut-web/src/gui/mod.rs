@@ -76,7 +76,7 @@ pub struct GuiState {
     pub cli: PathBuf,
     /// The `blut-dsl` binary: canonical and outside the workspace, or, when
     /// it was not found at start-up, the bare name given, which
-    /// [`crate::program::command`] refuses to start.
+    /// [`crate::program::Launcher`] refuses to start.
     pub dsl: PathBuf,
     /// The rbac audit log every write and run is enforced against.
     pub audit_path: PathBuf,
@@ -84,6 +84,12 @@ pub struct GuiState {
     /// own files: the launch URL, run snapshots and logs, check scratch.
     /// Canonical, and never inside the workspace.
     pub state_dir: PathBuf,
+    /// Starts every program the GUI starts, and the exec bridge's: a run,
+    /// a check, a catalog export, `blut-dsl`, a recipe launch, a cancel
+    /// (docs/GUI.md §2, item 8). Made from this process's environment and
+    /// working directory here, with `state_dir` where a program runs when
+    /// blut-web was started in the workspace.
+    pub launcher: crate::program::Launcher,
 }
 
 impl GuiState {
@@ -129,6 +135,7 @@ impl GuiState {
                 state_dir.display()
             ));
         }
+        let launcher = crate::program::Launcher::from_env(workspace.root(), &state_dir);
         Ok(Self {
             workspace,
             access,
@@ -136,6 +143,7 @@ impl GuiState {
             dsl: programs.dsl,
             audit_path: app.audit_path.clone(),
             state_dir,
+            launcher,
         })
     }
 }
