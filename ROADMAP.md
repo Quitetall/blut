@@ -611,8 +611,11 @@ server or GPU from it. By package:
   unchanged, and is audited as `plan_edit` (a viewer token can open and check
   but not save). `.star` scripts open read-only and are evaluated by
   `blut-dsl`. The Run, Import and Export buttons call the gui-run and
-  gui-comfy routes. Following a run's event stream on the page is not built;
-  the page polls the launch's status and links to `/queue`.
+  gui-comfy routes. Its answers are bounded as well as its requests (at most
+  1000 problems listed, a 2 MiB rendering budget, tool output read to a
+  limit, at most 64 edits an `apply`), and at most 4 tools and 4 renderings
+  run at once (503 past that). Following a run's event stream on the page is
+  not built; the page polls the launch's status and links to `/queue`.
 - **gui-run:** landed. `POST /api/plan/run` copies the checked version of a
   workspace file to a private snapshot and runs `<cli> plan run SNAPSHOT
   --json --tenant default` detached, through the CLI's own typecheck, quota,
