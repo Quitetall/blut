@@ -1058,6 +1058,58 @@ fn a_read_at_or_around_the_job_directories_reads_every_run_in_them() {
     assert!(!b.allows(Subject::Dataset(&data_root)).unwrap());
 }
 
+/// Running text shows the path of an open file beside a clinical directory,
+/// in an open directory withheld for holding both: a read of it reads no
+/// restricted data, and the holder's name is shown as that path's own
+/// component. What lies in the clinical directory, the holder's own path,
+/// and the holder's name standing anywhere else stay withheld; so does every
+/// path inside a holder whose bytes are bound into a restricted tenant.
+#[test]
+fn running_text_shows_an_open_path_inside_a_directory_withheld_for_what_it_holds() {
+    let n = nested();
+    let b = n.w.boundary();
+    let open = [n.beside.join("y.edf"), n.beside.join("notes.txt")];
+    for path in &open {
+        let text = format!("read {} ok", path.display());
+        assert_eq!(b.scrub(&text).unwrap(), text);
+        assert!(
+            !b.launch_restricted(&serde_json::json!({ "data": path }))
+                .unwrap()
+        );
+    }
+    for path in [
+        n.ward.join("x.edf"),
+        n.ward.join("q.txt"),
+        n.ward.clone(),
+        n.all.clone(),
+    ] {
+        assert_eq!(
+            b.scrub(&format!("read {} ok", path.display())).unwrap(),
+            "read [withheld] ok",
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(b.scrub("holder eegall").unwrap(), "holder [withheld]");
+    let elsewhere = n.w._dir.path().join("scratch/eegall/a.txt");
+    let scrubbed = b.scrub(&format!("read {}", elsewhere.display())).unwrap();
+    assert!(
+        scrubbed.ends_with("/scratch/[withheld]/a.txt"),
+        "{scrubbed}"
+    );
+    drop(b);
+    // The holder's bytes bound into a clinical tenant: its name is withheld
+    // for itself, and so is what lies inside it.
+    n.w.pin("clinical/prod", &h('1'), true);
+    let b = n.w.boundary();
+    for path in &open {
+        assert_eq!(
+            b.scrub(&format!("read {} ok", path.display())).unwrap(),
+            "read [withheld] ok"
+        );
+    }
+}
+
 #[test]
 fn a_view_refuses_a_boundary_over_another_index() {
     let w = open_world();

@@ -151,48 +151,76 @@ impl ExportBoundary<'_> {
             }
         }
         let mut changed = false;
-        let mut pathless = String::with_capacity(text.len());
+        let mut out = String::with_capacity(text.len());
         let mut last = 0;
         for range in paths_in(text) {
-            if self.path_withheld(&text[range.clone()])? {
-                pathless.push_str(&text[last..range.start]);
-                pathless.push_str(WITHHELD);
-                last = range.end;
+            changed |= self.scrub_tokens(&text[last..range.start], false, &mut out)?;
+            let path = &text[range.clone()];
+            if self.path_withheld(path)? {
+                out.push_str(WITHHELD);
                 changed = true;
-            }
-        }
-        pathless.push_str(&text[last..]);
-        let mut out = String::with_capacity(pathless.len());
-        let mut token = String::new();
-        for c in pathless.chars() {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                token.push(c);
             } else {
-                changed |= self.flush_token(&mut token, &mut out)?;
-                out.push(c);
+                changed |= self.scrub_tokens(path, true, &mut out)?;
             }
+            last = range.end;
         }
-        changed |= self.flush_token(&mut token, &mut out)?;
+        changed |= self.scrub_tokens(&text[last..], false, &mut out)?;
         let uncounted = uncount_queue_holds(&out);
         changed |= uncounted != out;
         Ok(changed.then_some(uncounted))
     }
 
-    /// Append `token`, or [`WITHHELD`] for it; whether it was withheld.
-    fn flush_token(&self, token: &mut String, out: &mut String) -> Result<bool> {
-        if token.is_empty() {
-            return Ok(false);
+    /// Append `segment` to `out`, each token in it (a run of ASCII letters,
+    /// digits, `_`, `-` and `.`) or [`WITHHELD`] for it; whether one was
+    /// withheld. When `segment` is a path the boundary shows, a token that is
+    /// a whole component of it does not withhold the name of the record at
+    /// that component's own path: that record is withheld for what it holds
+    /// elsewhere, and its path is the start of one an export may show
+    /// ([`path_withheld`](Self::path_withheld)).
+    fn scrub_tokens(&self, segment: &str, shown_path: bool, out: &mut String) -> Result<bool> {
+        let mut changed = false;
+        let mut start = 0;
+        let mut in_token = false;
+        let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        for (at, c) in segment
+            .char_indices()
+            .chain(std::iter::once((segment.len(), '\0')))
+        {
+            if at < segment.len() && token_char(c) {
+                if !in_token {
+                    start = at;
+                    in_token = true;
+                }
+                continue;
+            }
+            if in_token {
+                in_token = false;
+                let token = &segment[start..at];
+                let component = shown_path
+                    && segment[..start].ends_with('/')
+                    && (at == segment.len() || segment[at..].starts_with('/'));
+                let withheld = self.token_withheld(token, component.then_some(&segment[..at]))?;
+                out.push_str(if withheld { WITHHELD } else { token });
+                changed |= withheld;
+            }
+            if at < segment.len() {
+                out.push(c);
+            }
         }
-        let withheld = self.token_withheld(token)?;
-        out.push_str(if withheld { WITHHELD } else { token.as_str() });
-        token.clear();
-        Ok(withheld)
+        Ok(changed)
     }
 
     /// Whether the whole string `text` names something withheld: a hash
     /// (`sha256:` or not), a job, a restricted tenant label, or a registry
     /// record by its name, id, path or a source id it declares.
     fn leaf_withheld(&self, text: &str) -> Result<bool> {
+        self.leaf_withheld_at(text, None)
+    }
+
+    /// [`leaf_withheld`](Self::leaf_withheld), but where `text` is the last
+    /// component of the path `at` an export shows, the record at `at` does
+    /// not withhold it ([`scrub_tokens`](Self::scrub_tokens)).
+    fn leaf_withheld_at(&self, text: &str, at: Option<&str>) -> Result<bool> {
         let hash = super::judge::normal_hash(text);
         if is_hex64(&hash) {
             return Ok(!self.allows(Subject::Hash(&hash))?);
@@ -204,6 +232,9 @@ impl ExportBoundary<'_> {
             return Ok(true);
         }
         for &index in self.registry.records_named(text) {
+            if at.is_some_and(|at| self.record_lies_at(index, at)) {
+                continue;
+            }
             if !self.record_allowed(index)? {
                 return Ok(true);
             }
@@ -211,8 +242,11 @@ impl ExportBoundary<'_> {
         Ok(false)
     }
 
-    fn token_withheld(&self, token: &str) -> Result<bool> {
-        if self.leaf_withheld(token)? {
+    /// Whether `token` names something withheld, whole or in part (a job id
+    /// joined by `.` or `_`, a hash or the prefix of one); `at` as
+    /// [`leaf_withheld_at`](Self::leaf_withheld_at) has it.
+    fn token_withheld(&self, token: &str, at: Option<&str>) -> Result<bool> {
+        if self.leaf_withheld_at(token, at)? {
             return Ok(true);
         }
         // A job id may be joined to other text by `.` or `_`.

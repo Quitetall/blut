@@ -707,9 +707,14 @@ impl ExportBoundary<'_> {
         Ok(allowed)
     }
 
-    /// Whether running text may not show the absolute path `raw`: it is, or
-    /// lies inside, the path of a registry record an export withholds, or it
-    /// lies in the job directory of a run that is not clean. Memoized.
+    /// Whether running text may not show the absolute path `raw`: it is the
+    /// path of a registry record an export withholds; it lies inside a record
+    /// whose bytes are restricted data whole, or inside a withheld record
+    /// whose withholding covers what lies inside it
+    /// ([`covers_inside`](Self::covers_inside)); or it lies in the job
+    /// directory of a run that is not clean. An open file beside a clinical
+    /// directory, in an open directory withheld for holding both, is shown:
+    /// a read of it reads no restricted data. Memoized.
     pub(super) fn path_withheld(&self, raw: &str) -> Result<bool> {
         if let Some(known) = self.memo.borrow().paths.get(raw) {
             return Ok(*known);
@@ -718,9 +723,19 @@ impl ExportBoundary<'_> {
         let canonical = canonical(&lexical);
         let mut withheld = false;
         'candidates: for candidate in [&lexical, &canonical] {
-            for ancestor in candidate.ancestors() {
+            for &index in self.registry.records_at(candidate) {
+                if !self.record_allowed(index)? {
+                    withheld = true;
+                    break 'candidates;
+                }
+            }
+            if self.registry.restricted_around(candidate) {
+                withheld = true;
+                break;
+            }
+            for ancestor in candidate.ancestors().skip(1) {
                 for &index in self.registry.records_at(ancestor) {
-                    if !self.record_allowed(index)? {
+                    if self.covers_inside(index)? {
                         withheld = true;
                         break 'candidates;
                     }
@@ -738,6 +753,32 @@ impl ExportBoundary<'_> {
             .paths
             .insert(raw.to_string(), withheld);
         Ok(withheld)
+    }
+
+    /// Whether the record `index` is withheld, and so is every path inside
+    /// its own: all but an open directory withheld for the restricted data it
+    /// holds at known places inside it (a record the path rule judges), whose
+    /// other paths are judged on their own. Such a directory still covers
+    /// its inside when a binding of its bytes is restricted.
+    fn covers_inside(&self, index: usize) -> Result<bool> {
+        if self.record_allowed(index)? {
+            return Ok(false);
+        }
+        let entry = &self.registry.records[index];
+        Ok(entry.restricted
+            || !self.registry.holds_restricted(&entry.path)
+            || self.registry.pin_restricted(&entry.record.sha256))
+    }
+
+    /// Whether the registry's record `index` lies at the absolute path `raw`
+    /// (as written, or canonical).
+    pub(super) fn record_lies_at(&self, index: usize, raw: &str) -> bool {
+        let lexical = lexical(Path::new(raw));
+        self.registry.records_at(&lexical).contains(&index)
+            || self
+                .registry
+                .records_at(&canonical(&lexical))
+                .contains(&index)
     }
 
     pub(crate) fn model_allowed(&self, tenant: &str, hash: &str) -> Result<bool> {

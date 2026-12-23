@@ -544,11 +544,13 @@ release has had.
   under another name or path, or the job directories or the data directory
   around a restricted run's directory, was not restricted; it now is (each
   run in the job directories judged apart from its own reads of them, so
-  open runs that read them do not taint one another). `blut model show`, a
-  local view, failed with `export refused` where the boundary could not
-  judge the card; it now leaves the card hash out. A launch whose stores
-  could not be judged went Restricted (no notifications, mirror, scrape or
-  remote cache) silently; a warning now names the reason.
+  open runs that read them do not taint one another). Running text no
+  longer withholds an open file's path for lying in a directory withheld
+  only for the clinical record it holds. `blut model show`, a local view,
+  failed with `export refused` where the boundary could not judge the card;
+  it now leaves the card hash out. A launch whose stores could not be judged
+  went Restricted (no notifications, mirror, scrape or remote cache)
+  silently; a warning now names the reason.
 - **Lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**

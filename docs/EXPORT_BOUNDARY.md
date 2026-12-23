@@ -27,7 +27,15 @@ path (or one in a withheld job's directory), a withheld hash, job id or
 12-character hash prefix, a restricted tenant label and the name of a
 withheld registry record are replaced where they stand (`after:[withheld]`,
 `waits for job [withheld]`, `--data=[withheld]`); an object member whose key
-names something withheld is dropped; JSON keeps its key order. Views whose HTML is drawn from a value (the experiment
+names something withheld is dropped; JSON keeps its key order. A path is
+withheld when it is a withheld record's path, lies inside a record whose
+bytes are restricted data whole (the path rule below) or inside a withheld
+record that covers what lies inside it, or lies in a withheld job's
+directory. A directory withheld only for the restricted records it holds
+covers nothing else inside it, unless a binding of its bytes is restricted:
+an open file beside a clinical directory is shown whole, its holder's name
+included where it is that path's own component (the name standing anywhere
+else is replaced). Views whose HTML is drawn from a value (the experiment
 fragments) redact the value first (`redact_typed`) and render the redacted
 value.
 
