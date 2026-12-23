@@ -5,7 +5,7 @@
 
 mod common;
 
-use blut_tray::status::{GpuState, Loss, Status};
+use blut_tray::status::{GpuState, JobState, Loss, Release, Status};
 use blut_tray::view::Icon;
 use common::*;
 
@@ -61,6 +61,12 @@ fn each_fixture_maps_to_its_state_icon_and_summary() {
             GpuState::Training,
             Icon::Training,
             "GPU: training (next checkpoint ~6 min)",
+        ),
+        (
+            "real_draining",
+            GpuState::Draining,
+            Icon::Draining,
+            "GPU: draining (yours at the checkpoint, <1 min)",
         ),
     ];
     for (name, state, icon, summary) in cases {
@@ -147,6 +153,7 @@ fn the_menu_labels_carry_the_estimates() {
 fn back_to_automatic_is_offered_only_under_an_override() {
     for (name, offered) in [
         ("draining", true),
+        ("real_draining", true),
         ("yours", true),
         ("training", false),
         ("idle", false),
@@ -161,6 +168,30 @@ fn back_to_automatic_is_offered_only_under_an_override() {
             .expect("the entry is always there");
         assert_eq!(auto.2, offered, "{name}");
     }
+}
+
+/// `real_draining.json` is what the engine printed (tests/gpu_release.rs,
+/// a fake GPU) while a job drained, its `by` made anonymous: every key the
+/// tray reads, read as the engine meant it.
+#[test]
+fn the_engine_output_reads_as_the_engine_meant_it() {
+    let s = status("real_draining");
+    assert!(s.configured && s.has_override());
+    assert_eq!(s.profile, "present");
+    let jobs = s.gpu_jobs.as_ref().expect("gpu_jobs");
+    assert_eq!(jobs.len(), 1);
+    let j = &jobs[0];
+    assert_eq!(j.job, "20261223-184430-237185627");
+    assert_eq!((j.node.as_str(), j.gpus.as_str()), ("0", "1 GPU"));
+    assert_eq!(j.state, JobState::Draining);
+    assert_eq!(j.release, Some(Release::NextCheckpoint));
+    assert!(j.preemptible && j.drain);
+    assert_eq!(
+        (j.lose_if_now_secs, j.next_checkpoint_in_secs),
+        (Some(1), Some(1))
+    );
+    assert_eq!(j.last_checkpoint_step, None);
+    assert_eq!(s.override_until_unix_ms, Some(1_798_052_070_663));
 }
 
 #[test]

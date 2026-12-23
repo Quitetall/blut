@@ -2,7 +2,7 @@ icon: media-playback-start
 title: GPU: training
 tooltip: presence away (override) · profile away
 tooltip: override by owner@desk: blut tray: give the GPU back
-tooltip: 20261223-180000-000000001 node train on GPU 0: resuming, checkpoint ~10 min ago
+tooltip: 20261223-180000-000000001 node 0 on 1 GPU: resuming, checkpoint ~10 min ago
 menu:
   GPU: training
   presence away (override) · profile away

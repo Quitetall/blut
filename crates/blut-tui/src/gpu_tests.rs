@@ -29,6 +29,7 @@ const FIXTURES: &[&str] = &[
     "no_gpu_jobs",
     "two_jobs",
     "hostile",
+    "real_draining",
 ];
 
 fn fixture(name: &str) -> String {
@@ -197,8 +198,8 @@ fn the_take_now_confirm_states_the_loss() {
     );
     assert_eq!(
         gpu_view::now_effect(app.gpu.status()),
-        "Kills job 20261223-180000-000000001 (node train) at once (SIGKILL): loses ~12 min \
-         of work since its checkpoint at step 4000."
+        "Kills job 20261223-180000-000000001 (node 0) at once (SIGKILL): loses ~12 min of \
+         work since its checkpoint at step 4000."
     );
     // Two jobs, one without a checkpoint time.
     assert_eq!(
@@ -230,6 +231,10 @@ fn the_status_bar_says_who_has_the_gpu() {
         ("unknown", "GPU: free (presence unknown)"),
         ("no_gpu_jobs", "GPU: yours"),
         ("two_jobs", "GPU: training (next checkpoint ~6 min)"),
+        (
+            "real_draining",
+            "GPU: draining (yours at the checkpoint, <1 min)",
+        ),
     ];
     for (name, want) in cases {
         let app = showing(name);
@@ -251,6 +256,25 @@ fn app_without_read() -> App {
     let mut app = app();
     app.view = View::Gpu;
     app
+}
+
+/// `real_draining.json` is what the engine printed (tests/gpu_release.rs,
+/// a fake GPU) while a job drained, its `by` made anonymous.
+#[test]
+fn the_engine_output_reads_as_the_engine_meant_it() {
+    let s = parsed("real_draining");
+    assert!(s.configured && s.has_override());
+    let j = &s.jobs()[0];
+    assert_eq!(s.jobs().len(), 1);
+    assert_eq!(j.job, "20261223-184430-237185627");
+    assert_eq!((j.node.as_str(), j.gpus.as_str()), ("0", "1 GPU"));
+    assert_eq!(j.state, gpu::JobState::Draining);
+    assert_eq!(j.release, Some(gpu::Release::NextCheckpoint));
+    assert_eq!(
+        (j.lose_if_now_secs, j.next_checkpoint_in_secs),
+        (Some(1), Some(1))
+    );
+    assert_eq!(s.override_until_unix_ms, Some(1_798_052_070_663));
 }
 
 // ── keys and the command lines they run ─────────────────────────────

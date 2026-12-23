@@ -3,8 +3,8 @@
 │presence away (override) · profile away                                                                               │
 │why       override by owner@desk: blut tray: give the GPU back                                                        │
 │                                                                                                                      │
-│JOB                        NODE   GPU    STATE     RELEASE  LAST CHECKPOINT         NEXT  LOSE NOW  NOTE              │
-│20261223-180000-000000001  train  GPU 0  resuming  -        step 5000, ~10 min ago  -     ~10 min                     │
+│JOB                        NODE  GPU    STATE     RELEASE  LAST CHECKPOINT         NEXT  LOSE NOW  NOTE               │
+│20261223-180000-000000001  0     1 GPU  resuming  -        step 5000, ~10 min ago  -     ~10 min                      │
 │                                                                                                                      │
 │n  use the GPU at the next checkpoint, for 3 hours: no work lost, yours at the next checkpoint                        │
 │t  use the GPU now, for 3 hours: loses ~10 min of work (asks first)                                                   │

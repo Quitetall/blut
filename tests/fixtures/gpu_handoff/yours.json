@@ -1,13 +1,35 @@
 {
   "schema": "blut.presence-show/v1",
   "configured": true,
-  "state": "present",
-  "source": "override",
-  "since_unix_ms": 1798059000000,
-  "profile": "present",
-  "why": "override by owner@desk: blut tui: use the GPU now",
+  "drain_max_secs": 1800,
   "frozen": 0,
-  "override_until_unix_ms": 1798066800000,
+  "gpu_jobs": [
+    {
+      "checkpoint": {
+        "schema": "blut.checkpoint-status/v1",
+        "step": 5000,
+        "last_checkpoint_step": 5000,
+        "last_checkpoint_unix_ms": 1798059000000,
+        "next_checkpoint_step": null,
+        "next_checkpoint_eta_unix_ms": null,
+        "updated_unix_ms": 1798059000000
+      },
+      "class": "batch",
+      "drain": true,
+      "gpus": 1,
+      "job": "20261223-180000-000000001",
+      "lose_if_now_secs": null,
+      "next_checkpoint_in_secs": null,
+      "node": 0,
+      "preemptible": true,
+      "release": null,
+      "release_asked": null,
+      "release_deadline_unix_ms": null,
+      "release_fallback": null,
+      "release_requested_unix_ms": null,
+      "state": "waiting_for_gpu"
+    }
+  ],
   "next": {
     "state": "present",
     "why": "override by owner@desk",
@@ -18,28 +40,41 @@
     "want_freeze": false,
     "want_thaw": false
   },
-  "gpu_jobs": [
+  "override": {
+    "by": "owner@desk",
+    "reason": "blut tui: use the GPU now",
+    "release": "now",
+    "since_unix_ms": 1798059000000,
+    "state": "present",
+    "until_unix_ms": 1798066800000
+  },
+  "override_until_unix_ms": 1798066800000,
+  "preempt_grace_secs": 120,
+  "profile": "present",
+  "profiles": [
     {
-      "job": "20261223-180000-000000001",
-      "node": "train",
-      "gpus": [0],
-      "class": "batch",
-      "preemptible": true,
-      "drain": true,
-      "state": "waiting_for_gpu",
-      "release": null,
-      "release_requested_unix_ms": null,
-      "checkpoint": {
-        "schema": "blut.checkpoint-status/v1",
-        "step": 5000,
-        "last_checkpoint_step": 5000,
-        "last_checkpoint_unix_ms": 1798059000000,
-        "next_checkpoint_step": null,
-        "next_checkpoint_eta_unix_ms": null,
-        "updated_unix_ms": 1798059000000
-      },
-      "lose_if_now_secs": null,
-      "next_checkpoint_in_secs": null
+      "caps_gpu": true,
+      "name": "present",
+      "summary": "caps batch at gpu 0"
+    },
+    {
+      "caps_gpu": false,
+      "name": "away",
+      "summary": "caps nothing"
+    },
+    {
+      "caps_gpu": true,
+      "name": "game",
+      "release": "now",
+      "summary": "caps batch at gpu 0; takes the GPU back with now"
     }
-  ]
+  ],
+  "release": {
+    "mode": "now",
+    "source": "request"
+  },
+  "since_unix_ms": 1798059000000,
+  "source": "override",
+  "state": "present",
+  "why": "override by owner@desk: blut tui: use the GPU now"
 }

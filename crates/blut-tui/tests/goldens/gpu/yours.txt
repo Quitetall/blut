@@ -3,8 +3,8 @@
 │presence present (override) · profile present                                                                         │
 │why       override by owner@desk: blut tui: use the GPU now                                                           │
 │                                                                                                                      │
-│JOB                        NODE   GPU    STATE    RELEASE  LAST CHECKPOINT         NEXT  LOSE NOW  NOTE               │
-│20261223-180000-000000001  train  GPU 0  waiting  -        step 5000, ~10 min ago  -     -                            │
+│JOB                        NODE  GPU    STATE    RELEASE  LAST CHECKPOINT         NEXT  LOSE NOW  NOTE                │
+│20261223-180000-000000001  0     1 GPU  waiting  -        step 5000, ~10 min ago  -     -                             │
 │                                                                                                                      │
 │n  use the GPU at the next checkpoint, for 3 hours: nothing holds the GPU                                             │
 │t  use the GPU now, for 3 hours: nothing is lost (asks first)                                                         │

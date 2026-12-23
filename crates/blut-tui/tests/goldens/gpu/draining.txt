@@ -3,8 +3,8 @@
 │presence present (override) · profile present                                                                         │
 │why       override by owner@desk: blut tray: use the GPU at the next checkpoint                                       │
 │                                                                                                                      │
-│JOB                        NODE   GPU    STATE     RELEASE    LAST CHECKPOINT         NEXT    LOSE NOW  NOTE          │
-│20261223-180000-000000001  train  GPU 0  draining  next ckpt  step 4000, ~12 min ago  ~4 min  ~12 min                 │
+│JOB                        NODE  GPU    STATE     RELEASE    LAST CHECKPOINT         NEXT    LOSE NOW  NOTE           │
+│20261223-180000-000000001  0     1 GPU  draining  next ckpt  step 4000, ~12 min ago  ~4 min  ~12 min                  │
 │                                                                                                                      │
 │n  use the GPU at the next checkpoint, for 3 hours: no work lost, yours in ~4 min                                     │
 │t  use the GPU now, for 3 hours: loses ~12 min of work (asks first)                                                   │

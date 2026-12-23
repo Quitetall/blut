@@ -2,8 +2,8 @@ icon: appointment-soon
 title: GPU: training is stopping
 tooltip: presence present (live) · profile game (trigger gamemode)
 tooltip: trigger gamemode selects game
-tooltip: 20261223-190000-000000002 node finetune on GPU 0: stopping (graceful stop)
-tooltip: 20261223-180000-000000001 node train on GPU 1: waiting for the GPU, checkpoint ~10 min ago
+tooltip: 20261223-190000-000000002 node 0 on 1 GPU: stopping (graceful stop)
+tooltip: 20261223-180000-000000001 node 0 on 1 GPU: waiting for the GPU, checkpoint ~10 min ago
 menu:
   GPU: training is stopping
   presence present (live) · profile game (trigger gamemode)

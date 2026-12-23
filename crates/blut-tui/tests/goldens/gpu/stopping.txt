@@ -3,9 +3,9 @@
 │presence present (live) · profile game (trigger gamemode)                                                             │
 │why       trigger gamemode selects game                                                                               │
 │                                                                                                                      │
-│JOB                        NODE      GPU    STATE     RELEASE   LAST CHECKPOINT         NEXT  LOSE NOW  NOTE          │
-│20261223-190000-000000002  finetune  GPU 0  stopping  graceful  -                       -     unknown   cannot drain  │
-│20261223-180000-000000001  train     GPU 1  waiting   -         step 5000, ~10 min ago  -     -                       │
+│JOB                        NODE  GPU    STATE     RELEASE   LAST CHECKPOINT         NEXT  LOSE NOW  NOTE              │
+│20261223-190000-000000002  0     1 GPU  stopping  graceful  -                       -     unknown   cannot drain      │
+│20261223-180000-000000001  0     1 GPU  waiting   -         step 5000, ~10 min ago  -     -                           │
 │                                                                                                                      │
 │n  use the GPU at the next checkpoint, for 3 hours: no work lost, yours at the next checkpoint                        │
 │t  use the GPU now, for 3 hours: may lose work since the last checkpoint (asks first)                                 │

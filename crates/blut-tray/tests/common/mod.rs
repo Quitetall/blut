@@ -35,6 +35,7 @@ pub const FIXTURES: &[&str] = &[
     "no_gpu_jobs",
     "two_jobs",
     "hostile",
+    "real_draining",
 ];
 
 /// 2026-12-23 21:00:00 UTC, the fixtures' "now".
