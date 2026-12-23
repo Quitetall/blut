@@ -16,29 +16,22 @@ use admission::*;
 
 /// The launch custody of an hpo study, judged as a recipe launch's is
 /// ([`super::recipe::plan_launch_custody`]): the export boundary over the
-/// merged plan of its initial trials, every node's and map template's
-/// arguments included, what its `marker` records (the study's own and source
-/// arguments, and what each registry handle resolved to), every initial
-/// trial's recipe arguments, and its search space, whose choices (a path, a
-/// hash, a marker) a trial added at run time may still take. Restricted when
-/// the space cannot be judged.
+/// merged plan of its initial trials (every node's and map template's
+/// arguments, each initial trial's recipe arguments among them), what its
+/// `marker` records (the study's own and source arguments, and what each
+/// registry handle resolved to), and its search space, whose choices (a path,
+/// a hash, a marker) a trial added at run time may still take. Restricted
+/// when the space cannot be judged.
 fn hpo_custody(
     tenant: &crate::tenant::Tenant,
     plan: &crate::framework::plan::CompiledPlan,
     marker: &RecipeMarker,
     space: &crate::hpo::SearchSpace,
-    trials: &[std::sync::Arc<serde_json::Value>],
 ) -> crate::export::LaunchCustody {
-    let Ok(space) = serde_json::to_value(space) else {
-        return crate::export::LaunchCustody::unjudged();
-    };
-    let trials: Vec<&serde_json::Value> = trials.iter().map(|args| args.as_ref()).collect();
-    super::recipe::plan_launch_custody(
-        tenant,
-        plan,
-        Some(marker),
-        Some(serde_json::json!({ "space": space, "trials": trials })),
-    )
+    match serde_json::to_value(space) {
+        Ok(space) => super::recipe::plan_launch_custody(tenant, plan, Some(marker), Some(space)),
+        Err(_) => crate::export::LaunchCustody::unjudged(),
+    }
 }
 
 #[cfg(test)]
@@ -382,7 +375,7 @@ pub(super) async fn run_hpo(
     // The launch custody: the job directory records it with everything it
     // judged, every dispatch off the box obeys it, and a cluster launcher
     // refuses a Restricted study.
-    let custody = hpo_custody(&tenant, &plan, &marker, &sp, &trial_recipe_args);
+    let custody = hpo_custody(&tenant, &plan, &marker, &sp);
     crate::export::require_placeable(
         &tenant,
         custody.class(),

@@ -1726,7 +1726,8 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
     }
     w.db.record_run_scan(tainted, false, &[path_read(&ward.source_path)])
         .unwrap();
-    // `recorded`'s launch was judged Restricted; its directory says so.
+    // `recorded`'s launch was judged Restricted; its directory says so, and
+    // the boundary withholds it for that too (J3).
     w.job_dir(recorded, Some("research/dev"), None);
     std::fs::write(
         w.stores
@@ -1742,7 +1743,7 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
     started(legacy, "research/dev");
     w.db.record_run_scan(legacy, false, &[]).unwrap();
     w.job_dir(legacy, Some("research/dev"), None);
-    assert!(w.clean(open) && w.clean(recorded) && w.clean(legacy) && !w.clean(tainted));
+    assert!(w.clean(open) && w.clean(legacy) && !w.clean(tainted) && !w.clean(recorded));
     let class = |stores: Option<&Stores>| {
         let mut breaches: Vec<crate::sla::SlaBreach> = [open, tainted, recorded, clinical, legacy]
             .into_iter()
