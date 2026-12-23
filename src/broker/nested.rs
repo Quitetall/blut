@@ -220,6 +220,16 @@ fn alive(json: &Path, entry: &EntryFacts) -> bool {
 /// The file of the live lease of node `node_idx` of `job_id` in this boot,
 /// the latest admitted if there are several.
 fn live_lease_of(dir: &Path, job_id: &str, node_idx: u32, boot: Option<&str>) -> Option<PathBuf> {
+    live_lease_entry(dir, job_id, node_idx, boot).map(|(path, _)| path)
+}
+
+/// The newest live lease of `job_id`/`node_idx` of this boot, with its file.
+fn live_lease_entry(
+    dir: &Path,
+    job_id: &str,
+    node_idx: u32,
+    boot: Option<&str>,
+) -> Option<(PathBuf, EntryFacts)> {
     read_entries(&dir.join(LEASES))
         .into_iter()
         .filter(|(_, e)| {
@@ -231,7 +241,14 @@ fn live_lease_of(dir: &Path, job_id: &str, node_idx: u32, boot: Option<&str>) ->
         })
         .filter(|(path, e)| alive(path, e))
         .max_by_key(|(_, e)| e.admitted_ms)
-        .map(|(path, _)| path)
+}
+
+/// The id of the live ledger lease node `node_idx` of `job_id` runs under
+/// in the ledger at `dir`, when it holds one (PT-REL: a node acts only on a
+/// release request written for its own lease).
+pub(crate) fn live_lease_id(dir: &Path, job_id: &str, node_idx: u32) -> Option<String> {
+    let boot = crate::host_identity::boot_id();
+    live_lease_entry(dir, job_id, node_idx, boot.as_deref()).and_then(|(_, e)| e.lease_id)
 }
 
 /// [`children_of`] in the ledger at `dir`.

@@ -16,6 +16,16 @@ cycle; a Fixed or Security entry that names one of them hardens code that no
 release has had.
 
 ### Breaking
+- **`StageError::Preempted { detail }` and `run_ledger::Outcome::Preempted`
+  are new variants** (GPU release modes, P12). Neither enum is
+  `#[non_exhaustive]`, so an exhaustive `match` on them needs an arm. A stage
+  returns `Preempted` when its trainer stopped at a checkpoint on request
+  (exit 75); it replaces the engine's private `broker::preempt::Preempted`
+  error. The run ledger's `outcome` gains `"preempted"`: binaries at or
+  before 0.4.0-alpha.1 count such a line as malformed and refuse
+  `mark-canonical` and `gc` while it is there (docs/EXPERIMENTS.md D5).
+- **`StageContext` gains `handoff` and `release`.** It is
+  `#[non_exhaustive]`; code that builds one uses `StageContext::for_test`.
 - **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
   `profile` field** (the participation profile, PT-EST). Code that builds
   them names it, usually `profile: None`. Status lines without it still parse.
@@ -112,6 +122,38 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **GPU release modes (docs/PARTICIPATION.md P12, PT-REL).** The owner
+  chooses how a training job gives the GPU back: `next-checkpoint` (it stops
+  at its next scheduled checkpoint, losing nothing), `graceful` (SIGTERM, as
+  PT-GPU did) or `now` (SIGKILL to the whole node). `release` on
+  `[presence]`, on a profile and on a trigger, and `blut host presence set
+  --release MODE`, choose it, first the request, then the trigger, then the
+  profile; `[presence] drain_max_secs` (default 1800) turns a drain still
+  pending into `graceful`. A release only gets stronger, and giving the GPU
+  back cancels a pending drain. A command node declares `drain = true`
+  (needs `preemptible`) and gets `BLUT_DRAIN_FILE` and
+  `BLUT_CHECKPOINT_STATUS`; exit 75 after a request is preempted and costs
+  no retry (CONTRACT.md revision 1.3, §13). A library stage declares
+  `Stage::preemptible` and `Stage::drains`, reads the two files from
+  `StageContext::handoff` (`StageHandoff::apply_to` sets them on its
+  trainer's `Command`), puts a `StageRelease` handle (`terminate` for
+  SIGTERM, `kill` for SIGKILL) in `StageContext::release`, and returns
+  `StageError::Preempted` when its trainer exited 75; the executor watches
+  the request for command and library stages alike. `blut host presence set
+  --profile NAME` selects a profile by hand. `blut host presence show
+  --json` adds `gpu_jobs` (state, the release under way, the last checkpoint
+  status, `lose_if_now_secs`, `next_checkpoint_in_secs`), `override`,
+  `release`, `profiles`, `participation`, `drain_max_secs` and
+  `preempt_grace_secs`; the set result adds `profile`, `release`, `by` and
+  `reason`. New API: `blut_types::sched::ReleaseMode`, `TicketMeta::drain`,
+  `Stage::drains`, `StageDyn::drains_erased`, `CommandSpec::drain`,
+  `framework::{StageHandoff, StageRelease, ReleaseSlot}`,
+  `StageContext::{handoff, release}`, `StageError::Preempted`,
+  `run_ledger::Outcome::Preempted`,
+  `PresenceConfig::{release, drain_max_secs, release_mode, profile_named}`,
+  `PresenceProfile::{release, caps_gpu}`, `Trigger::release`,
+  `ReleaseSource`, `containment::Signaller` and
+  `ContainedChild::signaller`. New `events.jsonl` kind `presence_release`.
 - **Launch custody and the export boundary's helpers.**
   `export::launch_custody` and `ExportBoundary::launch_class` judge a
   launch; `jobs::write_custody` records it under

@@ -33,9 +33,11 @@
 //! command a checkpoint directory that a retry finds again) and
 //! `preemptible` (true lets a GPU node give its GPU back by checkpointing
 //! and exiting when a participation profile takes the GPU, then resume;
-//! needs `checkpoint`). A node's `env` adds to the default `env`, its
-//! `env_pass` to the default `env_pass`; its `needs`, `timeout`, `retry`,
-//! `cwd`, `checkpoint` and `preemptible` replace the defaults.
+//! needs `checkpoint`) and `drain` (true says the command can also stop at
+//! its next checkpoint when asked, CONTRACT.md §13; needs `preemptible`).
+//! A node's `env` adds to the default `env`, its `env_pass` to the default
+//! `env_pass`; its `needs`, `timeout`, `retry`, `cwd`, `checkpoint`,
+//! `preemptible` and `drain` replace the defaults.
 //!
 //! Lowering refuses, naming the node and its line: a missing or unsupported
 //! `version`, an unknown key, a bad or duplicate id, an `after` id that names
@@ -94,6 +96,7 @@ struct Defaults {
     cwd: Option<String>,
     checkpoint: Option<bool>,
     preemptible: Option<bool>,
+    drain: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +128,7 @@ struct NodeToml {
     success_codes: Option<Vec<i32>>,
     checkpoint: Option<bool>,
     preemptible: Option<bool>,
+    drain: Option<bool>,
 }
 
 /// 1-based line of byte `offset` in `text`.
@@ -453,7 +457,8 @@ fn lower_node(
         .with_toolchain(node.toolchain.clone())
         .with_label(node.label.clone())
         .with_checkpoint(node.checkpoint.or(defaults.checkpoint).unwrap_or(false))
-        .with_preemptible(node.preemptible.or(defaults.preemptible).unwrap_or(false));
+        .with_preemptible(node.preemptible.or(defaults.preemptible).unwrap_or(false))
+        .with_drain(node.drain.or(defaults.drain).unwrap_or(false));
     if let Some(codes) = &node.success_codes {
         command = command.with_success_codes(codes.clone());
     }
@@ -726,6 +731,30 @@ after = ["train"]
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("preemptible needs checkpoint = true"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn drain_reaches_the_node_and_needs_preemptible() {
+        let spec = lower(
+            "version = 1\n[defaults]\ncheckpoint = true\npreemptible = true\ndrain = true\n\
+             [[node]]\nid = \"train\"\nrun = [\"t\"]\nneeds = \"gpu=1\"\n\
+             [[node]]\nid = \"eval\"\nrun = [\"e\"]\ndrain = false\n",
+        )
+        .unwrap();
+        assert_eq!(spec.nodes[0].args["drain"], true);
+        assert!(
+            spec.nodes[1].args.get("drain").is_none(),
+            "false stays out of the args, and out of the cache key: {}",
+            spec.nodes[1].args
+        );
+        let err = lower(
+            "version = 1\n[[node]]\nid = \"t\"\nrun = [\"t\"]\ncheckpoint = true\ndrain = true\n",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("drain needs preemptible = true"),
             "{err:#}"
         );
     }

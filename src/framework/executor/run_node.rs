@@ -455,6 +455,8 @@ pub(super) async fn run_node_with_admission(
             attempt,
             resume_from: None,
             checkpoint: None,
+            handoff: None,
+            release: Default::default(),
             needs: task.control.needs.clone(),
             class: env.class,
             // EX-track-store: the node's variables, and its lines to the
@@ -920,6 +922,25 @@ pub(super) async fn run_node_with_admission(
                     (None, Some(plan)) => Some(plan),
                     (None, None) => None,
                 };
+                // ── GPU release (docs/PARTICIPATION.md P7, P12) ─────────
+                // A preemptible stage is watched for its release request while
+                // it runs; one that drains gets its handoff files.
+                let release_watch = if task.stage.preemptible_erased(&task.args) {
+                    super::release::ReleaseWatch::new(
+                        &env.job_id,
+                        &env.job_dir,
+                        idx,
+                        task.stage.drains_erased(&task.args),
+                        stage_ctx.checkpoint.as_ref().map(|slot| slot.resume),
+                        stage_ctx.release.clone(),
+                        stage_cancel.clone(),
+                    )
+                } else {
+                    None
+                };
+                stage_ctx.handoff = release_watch
+                    .as_ref()
+                    .and_then(super::release::ReleaseWatch::stage_handoff);
                 let run_fut = async {
                     if fused_handoff {
                         // Typed handoff is local-only. A retry decodes canonical
@@ -946,6 +967,7 @@ pub(super) async fn run_node_with_admission(
                             })
                     }
                 };
+                let run_fut = super::release::guard(run_fut, release_watch.as_ref());
                 // A systemd unit the stage places a process in is recorded
                 // with the job before the process starts, so `blut cancel`
                 // and `plan resume` find it after this process is killed.
@@ -1124,8 +1146,10 @@ pub(super) async fn run_node_with_admission(
         // because a participation profile took it. It always runs again and
         // spends no attempt: the next one files a new ticket, waits in
         // admission until the GPU is offered again, and resumes from its
-        // checkpoint slot. A cancel or kill still wins.
-        let preempted = !token_fired && crate::broker::preempt::is_preempted(&err);
+        // checkpoint slot. A cancel or kill still wins. Only a local attempt
+        // is watched for a release ([`super::release::guard`]), so only its
+        // `Preempted` was asked for.
+        let preempted = !token_fired && !is_remote && crate::broker::preempt::is_preempted(&err);
         if preempted {
             preemptions += 1;
         }

@@ -400,10 +400,17 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
         "host setup",
         &["blut host setup", "blut host setup --apply"],
     ),
-    ("host presence show", &["blut host presence show"]),
+    (
+        "host presence show",
+        &["blut host presence show", "blut host presence show --json"],
+    ),
     (
         "host presence set",
-        &["blut host presence set away --for 2h"],
+        &[
+            "blut host presence set away --for 2h",
+            "blut host presence set present --for 3h --profile game --release now",
+            "blut host presence set present --for 1h --release next-checkpoint",
+        ],
     ),
     ("host presence clear", &["blut host presence clear"]),
     ("p2p keys generate", &["blut p2p keys generate"]),

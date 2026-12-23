@@ -52,6 +52,7 @@ pub mod resume;
 pub mod retry;
 pub mod stage;
 pub mod stage_checkpoint;
+pub mod stage_release;
 pub mod status;
 pub mod store_backend;
 pub mod track;
@@ -106,4 +107,5 @@ pub use stage::{
     ErasedArtifact, ErasedDecodeError, LaunchCustody, PipelineManifest, Stage, StageContext,
     StageDyn, StageExecutionBoundary, StagePlacement,
 };
+pub use stage_release::{ReleaseSlot, StageHandoff, StageRelease};
 pub use status::{HostedEvent, StageEvent, StatusHub, make_broadcast, spawn_status_writer};

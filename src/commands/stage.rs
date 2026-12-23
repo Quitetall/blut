@@ -169,6 +169,11 @@ impl Stage for CommandStage {
         spec.preemptible
     }
 
+    /// Only a node that declares `drain` (CONTRACT.md §13).
+    fn drains(&self, spec: &CommandSpec) -> bool {
+        spec.drain
+    }
+
     /// Input, environment and toolchain digests (see `commands::cache`).
     fn cache_extras(&self, spec: &CommandSpec) -> NodeCacheExtras {
         cache::cache_extras(spec)
@@ -238,6 +243,11 @@ impl Stage for CommandGpuStage {
     /// Only a node that declares `preemptible`.
     fn preemptible(&self, spec: &CommandSpec) -> bool {
         spec.preemptible
+    }
+
+    /// Only a node that declares `drain` (CONTRACT.md §13).
+    fn drains(&self, spec: &CommandSpec) -> bool {
+        spec.drain
     }
 
     /// As [`CommandStage`].
@@ -314,6 +324,13 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
     let mut env = spec_env(spec);
     if let Some(slot) = ctx.checkpoint.as_ref().filter(|_| spec.checkpoint) {
         for (name, value) in slot.env_vars() {
+            set_var(&mut env, name, value);
+        }
+    }
+    // A node that drains (CONTRACT.md §13): where BLUT asks it to stop at
+    // its next checkpoint, and where it reports its checkpoints.
+    if let Some(handoff) = ctx.handoff.as_ref().filter(|_| spec.drain) {
+        for (name, value) in handoff.env_vars() {
             set_var(&mut env, name, value);
         }
     }
@@ -583,81 +600,6 @@ fn write_usage(log_dir: &Path, child: &ContainedChild, exit_code: i32, wall: Dur
     }
 }
 
-/// Where a preemptible node looks for its preemption request: the admission
-/// state directory and the job id. `None` for a node that is not
-/// preemptible, or when the directory cannot be found.
-fn preempt_watch(ctx: &StageContext, spec: &CommandSpec) -> Option<(PathBuf, String)> {
-    if !spec.preemptible {
-        return None;
-    }
-    let job = ctx.job_dir.file_name()?.to_str()?.to_string();
-    match crate::paths::locate_admission_state_dir() {
-        Ok(dir) => Some((dir, job)),
-        Err(e) => {
-            tracing::warn!(
-                "command node {}: no admission state directory, so it cannot be preempted: {e}",
-                spec.node_id
-            );
-            None
-        }
-    }
-}
-
-/// How a preemptible command's wait ended.
-enum Ended {
-    Exited(std::process::ExitStatus),
-    Cancelled,
-    /// Asked to give its GPU back: its exit status when it exited within the
-    /// grace (`None` when it was killed after it), and what happened.
-    Preempted(Option<std::process::ExitStatus>, String),
-    Failed(crate::error::TrainError),
-}
-
-/// Wait for `child` as [`ContainedChild::wait_or_cancel`] does, and also for
-/// a preemption request for `job`/`node` (PT-GPU). On a request: SIGTERM,
-/// then the request's grace to checkpoint and exit, then a kill.
-async fn wait_preemptible(
-    child: &mut ContainedChild,
-    cancel: &tokio_util::sync::CancellationToken,
-    dir: PathBuf,
-    job: String,
-    node: u32,
-) -> Ended {
-    let request = tokio::select! {
-        waited = child.wait_or_cancel(cancel) => {
-            return match waited {
-                Ok(Some(status)) => Ended::Exited(status),
-                Ok(None) => Ended::Cancelled,
-                Err(e) => Ended::Failed(e),
-            };
-        }
-        request = crate::broker::preempt::wait_for_request(dir, job, node) => request,
-    };
-    let grace = Duration::from_millis(request.grace_ms);
-    tracing::info!(
-        "preempting {}/{node}: {}; SIGTERM, {grace:?} to checkpoint and exit",
-        request.job_id,
-        request.reason
-    );
-    child.terminate().await;
-    let detail = format!("{} (profile {})", request.reason, request.profile);
-    match tokio::time::timeout(grace, child.wait_or_cancel(cancel)).await {
-        Ok(Ok(Some(status))) => Ended::Preempted(Some(status), detail),
-        Ok(Ok(None)) => Ended::Cancelled,
-        Ok(Err(e)) => Ended::Failed(e),
-        Err(_) => {
-            tracing::warn!(
-                "{}/{node} did not exit within {grace:?} of SIGTERM; killing it",
-                request.job_id
-            );
-            if let Err(e) = child.kill_tree().await {
-                return Ended::Failed(e);
-            }
-            Ended::Preempted(None, format!("{detail}; killed after the {grace:?} grace"))
-        }
-    }
-}
-
 /// Run one attempt of a command node. The node stages
 /// ([`super::node`]) start their programs with it too, so there is one way to
 /// start a process, one environment and one log layout.
@@ -728,46 +670,34 @@ pub(super) async fn run_command(
             spec.display_label()
         ))
     };
-    let (status, preempted) = match preempt_watch(ctx, spec) {
-        Some((dir, job)) => {
-            match wait_preemptible(&mut child, &ctx.cancel, dir, job, ctx.node_idx).await {
-                Ended::Exited(status) => (Some(status), None),
-                Ended::Cancelled => (None, None),
-                Ended::Preempted(status, detail) => (status, Some(detail)),
-                Ended::Failed(e) => return Err(wait_error(e)),
-            }
-        }
-        None => (
-            child
-                .wait_or_cancel(&ctx.cancel)
-                .await
-                .map_err(wait_error)?,
-            None,
-        ),
-    };
-    let Some(status) = status else {
-        return match preempted {
-            Some(detail) => Err(StageError::Backend(anyhow::Error::new(
-                crate::broker::preempt::Preempted { detail },
-            ))),
-            None => Err(StageError::Cancelled),
-        };
+    // A preemptible node gives the executor what signals it for a GPU
+    // release (SIGTERM for `graceful`, SIGKILL for `now`, P12); the executor
+    // watches the request and judges the end.
+    if spec.preemptible {
+        ctx.release.set(child.signaller());
+    }
+    let waited = child.wait_or_cancel(&ctx.cancel).await;
+    ctx.release.clear();
+    let Some(status) = waited.map_err(wait_error)? else {
+        return Err(StageError::Cancelled);
     };
     let code = exit_code(status);
     write_usage(&log_dir, &child, code, started.elapsed());
     let code_path = log_dir.join("exit_code");
     std::fs::write(&code_path, format!("{code}\n")).map_err(|e| io_error(&code_path, e))?;
-    if !spec.success_codes.contains(&code) {
-        // Asked to give its GPU back, it checkpointed and exited: the node
-        // runs again once the GPU is offered (PT-GPU). A command that
-        // finished anyway within the grace is simply done.
-        if let Some(detail) = preempted {
-            return Err(StageError::Backend(anyhow::Error::new(
-                crate::broker::preempt::Preempted {
-                    detail: format!("{detail}; it exited with {code}"),
-                },
-            )));
-        }
+    let success = spec.success_codes.contains(&code);
+    // 75 from a preemptible node: it stopped at a checkpoint on request
+    // (CONTRACT.md §13). The executor takes it as preempted only when a
+    // release was asked, and as a failure otherwise.
+    if !success && spec.preemptible && code == crate::broker::preempt::CHECKPOINTED_STATUS {
+        return Err(StageError::Preempted {
+            detail: format!(
+                "it stopped at a checkpoint and exited {}",
+                crate::broker::preempt::CHECKPOINTED_STATUS
+            ),
+        });
+    }
+    if !success {
         return Err(StageError::Backend(anyhow::Error::new(CommandExited {
             code,
         })));

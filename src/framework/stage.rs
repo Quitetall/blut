@@ -597,9 +597,27 @@ pub trait Stage: Send + Sync + 'static {
     /// it from its checkpoint slot when the GPU is offered again. A GPU node
     /// that does not declare it is never started where a profile switch can
     /// take the GPU. Default `false`. A stage that returns `true` must stop
-    /// when asked; the command stages do (SIGTERM, then a kill after the
-    /// grace).
+    /// when asked: it puts a [`StageRelease`](crate::framework::StageRelease)
+    /// handle in [`StageContext::release`] (`graceful` calls its `terminate`,
+    /// then its `kill` after the grace; `now` its `kill`), or else stops on
+    /// its cancel token. It returns
+    /// [`StageError::Preempted`]
+    /// when its trainer stopped at a checkpoint on request (exit 75);
+    /// [`crate::framework::stage_release`] has the whole rule. The command
+    /// stages do all of this.
     fn preemptible(&self, _args: &Self::Args) -> bool {
+        false
+    }
+
+    /// Declare that this invocation, besides being [`Self::preemptible`],
+    /// can stop at its next checkpoint when asked (CONTRACT.md §13): it
+    /// watches `BLUT_DRAIN_FILE`, reports its checkpoints in
+    /// `BLUT_CHECKPOINT_STATUS` and exits 75 after the checkpoint
+    /// (docs/PARTICIPATION.md P12). The executor then sets
+    /// [`StageContext::handoff`] when the stage has a checkpoint slot, and
+    /// the stage forwards its two files to the trainer. Default `false`: such
+    /// a node is asked to stop with SIGTERM instead.
+    fn drains(&self, _args: &Self::Args) -> bool {
         false
     }
 

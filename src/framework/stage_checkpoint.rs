@@ -49,6 +49,14 @@ pub const ENV_RESUME: &str = "BLUT_RESUME";
 pub const ENV_RUN_ID: &str = "BLUT_RUN_ID";
 /// An identity unique to this attempt, copied into the marker's `attempt_id`.
 pub const ENV_ATTEMPT_ID: &str = "BLUT_ATTEMPT_ID";
+/// The file whose appearance asks a node that declares `drain = true` to
+/// stop at its next checkpoint and exit 75 (CONTRACT.md §13). BLUT creates
+/// it, and removes it when the request is withdrawn.
+pub const ENV_DRAIN_FILE: &str = "BLUT_DRAIN_FILE";
+/// The file a node that declares `drain = true` writes its checkpoint
+/// status into (`blut.checkpoint-status/v1`, CONTRACT.md §13). BLUT reads
+/// it as untrusted numbers.
+pub const ENV_CHECKPOINT_STATUS: &str = "BLUT_CHECKPOINT_STATUS";
 /// Overrides the directory slots are created under ([`checkpoints_root`]).
 /// It must be on a filesystem every node of a multi-node stage can reach
 /// when ranks other than 0 read checkpoints.

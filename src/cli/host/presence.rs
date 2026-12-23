@@ -4,19 +4,22 @@
 //! docs/HOST_SCHEDULING.md, S2b-presence-state).
 //!
 //! - `show` prints the state admission uses now (an override, a fresh
-//!   `presence.json`, else unknown) and what the next tick would conclude
-//!   from the readings, without writing anything. `--readings FILE` (or
-//!   `$BLUT_ADMISSION_READINGS`) replaces the host's readings, and the
-//!   output of `--explain --json` is itself a readings file.
-//! - `set present|away --for DUR` writes `presence_override.json`; `--for`
-//!   is mandatory and at most 24h, so an override always ends.
+//!   `presence.json`, else unknown), the profile, the release mode and the
+//!   local GPU jobs in force (`gpu_jobs`, docs/PARTICIPATION.md P12), and
+//!   what the next tick would conclude from the readings, without writing
+//!   anything. `--readings FILE` (or `$BLUT_ADMISSION_READINGS`) replaces
+//!   the host's readings, and the output of `--explain --json` is itself a
+//!   readings file.
+//! - `set present|away --for DUR [--profile NAME] [--release MODE]` writes
+//!   `presence_override.json`; `--for` is mandatory and at most 24h, so an
+//!   override always ends. `--profile` must name a profile of the config.
 //! - `clear` removes the override.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
-use blut_types::sched::PresenceState;
+use blut_types::sched::{PresenceState, ReleaseMode};
 use serde_json::json;
 
 use crate::broker::presence::{self, Effective, MAX_OVERRIDE_MS, PresenceOverride, Step};
@@ -28,9 +31,9 @@ use crate::config::broker::presence::{PresenceConfig, PresenceProfile};
 /// `blut host presence` subcommands.
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum PresenceCommand {
-    /// Presence now, and why.
+    /// Presence now, why, and the GPU jobs it can stop.
     Show(ShowArgs),
-    /// Override presence for a while.
+    /// Override presence for a while, and choose how the GPU is taken back.
     Set(SetArgs),
     /// Drop the override.
     Clear(ClearArgs),
@@ -67,6 +70,15 @@ pub(crate) struct SetArgs {
     /// For how long (the override always ends).
     #[arg(long = "for", value_name = "DURATION")]
     for_: String,
+    /// Use this profile from the config instead of the state's (for
+    /// example `game`).
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+    /// How a training job gives the GPU back: `next-checkpoint` (when it
+    /// next saves, losing nothing), `graceful` (save now and stop) or `now`
+    /// (stop at once, losing the work since its last save).
+    #[arg(long, value_name = "MODE", value_parser = ["next-checkpoint", "graceful", "now"])]
+    release: Option<String>,
     /// Why, for the record.
     #[arg(long)]
     reason: Option<String>,
@@ -124,20 +136,24 @@ async fn show(args: ShowArgs) -> anyhow::Result<()> {
     let dir = crate::paths::locate_admission_state_dir()?;
     let presence_cfg = cfg.presence.clone();
     let now = presence::now_unix_ms();
-    let (eff, next) = tokio::task::spawn_blocking(move || {
+    let (eff, next, gpu_jobs) = tokio::task::spawn_blocking(move || {
         let prev = presence::previous(&dir, &presence_cfg, now);
         let mut next = presence::step(&prev, readings.as_ref(), &presence_cfg, now);
         next.record = next.record.with_seams(presence::current_seams());
         let eff = presence::effective(&dir, &presence_cfg, now);
-        (eff, next)
+        let gpu_jobs = local_gpu_jobs(&dir, &presence_cfg, now);
+        (eff, next, gpu_jobs)
     })
     .await
     .context("reading presence")?;
+    let participation = crate::broker::participation_view();
     let report = Report {
         cfg: &cfg.presence,
         eff: &eff,
         next: &next,
         now,
+        gpu_jobs: &gpu_jobs,
+        participation: participation.as_ref(),
     };
     if args.json {
         crate::cli::json_out::emit(PRESENCE_SHOW_SCHEMA, report.json(args.explain))?;
@@ -160,11 +176,33 @@ fn load_readings(path: &Path) -> anyhow::Result<FixedReadings> {
     FixedReadings::from_json(&object.to_string()).map_err(|e| anyhow!("{}: {e}", path.display()))
 }
 
+/// The local GPU jobs a profile switch can stop, with their releases and
+/// checkpoints. Empty when the ledger cannot be read.
+fn local_gpu_jobs(
+    dir: &Path,
+    cfg: &PresenceConfig,
+    now: u64,
+) -> Vec<crate::broker::preempt::GpuJob> {
+    let entries = crate::broker::ledger::queue_entries().unwrap_or_else(|e| {
+        tracing::debug!("presence show: read the ledger: {e}");
+        Vec::new()
+    });
+    crate::broker::preempt::gpu_jobs(
+        dir,
+        &entries,
+        &crate::host_identity::hostname(),
+        cfg.drain_max_secs.saturating_mul(1000),
+        now,
+    )
+}
+
 struct Report<'a> {
     cfg: &'a PresenceConfig,
     eff: &'a Effective,
     next: &'a Step,
     now: u64,
+    gpu_jobs: &'a [crate::broker::preempt::GpuJob],
+    participation: Option<&'a serde_json::Value>,
 }
 
 impl Report<'_> {
@@ -199,6 +237,52 @@ impl Report<'_> {
         if let Some(t) = &self.eff.trigger {
             out["trigger"] = json!(t);
         }
+        // What a control panel needs (P12): the override as a whole, the
+        // release mode in force, every profile, the caps applied and the
+        // GPU jobs a switch would stop.
+        // Absent, not null, when there is none (docs/CLI_STANDARD.md); so
+        // are its own optional keys.
+        if let Some(ov) = &self.eff.overridden {
+            let mut o = json!({
+                "state": ov.state,
+                "since_unix_ms": ov.set_unix_ms,
+                "until_unix_ms": ov.until_unix_ms,
+                "by": ov.by,
+            });
+            if let Some(profile) = &ov.profile {
+                o["profile"] = json!(profile);
+            }
+            if let Some(release) = ov.release {
+                o["release"] = json!(release);
+            }
+            if let Some(reason) = &ov.reason {
+                o["reason"] = json!(reason);
+            }
+            out["override"] = o;
+        }
+        let (mode, source) = self.eff.release(self.cfg);
+        out["release"] = json!({ "mode": mode, "source": source.as_str() });
+        out["profiles"] = self
+            .cfg
+            .profiles()
+            .map(|(name, p)| {
+                let mut profile = json!({
+                    "name": name,
+                    "caps_gpu": p.caps_gpu(),
+                    "summary": describe_profile(p),
+                });
+                if let Some(release) = p.release {
+                    profile["release"] = json!(release);
+                }
+                profile
+            })
+            .collect();
+        out["drain_max_secs"] = json!(self.cfg.drain_max_secs);
+        out["preempt_grace_secs"] = json!(self.cfg.preempt_grace_secs);
+        if let Some(participation) = self.participation {
+            out["participation"] = participation.clone();
+        }
+        out["gpu_jobs"] = json!(self.gpu_jobs);
         if let Some(t) = &next.trigger {
             out["next"]["trigger"] = json!(t);
         }
@@ -243,6 +327,15 @@ impl Report<'_> {
                 t.trigger, t.profile, t.why
             ));
         }
+        let (mode, source) = eff.release(self.cfg);
+        out.push_str(&format!(
+            "release    {mode} ({}): {}\n",
+            source.as_str(),
+            describe_release(mode)
+        ));
+        for job in self.gpu_jobs {
+            out.push_str(&format!("gpu job    {}\n", describe_gpu_job(job)));
+        }
         if eff.frozen > 0 {
             out.push_str(&format!("frozen     {} node(s)\n", eff.frozen));
         }
@@ -284,6 +377,49 @@ impl Report<'_> {
         ));
         out
     }
+}
+
+/// What a release mode does, in words.
+fn describe_release(mode: ReleaseMode) -> &'static str {
+    match mode {
+        ReleaseMode::NextCheckpoint => {
+            "a training job stops when it next saves a checkpoint, and loses nothing"
+        }
+        ReleaseMode::Graceful => "a training job saves now and stops",
+        _ => "a training job stops at once, and loses the work since its last save",
+    }
+}
+
+/// One GPU job, in words.
+fn describe_gpu_job(job: &crate::broker::preempt::GpuJob) -> String {
+    let mut out = format!(
+        "{}/{} ({} GPU, {}): {}",
+        job.job, job.node, job.gpus, job.class, job.state
+    );
+    if let Some(release) = job.release {
+        out.push_str(&format!(", {release}"));
+    }
+    if let Some(why) = &job.release_fallback {
+        out.push_str(&format!(" ({why})"));
+    }
+    if let Some(secs) = job.lose_if_now_secs {
+        out.push_str(&format!(
+            ", `now` loses {}",
+            crate::human_duration::format_secs(secs)
+        ));
+    }
+    if let Some(secs) = job.next_checkpoint_in_secs {
+        out.push_str(&format!(
+            ", next save in {}",
+            crate::human_duration::format_secs(secs)
+        ));
+    }
+    if !job.preemptible {
+        out.push_str(", cannot give the GPU back");
+    } else if !job.drain {
+        out.push_str(", cannot wait for its next save");
+    }
+    out
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -329,6 +465,9 @@ pub(crate) fn describe_profile(profile: &PresenceProfile) -> String {
             "; {class} alone at {}",
             describe_caps(sub).join(", ")
         ));
+    }
+    if let Some(release) = profile.release {
+        out.push_str(&format!("; takes the GPU back with {release}"));
     }
     if let Some(hold) = &profile.gpu_hold {
         out.push_str(&format!(
@@ -381,22 +520,61 @@ fn set(args: SetArgs) -> anyhow::Result<()> {
             config_name(cfg.source.as_deref())
         );
     }
+    if let Some(name) = &args.profile
+        && cfg.presence.profile_named(name).is_none()
+    {
+        let known: Vec<&str> = cfg.presence.profiles().map(|(n, _)| n).collect();
+        return Err(CliExit::new(
+            EXIT_USAGE,
+            format!(
+                "--profile {name}: there is no such profile in {}; the profiles are {}",
+                config_name(cfg.source.as_deref()),
+                known.join(", ")
+            ),
+        ));
+    }
+    let release = args
+        .release
+        .as_deref()
+        .map(str::parse::<ReleaseMode>)
+        .transpose()
+        .map_err(|e| CliExit::new(EXIT_USAGE, e))?;
     let dir = crate::paths::admission_state_dir()?;
     let now = presence::now_unix_ms();
-    let ov = PresenceOverride::new(state, now, for_ms, who(), args.reason);
+    let ov = PresenceOverride::new(state, now, for_ms, who(), args.reason)
+        .with_profile(args.profile)
+        .with_release(release);
     presence::store_override(&dir, &ov)?;
+    let profile = cfg
+        .presence
+        .profile_for(state, ov.profile.as_deref())
+        .0
+        .to_string();
     if args.json {
-        return crate::cli::json_out::emit(
-            "blut.presence-set-result/v1",
-            json!({
+        return crate::cli::json_out::emit("blut.presence-set-result/v1", {
+            let mut result = json!({
                 "state": state,
                 "since_unix_ms": now,
                 "until_unix_ms": ov.until_unix_ms,
-            }),
-        );
+                "profile": profile,
+                "by": ov.by,
+            });
+            if let Some(release) = ov.release {
+                result["release"] = json!(release);
+            }
+            if let Some(reason) = &ov.reason {
+                result["reason"] = json!(reason);
+            }
+            result
+        });
     }
+    let release = match ov.release {
+        Some(mode) => format!(", GPU taken back with {mode}"),
+        None => String::new(),
+    };
     println!(
-        "presence: {state} for {} (until unix ms {}); `blut host presence clear` ends it",
+        "presence: {state} (profile {profile}{release}) for {} (until unix ms {}); \
+         `blut host presence clear` ends it",
         crate::human_duration::format_secs(for_ms / 1000),
         ov.until_unix_ms
     );

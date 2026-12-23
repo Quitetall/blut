@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use blut_types::admission::QueueClass;
-use blut_types::sched::PresenceState;
+use blut_types::sched::{PresenceState, ReleaseMode};
 use serde::{Deserialize, Deserializer};
 
 use super::pools::CapacityConfig;
@@ -231,6 +231,10 @@ pub struct PresenceProfile {
     /// nodes, one per tick under the `[presence.freeze]` rules, and thaws
     /// them once it is not.
     pub freeze_batch: bool,
+    /// How the profile takes the GPU back from a running node (P12); `None`
+    /// leaves it to `[presence] release`. Only a profile that caps the GPU
+    /// takes one.
+    pub release: Option<ReleaseMode>,
 }
 
 impl PresenceProfile {
@@ -251,6 +255,12 @@ impl PresenceProfile {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Whether the profile caps the GPU at all: a group `gpu` or a class's
+    /// own `gpu` sub-cap.
+    pub fn caps_gpu(&self) -> bool {
+        self.caps.gpu.is_some() || self.class_caps.values().any(|c| c.gpu.is_some())
     }
 }
 
@@ -332,6 +342,9 @@ pub struct Trigger {
     pub profile: String,
     /// How long the profile stays after the source was last active.
     pub linger_secs: u64,
+    /// How the trigger takes the GPU back (P12); `None` leaves it to the
+    /// profile, then to `[presence] release`.
+    pub release: Option<ReleaseMode>,
 }
 
 /// The default of `[presence] preempt_grace_secs`.
@@ -339,6 +352,43 @@ pub const DEFAULT_PREEMPT_GRACE_SECS: u64 = 120;
 
 /// The largest `[presence] preempt_grace_secs`.
 pub const MAX_PREEMPT_GRACE_SECS: u64 = 3600;
+
+/// The default of `[presence] drain_max_secs`.
+pub const DEFAULT_DRAIN_MAX_SECS: u64 = 1800;
+
+/// The smallest `[presence] drain_max_secs`.
+pub const MIN_DRAIN_MAX_SECS: u64 = 60;
+
+/// The largest `[presence] drain_max_secs`.
+pub const MAX_DRAIN_MAX_SECS: u64 = 86_400;
+
+/// Where a release mode came from (P12), first match wins: the owner's
+/// request (`blut host presence set --release`), the trigger in force, the
+/// profile in force, else `[presence] release`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseSource {
+    /// `blut host presence set --release`.
+    Request,
+    /// `[[presence.triggers]] release` of the trigger in force.
+    Trigger,
+    /// `release` of the profile in force.
+    Profile,
+    /// `[presence] release`.
+    Default,
+}
+
+impl ReleaseSource {
+    /// The name the reports print.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReleaseSource::Request => "request",
+            ReleaseSource::Trigger => "trigger",
+            ReleaseSource::Profile => "profile",
+            ReleaseSource::Default => "default",
+        }
+    }
+}
 
 /// `[presence.freeze]`: what the presence tick may freeze (S2c-tick-freeze).
 #[non_exhaustive]
@@ -424,6 +474,12 @@ pub struct PresenceConfig {
     /// exit when a profile takes the GPU away, before it is killed (default
     /// 120; docs/HOST_SCHEDULING.md, PT-GPU).
     pub preempt_grace_secs: u64,
+    /// How a profile takes the GPU back when nothing more specific says
+    /// (default `graceful`; docs/PARTICIPATION.md P12, PT-REL).
+    pub release: ReleaseMode,
+    /// A drain (`next-checkpoint`) still pending after this long becomes
+    /// `graceful` (default 1800, 60 to 86400).
+    pub drain_max_secs: u64,
 }
 
 impl Default for PresenceConfig {
@@ -447,6 +503,8 @@ impl Default for PresenceConfig {
             freeze: FreezeConfig::default(),
             slice: None,
             preempt_grace_secs: DEFAULT_PREEMPT_GRACE_SECS,
+            release: ReleaseMode::Graceful,
+            drain_max_secs: DEFAULT_DRAIN_MAX_SECS,
         }
     }
 }
@@ -490,6 +548,39 @@ impl PresenceConfig {
         [("present", &self.present), ("away", &self.away)]
             .into_iter()
             .chain(self.named.iter().map(|(n, p)| (n.as_str(), p)))
+    }
+
+    /// The profile called `name`: `present`, `away` or a named one.
+    pub fn profile_named(&self, name: &str) -> Option<&PresenceProfile> {
+        self.profiles().find(|(n, _)| *n == name).map(|(_, p)| p)
+    }
+
+    /// The release mode in force and where it came from (P12), first match
+    /// wins: `request` (the override's `--release`), the trigger in force
+    /// (`trigger`: its name and the profile it selects), `profile` (the
+    /// profile in force), else `[presence] release`.
+    pub fn release_mode(
+        &self,
+        request: Option<ReleaseMode>,
+        trigger: Option<(&str, &str)>,
+        profile: &PresenceProfile,
+    ) -> (ReleaseMode, ReleaseSource) {
+        if let Some(mode) = request {
+            return (mode, ReleaseSource::Request);
+        }
+        let from_trigger = trigger.and_then(|(name, selects)| {
+            self.triggers
+                .iter()
+                .find(|t| t.name == name && t.profile == selects)
+                .and_then(|t| t.release)
+        });
+        if let Some(mode) = from_trigger {
+            return (mode, ReleaseSource::Trigger);
+        }
+        match profile.release {
+            Some(mode) => (mode, ReleaseSource::Profile),
+            None => (self.release, ReleaseSource::Default),
+        }
     }
 
     /// Parse the body of a `[presence]` table (the keys, without the
@@ -543,6 +634,8 @@ struct Raw {
     freeze: RawFreeze,
     slice: Option<String>,
     preempt_grace_secs: u64,
+    release: Option<String>,
+    drain_max_secs: u64,
 }
 
 impl Default for Raw {
@@ -564,8 +657,23 @@ impl Default for Raw {
             freeze: RawFreeze::default(),
             slice: None,
             preempt_grace_secs: d.preempt_grace_secs,
+            release: None,
+            drain_max_secs: d.drain_max_secs,
         }
     }
+}
+
+/// A `release` value: `next-checkpoint`, `graceful` or `now`.
+fn parse_release(table: &str, value: &str) -> Result<ReleaseMode, String> {
+    value.parse().map_err(|_| {
+        refusal(
+            table,
+            format!(
+                "release = {value:?} is not a release mode: write next-checkpoint (stop at the \
+                 next checkpoint), graceful (checkpoint and exit now) or now (kill at once)"
+            ),
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -628,6 +736,7 @@ struct RawProfile {
     gpu: Option<toml::Value>,
     gpu_hold: Option<RawGpuHold>,
     freeze_batch: bool,
+    release: Option<String>,
     ci: Option<CapacityConfig>,
     batch: Option<CapacityConfig>,
     /// Refused when present: interactive work is never capped.
@@ -651,6 +760,8 @@ struct RawTrigger {
     above_mib: Option<f64>,
     #[serde(default)]
     ignore: Option<Vec<String>>,
+    #[serde(default)]
+    release: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -747,6 +858,23 @@ impl Raw {
                 ),
             ));
         }
+        if !(MIN_DRAIN_MAX_SECS..=MAX_DRAIN_MAX_SECS).contains(&self.drain_max_secs) {
+            return Err(refusal(
+                T,
+                format!(
+                    "drain_max_secs = {} must be {MIN_DRAIN_MAX_SECS} to {MAX_DRAIN_MAX_SECS}: \
+                     how long a job may take to reach its next checkpoint before it is asked \
+                     to stop at once",
+                    self.drain_max_secs
+                ),
+            ));
+        }
+        let release = self
+            .release
+            .as_deref()
+            .map(|r| parse_release(T, r))
+            .transpose()?
+            .unwrap_or_default();
         let mut profiles = self.profiles;
         let present = profiles
             .remove("present")
@@ -798,6 +926,23 @@ impl Raw {
             }
             named.insert(name.clone(), raw.check(&name)?);
         }
+        for (i, trigger) in triggers.iter().enumerate() {
+            let takes_gpu = match trigger.profile.as_str() {
+                "present" => present.caps_gpu(),
+                "away" => away.caps_gpu(),
+                name => named.get(name).is_some_and(PresenceProfile::caps_gpu),
+            };
+            if trigger.release.is_some() && !takes_gpu {
+                return Err(refusal(
+                    &format!("[[presence.triggers]] {i}"),
+                    format!(
+                        "release says how the trigger takes the GPU back, and its profile `{}` \
+                         takes none: set gpu in [presence.profiles.{}], or leave release out",
+                        trigger.profile, trigger.profile
+                    ),
+                ));
+            }
+        }
         let freezes = named.values().any(|p: &PresenceProfile| p.freeze_batch);
         let mut present_if = Vec::new();
         for (i, entry) in self.present_if.into_iter().enumerate() {
@@ -833,6 +978,8 @@ impl Raw {
             freeze,
             slice: self.slice,
             preempt_grace_secs: self.preempt_grace_secs,
+            release,
+            drain_max_secs: self.drain_max_secs,
         })
     }
 }
@@ -945,6 +1092,22 @@ impl RawProfile {
                 "caps without classes cap nothing: name the classes (ci, batch)",
             ));
         }
+        let release = self
+            .release
+            .as_deref()
+            .map(|r| parse_release(t, r))
+            .transpose()?;
+        let caps_gpu = caps.gpu.is_some()
+            || class_caps
+                .values()
+                .any(|c: &CapacityConfig| c.gpu.is_some());
+        if release.is_some() && !caps_gpu {
+            return Err(refusal(
+                t,
+                "release says how the profile takes the GPU back, and it takes none: set gpu \
+                 (false, or a number of GPUs), or leave release out",
+            ));
+        }
         Ok(PresenceProfile {
             classes,
             caps,
@@ -955,6 +1118,7 @@ impl RawProfile {
             }),
             class_caps,
             freeze_batch: self.freeze_batch,
+            release,
         })
     }
 }
@@ -1055,11 +1219,17 @@ impl RawTrigger {
         if name.trim().is_empty() {
             return Err(refusal(t, "name must not be empty"));
         }
+        let release = self
+            .release
+            .as_deref()
+            .map(|r| parse_release(t, r))
+            .transpose()?;
         Ok(Trigger {
             name,
             source,
             profile: self.profile,
             linger_secs: self.linger_secs,
+            release,
         })
     }
 }
@@ -1239,6 +1409,134 @@ mod tests {
             let err = parse(&format!("[presence]\npreempt_grace_secs = {bad}\n")).unwrap_err();
             assert!(err.contains("preempt_grace_secs"), "{err}");
         }
+    }
+
+    #[test]
+    fn release_defaults_to_graceful_and_drain_max_is_bounded() {
+        let cfg = parse("[presence]\ntick_secs = 5\n").unwrap();
+        assert_eq!(cfg.release, ReleaseMode::Graceful);
+        assert_eq!(cfg.drain_max_secs, DEFAULT_DRAIN_MAX_SECS);
+        let cfg =
+            parse("[presence]\nrelease = \"next-checkpoint\"\ndrain_max_secs = 60\n").unwrap();
+        assert_eq!(cfg.release, ReleaseMode::NextCheckpoint);
+        assert_eq!(cfg.drain_max_secs, 60);
+        for bad in ["59", "86401", "0"] {
+            let err = parse(&format!("[presence]\ndrain_max_secs = {bad}\n")).unwrap_err();
+            assert!(
+                err.contains("drain_max_secs") && err.contains("60 to 86400"),
+                "{err}"
+            );
+            assert!(err.contains(DOCS), "{err}");
+        }
+    }
+
+    /// The owner's machine (the GPU handoff contract of 2026-12-23).
+    const OWNER: &str = r#"
+[presence]
+no_session = "away"
+release = "next-checkpoint"
+[presence.profiles.present]
+classes = ["batch"]
+gpu = false
+[presence.profiles.game]
+classes = ["batch"]
+gpu = false
+release = "now"
+[[presence.triggers]]
+source = "gamemode"
+profile = "game"
+linger_secs = 60
+[presence.profiles.away]
+"#;
+
+    #[test]
+    fn the_release_mode_is_the_request_then_the_trigger_then_the_profile_then_the_default() {
+        let cfg = parse(OWNER).unwrap();
+        assert_eq!(cfg.named["game"].release, Some(ReleaseMode::Now));
+        assert_eq!(cfg.present.release, None);
+        let present = &cfg.present;
+        let game = &cfg.named["game"];
+        assert_eq!(
+            cfg.release_mode(None, None, present),
+            (ReleaseMode::NextCheckpoint, ReleaseSource::Default)
+        );
+        assert_eq!(
+            cfg.release_mode(None, Some(("gamemode", "game")), game),
+            (ReleaseMode::Now, ReleaseSource::Profile)
+        );
+        assert_eq!(
+            cfg.release_mode(
+                Some(ReleaseMode::Graceful),
+                Some(("gamemode", "game")),
+                game
+            ),
+            (ReleaseMode::Graceful, ReleaseSource::Request)
+        );
+        let with_trigger = parse(&OWNER.replace(
+            "linger_secs = 60",
+            "linger_secs = 60\nrelease = \"graceful\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            with_trigger.triggers[0].release,
+            Some(ReleaseMode::Graceful)
+        );
+        assert_eq!(
+            with_trigger.release_mode(None, Some(("gamemode", "game")), game),
+            (ReleaseMode::Graceful, ReleaseSource::Trigger)
+        );
+        // Another trigger's name, or the same name selecting another
+        // profile, is not this trigger.
+        assert_eq!(
+            with_trigger
+                .release_mode(None, Some(("gamemode", "present")), present)
+                .1,
+            ReleaseSource::Default
+        );
+        assert!(cfg.profile_named("game").is_some());
+        assert!(cfg.profile_named("away").is_some());
+        assert!(cfg.profile_named("lunch").is_none());
+    }
+
+    #[test]
+    fn bad_release_modes_are_refused() {
+        for (text, want) in [
+            ("[presence]\nrelease = \"soon\"\n", "is not a release mode"),
+            ("[presence]\nrelease = \"Now\"\n", "is not a release mode"),
+            (
+                "[presence.profiles.present]\nclasses = [\"batch\"]\ngpu = 0\nrelease = \"later\"\n",
+                "is not a release mode",
+            ),
+            (
+                "[presence.profiles.present]\nclasses = [\"batch\"]\ncpu = \"40%\"\nrelease = \"now\"\n",
+                "it takes none",
+            ),
+            (
+                "[presence.profiles.away]\nrelease = \"now\"\n",
+                "it takes none",
+            ),
+            (
+                "[presence.profiles.game]\nclasses = [\"batch\"]\ngpu = false\n\
+                 [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\nrelease = \"asap\"\n",
+                "is not a release mode",
+            ),
+            (
+                "[presence.profiles.game]\nclasses = [\"batch\"]\ncpu = \"10%\"\n\
+                 [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\nrelease = \"now\"\n",
+                "its profile `game` takes none",
+            ),
+        ] {
+            let err = parse(text).expect_err(text);
+            assert!(err.contains(want), "{text}: {err}");
+            assert!(err.contains(DOCS), "{text}: {err}");
+        }
+        // A class's own GPU sub-cap takes the GPU too.
+        let sub = parse(
+            "[presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\nbatch = { gpu = 0 }\n\
+             release = \"next-checkpoint\"\n",
+        )
+        .unwrap();
+        assert_eq!(sub.present.release, Some(ReleaseMode::NextCheckpoint));
     }
 
     #[test]

@@ -19,6 +19,10 @@ pub(super) struct AdmissionRequest {
     /// ([`Stage::preemptible`](crate::framework::stage::Stage::preemptible));
     /// its ticket says so.
     pub(super) preemptible: bool,
+    /// It can also stop at its next checkpoint when asked
+    /// ([`Stage::drains`](crate::framework::stage::Stage::drains)), with a
+    /// checkpoint slot to stop into; its ticket says so.
+    pub(super) drain: bool,
 }
 
 impl AdmissionRequest {
@@ -66,6 +70,7 @@ impl AdmissionRequest {
                 host_needs,
                 host_label,
                 preemptible: false,
+                drain: false,
             });
         }
         let base_bytes = profile.map_or_else(
@@ -98,6 +103,7 @@ impl AdmissionRequest {
             host_needs,
             host_label,
             preemptible: false,
+            drain: false,
         })
     }
 
@@ -177,6 +183,7 @@ impl AdmissionRequest {
             host_needs: needs.clone(),
             host_label,
             preemptible: false,
+            drain: false,
         })
     }
 
@@ -191,6 +198,12 @@ impl AdmissionRequest {
             env.node_cpu_admission,
         )?;
         request.preemptible = task.stage.preemptible_erased(&task.args);
+        // Only a stage that gets its handoff files can drain: it drains, and
+        // it has a checkpoint slot (executor::release::ReleaseWatch).
+        request.drain = request.preemptible
+            && env.checkpoint_root.is_some()
+            && task.stage.checkpoint_slot_erased(&task.args)
+            && task.stage.drains_erased(&task.args);
         Ok(request)
     }
 
