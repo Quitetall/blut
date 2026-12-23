@@ -1184,6 +1184,9 @@ These risks remain:
     `impl AdmittedJob` only in `cloud/classes.rs` and there; an
     `impl Vocabulary` only in the files it lists (none ships yet). A file
     that needs one adds itself to the list, where review sees it.
+  - No engine source but `custody::markers` spells a class key, so the
+    registry and partitions cannot keep a copy of the classifier; each
+    caller answers the whole marker table as it does.
   - Every `Authorities` implementation passes
     `custody::conformance::names_in_misses`: it finds a record by each of
     `custody::record_spellings` (§3.3 item 5).

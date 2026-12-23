@@ -91,11 +91,9 @@ mod tests {
 
     use super::marked;
 
-    /// E5: the registry, partitions and the launch judge share this rule,
-    /// and it fails closed.
-    #[test]
-    fn one_marker_classifier() {
-        let rows = [
+    /// The E5 table: each value, and whether it is marked.
+    fn rows() -> Vec<(serde_json::Value, bool)> {
+        vec![
             // restricted / clinical: anything but false marks.
             (json!({"restricted": true}), true),
             (json!({"restricted": "yes"}), true),
@@ -154,8 +152,14 @@ mod tests {
             (json!("restricted"), false),
             (json!(null), false),
             (json!([true, 1, "clinical"]), false),
-        ];
-        let wrong: Vec<String> = rows
+        ]
+    }
+
+    /// E5: the registry, partitions and the launch judge share this rule,
+    /// and it fails closed.
+    #[test]
+    fn one_marker_classifier() {
+        let wrong: Vec<String> = rows()
             .iter()
             .filter(|(value, want)| marked(value) != *want)
             .map(|(value, want)| format!("{value} should be marked: {want}"))
@@ -164,17 +168,55 @@ mod tests {
     }
 
     /// `export::args_marked`, the registry's metadata rule and the
-    /// partition rule are this classifier, not copies of it.
+    /// partition rule are this classifier, not copies of it: each answers
+    /// the whole E5 table as it does, and no shipped engine source but this
+    /// one spells a class key, which a copy would have to. (The sidecars'
+    /// status lines carry a `data_class` field of their own.)
     #[test]
     fn the_registry_asks_this_classifier() {
-        let value = json!({"classification": true});
-        assert!(crate::export::args_marked(&value));
-        assert!(crate::dataset_registry::metadata_restricted(Some(
-            &value.to_string()
-        )));
-        assert!(crate::config::partition::partition_args_are_restricted(
-            &value,
-            &crate::tenant::Tenant::default()
-        ));
+        let tenant = crate::tenant::Tenant::default();
+        let mut wrong = Vec::new();
+        for (value, want) in rows() {
+            let answers = [
+                ("export::args_marked", crate::export::args_marked(&value)),
+                (
+                    "dataset_registry::metadata_restricted",
+                    crate::dataset_registry::metadata_restricted(Some(&value.to_string())),
+                ),
+                (
+                    "partition_args_are_restricted",
+                    crate::config::partition::partition_args_are_restricted(&value, &tenant),
+                ),
+            ];
+            for (who, answer) in answers {
+                if answer != want {
+                    wrong.push(format!("{who}: {value} should be marked: {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        use crate::export::token::source_guard;
+        let watch = source_guard::Watch {
+            literals: &["data_class", "security_class", "access_class"],
+            ..source_guard::Watch::default()
+        };
+        let mut spelled = Vec::new();
+        for (file, ast) in source_guard::sources() {
+            if !file.starts_with("src/") {
+                continue;
+            }
+            for what in source_guard::uses(&ast, watch) {
+                spelled.push(format!("{file}: {what}"));
+            }
+        }
+        assert_eq!(
+            spelled,
+            [
+                "src/custody/markers.rs: \"access_class\"",
+                "src/custody/markers.rs: \"data_class\"",
+                "src/custody/markers.rs: \"security_class\"",
+            ]
+        );
     }
 }

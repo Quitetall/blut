@@ -618,3 +618,63 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         ),
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// [`EXPORT_COMMANDS`] is every `blut export` command the governing doc
+    /// names, and no other, each once. None leaves the box: `why`, `audit`
+    /// and `open-root list` are the owner's views, the rest local writes.
+    /// A command that exists already is classified alike in
+    /// [`CLI_COMMANDS`].
+    #[test]
+    fn export_commands_are_the_docs_and_stay_local() {
+        let doc = include_str!("../../docs/EXPORT_BOUNDARY.md");
+        let word = |text: &str| -> String {
+            text.chars()
+                .take_while(|c| c.is_ascii_lowercase() || matches!(c, '-' | '|'))
+                .collect()
+        };
+        let mut named = BTreeSet::new();
+        for (at, _) in doc.match_indices("blut export ") {
+            let rest = &doc[at + "blut export ".len()..];
+            let verbs = word(rest);
+            for verb in verbs.split('|').filter(|verb| !verb.is_empty()) {
+                if verb == "open-root" {
+                    let after = rest[verbs.len()..].trim_start();
+                    for sub in word(after).split('|') {
+                        named.insert(format!("export open-root {sub}"));
+                    }
+                } else {
+                    named.insert(format!("export {verb}"));
+                }
+            }
+        }
+        let table: BTreeSet<String> = EXPORT_COMMANDS
+            .iter()
+            .map(|(command, _)| command.to_string())
+            .collect();
+        assert_eq!(table.len(), EXPORT_COMMANDS.len(), "a command twice");
+        assert_eq!(
+            table, named,
+            "the doc and EXPORT_COMMANDS name other commands"
+        );
+        let views = ["export why", "export audit", "export open-root list"];
+        for (command, class) in EXPORT_COMMANDS {
+            let Local(why) = class else {
+                panic!("{command} must be local: {class:?}");
+            };
+            assert_eq!(
+                views.contains(command),
+                !why.starts_with("a local write"),
+                "{command}: {why}"
+            );
+            if let Some((_, cli)) = CLI_COMMANDS.iter().find(|(c, _)| c == command) {
+                assert_eq!(cli, class, "{command}");
+            }
+        }
+    }
+}
