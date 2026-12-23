@@ -950,6 +950,8 @@ impl Fake {
                 ("lighthouse_00001_.png".to_string(), b"\x89PNG one".to_vec()),
                 ("lighthouse_00002_.png".to_string(), b"\x89PNG two".to_vec()),
                 (ODD.to_string(), b"\x89PNG odd".to_vec()),
+                (PERSIAN.to_string(), b"\x89PNG persian".to_vec()),
+                (ASTRONAUT.to_string(), b"\x89PNG astronaut".to_vec()),
             ]),
             seen: Mutex::new(Seen::default()),
         })
@@ -1021,6 +1023,12 @@ const HALF: &str = "half.png";
 /// An output whose name holds a text-direction override: not a plain name,
 /// and not text to print as it is.
 const ODD: &str = "odd\u{202e}gnp.png";
+/// Outputs named after a prefix a person typed, with the joiners ordinary
+/// text needs: Persian ("I want"), whose spelling needs the zero-width
+/// non-joiner, and the astronaut emoji, a woman and a rocket joined by the
+/// zero-width joiner.
+const PERSIAN: &str = "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}_00001_.png";
+const ASTRONAUT: &str = "\u{1f469}\u{200d}\u{1f680}_00001_.png";
 
 async fn fake_view(
     State(fake): State<Arc<Fake>>,
@@ -1765,9 +1773,11 @@ async fn a_file_cut_off_half_written_is_removed() {
     assert!(!out.exists(), "the run left what it made");
 }
 
-/// A file name from the server that would reorder or hide text where it is
+/// A file name from the server that would reorder its text where it is
 /// shown (a text-direction override makes `invoice\u{202e}fdp.exe` look
-/// like `invoiceexe.pdf`), or that starts with `-` and would be read as an
+/// like `invoiceexe.pdf`), that holds a character that only hides (a
+/// zero-width space, a tag character, a soft hyphen: each makes a name that
+/// looks like `a.png`), or that starts with `-` and would be read as an
 /// option, is not a plain name: the run is refused before any file is
 /// fetched, nothing is made here, and the message escapes the name.
 #[tokio::test]
@@ -1778,6 +1788,8 @@ async fn a_servers_file_name_that_reorders_hides_or_looks_like_an_option_is_refu
         ("a\u{200b}b.png", "a\\u{200b}b.png"),
         ("\u{feff}z.png", "\\u{feff}z.png"),
         ("x\u{2066}y.png", "x\\u{2066}y.png"),
+        ("a\u{e0041}.png", "a\\u{e0041}.png"),
+        ("a\u{ad}.png", "a\\u{ad}.png"),
         ("-rf.png", "-rf.png"),
     ] {
         let fake = Fake::new(Script::Success {
@@ -1805,6 +1817,41 @@ async fn a_servers_file_name_that_reorders_hides_or_looks_like_an_option_is_refu
         assert!(!unsafe_on_a_terminal(&shown), "{shown:?}");
         assert_eq!(fake.seen(|s| s.views.len()), 0, "{name:?}");
         assert!(!out.exists(), "{name:?}");
+    }
+}
+
+/// ComfyUI names an output after the prefix a person typed, and ordinary
+/// text holds joiners: Persian spelling needs the zero-width non-joiner, and
+/// an emoji sequence the zero-width joiner. Such a name is a plain name: the
+/// file is fetched under it, and the record lists it as the server gave it.
+#[tokio::test]
+async fn a_servers_file_name_with_the_joiners_ordinary_text_needs_is_fetched() {
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: json!({"9": {"images": [
+            {"filename": PERSIAN, "subfolder": "", "type": "output"},
+            {"filename": ASTRONAUT, "subfolder": "", "type": "output"}]}}),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    let result = run_here(
+        &server,
+        &out,
+        Duration::from_secs(60),
+        Limits::default(),
+        never(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fake.seen(|s| s.views.len()), 2);
+    assert_eq!(result.files.len(), 2);
+    for (file, name) in result.files.iter().zip([PERSIAN, ASTRONAUT]) {
+        assert_eq!(file.filename, name);
+        assert_eq!(file.path, format!("9/{name}"));
+        let bytes = std::fs::read(out.join("9").join(name)).unwrap();
+        assert_eq!(bytes, fake.files[name]);
+        assert_eq!(file.sha256, sha256(&bytes));
     }
 }
 

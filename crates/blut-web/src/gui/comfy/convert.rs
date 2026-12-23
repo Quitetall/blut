@@ -57,7 +57,6 @@ use serde::Serialize;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use super::cli::is_unsafe;
 use super::client::ServerUrl;
 use crate::gui::types::{
     COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, FileKind, Imported, Severity,
@@ -226,18 +225,72 @@ fn quoted(text: &str) -> String {
 
 /// Whether `name` is a plain base name: not empty, at most 255 bytes, not
 /// `.` or `..`, not starting with `-` (a file name read as an option), and
-/// free of `/`, `\` and every [unsafe character](is_unsafe): a control
-/// character, or one that reorders or hides the text around it, such as a
-/// text-direction override that makes `invoice\u{202e}fdp.exe` look like
-/// `invoiceexe.pdf`. Node ids name output folders and the server names
-/// output files, so both must be plain names.
+/// free of `/`, `\` and every [refused character](is_refused_in_a_name),
+/// such as a text-direction override that makes `invoice\u{202e}fdp.exe`
+/// look like `invoiceexe.pdf`. Node ids name output folders and the server
+/// names output files, so both must be plain names.
+///
+/// A plain name can still look like another: letters of two scripts can
+/// look the same, and so can a name with a joiner or a variation selector
+/// where it changes nothing. What it cannot do is reorder its own text, as
+/// an override does to fake an extension, or hold a character that only
+/// hides.
 pub fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name != "."
         && name != ".."
         && !name.starts_with('-')
-        && !name.chars().any(|c| c == '/' || c == '\\' || is_unsafe(c))
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || is_refused_in_a_name(c))
+}
+
+/// Whether `c` is refused in a [plain name](is_plain_name):
+///
+/// - a control character, or a line or paragraph separator;
+/// - a character that reorders the text around it: the bidirectional marks,
+///   embeddings, overrides and isolates (U+061C, U+200E, U+200F,
+///   U+202A–U+202E, U+2066–U+2069);
+/// - an invisible character that no script's spelling needs: Unicode's
+///   default-ignorable code points (the zero-width space, the word joiner
+///   and the invisible operators, the soft hyphen, the Hangul and Khmer
+///   fillers, the deprecated format characters, the tag characters, the
+///   byte-order mark, and those not yet assigned), and the interlinear
+///   annotation marks.
+///
+/// Every [unsafe character](super::cli::is_unsafe) is refused but two, the
+/// zero-width non-joiner and joiner. They and the other default-ignorable
+/// joiners and selectors that ordinary text needs are allowed: the
+/// zero-width non-joiner and joiner (U+200C, U+200D: Persian and Indic
+/// spelling, emoji sequences such as the astronaut U+1F469 U+200D U+1F680),
+/// the variation selectors (U+FE00–U+FE0F and U+E0100–U+E01EF: emoji and
+/// ideographic variants), the Mongolian free variation selectors and vowel
+/// separator (U+180B–U+180F) and the combining grapheme joiner (U+034F).
+/// ComfyUI names an output after the prefix a person typed, so such a name
+/// is a person's text; where it is printed here it is escaped like all text
+/// from the server.
+pub fn is_refused_in_a_name(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{200B}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E00FF}'
+                | '\u{E01F0}'..='\u{E0FFF}'
+        )
 }
 
 // ── import ──────────────────────────────────────────────────────────
@@ -664,8 +717,8 @@ fn check_prompt<'a>(prompt: &'a Value, report: &mut dyn FnMut(Problem<'a>)) {
                 Some(id),
                 None,
                 "the node id is not a plain name (no `/`, `\\`, `..`, leading `-`, control \
-                 character or text-direction or zero-width character): it names the folder \
-                 the node's outputs are fetched into"
+                 character, text-direction character or invisible character): it names the \
+                 folder the node's outputs are fetched into"
                     .to_string(),
             ));
         }
@@ -1644,6 +1697,18 @@ mod tests {
             "a b.png",
             "a-b.png",
             "é.png",
+            // What a person may type as ComfyUI's filename prefix: Persian
+            // with the zero-width non-joiner its spelling needs, emoji
+            // joined by the zero-width joiner (the astronaut), with the
+            // emoji variation selector (the heart, the rainbow flag), a
+            // Devanagari conjunct held apart by a joiner, and Mongolian
+            // with its vowel separator.
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}_00001_.png",
+            "\u{1f469}\u{200d}\u{1f680}_00001_.png",
+            "\u{2764}\u{fe0f}.png",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}.png",
+            "\u{915}\u{94d}\u{200d}\u{937}.png",
+            "\u{182c}\u{1820}\u{1837}\u{180e}\u{1820}.png",
         ] {
             assert!(is_plain_name(good), "{good}");
         }
@@ -1671,10 +1736,45 @@ mod tests {
             "\u{feff}z",
             "a\u{2028}b",
             "a\u{fff9}b",
+            // Characters that only hide: next to `a.png`, each of these
+            // names would look the same. The soft hyphen, tag characters,
+            // the Hangul fillers, a deprecated format character, an
+            // invisible operator, a Khmer inherent vowel, a shorthand
+            // format control and a musical one.
+            "a\u{ad}.png",
+            "a\u{e0041}.png",
+            "\u{e0001}a.png",
+            "a\u{e007f}.png",
+            "a\u{3164}.png",
+            "a\u{ffa0}.png",
+            "\u{115f}a.png",
+            "a\u{206a}.png",
+            "a\u{2062}.png",
+            "a\u{17b4}.png",
+            "a\u{1bca0}.png",
+            "a\u{1d173}.png",
         ] {
             assert!(!is_plain_name(bad), "{bad:?}");
         }
         assert!(!is_plain_name(&"x".repeat(256)));
+    }
+
+    /// A plain name refuses every character a terminal is not shown raw
+    /// (`cli::is_unsafe`) but the two joiners, which ordinary text needs and
+    /// which are escaped wherever a name is printed.
+    #[test]
+    fn a_plain_name_refuses_what_is_unsafe_to_print_but_the_joiners() {
+        use super::super::cli::is_unsafe;
+        let joiners = ['\u{200c}', '\u{200d}'];
+        for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            if is_unsafe(c) && !joiners.contains(&c) {
+                assert!(is_refused_in_a_name(c), "U+{:04X}", u32::from(c));
+            }
+        }
+        for c in joiners {
+            assert!(is_unsafe(c) && !is_refused_in_a_name(c));
+            assert!(is_plain_name(&format!("a{c}b.png")));
+        }
     }
 
     /// `name_values`, copied for comparing.

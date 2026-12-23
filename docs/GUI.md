@@ -326,11 +326,20 @@ is ComfyUI's.
    `status_str` is `error` (exit 1).
 3. Fetch each output with `GET /view?filename&subfolder&type` into
    `<out>/<node_id>/`. The server is not trusted for file names: only a plain
-   base name is accepted, with no leading `-` and no character that reorders
-   or hides text (a text-direction override, a zero-width character, the
-   byte-order mark). Nor for amounts: one run fetches at most 10,000
-   files (more are refused before the first is fetched) and 16 GiB over all
-   of them.
+   base name is accepted, with no leading `-`, no character that reorders
+   text (the text-direction marks, overrides and isolates) and no invisible
+   character that only hides (the zero-width space, the soft hyphen, the tag
+   characters, the fillers, the byte-order mark and the rest of Unicode's
+   default-ignorable characters). The joiners and selectors that ordinary
+   text needs are accepted, because ComfyUI names an output after the prefix
+   a person typed: the zero-width non-joiner and joiner (Persian and Indic
+   spelling, emoji sequences), the variation selectors, the Mongolian
+   selectors and vowel separator, and the combining grapheme joiner. A
+   plain name can still look like another (letters of two scripts, or a
+   joiner where it changes nothing); it cannot fake its extension. Nor is
+   the server trusted for amounts: one run fetches at most 10,000 files
+   (more are refused before the first is fetched) and 16 GiB over all of
+   them.
 4. Write `comfy-result.json` with the server, the prompt id, and each file with
    its SHA-256.
 
@@ -437,7 +446,9 @@ the ROADMAP's GUI status.
       the rest;
     - an execution error gives exit 1;
     - a `../` file name from the server is refused, and so is one with a
-      text-direction override, a zero-width character or a leading `-`;
+      text-direction override, a zero-width space, a tag character, a soft
+      hyphen or a leading `-`; one with the joiners Persian spelling or an
+      emoji sequence needs is fetched;
     - more output files than one run fetches are refused before any is
       fetched, and a run over its byte limit, timed out or stopped while
       fetching (a file half written included) leaves nothing it made;

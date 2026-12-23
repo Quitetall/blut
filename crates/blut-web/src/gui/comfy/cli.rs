@@ -406,10 +406,15 @@ fn usage(command: &str, why: &str) -> u8 {
 }
 
 /// Whether `c` must not reach a terminal as it is: a control character, a
-/// line or paragraph separator, or an invisible formatting character that
-/// reorders or hides the text around it (bidirectional overrides and
-/// isolates, zero-width characters, the byte-order mark). The same set as
-/// the engine's `p2p::peer_text`, which this crate does not build.
+/// line or paragraph separator, or one of these invisible formatting
+/// characters: the bidirectional marks, embeddings, overrides and isolates,
+/// which reorder the text around them; the zero-width characters, the word
+/// joiner and the invisible operators; the byte-order mark and the
+/// interlinear annotation marks. Other invisible characters (the soft
+/// hyphen, the tag characters, the fillers) are printed as they are: they
+/// neither move the cursor nor reorder text. The same set as the engine's
+/// `p2p::peer_text`, which this crate does not build. A plain name refuses
+/// more ([`super::convert::is_refused_in_a_name`]).
 pub fn is_unsafe(c: char) -> bool {
     c.is_control()
         || matches!(

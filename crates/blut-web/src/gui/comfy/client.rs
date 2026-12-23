@@ -16,11 +16,11 @@
 //! 3. `GET /view?filename&subfolder&type` for each output file, into
 //!    `<out>/<node id>/<file name>`. The server is not trusted for names:
 //!    every node must be one of the prompt's and every file name a plain base
-//!    name ([`is_plain_name`]: no path, no leading `-`, nothing that reorders
-//!    or hides text), all checked before the first file is fetched. Nor for
-//!    amounts: one run fetches at most [`Limits::max_files`] files (also
-//!    checked before the first) and [`Limits::max_bytes`] bytes over all of
-//!    them.
+//!    name ([`is_plain_name`]: no path, no leading `-`, no character that
+//!    reorders text or only hides), all checked before the first file is
+//!    fetched. Nor for amounts: one run fetches at most
+//!    [`Limits::max_files`] files (also checked before the first) and
+//!    [`Limits::max_bytes`] bytes over all of them.
 //! 4. `<out>/comfy-result.json` ([`RESULT_SCHEMA`]): the server, the prompt
 //!    id, and each file with its size and SHA-256.
 //!

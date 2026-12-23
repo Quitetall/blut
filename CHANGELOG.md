@@ -436,10 +436,20 @@ depend on this crate.
   rest (the command's "refused, N problems" and the route's message still
   count them all), and the file is parsed once. And a plain name, which a
   server's output file and a prompt's node id must be, now also refuses a
-  leading `-` and every character that reorders or hides text
-  (text-direction overrides and isolates, zero-width characters, the
+  leading `-`, every character that reorders text (the text-direction
+  marks, overrides and isolates) and every invisible character that only
+  hides (Unicode's default-ignorable characters, such as the zero-width
+  space, the soft hyphen, the tag characters, the fillers and the
   byte-order mark): a server could name an output `invoice\u{202e}fdp.exe`,
-  written to disk under that name and shown as `invoiceexe.pdf`.
+  written to disk under that name and shown as `invoiceexe.pdf`, or
+  `a\u{e0041}.png` beside `a.png`. The joiners and selectors ordinary text
+  needs stay allowed, since ComfyUI names an output after the prefix a
+  person typed: the zero-width non-joiner and joiner (Persian and Indic
+  spelling, emoji sequences such as the astronaut), the variation
+  selectors, the Mongolian selectors and vowel separator, and the
+  combining grapheme joiner. A plain name can still look like another
+  (letters of two scripts, or a joiner where it changes nothing); it cannot
+  fake its extension.
 - **Accepting a rotated p2p key by hand needs a fingerprint read on that
   machine, pins the key inputs are sealed to, and is offered only for a
   hand-over the node's own key signed, while its key keeps its trust.**
