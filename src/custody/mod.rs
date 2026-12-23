@@ -243,8 +243,8 @@ pub trait Authorities {
     /// [`record_spellings`] gives for it: its name, its name before `@`,
     /// its id, each source id it declares and the base name of its path,
     /// matched without case at word boundaries, multi-word names included
-    /// (§3.3 item 5). [`conformance::names_in_misses`] checks an
-    /// implementation against that rule.
+    /// (§3.3 item 5). The test-only `custody::conformance::names_in_misses`
+    /// checks an implementation against that rule.
     fn names_in(&self, text: &str) -> crate::error::Result<Vec<NameMatch>>;
 }
 

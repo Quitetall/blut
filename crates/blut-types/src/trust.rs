@@ -1218,6 +1218,18 @@ mod tests {
             reasons: vec![],
         })
         .unwrap();
+        // A tightening that gives no reasons, then an owner's Rejudged{open}:
+        // the log is refused, and were it read, the tightening is hard.
+        let silent_then_rejudged = [
+            serde_json::to_string(&LogEntry::Tightened {
+                at_unix: 1,
+                cause: Cause::Spawn { seq: 1 },
+                reasons: vec![],
+            })
+            .unwrap(),
+            rejudged.clone(),
+        ]
+        .join("\n");
         let case =
             |record, tenant, log, validated| custody_of(record, tenant, log, validated, &now);
         let good = case(
@@ -1329,6 +1341,15 @@ mod tests {
                     Text(&old_judge),
                     Text("research/dev"),
                     Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "a tightening without reasons, then rejudged open",
+                case(
+                    Text(&open),
+                    Text("research/dev"),
+                    Text(&silent_then_rejudged),
                     Text(&good_validated),
                 ),
             ),

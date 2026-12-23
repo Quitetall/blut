@@ -322,7 +322,8 @@ pub(crate) mod source_guard {
             }
         }
         attrs.iter().any(|attr| {
-            attr.path().is_ident("cfg") && attr.parse_args::<syn::Meta>().is_ok_and(|m| test_only(&m))
+            attr.path().is_ident("cfg")
+                && attr.parse_args::<syn::Meta>().is_ok_and(|m| test_only(&m))
         })
     }
 
@@ -463,7 +464,12 @@ pub(crate) mod source_guard {
         let watch = Watch {
             idents: &["admitted_by_the_boundary", "serialize_class"],
             traits: &["Vocabulary", "AdmittedJob"],
-            literals: &["data_class", "access_class", "security_class", "classification"],
+            literals: &[
+                "data_class",
+                "access_class",
+                "security_class",
+                "classification",
+            ],
         };
         let found: Vec<String> = uses(&ast, watch).into_iter().collect();
         assert_eq!(
