@@ -1826,13 +1826,14 @@ anything is written for the new job:
    directory for each victim it cancels, and returns them. With
    `cancel_running = false` a running victim (one holding a lease, or a job
    that runs between nodes) is only reported (`cancelled: false`).
-2. `broker::supersede::cancel_victims` runs on the launch's runtime after the
+2. `broker::supersede::cancel_victims` runs on a thread of its own after the
    lock is released. For each victim it records
    `cancel_origin.json = {origin: "supersede", by_job}`, then calls
    `jobs::cancel_job`, which SIGTERMs the driver and stops the systemd units,
    cgroup leaves and Slurm jobs its stages left behind, including those of a
    driver that was SIGKILLed. blut-gha reads the origin and never re-tickets
-   the job.
+   the job. The launch waits for this cancel before it ends (at most 60 s a
+   victim), so a launch whose own job ends first still finishes it.
 3. Each poll of a waiting ticket calls `broker::supersede::check`: a ticket
    whose job has a marker is withdrawn, and its node is refused with
    `host ledger: superseded: ...`. A waiting victim therefore never starts,

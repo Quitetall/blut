@@ -190,6 +190,14 @@ depend on this crate.
   `blut-dsl` out of process (`POST /api/plan/star`).
 
 ### Fixed
+- **A launch that supersedes others finishes cancelling them before it
+  ends.** The cancel ran as a task on the launch's own runtime, so a launch
+  whose job ended first (a quick job, or one that failed) took it down: the
+  running victim got its SIGTERM, but the units its stages left were never
+  stopped and the later victims were never cancelled or told why
+  (`tests/queue_supersede.rs` failed this way in CI). The cancel now runs on
+  a thread of its own, and the launch waits for it when it ends, for at most
+  60 s a victim.
 - **CI verifies the engine chain's tarballs together.** The tarball step
   packaged `blut` alone once `blut-types` and `blut-stats` of its version
   were on crates.io, and so built it against the published crates: after

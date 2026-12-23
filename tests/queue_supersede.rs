@@ -406,6 +406,41 @@ fn a_later_generation_cancels_the_waiting_and_running_earlier_ones() {
     );
 }
 
+/// A superseding launch waits for the cancel of its victims before it ends.
+/// Its job here ends at once (capacity is two cpus, so it never waits),
+/// while stopping the running victim's unit takes 2 s (the shim's
+/// `stop-delay`). The cancel used to run on the launch's runtime and died
+/// with it: the victim's unit was never stopped (CI saw this as the first
+/// test in this file failing with no `systemctl` call at all).
+#[test]
+fn a_launch_that_ends_first_still_finishes_cancelling_its_victims() {
+    let mut s = Sandbox::new(&broker("enforce", 2));
+    let key = "k";
+    let r = "refs/heads/x";
+    std::fs::write(s.path().join("shim/stop-delay"), "2").unwrap();
+    let script = s.hold_script("old");
+    let old = s.launch("old", key, r, 1, &script);
+    wait_for("old to start", LONG, || s.started("old"));
+    let old_job = s.new_job(&[]).expect("old's job");
+    std::fs::write(s.path().join("shim/job"), &old_job).unwrap();
+    blut::jobs::record_systemd_unit(&s.jobs_dir().join(&old_job), "blut-supersede-test-old")
+        .unwrap();
+
+    let new = s.launch("new", key, r, 2, "exit 0");
+    assert!(s.wait_exit(&new, LONG).success(), "{}", tail(&new.log));
+    // Read as the new launch exits: by then its cancel has finished.
+    let calls = s.shim_calls();
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.contains(" stop ") && l.contains("blut-supersede-test-old")),
+        "the victim's unit was not stopped before the launch ended:\n{calls}"
+    );
+    assert_ne!(s.state(&old_job), "running", "{}", tail(&old.log));
+    assert_eq!(s.origin(&old_job).unwrap()["origin"], "supersede");
+    s.wait_exit(&old, LONG);
+}
+
 /// Keys carry the ref, and the ref is compared too: generation 6 on branch
 /// b supersedes nothing on branch a, and a later generation 7 on a
 /// supersedes a's generation 5 only.
@@ -516,18 +551,15 @@ fn the_orphaned_unit_of_a_killed_driver_is_stopped() {
     blut::jobs::record_systemd_unit(&dir, "blut-supersede-test-orphan").unwrap();
     std::fs::write(s.path().join("shim/job"), orphan).unwrap();
 
-    // The new job waits for the stop: a launch that ends at once may take
-    // its runtime, and the spawned cancel, down with it.
-    // `systemctl stop` names it with `.service`.
-    let stopped = s
-        .path()
-        .join("shim/stopped/blut-supersede-test-orphan.service");
-    let script = format!(
-        "i=0; while [ $i -lt 600 ] && [ ! -e '{p}' ]; do sleep 0.1; i=$((i+1)); done; [ -e '{p}' ]",
-        p = stopped.display()
-    );
-    let new = s.launch("new", key, r, 2, &script);
+    // A job that ends at once: the launch still waits for its cancel.
+    let new = s.launch("new", key, r, 2, "exit 0");
     assert!(s.wait_exit(&new, LONG).success(), "{}", tail(&new.log));
+    // `systemctl stop` names it with `.service`.
+    assert!(
+        s.path()
+            .join("shim/stopped/blut-supersede-test-orphan.service")
+            .exists()
+    );
     let origin = s.origin(orphan).expect("a record");
     assert_eq!(origin["origin"], "supersede", "{origin}");
     assert_eq!(s.state(orphan), "cancelled");
