@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Brian Lam
 //! Regression tests for the ledger defects the S7 blender found: #230 (an
 //! event appended after a partial line is lost), #231 (a failed entry write
-//! leaves its temp file behind) and #233 (a superseded waiting job ends
-//! failed instead of cancelled).
+//! leaves its temp file behind, and a killed writer's temp file is never
+//! removed) and #233 (a superseded waiting job ends failed instead of
+//! cancelled).
 
 use super::*;
 
@@ -108,6 +109,37 @@ fn a_failed_entry_write_leaves_no_temp_file() {
     assert!(message.contains("No space left"), "{message}");
     assert!(!path.exists());
     assert_eq!(dot_files(dir.path()), Vec::<String>::new());
+}
+
+/// A writer killed between an entry's temp file and its rename leaves the
+/// temp file behind. Every entry write holds `ledger.lock` until its rename,
+/// so a temp file seen under the lock has no writer left: the next scan
+/// under the lock removes it, and nothing else.
+#[test]
+fn a_scan_under_the_lock_removes_the_temp_file_a_killed_writer_left() {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in [TICKETS, LEASES] {
+        let sub = dir.path().join(sub);
+        std::fs::create_dir_all(&sub).unwrap();
+        // What `write_json_atomic` leaves when its writer dies before the
+        // rename: `.<entry>.<pid>.tmp`.
+        std::fs::write(sub.join(".1-job-0.json.4194300.tmp"), "{\"job_id\": \"jo").unwrap();
+        std::fs::write(sub.join(".keep"), "").unwrap();
+        std::fs::write(sub.join("notes.tmp"), "").unwrap();
+    }
+    let ledger = lock_ledger(dir.path()).unwrap();
+    Scan::read(dir.path(), None).collect();
+    drop(ledger);
+    for sub in [TICKETS, LEASES] {
+        let sub = dir.path().join(sub);
+        assert_eq!(
+            dot_files(&sub),
+            vec![".keep".to_string()],
+            "{}",
+            sub.display()
+        );
+        assert!(sub.join("notes.tmp").exists(), "{}", sub.display());
+    }
 }
 
 // ── #233 ──────────────────────────────────────────────────────────────────

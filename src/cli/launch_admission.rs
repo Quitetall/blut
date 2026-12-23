@@ -12,6 +12,8 @@
 //! (docs/HOST_SCHEDULING.md): a supersede tag marks the earlier generations
 //! under `ledger.lock` and cancels the running ones, and `[presence]` may
 //! start the in-process presence ticker. Both are inert in this build.
+//! The cancel runs on a thread of its own, and the launch waits for it
+//! before it ends ([`SupersedeCancel`]).
 
 use crate::broker::Footprint;
 use crate::broker::tenant_quota::{TenantAdmission, TenantQuotaReservation};
@@ -40,8 +42,79 @@ pub(super) struct LaunchGuards {
     pub(super) lock: Option<ExclusiveLock>,
     /// The in-process presence ticker, while `[presence]` runs one.
     pub(super) ticker: Option<crate::broker::presence_tick::TickerGuard>,
-    /// The task cancelling the jobs this launch supersedes.
-    pub(super) supersede: Option<tokio::task::JoinHandle<()>>,
+    /// The cancel of the jobs this launch supersedes. Dropping it waits for
+    /// that cancel to finish.
+    pub(super) supersede: Option<SupersedeCancel>,
+}
+
+/// How long a launch waits, per victim, for the cancel of the jobs it
+/// supersedes when it ends: `jobs::cancel_job` gives a victim's driver 10 s
+/// after SIGTERM and 5 s after SIGKILL, its trainer group 10 s, and its
+/// units 30 s to stop.
+const SUPERSEDE_WAIT_PER_VICTIM: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The cancel of the jobs a launch supersedes, on a `blut-supersede` thread
+/// with a runtime of its own. Dropping it waits until that cancel has
+/// finished, for at most [`SUPERSEDE_WAIT_PER_VICTIM`] per victim.
+///
+/// The cancel used to be a task on the launch's own runtime. A launch whose
+/// job ended first (a quick job, or one that failed) took that task down
+/// with its runtime: the running victim's driver had its SIGTERM, but the
+/// units its stages left were never stopped, and the later victims were
+/// never cancelled or told why.
+pub(super) struct SupersedeCancel {
+    /// Disconnects when the thread ends, however it ends.
+    finished: std::sync::mpsc::Receiver<()>,
+    victims: usize,
+}
+
+impl SupersedeCancel {
+    /// Cancel `victims` on a new thread. `None`, logged, when the thread
+    /// cannot start: the markers alone then withdraw the waiting victims.
+    fn start(victims: Vec<String>, by_job: String) -> Option<Self> {
+        let count = victims.len();
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("blut-supersede".to_string())
+            .spawn(move || {
+                let _done = done;
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        runtime.block_on(crate::broker::supersede::cancel_victims(victims, by_job))
+                    }
+                    Err(e) => tracing::warn!(
+                        "supersede: no runtime to cancel {victims:?} (superseded by {by_job}): {e}"
+                    ),
+                }
+            });
+        match spawned {
+            Ok(_) => Some(Self {
+                finished,
+                victims: count,
+            }),
+            Err(e) => {
+                tracing::warn!("supersede: cannot start the cancel thread: {e}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for SupersedeCancel {
+    fn drop(&mut self) {
+        let victims = u32::try_from(self.victims).unwrap_or(u32::MAX);
+        let bound = SUPERSEDE_WAIT_PER_VICTIM.saturating_mul(victims);
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = self.finished.recv_timeout(bound) {
+            tracing::warn!(
+                "supersede: the cancel of {} job(s) is still running after {bound:?}; \
+                 the launch ends without it",
+                self.victims
+            );
+        }
+    }
 }
 
 /// Why a launch was not admitted. The text is the underlying error's.
@@ -97,17 +170,16 @@ pub(super) fn reserve_and_lock(
 }
 
 /// The 0.4 scheduling hooks of a launch on the ledger: mark what its
-/// supersede tag replaces (sync, under `ledger.lock`), cancel the running
-/// victims outside the lock on the current runtime (without one, the
-/// markers alone withdraw the waiting victims), and start the presence
-/// ticker. Never blocks on the runtime. Failures are logged: they never
-/// refuse the launch.
+/// supersede tag replaces (sync, under `ledger.lock`), cancel the victims
+/// outside the lock on a thread of their own ([`SupersedeCancel`], which the
+/// launch waits for when it ends), and start the presence ticker. Never
+/// blocks on the runtime. Failures are logged: they never refuse the launch.
 fn sched_hooks(
     job_id: &str,
     launch: &LaunchOptions,
 ) -> (
     Option<crate::broker::presence_tick::TickerGuard>,
-    Option<tokio::task::JoinHandle<()>>,
+    Option<SupersedeCancel>,
 ) {
     let cfg = match crate::config::broker::load() {
         Ok(cfg) => cfg,
@@ -123,12 +195,7 @@ fn sched_hooks(
         });
         match marked {
             Ok(victims) if !victims.is_empty() => {
-                supersede = tokio::runtime::Handle::try_current().ok().map(|runtime| {
-                    runtime.spawn(crate::broker::supersede::cancel_victims(
-                        victims,
-                        job_id.to_string(),
-                    ))
-                });
+                supersede = SupersedeCancel::start(victims, job_id.to_string());
             }
             Ok(_) => {}
             Err(e) => tracing::warn!("supersede marks of {job_id}: {e}"),

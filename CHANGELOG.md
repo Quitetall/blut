@@ -192,6 +192,36 @@ depend on this crate.
   `blut-dsl` out of process (`POST /api/plan/star`).
 
 ### Fixed
+- **A launch that supersedes others finishes cancelling them before it
+  ends.** The cancel ran as a task on the launch's own runtime, so a launch
+  whose job ended first (a quick job, or one that failed) took it down: the
+  running victim got its SIGTERM, but the units its stages left were never
+  stopped and the later victims were never cancelled or told why
+  (`tests/queue_supersede.rs` failed this way in CI). The cancel now runs on
+  a thread of its own, and the launch waits for it when it ends, for at most
+  60 s a victim.
+- **A ledger temp file left by a killed writer is removed.** A launch killed
+  between writing a ticket's or lease's temp file and renaming it left
+  `.<entry>.<pid>.tmp` in the ledger for good. Every entry write holds
+  `ledger.lock` until its rename, so the next poll or `blut queue gc`, under
+  the lock, now removes any such file.
+- **CI verifies the engine chain's tarballs together.** The tarball step
+  packaged `blut` alone once `blut-types` and `blut-stats` of its version
+  were on crates.io, and so built it against the published crates: after
+  0.4.0-alpha.1 was published, the engine's first use of something newer in
+  `blut-types` (`history::UNKNOWN_PROFILE`) failed the step. It now runs
+  `cargo package -p blut-types -p blut-stats -p blut-notify -p blut`, which
+  builds each tarball against the others; blut-dsl's still waits for `blut`
+  to be indexed. The same step's check that the package ships no `docs/`,
+  `docker/` or `.claude/` file was `! grep ...`, which `bash -e` never stops
+  on, so it passed whatever was listed; it now fails the step.
+- **The secret scan accepts the blut-web tests' fake launch token.**
+  `gitleaks` flagged the counting sequence `0011…eeff` cut to 63 characters
+  in `crates/blut-web/src/pages.rs` (commit 4e49fe6f) as a
+  `generic-api-key`, so the security job's scan of any range holding that
+  commit failed, and so did the release candidate gate
+  (`gitleaks git --log-opts="--all"`). `.gitleaks.toml` exempts that one
+  value, in any case, and nothing else.
 - **A sub-plan a seeded run spawns is bound to the run's seed.**
   `CompiledPlan::with_seed` bound the plan's nodes and map templates only, so
   a seeded stage in a sub-plan a control policy spawned at run time (HPO, PBT,

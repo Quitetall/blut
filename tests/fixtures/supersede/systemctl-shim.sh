@@ -7,6 +7,8 @@
 #   calls.log         one line per call: `lock=free|held|n/a <arguments>`
 #   job               the job id every unit's Description names
 #   stopped/<unit>    the unit was stopped (reads inactive)
+#   stop-delay        if present, seconds `stop` sleeps before it answers
+#                     (and before it logs the call): a slow unit stop
 #
 # Before answering `stop`, it tries to take $BLUT_ADMISSION_DIR/ledger.lock
 # for up to 5 s: `lock=held` means the caller stopped a unit while holding
@@ -41,6 +43,9 @@ for arg in "$@"; do
 done
 
 lock="n/a"
+if [ "$verb" = "stop" ] && [ -e "$dir/stop-delay" ]; then
+  sleep "$(cat "$dir/stop-delay")"
+fi
 if [ "$verb" = "stop" ]; then
   if flock -w 5 "${BLUT_ADMISSION_DIR:?}/ledger.lock" true; then
     lock=free
