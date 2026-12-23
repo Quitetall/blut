@@ -16,7 +16,7 @@ pub mod bridge;
 pub mod mlflow;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use blut_types::cloud::{Ident, Label, Name, Vocabulary};
 use blut_types::trust::SidecarJob;
@@ -100,15 +100,29 @@ impl Vocabulary for Words {
     }
 }
 
-/// The custody of one run (docs/EXPORT_BOUNDARY.md §9): its job, when
-/// `of_record` admits it, the run's tenant is the job's and the run's root
-/// uid is the job; the job's recorded tokens; and the recipes the routes
-/// name.
+/// The custody of one run (docs/EXPORT_BOUNDARY.md §9): where its job's
+/// records are, the job's recorded tokens, and the recipes the routes name.
+///
+/// It is judged at every off-box call, after the caller read what the call
+/// sends: the run may reach an off-box sink only while
+/// [`JobCustody::of_record`](blut_types::trust::JobCustody::of_record)
+/// admits its job, the run's tenant is the job's and the run's root uid is
+/// the job. A job revoked between two calls gets no second one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Custody {
-    job: Option<SidecarJob>,
+    /// The run and its job's records; `None` holds the run.
+    run: Option<RunRecords>,
     tokens: Words,
     recipes: Words,
+}
+
+/// A run and where its job's custody is recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunRecords {
+    root_run_uid: String,
+    tenant: String,
+    job_dir: PathBuf,
+    data_dir: PathBuf,
 }
 
 impl Custody {
@@ -129,32 +143,36 @@ impl Custody {
         recipes: Words,
     ) -> Self {
         let tenant = if tenant.is_empty() { "default" } else { tenant };
-        let job = custody::of_job(job_dir, data_dir)
-            .job()
-            .filter(|job| job.id() == root_run_uid && job.tenant().to_string() == tenant)
-            .cloned();
-        let tokens = if job.is_some() {
-            recorded_tokens(job_dir)
-        } else {
-            Words::default()
-        };
         Self {
-            job,
-            tokens,
+            run: Some(RunRecords {
+                root_run_uid: root_run_uid.to_string(),
+                tenant: tenant.to_string(),
+                job_dir: job_dir.to_path_buf(),
+                data_dir: data_dir.to_path_buf(),
+            }),
+            tokens: recorded_tokens(job_dir),
             recipes,
         }
     }
 
-    /// Whether this run may reach an off-box sink.
-    pub fn allows_off_box(&self) -> bool {
-        self.job.is_some()
+    /// The run's job, when `of_record` admits it now and it is the run's.
+    fn job(&self) -> Option<SidecarJob> {
+        let run = self.run.as_ref()?;
+        custody::of_job(&run.job_dir, &run.data_dir)
+            .job()
+            .filter(|job| job.id() == run.root_run_uid && job.tenant().to_string() == run.tenant)
+            .cloned()
     }
 
-    /// What an off-box sink may be asked to open: the job's run, named and
-    /// tagged by the job, with a project only when it is a `Name`.
-    fn export_open(&self, request: &OpenRequest) -> Option<OpenRequest> {
-        let job = self.job.as_ref()?;
-        Some(OpenRequest {
+    /// Whether this run may reach an off-box sink now.
+    pub fn allows_off_box(&self) -> bool {
+        self.job().is_some()
+    }
+
+    /// What an off-box sink may be asked to open for `job`: its run, named
+    /// and tagged by the job, with a project only when it is a `Name`.
+    fn export_open(&self, job: &SidecarJob, request: &OpenRequest) -> OpenRequest {
+        OpenRequest {
             root_run_uid: job.id().to_string(),
             project: request
                 .project
@@ -162,22 +180,23 @@ impl Custody {
                 .and_then(Name::<Ident>::parse)
                 .map(|name| name.as_str().to_string()),
             run_name: job.id().to_string(),
-            tags: self.export_tags(&request.tags),
+            tags: self.export_tags(job, &request.tags),
             start_ms: request.start_ms,
             known_id: request.known_id.clone(),
-        })
+        }
     }
 
-    /// What an off-box sink may be sent of `batch` (`mlflow_params`).
-    fn export_batch(&self, batch: &Batch) -> Batch {
+    /// What an off-box sink may be sent of `pending`, for `job`
+    /// (`mlflow_params`).
+    fn export_batch(&self, job: &SidecarJob, pending: &Pending) -> Batch {
         Batch {
-            metrics: batch
+            metrics: pending
                 .metrics
                 .iter()
                 .filter(|metric| Name::<Ident>::parse(&metric.key).is_some())
                 .cloned()
                 .collect(),
-            params: batch
+            params: pending
                 .params
                 .iter()
                 .filter_map(|(key, value)| {
@@ -186,27 +205,29 @@ impl Custody {
                     Some((key.as_str().to_string(), value))
                 })
                 .collect(),
-            tags: self.export_tags(&batch.tags),
+            tags: self.export_tags(job, &pending.tags),
         }
     }
 
-    /// A parameter's value, when it may leave: a number, a boolean or one
-    /// of the job's recorded tokens.
-    fn param_value(&self, value: &str) -> Option<String> {
-        let number = value.parse::<f64>().is_ok_and(f64::is_finite);
-        if number || value == "true" || value == "false" {
-            return Some(value.to_string());
+    /// A parameter's value, when it may leave: a JSON number or boolean,
+    /// or a JSON string that is one of the job's recorded tokens. A string
+    /// is never read as a number: `"00012345"` is text, and as a token it
+    /// is id-shaped, so it stays.
+    fn param_value(&self, value: &ParamValue) -> Option<String> {
+        match value {
+            ParamValue::Number(_) | ParamValue::Bool(_) => Some(value.text()),
+            ParamValue::Text(text) => {
+                Label::lookup(&self.tokens, text).map(|label| label.as_str().to_string())
+            }
+            ParamValue::Json(_) => None,
         }
-        Label::lookup(&self.tokens, value).map(|label| label.as_str().to_string())
     }
 
-    /// The tags that may leave: the job (`blut.run_uid`), its tenant, its
-    /// recipe as a label of the routes' recipes, and the mirror's numbers
-    /// (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`).
-    fn export_tags(&self, tags: &[(String, String)]) -> Vec<(String, String)> {
-        let Some(job) = &self.job else {
-            return Vec::new();
-        };
+    /// The tags that may leave for `job`: the job (`blut.run_uid`), its
+    /// tenant, its recipe as a label of the routes' recipes, and the
+    /// mirror's numbers (`blut.seq`, `blut.attempt`,
+    /// `blut.track.gap_dropped`).
+    fn export_tags(&self, job: &SidecarJob, tags: &[(String, String)]) -> Vec<(String, String)> {
         tags.iter()
             .filter(|(key, value)| match key.as_str() {
                 mlflow::RUN_UID_TAG => value == job.id(),
@@ -449,16 +470,14 @@ impl std::fmt::Display for DeliverError {
     }
 }
 
-/// Run `call` against `sink` only if `custody` lets the run reach it.
-fn cleared<T>(
-    sink: &mut dyn Sink,
-    custody: &Custody,
-    call: impl FnOnce(&mut dyn Sink, &Cleared) -> Result<T, String>,
-) -> Result<T, DeliverError> {
-    if sink.boundary() == Boundary::OffBox && !custody.allows_off_box() {
-        return Err(DeliverError::Refused);
+/// The job an off-box `sink` is called for, judged now, after the caller
+/// read what the call sends (docs/EXPORT_BOUNDARY.md §9); `None` for a
+/// loopback sink. A run `custody` does not admit now is refused.
+fn judged(sink: &dyn Sink, custody: &Custody) -> Result<Option<SidecarJob>, DeliverError> {
+    match sink.boundary() {
+        Boundary::Local => Ok(None),
+        Boundary::OffBox => custody.job().map(Some).ok_or(DeliverError::Refused),
     }
-    call(sink, &Cleared { _private: () }).map_err(DeliverError::Sink)
 }
 
 /// Open the run in `sink`: an off-box sink gets the request
@@ -468,14 +487,11 @@ pub fn deliver_open(
     custody: &Custody,
     request: &OpenRequest,
 ) -> Result<Opened, DeliverError> {
-    let exported;
-    let request = if sink.boundary() == Boundary::OffBox {
-        exported = custody.export_open(request).ok_or(DeliverError::Refused)?;
-        &exported
-    } else {
-        request
+    let request = match judged(sink, custody)? {
+        Some(job) => custody.export_open(&job, request),
+        None => request.clone(),
     };
-    cleared(sink, custody, |s, c| s.open(c, request))
+    sink.open(&CLEARED, &request).map_err(DeliverError::Sink)
 }
 
 /// What run `external_id` of `sink` holds now.
@@ -484,31 +500,29 @@ pub fn deliver_floor(
     custody: &Custody,
     external_id: &str,
 ) -> Result<Floor, DeliverError> {
-    cleared(sink, custody, |s, c| s.floor(c, external_id))
+    judged(sink, custody)?;
+    sink.floor(&CLEARED, external_id)
+        .map_err(DeliverError::Sink)
 }
 
-/// Send `batch` to run `external_id` of `sink`: an off-box sink gets what
-/// [`Custody`] exports of it, and nothing when that is empty.
+/// Send `pending` to run `external_id` of `sink`: an off-box sink gets
+/// what [`Custody`] exports of it, and nothing when that is empty; a
+/// loopback sink gets all of it.
 pub fn deliver(
     sink: &mut dyn Sink,
     custody: &Custody,
     external_id: &str,
-    batch: &Batch,
+    pending: &Pending,
 ) -> Result<(), DeliverError> {
-    let exported;
-    let batch = if sink.boundary() == Boundary::OffBox {
-        if !custody.allows_off_box() {
-            return Err(DeliverError::Refused);
-        }
-        exported = custody.export_batch(batch);
-        if exported.is_empty() {
-            return Ok(());
-        }
-        &exported
-    } else {
-        batch
+    let batch = match judged(sink, custody)? {
+        Some(job) => custody.export_batch(&job, pending),
+        None => pending.batch(),
     };
-    cleared(sink, custody, |s, c| s.send(c, external_id, batch))
+    if batch.is_empty() {
+        return Ok(());
+    }
+    sink.send(&CLEARED, external_id, &batch)
+        .map_err(DeliverError::Sink)
 }
 
 /// Set the status of run `external_id` of `sink`.
@@ -519,10 +533,13 @@ pub fn deliver_status(
     status: RunStatus,
     end_ms: Option<i64>,
 ) -> Result<(), DeliverError> {
-    cleared(sink, custody, |s, c| {
-        s.set_status(c, external_id, status, end_ms)
-    })
+    judged(sink, custody)?;
+    sink.set_status(&CLEARED, external_id, status, end_ms)
+        .map_err(DeliverError::Sink)
 }
+
+/// The one [`Cleared`]: only this module hands it out, after [`judged`].
+const CLEARED: Cleared = Cleared { _private: () };
 
 /// How a tracker run ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,7 +625,7 @@ pub struct MetricOut {
     pub epoch: Option<i64>,
 }
 
-/// One request's worth of data.
+/// One request's worth of data, as a sink is sent it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Batch {
     /// Metric values.
@@ -623,6 +640,78 @@ impl Batch {
     /// Whether it holds nothing.
     pub fn is_empty(&self) -> bool {
         self.metrics.is_empty() && self.params.is_empty() && self.tags.is_empty()
+    }
+}
+
+/// The longest param value a sink is sent, in characters.
+pub const PARAM_VALUE_MAX: usize = 6000;
+
+/// A parameter's value as the trainer logged it. Its JSON type decides
+/// what may leave the box ([`deliver`]): a number or a boolean as it is, a
+/// string only as one of the job's recorded tokens, anything else never.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamValue {
+    /// A JSON number.
+    Number(serde_json::Number),
+    /// A JSON boolean.
+    Bool(bool),
+    /// A JSON string, whatever it reads as.
+    Text(String),
+    /// An array, an object or null, as JSON.
+    Json(String),
+}
+
+impl ParamValue {
+    /// The value `value` holds, by its JSON type.
+    pub fn of(value: &serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Number(number) => Self::Number(number.clone()),
+            serde_json::Value::Bool(flag) => Self::Bool(*flag),
+            serde_json::Value::String(text) => Self::Text(text.clone()),
+            other => Self::Json(other.to_string()),
+        }
+    }
+
+    /// The text a tracker records, at most [`PARAM_VALUE_MAX`] characters.
+    pub fn text(&self) -> String {
+        let text = match self {
+            Self::Number(number) => number.to_string(),
+            Self::Bool(flag) => flag.to_string(),
+            Self::Text(text) | Self::Json(text) => text.clone(),
+        };
+        text.chars().take(PARAM_VALUE_MAX).collect()
+    }
+}
+
+/// One request's worth of what the poller read, before [`deliver`] judges
+/// it: params keep their JSON type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pending {
+    /// Metric values.
+    pub metrics: Vec<MetricOut>,
+    /// Params, sent once each.
+    pub params: Vec<(String, ParamValue)>,
+    /// Tags.
+    pub tags: Vec<(String, String)>,
+}
+
+impl Pending {
+    /// Whether it holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.metrics.is_empty() && self.params.is_empty() && self.tags.is_empty()
+    }
+
+    /// All of it, as a loopback sink is sent it.
+    fn batch(&self) -> Batch {
+        Batch {
+            metrics: self.metrics.clone(),
+            params: self
+                .params
+                .iter()
+                .map(|(key, value)| (key.clone(), value.text()))
+                .collect(),
+            tags: self.tags.clone(),
+        }
     }
 }
 
@@ -800,19 +889,24 @@ pub(crate) mod fixture {
 
         /// Append a `Revoked` entry to `job`'s log.
         pub fn revoke(&self, job: &str) {
-            let entry = LogEntry::Revoked {
-                at_unix: 2,
-                epoch: 2,
-                reasons: vec![Reason {
-                    code: ReasonCode::RestrictedRecord,
-                    origin: None,
-                    pointer: String::new(),
-                }],
-            };
-            let mut line = serde_json::to_string(&entry).unwrap();
-            line.push('\n');
-            std::fs::write(self.job(job).join(CUSTODY_LOG), line).unwrap();
+            revoke_dir(&self.job(job));
         }
+    }
+
+    /// Append a `Revoked` entry to the log of the job in `job_dir`.
+    pub fn revoke_dir(job_dir: &Path) {
+        let entry = LogEntry::Revoked {
+            at_unix: 2,
+            epoch: 2,
+            reasons: vec![Reason {
+                code: ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        };
+        let mut line = serde_json::to_string(&entry).unwrap();
+        line.push('\n');
+        std::fs::write(job_dir.join(CUSTODY_LOG), line).unwrap();
     }
 
     /// Each way a job is held that the acceptance test names (E6, G8): its
@@ -893,30 +987,39 @@ mod tests {
     }
 
     /// A parameter leaves an off-box sink when its key is a `Name` and its
-    /// value is a number, a boolean or one of the job's recorded tokens: a
-    /// key outside the grammar, a value that is not a recorded token, an
-    /// id-shaped token and a multi-word value are not sent.
+    /// value is a JSON number, a JSON boolean or a JSON string that is one
+    /// of the job's recorded tokens: a key outside the grammar, a value that
+    /// is not a recorded token, an id-shaped token, a multi-word value, a
+    /// string that reads as a number or a boolean, and an object are not
+    /// sent.
     #[test]
     fn mlflow_params() {
         use blut_types::trust::VerdictWord;
+        use serde_json::json;
         let w = fixture::World::new();
         w.v2_job(fixture::JOB, "research/dev", VerdictWord::Open);
         let custody = open_custody(&w, &[]);
-        assert!(custody.allows_off_box());
+        let job = custody.job().expect("admitted");
+        let param = |k: &str, v: serde_json::Value| (k.to_string(), ParamValue::of(&v));
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
-        let batch = Batch {
+        let batch = Pending {
             params: vec![
-                pair("lr", "0.001"),
-                pair("optimizer", "adamw"),
-                pair("flag", "true"),
-                pair("epochs", "-3"),
-                pair("data path", "adamw"),
-                pair("ward7/../x", "adamw"),
-                pair("opt2", "sgd"),
-                pair("note", "patient Alice"),
-                pair("subject", "ward7-alice-20261224"),
-                pair("lr_text", "adam w"),
-                pair("ratio", "NaN"),
+                param("lr", json!(0.001)),
+                param("optimizer", json!("adamw")),
+                param("flag", json!(true)),
+                param("epochs", json!(-3)),
+                param("data path", json!("adamw")),
+                param("ward7/../x", json!("adamw")),
+                param("opt2", json!("sgd")),
+                param("note", json!("patient Alice")),
+                param("subject", json!("ward7-alice-20261224")),
+                param("lr_text", json!("adam w")),
+                param("ratio", json!("NaN")),
+                param("mrn", json!("00012345")),
+                param("small", json!("12")),
+                param("on", json!("true")),
+                param("tel", json!("+15551234567")),
+                param("cfg", json!({"optimizer": "adamw"})),
             ],
             metrics: vec![
                 MetricOut {
@@ -938,7 +1041,7 @@ mod tests {
             ],
             tags: vec![],
         };
-        let out = custody.export_batch(&batch);
+        let out = custody.export_batch(&job, &batch);
         assert_eq!(
             out.params,
             vec![
@@ -961,7 +1064,7 @@ mod tests {
             br#"{"tampered":true}"#,
         )
         .unwrap();
-        let out = open_custody(&w, &[]).export_batch(&batch);
+        let out = open_custody(&w, &[]).export_batch(&job, &batch);
         assert!(!out.params.iter().any(|(k, _)| k == "optimizer"));
     }
 
@@ -988,13 +1091,17 @@ mod tests {
             pair("blut.tag.alice", "true"),
             pair(ATTEMPT_TAG, "two"),
         ];
-        assert_eq!(open_custody(&w, &["train"]).export_tags(&tags), tags[..6]);
+        let job = open_custody(&w, &[]).job().expect("admitted");
         assert_eq!(
-            open_custody(&w, &[]).export_tags(&tags).len(),
+            open_custody(&w, &["train"]).export_tags(&job, &tags),
+            tags[..6]
+        );
+        assert_eq!(
+            open_custody(&w, &[]).export_tags(&job, &tags).len(),
             5,
             "a recipe no route names is no label"
         );
-        assert!(Custody::held().export_tags(&tags).is_empty());
+        assert!(!Custody::held().allows_off_box());
         // The run must be the job, in the job's tenant.
         let other = Custody::of_run(
             "20261224-120000-000000002",

@@ -895,8 +895,8 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | notify: status lines | `of_record` Open. Lines go out as `ExportLine`. The job is a `SidecarJob` |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate, then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
 | notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`. Hashes never leave |
-| track (MLflow) | `of_record` Open, and the tenants agree. A parameter leaves when its key matches the `Name` grammar and its value is a number, a boolean or one of the job's recorded tokens. Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
-| metrics (OpenMetrics) | `of_record` Open. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
+| track (MLflow) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
+| metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
 
 The experiment routes use the engine's export forms (`view::*_export`):

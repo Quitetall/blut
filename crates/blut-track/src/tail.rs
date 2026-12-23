@@ -22,10 +22,12 @@
 //!
 //! Every call to a sink goes through the custody chokepoint in
 //! [`sinks`](crate::sinks): an off-box sink is reached only for a run whose
-//! job `of_record` admits, and gets only what the export boundary lets a
-//! tracker hold. A held run's pair is refused this poll and judged again the
-//! next; while the sweep's validation is stale, the poller runs `blut export
-//! sweep --quick` at most once per poll interval (O14).
+//! job `of_record` admits at that call, after what it sends was read, and
+//! gets only what the export boundary lets a tracker hold. A run held at any
+//! call is refused for the rest of this poll, its cursor where the last
+//! accepted batch left it, and judged again the next; while the sweep's
+//! validation is stale, the poller runs `blut export sweep --quick` at most
+//! once per poll interval (O14).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -38,15 +40,12 @@ use crate::config::TrackConfig;
 use crate::sinks::custody::Sweeper;
 use crate::sinks::mlflow::{SEQ_TAG, sanitize_key};
 use crate::sinks::{
-    ATTEMPT_TAG, Batch, Boundary, Custody, DeliverError, Floor, GAP_TAG, Limits, MetricOut,
-    OpenRequest, RECIPE_TAG, RunStatus, Sink, TENANT_TAG, Words, deliver, deliver_floor,
-    deliver_open, deliver_status,
+    ATTEMPT_TAG, Boundary, Custody, DeliverError, Floor, GAP_TAG, Limits, MetricOut, OpenRequest,
+    PARAM_VALUE_MAX, ParamValue, Pending, RECIPE_TAG, RunStatus, Sink, TENANT_TAG, Words, deliver,
+    deliver_floor, deliver_open, deliver_status,
 };
 use crate::source::{self, Paths, Run, TrackItem, canonical_tenant};
 use crate::state::{Entry, PollLock, State, key, now_unix};
-
-/// The longest param value sent, in characters.
-pub const PARAM_VALUE_MAX: usize = 6000;
 
 /// What one poll is asked to do.
 #[non_exhaustive]
@@ -245,6 +244,15 @@ impl Poller {
                         }
                     }
                     Err(Abort::Crash(e)) => return Err(e),
+                    Err(Abort::Refused) => {
+                        // What was read and not sent is read again, against
+                        // the sink's floor, once the run is admitted.
+                        self.known.remove(&k);
+                        let entry = state.entry(&run.root_run_uid, &sink);
+                        entry.refused = Some(DeliverError::Refused.to_string());
+                        entry.last_error = None;
+                        report.refused += 1;
+                    }
                     Err(Abort::Error(e)) => {
                         self.known.remove(&k);
                         state.entry(&run.root_run_uid, &sink).last_error = Some(e.clone());
@@ -261,9 +269,9 @@ impl Poller {
         Ok(report)
     }
 
-    /// The custody of `run`. A run held from an off-box sink while the
-    /// sweep's validation is stale runs the sweep, when it is due, and is
-    /// judged again after it.
+    /// The custody of `run`, judged at each off-box call. A run held from
+    /// an off-box sink while the sweep's validation is stale runs the sweep,
+    /// when it is due.
     fn custody_of(&mut self, run: &Run, off_box: bool) -> Custody {
         if run.job_id.is_empty()
             || run.job_id.starts_with('.')
@@ -272,25 +280,18 @@ impl Poller {
             // A job id that names no job directory: its custody is unknown.
             return Custody::held();
         }
-        let job_dir = self.paths.jobs_dir.join(&run.job_id);
-        let data_dir = self.paths.data_dir.clone();
-        let recipes = &self.recipes;
-        let judge = || {
-            Custody::of_run(
-                &run.root_run_uid,
-                &run.tenant,
-                &job_dir,
-                &data_dir,
-                recipes.clone(),
-            )
-        };
-        let custody = judge();
+        let custody = Custody::of_run(
+            &run.root_run_uid,
+            &run.tenant,
+            &self.paths.jobs_dir.join(&run.job_id),
+            &self.paths.data_dir,
+            self.recipes.clone(),
+        );
         if off_box
             && !custody.allows_off_box()
-            && !crate::sinks::custody::validation_fresh(&data_dir)
-            && self.sweeper.run(Instant::now())
+            && !crate::sinks::custody::validation_fresh(&self.paths.data_dir)
         {
-            return judge();
+            self.sweeper.run(Instant::now());
         }
         custody
     }
@@ -313,14 +314,12 @@ impl Poller {
             return Err(Abort::Error("the run uid is not a plain name".into()));
         }
         // The job's custody, by its v2 record (§9). An off-box sink is
-        // refused this poll unless the job is admitted; the next poll judges
-        // it again.
+        // refused this poll unless the job is admitted, here and again at
+        // each call; the next poll judges it again.
         let off_box = self.sinks[sink_name].boundary() == Boundary::OffBox;
         let custody = self.custody_of(run, off_box);
         if off_box && !custody.allows_off_box() {
-            state.entry(root, sink_name).refused = Some(DeliverError::Refused.to_string());
-            report.refused += 1;
-            return Ok(());
+            return Err(Abort::Refused);
         }
         state.entry(root, sink_name).refused = None;
         let tenant = canonical_tenant(&run.tenant);
@@ -341,21 +340,12 @@ impl Poller {
                 start_ms: run.started_unix().saturating_mul(1000),
                 known_id,
             };
-            match deliver_open(sink.as_mut(), &custody, &request) {
-                Err(DeliverError::Refused) => {
-                    state.entry(root, sink_name).refused = Some(DeliverError::Refused.to_string());
-                    report.refused += 1;
-                    return Ok(());
-                }
-                Err(DeliverError::Sink(e)) => return Err(Abort::Error(e)),
-                Ok(opened) => {
-                    let entry = state.entry(root, sink_name);
-                    entry.external_id = Some(opened.external_id.clone());
-                    entry.container_id = Some(opened.container_id.clone());
-                    entry.url = opened.url.clone();
-                    learn(&mut self.known, &k, entry, opened.floor);
-                }
-            }
+            let opened = deliver_open(sink.as_mut(), &custody, &request)?;
+            let entry = state.entry(root, sink_name);
+            entry.external_id = Some(opened.external_id.clone());
+            entry.container_id = Some(opened.container_id.clone());
+            entry.url = opened.url.clone();
+            learn(&mut self.known, &k, entry, opened.floor);
             state.save(&self.state_dir).map_err(Abort::Error)?;
         } else if !self.known.contains_key(&k) {
             let id = state
@@ -363,15 +353,8 @@ impl Poller {
                 .external_id
                 .clone()
                 .unwrap_or_default();
-            match deliver_floor(sink.as_mut(), &custody, &id) {
-                Err(DeliverError::Refused) => {
-                    state.entry(root, sink_name).refused = Some(DeliverError::Refused.to_string());
-                    report.refused += 1;
-                    return Ok(());
-                }
-                Err(DeliverError::Sink(e)) => return Err(Abort::Error(e)),
-                Ok(floor) => learn(&mut self.known, &k, state.entry(root, sink_name), floor),
-            }
+            let floor = deliver_floor(sink.as_mut(), &custody, &id)?;
+            learn(&mut self.known, &k, state.entry(root, sink_name), floor);
         }
         let external_id = state
             .entry(root, sink_name)
@@ -403,22 +386,20 @@ impl Poller {
                 &external_id,
                 RunStatus::Running,
                 None,
-            )
-            .map_err(|e| Abort::Error(e.to_string()))?;
+            )?;
             report.requests += 1;
             state.entry(root, sink_name).closed_for = None;
             state.save(&self.state_dir).map_err(Abort::Error)?;
         }
         if state.entry(root, sink_name).attempt_tagged.as_deref() != Some(latest.run_uid.as_str()) {
-            let batch = Batch {
+            let batch = Pending {
                 tags: vec![
                     ("blut.attempt_run_uid".into(), latest.run_uid.clone()),
                     (ATTEMPT_TAG.into(), latest.attempt.to_string()),
                 ],
-                ..Batch::default()
+                ..Pending::default()
             };
-            deliver(sink.as_mut(), &custody, &external_id, &batch)
-                .map_err(|e| Abort::Error(e.to_string()))?;
+            deliver(sink.as_mut(), &custody, &external_id, &batch)?;
             report.requests += 1;
             state.entry(root, sink_name).attempt_tagged = Some(latest.run_uid.clone());
             state.save(&self.state_dir).map_err(Abort::Error)?;
@@ -459,8 +440,7 @@ impl Poller {
                 &external_id,
                 status,
                 Some(ended_unix.saturating_mul(1000)),
-            )
-            .map_err(|e| Abort::Error(e.to_string()))?;
+            )?;
             report.requests += 1;
             report.closed += 1;
             state.entry(root, sink_name).closed_for = Some(latest.run_uid.clone());
@@ -500,7 +480,7 @@ impl Poller {
         let off_box = self.sinks[sink_name].boundary() == Boundary::OffBox;
         // Metric batches carry the `blut.seq` tag: keep room for it.
         let reserve = usize::from(file == File::Metrics);
-        let mut batch = Batch::default();
+        let mut batch = Pending::default();
         let mut points_in_batch = 0u64;
         let mut done = Mark {
             end: offset,
@@ -557,11 +537,12 @@ impl Poller {
         Ok(exhausted)
     }
 
-    /// Send `batch` and move the cursor to `mark`.
+    /// Send `batch` and move the cursor to `mark`. A refused batch leaves
+    /// the cursor where it is.
     #[allow(clippy::too_many_arguments)]
     fn flush(
         &mut self,
-        batch: &mut Batch,
+        batch: &mut Pending,
         mark: Mark,
         points: &mut u64,
         file: File,
@@ -581,8 +562,7 @@ impl Poller {
         }
         if !batch.is_empty() {
             let sink = self.sinks.get_mut(sink_name).expect("checked");
-            deliver(sink.as_mut(), custody, external_id, batch)
-                .map_err(|e| Abort::Error(e.to_string()))?;
+            deliver(sink.as_mut(), custody, external_id, batch)?;
             report.requests += 1;
             if let Some(hook) = self.after_send.as_mut() {
                 hook(&k).map_err(Abort::Crash)?;
@@ -612,7 +592,7 @@ impl Poller {
             }
         }
         state.save(&self.state_dir).map_err(Abort::Error)?;
-        *batch = Batch::default();
+        *batch = Pending::default();
         *points = 0;
         Ok(())
     }
@@ -620,20 +600,32 @@ impl Poller {
 
 /// Why a run's poll stopped.
 enum Abort {
+    /// The custody chokepoint refused an off-box call; the next poll judges
+    /// the run again.
+    Refused,
     /// It failed; the next poll retries.
     Error(String),
     /// The test hook stopped the whole poll, as a crash would.
     Crash(String),
 }
 
+impl From<DeliverError> for Abort {
+    fn from(error: DeliverError) -> Self {
+        match error {
+            DeliverError::Refused => Self::Refused,
+            DeliverError::Sink(e) => Self::Error(e),
+        }
+    }
+}
+
 /// One thing to send.
 enum Unit {
     Metric(MetricOut),
-    Param(String, String),
+    Param(String, ParamValue),
     Tag(String, String),
 }
 
-fn fits(batch: &Batch, unit: &Unit, limits: Limits, reserve: usize) -> bool {
+fn fits(batch: &Pending, unit: &Unit, limits: Limits, reserve: usize) -> bool {
     let total = batch.metrics.len() + batch.params.len() + batch.tags.len();
     if total + 1 + reserve > limits.total {
         return false;
@@ -664,7 +656,7 @@ fn units_of(
     line: Option<TrackLine>,
     entry: &mut Entry,
     known: &mut Known,
-    batch: &Batch,
+    batch: &Pending,
     off_box: bool,
 ) -> (Vec<Unit>, Option<u64>) {
     let key_of = |key: String| if off_box { key } else { sanitize_key(&key) };
@@ -737,7 +729,7 @@ fn units_of(
                 {
                     continue;
                 }
-                out.push(Unit::Param(k, param_text(value)));
+                out.push(Unit::Param(k, ParamValue::of(value)));
             }
             (out, None)
         }
@@ -768,14 +760,6 @@ fn units_of(
         }
         _ => (out, None),
     }
-}
-
-fn param_text(value: &Value) -> String {
-    let text = match value {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    truncate(&text, PARAM_VALUE_MAX)
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -898,7 +882,7 @@ mod tests {
     use super::*;
     use crate::sinks::fixture::{JOB, World, held_cases};
     use crate::sinks::mlflow::LIMITS;
-    use crate::sinks::{Cleared, Opened};
+    use crate::sinks::{Batch, Cleared, Opened};
 
     /// What a fake tracker was asked.
     #[derive(Clone, Debug, PartialEq)]
@@ -1152,6 +1136,91 @@ mod tests {
         assert!(remote.contains("train/loss"));
     }
 
+    /// AL-S1: a JSON string is never a number or a boolean, however it
+    /// reads. An identifier logged as a string (an MRN, a date of birth, a
+    /// phone number, a long digit run, "true") leaves only as one of the
+    /// job's recorded tokens, which an id-shaped word never is. A real JSON
+    /// number or boolean still leaves.
+    #[test]
+    fn a_string_param_that_reads_as_a_number_is_not_one() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        let digits = "9".repeat(300);
+        run(
+            &w,
+            JOB,
+            serde_json::json!({
+                "mrn": "00012345", "dob": "19700101", "nhs": "+4857773456",
+                "tel": "+15551234567", "long": digits, "small": "12", "neg": "-3",
+                "exp": "1e5", "flag": "true", "lr": 0.001, "big": 1e300, "on": true,
+            }),
+        );
+        let mut rig = Rig::new(&w, "true");
+        assert!(rig.poll().errors.is_empty());
+        let sent: Vec<(String, String)> = rig
+            .remote()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Send(batch) => Some(batch.params),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let keys: BTreeSet<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, BTreeSet::from(["big", "lr", "on"]), "{sent:?}");
+        let remote = format!("{:?}", rig.remote());
+        for text in [
+            "00012345",
+            "19700101",
+            "4857773456",
+            "15551234567",
+            "999999999",
+        ] {
+            assert!(!remote.contains(text), "{text} in {remote}");
+        }
+    }
+
+    /// AL-S2: custody is judged at each off-box call, after the lines it
+    /// sends were read. A job revoked between two batches of one poll gets
+    /// no further batch, and the cursor of the batch it did not get stays
+    /// where it was; the loopback tracker still gets every batch.
+    #[test]
+    fn a_revocation_between_batches_stops_the_next_batch() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        run(&w, JOB, serde_json::json!({"lr": 0.001}));
+        let job_dir = w.job(JOB);
+        let mut revoked = false;
+        let mut rig = Rig::new(&w, "true");
+        rig.poller.after_send = Some(Box::new(move |k: &str| {
+            if !revoked && k.ends_with(" remote") {
+                crate::sinks::fixture::revoke_dir(&job_dir);
+                revoked = true;
+            }
+            Ok(())
+        }));
+        let report = rig.poll();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.refused, 1);
+        let remote = rig.remote();
+        assert!(
+            !remote
+                .iter()
+                .any(|call| matches!(call, Call::Send(batch) if !batch.metrics.is_empty())),
+            "{remote:?}"
+        );
+        let state = State::load(&rig.poller.state_dir).unwrap().unwrap();
+        let entry = &state.entries[&key(JOB, "remote")];
+        assert!(entry.params_offset > 0);
+        assert_eq!(entry.metrics_offset, 0, "the held batch is read again");
+        assert!(entry.refused.is_some());
+        assert!(
+            rig.local()
+                .iter()
+                .any(|call| matches!(call, Call::Send(batch) if !batch.metrics.is_empty()))
+        );
+    }
+
     /// O14 for the tracker: a run held from an off-box sink while the
     /// validation is stale runs `blut export sweep --quick` at most once per
     /// poll interval.
@@ -1201,7 +1270,7 @@ mod tests {
 
     #[test]
     fn batches_stay_within_the_limits_and_keep_room_for_the_seq_tag() {
-        let mut batch = Batch::default();
+        let mut batch = Pending::default();
         let mut n = 0;
         while fits(&batch, &metric(n), LIMITS, 1) {
             if let Unit::Metric(m) = metric(n) {
@@ -1210,9 +1279,10 @@ mod tests {
             n += 1;
         }
         assert_eq!(batch.metrics.len(), 999, "one slot left for blut.seq");
-        let mut batch = Batch::default();
-        while fits(&batch, &Unit::Param("p".into(), "v".into()), LIMITS, 0) {
-            batch.params.push(("p".into(), "v".into()));
+        let mut batch = Pending::default();
+        let v = || ParamValue::Text("v".into());
+        while fits(&batch, &Unit::Param("p".into(), v()), LIMITS, 0) {
+            batch.params.push(("p".into(), v()));
         }
         assert_eq!(batch.params.len(), 100);
     }

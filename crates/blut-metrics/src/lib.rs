@@ -382,6 +382,34 @@ impl Vocabulary for Stages {
     }
 }
 
+/// The engine's data directory, which holds the sweep's
+/// `custody-validated.json`, by the engine's `blut::paths::data_dir` rule
+/// (as blut-notify and blut-track read it): `$BLUT_TRAIN_DATA_DIR` (or
+/// `$LAMU_TRAIN_DATA_DIR`) when it is set, else
+/// `<data_local>/blut/train-data`, or the pre-0.4
+/// `<data_local>/lamu/train-data` while only that exists. `None` when there
+/// is neither a variable nor a `data_local`.
+pub fn data_dir_from(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    data_local: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let own = env("BLUT_TRAIN_DATA_DIR");
+    if own.as_ref().is_some_and(|v| !v.is_empty()) {
+        return own.map(PathBuf::from);
+    }
+    if let Some(dir) = env("LAMU_TRAIN_DATA_DIR").or(own) {
+        return Some(PathBuf::from(dir));
+    }
+    let base = data_local?;
+    let (new, legacy) = (base.join("blut/train-data"), base.join("lamu/train-data"));
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    Some(if !exists(&new) && exists(&legacy) {
+        legacy
+    } else {
+        new
+    })
+}
+
 /// The job whose `status.jsonl` is at `status`, when
 /// [`JobCustody::of_record`](blut_types::trust::JobCustody::of_record)
 /// admits it (docs/EXPORT_BOUNDARY.md §9), with the sweep's validation in
@@ -391,20 +419,37 @@ pub fn status_job(status: &Path, data_dir: &Path) -> Option<SidecarJob> {
 }
 
 /// One scrape pass: a fresh store of the telemetry of each status file whose
-/// job is admitted (docs/EXPORT_BOUNDARY.md §8). A series is labelled with
-/// the job, and with its stage when the stage is one of `stages`; every other
-/// label is dropped, and so is a series whose name is not a `Name`, a span
-/// whose name is not a stage, and a restricted line. A job held while the
-/// validation is stale runs `sweeper`, when it is due, and is judged again
-/// after it.
+/// job is admitted (docs/EXPORT_BOUNDARY.md §8). The job is judged after its
+/// status file is read, so a job revoked while the pass reads it is not
+/// scraped. A series is labelled with the job, and with its stage when the
+/// stage is one of `stages`; every other label is dropped, and so is a
+/// series whose name is not a `Name`, a span whose name is not a stage, and
+/// a restricted line. A job held while the validation is stale runs
+/// `sweeper`, when it is due, and is judged again after it.
 pub fn scrape_pass(
     statuses: &[PathBuf],
     data_dir: &Path,
     stages: &Stages,
+    sweeper: Option<&mut custody::Sweeper>,
+) -> MetricStore {
+    scrape_with(statuses, data_dir, stages, sweeper, &mut |status| {
+        std::fs::read_to_string(status).ok()
+    })
+}
+
+/// [`scrape_pass`], reading each status file with `read`.
+fn scrape_with(
+    statuses: &[PathBuf],
+    data_dir: &Path,
+    stages: &Stages,
     mut sweeper: Option<&mut custody::Sweeper>,
+    read: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> MetricStore {
     let mut store = MetricStore::new();
     for status in statuses {
+        let Some(text) = read(status) else {
+            continue;
+        };
         let mut job = status_job(status, data_dir);
         if job.is_none()
             && !custody::validation_fresh(data_dir)
@@ -417,10 +462,8 @@ pub fn scrape_pass(
         let Some(job) = job else {
             continue;
         };
-        if let Ok(text) = std::fs::read_to_string(status) {
-            for line in text.lines() {
-                store.ingest_admitted(&job, stages, line);
-            }
+        for line in text.lines() {
+            store.ingest_admitted(&job, stages, line);
         }
     }
     store
@@ -1131,6 +1174,87 @@ mod custody_tests {
         let store = scrape_pass(&[status], &w.data(), &stages(), Some(&mut sweeper));
         assert_ne!(store.render_openmetrics(), "# EOF\n");
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    }
+
+    /// Without `--data-dir` or a variable, the sidecar reads the engine's
+    /// default data directory, as blut-notify and blut-track do.
+    #[test]
+    fn the_data_dir_follows_the_engines_rule() {
+        use std::ffi::OsString;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        let td = tempfile::tempdir().unwrap();
+        let local = td.path().to_path_buf();
+        let of = |pairs, local: Option<PathBuf>| super::data_dir_from(&env(pairs), local);
+        assert_eq!(
+            of(&[("BLUT_TRAIN_DATA_DIR", "/a")], Some(local.clone())),
+            Some(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            of(
+                &[("BLUT_TRAIN_DATA_DIR", ""), ("LAMU_TRAIN_DATA_DIR", "/b")],
+                None
+            ),
+            Some(PathBuf::from("/b"))
+        );
+        assert_eq!(
+            of(&[], Some(local.clone())),
+            Some(local.join("blut/train-data"))
+        );
+        std::fs::create_dir_all(local.join("lamu/train-data")).unwrap();
+        assert_eq!(
+            of(&[], Some(local.clone())),
+            Some(local.join("lamu/train-data")),
+            "the pre-0.4 directory while only it exists"
+        );
+        std::fs::create_dir_all(local.join("blut/train-data")).unwrap();
+        assert_eq!(
+            of(&[], Some(local.clone())),
+            Some(local.join("blut/train-data"))
+        );
+        assert_eq!(of(&[], None), None);
+    }
+
+    /// AL-S2: the job is judged after its status file is read, so a job
+    /// revoked while the pass reads it is not scraped.
+    #[test]
+    fn a_job_revoked_while_its_status_is_read_is_not_scraped() {
+        let w = World::new();
+        w.open_job(JOB);
+        let status = w.status(JOB);
+        let revoked = LogEntry::Revoked {
+            at_unix: 2,
+            epoch: 2,
+            reasons: vec![Reason {
+                code: ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        };
+        let mut read = |path: &Path| {
+            let text = std::fs::read_to_string(path).ok();
+            let line = format!("{}\n", serde_json::to_string(&revoked).unwrap());
+            std::fs::write(w.job(JOB).join(CUSTODY_LOG), line).unwrap();
+            text
+        };
+        let store = super::scrape_with(
+            std::slice::from_ref(&status),
+            &w.data(),
+            &stages(),
+            None,
+            &mut read,
+        );
+        assert_eq!(store.render_openmetrics(), "# EOF\n");
+        // Unrevoked, the same pass scrapes it.
+        std::fs::remove_file(w.job(JOB).join(CUSTODY_LOG)).unwrap();
+        let store = scrape_pass(&[status], &w.data(), &stages(), None);
+        assert_ne!(store.render_openmetrics(), "# EOF\n");
     }
 
     #[test]
