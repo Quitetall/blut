@@ -352,6 +352,9 @@ pub(crate) struct Acted {
     pub(crate) reason: String,
     /// The units the call froze or thawed.
     pub(crate) units: Vec<String>,
+    /// The release mode a GPU release step asked for (PT-REL).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) release: Option<blut_types::sched::ReleaseMode>,
 }
 
 /// What one tick did.
@@ -387,12 +390,27 @@ pub(crate) struct TickReport {
     /// The participation caps of this tick (PT-CAP).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) participation: Option<super::presence_caps::CapsReport>,
-    /// Preemptible GPU nodes asked to checkpoint and exit (PT-GPU).
+    /// The release mode in force and where it came from (PT-REL).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) release: Option<ReleaseReport>,
+    /// Preemptible GPU nodes asked to give their GPU back (PT-GPU).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) preempted: Vec<Acted>,
+    /// Releases under way raised to a stronger mode (PT-REL).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) escalated: Vec<Acted>,
+    /// Drains withdrawn because the profile gives the GPU back (PT-REL).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cancelled: Vec<Acted>,
     /// The nodes a preemption would ask (`--dry-run`), as `job/node`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) would_preempt: Vec<String>,
+    /// The releases a tick would raise (`--dry-run`), as `job/node from -> to`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) would_escalate: Vec<String>,
+    /// The drains a tick would withdraw (`--dry-run`), as `job/node`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) would_cancel: Vec<String>,
     /// GPU caps of the profile in force that stay exceeded because no
     /// node over them is preemptible.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -507,6 +525,13 @@ pub(crate) fn tick(
     let ov = presence::load_override(&dir, now);
     let (in_force, trigger) = presence::in_force(&record, ov.as_ref());
     let trigger = trigger.map(str::to_string);
+    // The trigger in force says how the GPU is taken back, unless an
+    // override is in force (PT-REL).
+    let trigger_hit = if ov.is_none() {
+        record.trigger.clone()
+    } else {
+        None
+    };
     let (profile_name, profile) = pcfg.profile_for(in_force, trigger.as_deref());
     report.profile = Some(profile_name.to_string());
     let trigger_freeze = profile.freeze_batch;
@@ -536,7 +561,12 @@ pub(crate) fn tick(
         preempt_pass(
             &dir,
             pcfg,
-            (in_force, trigger.as_deref()),
+            &Selection {
+                state: in_force,
+                profile: trigger.as_deref(),
+                trigger: trigger_hit.as_ref(),
+                overridden: ov.as_ref(),
+            },
             now,
             true,
             &mut report,
@@ -613,7 +643,12 @@ pub(crate) fn tick(
     preempt_pass(
         &dir,
         pcfg,
-        (in_force, trigger.as_deref()),
+        &Selection {
+            state: in_force,
+            profile: trigger.as_deref(),
+            trigger: trigger_hit.as_ref(),
+            overridden: ov.as_ref(),
+        },
         now,
         false,
         &mut report,
@@ -622,21 +657,34 @@ pub(crate) fn tick(
 }
 
 /// Ask the preemptible GPU nodes the profile in force takes the GPU from to
-/// checkpoint and exit (PT-GPU, [`super::preempt`]), and drop requests whose
-/// node no longer holds a lease. `(state, trigger)` is what
-/// [`presence::in_force`] gave this tick, the same pair the participation
-/// caps follow (PT-CAP): a valid override wins over the state and ends any
-/// trigger's say, else an active trigger's profile (PT-GAME) is in force.
+/// give it back, in the release mode in force (PT-GPU, PT-REL,
+/// [`super::preempt`]): new requests, stronger modes for releases under way
+/// (never weaker), `graceful` for drains past `drain_max_secs`, and drains
+/// withdrawn once the profile no longer takes the GPU. Requests whose lease
+/// is gone are removed. `sel` is what [`presence::in_force`] gave this
+/// tick, the same selection the participation caps follow (PT-CAP): a
+/// valid override wins over the state and ends any trigger's say, else an
+/// active trigger's profile (PT-GAME) is in force.
 fn preempt_pass(
     dir: &Path,
     pcfg: &PresenceConfig,
-    (state, trigger): (PresenceState, Option<&str>),
+    sel: &Selection<'_>,
     now: u64,
     dry_run: bool,
     report: &mut TickReport,
 ) {
-    use super::preempt::{self, GpuLease, PreemptRequest};
-    let (name, profile) = pcfg.profile_for(state, trigger);
+    use super::preempt::{self, GpuLease, PreemptRequest, ReleaseAction};
+    let (name, profile) = pcfg.profile_for(sel.state, sel.profile);
+    let (mode, source) = pcfg.release_mode(
+        sel.overridden.and_then(|ov| ov.release),
+        sel.trigger
+            .map(|t| (t.trigger.as_str(), t.profile.as_str())),
+        profile,
+    );
+    report.release = Some(ReleaseReport {
+        mode,
+        source: source.as_str(),
+    });
     let entries = match super::ledger::queue_entries() {
         Ok(entries) => entries,
         Err(e) => {
@@ -645,6 +693,7 @@ fn preempt_pass(
         }
     };
     let host = crate::host_identity::hostname();
+    let mut requests: Vec<Option<PreemptRequest>> = Vec::new();
     let leases: Vec<GpuLease> = entries
         .iter()
         .filter(|e| {
@@ -653,81 +702,219 @@ fn preempt_pass(
                 && e.needs.gpu.count > 0
                 && e.host.as_deref().is_none_or(|h| h == host)
         })
-        .map(|e| GpuLease {
-            job_id: e.job_id.clone(),
-            node_idx: e.node_idx,
-            lease_id: e.lease_id.clone(),
-            class: e.class,
-            gpu: e.needs.gpu.count,
-            preemptible: e.meta.as_ref().is_some_and(|m| m.preemptible),
-            admitted_ms: e
-                .lease_id
-                .as_deref()
-                .and_then(|id| lease_admitted_ms(dir, id))
-                .unwrap_or(0),
-            requested: preempt::read_request(dir, &e.job_id, e.node_idx).is_some(),
+        .map(|e| {
+            let request =
+                preempt::request_for_lease(dir, &e.job_id, e.node_idx, e.lease_id.as_deref());
+            let lease = GpuLease {
+                job_id: e.job_id.clone(),
+                node_idx: e.node_idx,
+                lease_id: e.lease_id.clone(),
+                class: e.class,
+                gpu: e.needs.gpu.count,
+                preemptible: e.meta.as_ref().is_some_and(|m| m.preemptible),
+                drain: e.meta.as_ref().is_some_and(|m| m.drain),
+                admitted_ms: e
+                    .lease_id
+                    .as_deref()
+                    .and_then(|id| preempt::lease_admitted_ms(dir, id))
+                    .unwrap_or(0),
+                release: request.as_ref().map(|r| r.release),
+                requested_ms: request.as_ref().map_or(0, |r| r.requested_unix_ms),
+            };
+            requests.push(request);
+            lease
         })
         .collect();
     if !dry_run {
+        // A request is a live lease's, or it is left over: the node ended,
+        // or it was admitted again under a new lease.
         for (job, node) in preempt::list_requests(dir) {
-            if !leases.iter().any(|l| l.job_id == job && l.node_idx == node) {
+            let live = leases
+                .iter()
+                .zip(&requests)
+                .any(|(l, r)| l.job_id == job && l.node_idx == node && r.is_some());
+            if !live {
                 preempt::remove_request(dir, &job, node);
             }
         }
     }
-    let pick = preempt::pick(profile, &leases);
-    for stuck in &pick.stuck {
+    let (actions, stuck) = preempt::plan(
+        profile,
+        mode,
+        &leases,
+        now,
+        pcfg.drain_max_secs.saturating_mul(1000),
+    );
+    for stuck in &stuck {
         tracing::warn!("presence tick: the {name} profile: {stuck}");
     }
-    report.preempt_stuck = pick.stuck;
-    for i in pick.victims {
-        let lease = &leases[i];
-        if dry_run {
-            report
-                .would_preempt
-                .push(node_key(&lease.job_id, lease.node_idx));
-            continue;
+    report.preempt_stuck = stuck;
+    let grace_ms = pcfg.preempt_grace_secs.saturating_mul(1000);
+    for action in actions {
+        match action {
+            ReleaseAction::Request {
+                lease: i,
+                release,
+                asked,
+                fallback,
+            } => {
+                let lease = &leases[i];
+                let key = node_key(&lease.job_id, lease.node_idx);
+                if dry_run {
+                    report.would_preempt.push(key);
+                    continue;
+                }
+                let reason = format!(
+                    "the {name} profile ({}) lets {} work hold fewer GPUs than it holds",
+                    sel.state, lease.class
+                );
+                let req = PreemptRequest {
+                    schema: preempt::REQUEST_SCHEMA.to_string(),
+                    job_id: lease.job_id.clone(),
+                    node_idx: lease.node_idx,
+                    lease_id: lease.lease_id.clone(),
+                    requested_unix_ms: now,
+                    grace_ms,
+                    profile: name.to_string(),
+                    reason: reason.clone(),
+                    release,
+                    asked: (asked != release).then_some(asked),
+                    fallback: fallback.map(str::to_string),
+                    source: source.as_str().to_string(),
+                    release_since_unix_ms: now,
+                };
+                if let Err(e) = preempt::write_request(dir, &req) {
+                    report.errors.push(format!("preempt {key}: {e}"));
+                    continue;
+                }
+                if let Some(why) = fallback {
+                    tracing::info!("presence tick: {key}: {asked} asked, {release} instead: {why}");
+                }
+                event(
+                    dir,
+                    EVENT_PRESENCE_PREEMPT,
+                    now,
+                    json!({
+                        "job_id": lease.job_id,
+                        "node_idx": lease.node_idx,
+                        "profile": name,
+                        "grace_ms": req.grace_ms,
+                        "reason": reason,
+                        "release": release,
+                        "asked": asked,
+                        "fallback": fallback,
+                        "source": source.as_str(),
+                    }),
+                );
+                report.preempted.push(Acted {
+                    job_id: lease.job_id.clone(),
+                    node_idx: lease.node_idx,
+                    reason,
+                    units: Vec::new(),
+                    release: Some(release),
+                });
+            }
+            ReleaseAction::Escalate {
+                lease: i,
+                from,
+                to,
+                why,
+            } => {
+                let lease = &leases[i];
+                let key = node_key(&lease.job_id, lease.node_idx);
+                if dry_run {
+                    report.would_escalate.push(format!("{key} {from} -> {to}"));
+                    continue;
+                }
+                let Some(mut req) = requests[i].clone() else {
+                    continue;
+                };
+                req.release = to;
+                req.release_since_unix_ms = now;
+                req.grace_ms = grace_ms;
+                if let Err(e) = preempt::write_request(dir, &req) {
+                    report.errors.push(format!("escalate {key}: {e}"));
+                    continue;
+                }
+                preempt::event(
+                    dir,
+                    preempt::EVENT_PRESENCE_RELEASE,
+                    now,
+                    json!({
+                        "step": "escalated",
+                        "job_id": lease.job_id,
+                        "node_idx": lease.node_idx,
+                        "profile": name,
+                        "from": from,
+                        "to": to,
+                        "why": why,
+                    }),
+                );
+                report.escalated.push(Acted {
+                    job_id: lease.job_id.clone(),
+                    node_idx: lease.node_idx,
+                    reason: why,
+                    units: Vec::new(),
+                    release: Some(to),
+                });
+            }
+            ReleaseAction::Cancel { lease: i } => {
+                let lease = &leases[i];
+                let key = node_key(&lease.job_id, lease.node_idx);
+                if dry_run {
+                    report.would_cancel.push(key);
+                    continue;
+                }
+                preempt::remove_request_of_lease(
+                    dir,
+                    &lease.job_id,
+                    lease.node_idx,
+                    lease.lease_id.as_deref(),
+                );
+                let reason = format!(
+                    "the {name} profile ({}) gives the GPU back before the node reached its \
+                     checkpoint",
+                    sel.state
+                );
+                preempt::event(
+                    dir,
+                    preempt::EVENT_PRESENCE_RELEASE,
+                    now,
+                    json!({
+                        "step": "cancelled",
+                        "job_id": lease.job_id,
+                        "node_idx": lease.node_idx,
+                        "profile": name,
+                        "why": reason,
+                    }),
+                );
+                report.cancelled.push(Acted {
+                    job_id: lease.job_id.clone(),
+                    node_idx: lease.node_idx,
+                    reason,
+                    units: Vec::new(),
+                    release: None,
+                });
+            }
         }
-        let reason = format!(
-            "the {name} profile ({state}) lets {} work hold fewer GPUs than it holds",
-            lease.class
-        );
-        let req = PreemptRequest {
-            schema: preempt::REQUEST_SCHEMA.to_string(),
-            job_id: lease.job_id.clone(),
-            node_idx: lease.node_idx,
-            lease_id: lease.lease_id.clone(),
-            requested_unix_ms: now,
-            grace_ms: pcfg.preempt_grace_secs.saturating_mul(1000),
-            profile: name.to_string(),
-            reason: reason.clone(),
-        };
-        if let Err(e) = preempt::write_request(dir, &req) {
-            report.errors.push(format!(
-                "preempt {}: {e}",
-                node_key(&lease.job_id, lease.node_idx)
-            ));
-            continue;
-        }
-        event(
-            dir,
-            EVENT_PRESENCE_PREEMPT,
-            now,
-            json!({
-                "job_id": lease.job_id,
-                "node_idx": lease.node_idx,
-                "profile": name,
-                "grace_ms": req.grace_ms,
-                "reason": reason,
-            }),
-        );
-        report.preempted.push(Acted {
-            job_id: lease.job_id.clone(),
-            node_idx: lease.node_idx,
-            reason,
-            units: Vec::new(),
-        });
     }
+}
+
+/// What a tick takes the profile in force from (PT-GAME, PT-REL): the
+/// state and the profile a selection names ([`presence::in_force`]), the
+/// trigger in force (unless an override is), and the override.
+pub(crate) struct Selection<'a> {
+    pub(crate) state: PresenceState,
+    pub(crate) profile: Option<&'a str>,
+    pub(crate) trigger: Option<&'a TriggerHit>,
+    pub(crate) overridden: Option<&'a presence::PresenceOverride>,
+}
+
+/// The release mode in force on a tick, and where it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct ReleaseReport {
+    pub(crate) mode: blut_types::sched::ReleaseMode,
+    pub(crate) source: &'static str,
 }
 
 /// Every presence pause record, as `pause::list_all` reads them.
@@ -774,6 +961,7 @@ fn thaw(dir: &Path, node: &PausedNode, reason: &str, now: u64, report: &mut Tick
                 node_idx: node.node_idx,
                 reason: reason.to_string(),
                 units: done.thawed,
+                release: None,
             });
             true
         }
@@ -1079,6 +1267,7 @@ fn freeze_pass(
                 node_idx: victim.node_idx,
                 reason: signal,
                 units: done.frozen,
+                release: None,
             });
         }
         Ok(_) => report.no_victim = Some("paused_already".into()),
@@ -1209,23 +1398,11 @@ fn candidate(
         run_ms: e
             .lease_id
             .as_deref()
-            .and_then(|id| lease_admitted_ms(dir, id))
+            .and_then(|id| super::preempt::lease_admitted_ms(dir, id))
             .map(|at| now.saturating_sub(at)),
         refreeze_backoff: state.refreeze_after.get(&key).is_some_and(|t| *t > now),
         cpu_delta_ns: 0,
     }
-}
-
-/// When a lease was admitted, from its file.
-fn lease_admitted_ms(dir: &Path, lease_id: &str) -> Option<u64> {
-    if lease_id.contains(['/', '\\']) || lease_id.starts_with('.') {
-        return None;
-    }
-    let bytes = std::fs::read(dir.join("leases").join(format!("{lease_id}.json"))).ok()?;
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()?
-        .get("admitted_ms")?
-        .as_u64()
 }
 
 /// Whether the job's `launch.json` asks for a pool or a GPU (`--pool`, or

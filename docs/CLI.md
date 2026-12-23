@@ -440,8 +440,8 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut host show` | Show what this host offers the queue: systemd, cgroups, slices, limits | `--json` |
 | `blut host setup` | Set up the user's systemd manager for the queue classes | `--apply` `--undo` `--json` |
 | `blut host presence` | Whether the owner is at the machine |  |
-| `blut host presence show` | Presence now, and why | `--explain` `--json` `--readings` |
-| `blut host presence set` | Override presence for a while | `<STATE>` `--for` `--reason` `--json` |
+| `blut host presence show` | Presence now, why, and the GPU jobs it can stop | `--explain` `--json` `--readings` |
+| `blut host presence set` | Override presence for a while, and choose how the GPU is taken back | `<STATE>` `--for` `--profile` `--release` `--reason` `--json` |
 | `blut host presence clear` | Drop the override | `--json` |
 | `blut schedule` | Run recipes on timers, sensors, triggers and deadline rules |  |
 | `blut schedule list` | List the installed recipe timers | `--json` |
