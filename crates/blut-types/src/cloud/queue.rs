@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The host queue as an export shows it (docs/EXPORT_BOUNDARY.md §7.4, §8):
+//! [`QueueCloud`], drawn from rows of the queue snapshot the boundary
+//! admitted.
+//!
+//! - A job leaves as its admitted id, its class and state, its times and its
+//!   nodes: never its name, its project, its nodes' labels or its tickets'
+//!   tags.
+//! - A node leaves as its index, its stage when the [`Stages`] vocabulary
+//!   holds the name, its state, its typed holds, its numbers and its rank
+//!   among the waiting nodes shown.
+//! - A hold leaves as `{kind, resource, current, cmp, limit, unit}`, never
+//!   its rule or reason text, and its reading and limit only when they are
+//!   this host's (load, memory, a metric): a fair share, a pool's use or a
+//!   queue's length counts other jobs. A dependency hold names the job it waits for
+//!   only as an admitted id; otherwise it reads
+//!   [`Template::EARLIER_JOB`].
+//! - A pool leaves as its configured name, its capacity (a host fact) and
+//!   `used`, the slots granted to the nodes of the jobs shown (O6).
+//!
+//! Nothing counts what was left out: no partial flag, no withheld count, no
+//! rank that counts a node not shown.
+//!
+//! Every number is drawn from an [`Admitted`] row through a function
+//! pointer, so the caller admits each job, node, hold and grant (its
+//! subject is the job) and the types here draw from those rows only. The
+//! row types are the caller's: they implement [`JobRow`], [`NodeRow`],
+//! [`HoldRow`] and [`GrantRow`].
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+use super::classes::{Admitted, AdmittedJob, Agg, Label, Measure, Template, Vocabulary, Word};
+use crate::admission::{HoldKind, HoldReason};
+use crate::queue::{Estimate, JobQueueState, NodeQueueState, QueueJob, QueueNode};
+
+/// The schema word of [`QueueCloud`].
+pub const SCHEMA: Word = crate::word!("blut.queue-cloud/v1");
+
+/// A queue job's row: admitted for the job it is.
+pub trait JobRow {
+    /// The job.
+    fn job(&self) -> &QueueJob;
+}
+
+/// A node's row: admitted for the node's job.
+pub trait NodeRow {
+    /// The node.
+    fn node(&self) -> &QueueNode;
+}
+
+/// A hold's row: admitted for the held node's job.
+pub trait HoldRow {
+    /// The hold.
+    fn hold(&self) -> &HoldReason;
+}
+
+/// The slots one node of a shown job holds in one pool: admitted for that
+/// job.
+pub trait GrantRow {
+    /// The slots granted.
+    fn slots(&self) -> u32;
+}
+
+/// The stage names a queue or a status line may show: a [`Vocabulary`] the
+/// caller builds from the stage catalog.
+#[derive(Clone, Debug, Default)]
+pub struct Stages(BTreeSet<String>);
+
+impl Stages {
+    /// The catalog's stage names `names`.
+    pub fn of(names: impl IntoIterator<Item = String>) -> Self {
+        Self(names.into_iter().collect())
+    }
+}
+
+impl Vocabulary for Stages {
+    fn contains(&self, word: &str) -> bool {
+        self.0.contains(word)
+    }
+}
+
+/// The pools this host's broker configuration declares.
+#[derive(Clone, Debug, Default)]
+pub struct Pools(BTreeSet<String>);
+
+impl Pools {
+    /// The configured pools `names`.
+    pub fn of(names: impl IntoIterator<Item = String>) -> Self {
+        Self(names.into_iter().collect())
+    }
+}
+
+impl Vocabulary for Pools {
+    fn contains(&self, word: &str) -> bool {
+        self.0.contains(word)
+    }
+}
+
+/// The resources a hold may name: the words the engine's admission layers
+/// read, and the configured pools. A rule's own metric key (a disk path, a
+/// command line, a process list) is none of these, so it never leaves.
+#[derive(Clone, Debug, Default)]
+pub struct Resources(Pools);
+
+impl Resources {
+    /// The engine's own resource words.
+    pub const ENGINE: &'static [&'static str] = &[
+        "cpu", "ram", "memory", "gpu", "vram", "load", "queue", "job", "host", "presence",
+    ];
+
+    /// The engine's words and the configured `pools`.
+    pub fn with_pools(pools: Pools) -> Self {
+        Self(pools)
+    }
+}
+
+impl Vocabulary for Resources {
+    fn contains(&self, word: &str) -> bool {
+        Self::ENGINE.contains(&word) || self.0.contains(word)
+    }
+}
+
+/// The host queue, as an export shows it.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+#[serde(bound(serialize = "J: Serialize"))]
+pub struct QueueCloud<J: AdmittedJob> {
+    /// Always [`SCHEMA`].
+    pub schema: Word,
+    /// The jobs shown, in queue order.
+    pub jobs: Vec<CloudJob<J>>,
+    /// The configured pools.
+    pub pools: Vec<CloudPool>,
+}
+
+impl<J: AdmittedJob> QueueCloud<J> {
+    /// The queue of `jobs` and `pools`.
+    pub fn new(jobs: Vec<CloudJob<J>>, pools: Vec<CloudPool>) -> Self {
+        Self {
+            schema: SCHEMA,
+            jobs,
+            pools,
+        }
+    }
+}
+
+/// One job shown.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+#[serde(bound(serialize = "J: Serialize"))]
+pub struct CloudJob<J: AdmittedJob> {
+    /// The job, admitted.
+    pub job: J,
+    /// Its queue class.
+    pub class: Word,
+    /// Its state.
+    pub state: Word,
+    /// When it was submitted (unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_unix_ms: Option<Measure<u64>>,
+    /// When it is estimated to finish (unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate_finish_unix_ms: Option<Measure<u64>>,
+    /// The estimate leaves out nodes without history.
+    pub estimate_is_lower_bound: Measure<bool>,
+    /// Its nodes.
+    pub nodes: Vec<CloudNode<J>>,
+}
+
+impl<J: AdmittedJob> CloudJob<J> {
+    /// The job `job` of the admitted `row`, with its `nodes`.
+    pub fn of<R: JobRow>(job: J, row: &Admitted<R>, nodes: Vec<CloudNode<J>>) -> Self {
+        let j = row.row().job();
+        Self {
+            job,
+            class: class_word(j.class),
+            state: job_state_word(j.state),
+            submitted_unix_ms: j.submitted_unix_ms.map(|_| row.measure(submitted::<R>)),
+            estimate_finish_unix_ms: j.estimate_finish_unix_ms.map(|_| row.measure(finish::<R>)),
+            estimate_is_lower_bound: row.measure(lower_bound::<R>),
+            nodes,
+        }
+    }
+}
+
+/// One node of a job shown.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+#[serde(bound(serialize = "J: Serialize"))]
+pub struct CloudNode<J: AdmittedJob> {
+    /// The plan node index.
+    pub idx: Measure<u32>,
+    /// Its stage, when the vocabulary holds the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Label<Stages>>,
+    /// Its state.
+    pub state: Word,
+    /// Why it is held.
+    pub held_by: Vec<CloudHold<J>>,
+    /// Time since it began (ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<Measure<u64>>,
+    /// Its duration estimate.
+    pub estimate: CloudEstimate,
+    /// Its rank among the waiting nodes shown (the first is 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<Agg<u64>>,
+    /// What it declared it needs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<CloudNeeds>,
+    /// What it was seen to use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<CloudObserved>,
+}
+
+impl<J: AdmittedJob> CloudNode<J> {
+    /// The node of the admitted `row`, with its `holds` and its `position`
+    /// among the waiting nodes shown.
+    pub fn of<R: NodeRow>(
+        row: &Admitted<R>,
+        stages: &Stages,
+        held_by: Vec<CloudHold<J>>,
+        position: Option<Agg<u64>>,
+    ) -> Self {
+        let node = row.row().node();
+        Self {
+            idx: row.measure(idx::<R>),
+            stage: Label::lookup(stages, &node.stage),
+            state: node_state_word(node.state),
+            held_by,
+            elapsed_ms: node.elapsed_ms.map(|_| row.measure(elapsed::<R>)),
+            estimate: CloudEstimate::of(row),
+            position,
+            needs: node.needs.as_ref().map(|_| CloudNeeds {
+                cpu_millis: row.measure(need_cpu::<R>),
+                ram_bytes: row.measure(need_ram::<R>),
+                gpus: row.measure(need_gpus::<R>),
+            }),
+            observed: node.observed.as_ref().map(|seen| CloudObserved {
+                cpu_pct: seen.cpu_pct.map(|_| row.measure(seen_cpu::<R>)),
+                rss_bytes: seen.rss_bytes.map(|_| row.measure(seen_rss::<R>)),
+                gpu_mem_mib: seen.gpu_mem_mib.map(|_| row.measure(seen_vram::<R>)),
+            }),
+        }
+    }
+}
+
+/// A node's duration estimate. A hold's rule is not named.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudEstimate {
+    /// Too few past runs to estimate.
+    NoHistory {
+        samples: Measure<u32>,
+        min_samples: Measure<u32>,
+    },
+    /// An estimate from past runs.
+    Known {
+        samples: Measure<u32>,
+        median_ms: Measure<u64>,
+        p80_ms: Measure<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remaining_ms: Option<Measure<u64>>,
+    },
+    /// Held, so no finish time can be given.
+    Blocked,
+}
+
+impl CloudEstimate {
+    fn of<R: NodeRow>(row: &Admitted<R>) -> Self {
+        match &row.row().node().estimate {
+            Estimate::NoHistory { .. } => Self::NoHistory {
+                samples: row.measure(samples::<R>),
+                min_samples: row.measure(min_samples::<R>),
+            },
+            Estimate::Known { remaining_ms, .. } => Self::Known {
+                samples: row.measure(samples::<R>),
+                median_ms: row.measure(median::<R>),
+                p80_ms: row.measure(p80::<R>),
+                remaining_ms: remaining_ms.map(|_| row.measure(remaining::<R>)),
+            },
+            Estimate::Blocked { .. } => Self::Blocked,
+        }
+    }
+}
+
+/// What a node declared it needs.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+pub struct CloudNeeds {
+    pub cpu_millis: Measure<u32>,
+    pub ram_bytes: Measure<u64>,
+    pub gpus: Measure<u32>,
+}
+
+/// What a running node was seen to use.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+pub struct CloudObserved {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<Measure<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<Measure<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_mem_mib: Option<Measure<u64>>,
+}
+
+/// Why a node is held: its kind, the resource, the reading against the
+/// limit, and the job a dependency waits for when that job is shown. Never
+/// the rule's name or the reason's text, which can name another project,
+/// a path or a job.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+#[serde(bound(serialize = "J: Serialize"))]
+pub struct CloudHold<J: AdmittedJob> {
+    /// The kind of limit.
+    pub kind: Word,
+    /// The resource the rule reads, when it is one of [`Resources`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<Label<Resources>>,
+    /// The reading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<Measure<f64>>,
+    /// The comparison the reading must satisfy to admit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmp: Option<Word>,
+    /// The limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Measure<f64>>,
+    /// The unit of the reading and the limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<Word>,
+    /// The job a dependency hold waits for, admitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<J>,
+    /// A dependency hold whose job is not shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits: Option<Template>,
+}
+
+impl<J: AdmittedJob> CloudHold<J> {
+    /// The hold of the admitted `row`. `after` is the job a dependency hold
+    /// waits for, when the boundary admitted it.
+    pub fn of<R: HoldRow>(row: &Admitted<R>, resources: &Resources, after: Option<J>) -> Self {
+        let hold = row.row().hold();
+        let dependency = hold.kind == HoldKind::Dependency;
+        // A reading of this host (its load, its memory, a metric) leaves;
+        // one that counts other jobs (a queue's fair share, a pool's use, a
+        // dependency) does not: it would count what is withheld.
+        let host_fact = matches!(
+            hold.kind,
+            HoldKind::Capacity | HoldKind::Ambient | HoldKind::Host | HoldKind::Presence
+        );
+        let limit_shown = hold.limit.filter(|_| host_fact);
+        Self {
+            kind: hold_kind_word(hold.kind),
+            resource: Label::lookup(resources, &hold.resource),
+            current: hold
+                .current
+                .filter(|_| host_fact)
+                .map(|_| row.measure(current::<R>)),
+            cmp: limit_shown.and_then(|_| cmp_word(&hold.cmp)),
+            limit: limit_shown.map(|_| row.measure(limit::<R>)),
+            unit: unit_word(&hold.unit),
+            waits: (dependency && after.is_none()).then_some(Template::EARLIER_JOB),
+            after: if dependency { after } else { None },
+        }
+    }
+}
+
+/// One configured pool.
+#[derive(Debug, Serialize, crate::cloud::Classified)]
+pub struct CloudPool {
+    /// Its configured name.
+    pub name: Label<Pools>,
+    /// Its slots: a fact of this host's configuration.
+    pub capacity: Measure<u32>,
+    /// The slots granted to the nodes of the jobs shown (O6).
+    pub used: Agg<u64>,
+}
+
+impl CloudPool {
+    /// The pool `name` of `capacity` slots, whose shown use is `grants`.
+    pub fn of<R: GrantRow>(name: Label<Pools>, capacity: u32, grants: &[Admitted<R>]) -> Self {
+        Self {
+            name,
+            // A host fact, not a row: the broker configuration's slots.
+            capacity: Measure::of_line(capacity),
+            used: Agg::sum(grants, slots::<R>),
+        }
+    }
+}
+
+fn submitted<R: JobRow>(r: &R) -> u64 {
+    r.job().submitted_unix_ms.unwrap_or_default()
+}
+
+fn finish<R: JobRow>(r: &R) -> u64 {
+    r.job().estimate_finish_unix_ms.unwrap_or_default()
+}
+
+fn lower_bound<R: JobRow>(r: &R) -> bool {
+    r.job().estimate_is_lower_bound
+}
+
+fn idx<R: NodeRow>(r: &R) -> u32 {
+    r.node().idx
+}
+
+fn elapsed<R: NodeRow>(r: &R) -> u64 {
+    r.node().elapsed_ms.unwrap_or_default()
+}
+
+fn samples<R: NodeRow>(r: &R) -> u32 {
+    match r.node().estimate {
+        Estimate::NoHistory { samples, .. } | Estimate::Known { samples, .. } => samples,
+        Estimate::Blocked { .. } => 0,
+    }
+}
+
+fn min_samples<R: NodeRow>(r: &R) -> u32 {
+    match r.node().estimate {
+        Estimate::NoHistory { min_samples, .. } => min_samples,
+        _ => 0,
+    }
+}
+
+fn median<R: NodeRow>(r: &R) -> u64 {
+    match r.node().estimate {
+        Estimate::Known { median_ms, .. } => median_ms,
+        _ => 0,
+    }
+}
+
+fn p80<R: NodeRow>(r: &R) -> u64 {
+    match r.node().estimate {
+        Estimate::Known { p80_ms, .. } => p80_ms,
+        _ => 0,
+    }
+}
+
+fn remaining<R: NodeRow>(r: &R) -> u64 {
+    match r.node().estimate {
+        Estimate::Known { remaining_ms, .. } => remaining_ms.unwrap_or_default(),
+        _ => 0,
+    }
+}
+
+fn need_cpu<R: NodeRow>(r: &R) -> u32 {
+    r.node().needs.as_ref().map_or(0, |n| n.cpu_millis)
+}
+
+fn need_ram<R: NodeRow>(r: &R) -> u64 {
+    r.node().needs.as_ref().map_or(0, |n| n.ram_bytes)
+}
+
+fn need_gpus<R: NodeRow>(r: &R) -> u32 {
+    r.node().needs.as_ref().map_or(0, |n| n.gpu.count)
+}
+
+fn seen_cpu<R: NodeRow>(r: &R) -> f32 {
+    r.node()
+        .observed
+        .as_ref()
+        .and_then(|o| o.cpu_pct)
+        .unwrap_or_default()
+}
+
+fn seen_rss<R: NodeRow>(r: &R) -> u64 {
+    r.node()
+        .observed
+        .as_ref()
+        .and_then(|o| o.rss_bytes)
+        .unwrap_or_default()
+}
+
+fn seen_vram<R: NodeRow>(r: &R) -> u64 {
+    r.node()
+        .observed
+        .as_ref()
+        .and_then(|o| o.gpu_mem_mib)
+        .unwrap_or_default()
+}
+
+fn current<R: HoldRow>(r: &R) -> f64 {
+    r.hold().current.unwrap_or(f64::NAN)
+}
+
+fn limit<R: HoldRow>(r: &R) -> f64 {
+    r.hold().limit.unwrap_or(f64::NAN)
+}
+
+fn slots<R: GrantRow>(r: &R) -> u64 {
+    u64::from(r.slots())
+}
+
+/// A queue class's word.
+pub fn class_word(class: crate::admission::QueueClass) -> Word {
+    match class {
+        crate::admission::QueueClass::Interactive => crate::word!("interactive"),
+        crate::admission::QueueClass::Ci => crate::word!("ci"),
+        crate::admission::QueueClass::Batch => crate::word!("batch"),
+    }
+}
+
+/// A job state's word, as in the local JSON form.
+pub fn job_state_word(state: JobQueueState) -> Word {
+    match state {
+        JobQueueState::Queued => crate::word!("queued"),
+        JobQueueState::Running => crate::word!("running"),
+        JobQueueState::Paused => crate::word!("paused"),
+        JobQueueState::Done => crate::word!("done"),
+        JobQueueState::Failed => crate::word!("failed"),
+        JobQueueState::Cancelled => crate::word!("cancelled"),
+        JobQueueState::Unknown => crate::word!("unknown"),
+    }
+}
+
+/// A node state's word, as in the local JSON form.
+pub fn node_state_word(state: NodeQueueState) -> Word {
+    match state {
+        NodeQueueState::Pending => crate::word!("pending"),
+        NodeQueueState::Queued => crate::word!("queued"),
+        NodeQueueState::Held => crate::word!("held"),
+        NodeQueueState::Running => crate::word!("running"),
+        NodeQueueState::Paused => crate::word!("paused"),
+        NodeQueueState::Done => crate::word!("done"),
+        NodeQueueState::Failed => crate::word!("failed"),
+        NodeQueueState::Skipped => crate::word!("skipped"),
+        NodeQueueState::UpstreamFailed => crate::word!("upstream_failed"),
+        NodeQueueState::Cancelled => crate::word!("cancelled"),
+        NodeQueueState::Unknown => crate::word!("unknown"),
+    }
+}
+
+/// A hold kind's word.
+pub fn hold_kind_word(kind: HoldKind) -> Word {
+    match kind {
+        HoldKind::Capacity => crate::word!("capacity"),
+        HoldKind::Ambient => crate::word!("ambient"),
+        HoldKind::Paused => crate::word!("paused"),
+        HoldKind::Pool => crate::word!("pool"),
+        HoldKind::Host => crate::word!("host"),
+        HoldKind::Queue => crate::word!("queue"),
+        HoldKind::Presence => crate::word!("presence"),
+        HoldKind::Dependency => crate::word!("dependency"),
+    }
+}
+
+/// A comparison's word, when it is one the engine writes.
+fn cmp_word(cmp: &str) -> Option<Word> {
+    Some(match cmp {
+        "<=" => crate::word!("<="),
+        "<" => crate::word!("<"),
+        ">=" => crate::word!(">="),
+        ">" => crate::word!(">"),
+        "==" => crate::word!("=="),
+        "!=" => crate::word!("!="),
+        _ => return None,
+    })
+}
+
+/// A unit's word, when it is one the engine writes.
+fn unit_word(unit: &str) -> Option<Word> {
+    Some(match unit {
+        "%" => crate::word!("%"),
+        "G" => crate::word!("G"),
+        "MiB" => crate::word!("MiB"),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admission::{HoldReason, QueueClass, ResourceNeeds};
+    use crate::cloud::gatekeeper;
+    use crate::queue::QueueNode;
+    use crate::trust::SidecarJob;
+
+    struct Job(QueueJob);
+    impl JobRow for Job {
+        fn job(&self) -> &QueueJob {
+            &self.0
+        }
+    }
+    struct Node(QueueNode);
+    impl NodeRow for Node {
+        fn node(&self) -> &QueueNode {
+            &self.0
+        }
+    }
+    struct Hold(HoldReason);
+    impl HoldRow for Hold {
+        fn hold(&self) -> &HoldReason {
+            &self.0
+        }
+    }
+    struct Grant(u32);
+    impl GrantRow for Grant {
+        fn slots(&self) -> u32 {
+            self.0
+        }
+    }
+
+    fn admitted<R>(row: R) -> Admitted<R> {
+        Admitted::admitted_by_the_boundary(row)
+    }
+
+    /// A hold leaves as its typed fields only: the rule, the reason, a
+    /// rival project and a metric key that is a path never do.
+    #[test]
+    fn a_hold_leaves_typed() {
+        let resources = Resources::with_pools(Pools::of(["licence".to_string()]));
+        let fair = HoldReason::new("fair.cap", HoldKind::Queue)
+            .with_resource("gpu")
+            .with_current(75.0)
+            .with_limit("<", 50.0)
+            .with_unit("%")
+            .with_reason("project clinical holds its cap of gpu in class batch while lab waits");
+        let hold: CloudHold<SidecarJob> = CloudHold::of(&admitted(Hold(fair)), &resources, None);
+        let json = gatekeeper::to_string(&hold).unwrap();
+        assert_eq!(json, r#"{"kind":"queue","resource":"gpu","unit":"%"}"#);
+        let ram = HoldReason::new("ram", HoldKind::Capacity)
+            .with_resource("ram")
+            .with_current(75.0)
+            .with_limit("<", 50.0)
+            .with_unit("%");
+        let hold: CloudHold<SidecarJob> = CloudHold::of(&admitted(Hold(ram)), &resources, None);
+        assert_eq!(
+            gatekeeper::to_string(&hold).unwrap(),
+            r#"{"kind":"capacity","resource":"ram","current":75.0,"cmp":"<","limit":50.0,"unit":"%"}"#
+        );
+        let disk = HoldReason::new("disk", HoldKind::Ambient)
+            .with_resource("disk_free_gib:/srv/clinical/ward7")
+            .with_unit("Gi");
+        let hold: CloudHold<SidecarJob> = CloudHold::of(&admitted(Hold(disk)), &resources, None);
+        assert_eq!(
+            gatekeeper::to_string(&hold).unwrap(),
+            r#"{"kind":"ambient"}"#
+        );
+        let after = HoldReason::new("after:20270101-000000-000000002", HoldKind::Dependency)
+            .with_resource("job")
+            .with_reason("waits for job 20270101-000000-000000002 (running)");
+        let hidden: CloudHold<SidecarJob> =
+            CloudHold::of(&admitted(Hold(after.clone())), &resources, None);
+        assert_eq!(
+            gatekeeper::to_string(&hidden).unwrap(),
+            r#"{"kind":"dependency","resource":"job","waits":"waits for an earlier job"}"#
+        );
+        let shown = CloudHold::of(
+            &admitted(Hold(after)),
+            &resources,
+            Some(SidecarJob::for_tests("20270101-000000-000000002")),
+        );
+        assert_eq!(
+            gatekeeper::to_string(&shown).unwrap(),
+            r#"{"kind":"dependency","resource":"job","after":"20270101-000000-000000002"}"#
+        );
+    }
+
+    /// A job and its nodes leave as classes; a pool's use sums the grants
+    /// it is given and nothing else.
+    #[test]
+    fn a_queue_is_classes_only() {
+        let mut job = QueueJob::new(
+            "20270101-000000-000000001",
+            QueueClass::Batch,
+            JobQueueState::Queued,
+        );
+        job.name = Some("patient alice".into());
+        job.submitted_unix_ms = Some(5);
+        let mut node = QueueNode::new(1, "train", NodeQueueState::Queued);
+        node.label = Some("ward 7".into());
+        node.needs = Some(ResourceNeeds::new().with_cpu_millis(2000));
+        let stages = Stages::of(["train".to_string()]);
+        let rank = [admitted(())];
+        let cloud_node: CloudNode<SidecarJob> = CloudNode::of(
+            &admitted(Node(node)),
+            &stages,
+            Vec::new(),
+            Agg::rank(&rank, |_| 0u8, 0),
+        );
+        let cloud_job = CloudJob::of(
+            SidecarJob::for_tests("20270101-000000-000000001"),
+            &admitted(Job(job)),
+            vec![cloud_node],
+        );
+        let pools = Pools::of(["licence".to_string()]);
+        let grants = [admitted(Grant(1)), admitted(Grant(2))];
+        let pool = CloudPool::of(Label::lookup(&pools, "licence").unwrap(), 4, &grants);
+        let queue = QueueCloud::new(vec![cloud_job], vec![pool]);
+        let json = gatekeeper::to_string(&queue).unwrap();
+        assert!(
+            !json.contains("patient") && !json.contains("ward"),
+            "{json}"
+        );
+        assert!(json.contains(r#""stage":"train""#), "{json}");
+        assert!(json.contains(r#""position":1"#), "{json}");
+        assert!(
+            json.contains(r#""pools":[{"name":"licence","capacity":4,"used":3}]"#),
+            "{json}"
+        );
+        assert!(
+            !json.contains("partial") && !json.contains("withheld"),
+            "{json}"
+        );
+    }
+}
