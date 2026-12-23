@@ -133,7 +133,9 @@ fn asking_whether_a_buffer_is_canonical_costs_about_the_buffer() {
     let state = blut_web::AppState {
         tokens: None,
         lineage_path: None,
-        cli: dir.path().join("no-cli"),
+        // Never run here, but blut-web resolves `--cli` when it starts and
+        // refuses one that is missing; `--dsl` as gui_comfy gives it.
+        cli: std::path::PathBuf::from("/bin/false"),
         audit_path: dir.path().join("state").join("audit.jsonl"),
         triggers: Default::default(),
     };
@@ -144,7 +146,7 @@ fn asking_whether_a_buffer_is_canonical_costs_about_the_buffer() {
             bind: HOST.parse().unwrap(),
             allow_remote: false,
             public_origin: None,
-            dsl: dir.path().join("no-dsl"),
+            dsl: std::path::PathBuf::from("blut-dsl"),
         },
         LaunchToken::from_hex(HEX).unwrap(),
     )
