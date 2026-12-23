@@ -362,6 +362,7 @@ jobs:
             crates/blut-semantic -> target
             crates/blut-tui -> target
             crates/blut-track -> target
+            crates/blut-tray -> target
             crates/blut-store-s3 -> target
 
       # crates/blut-dsl is a STANDALONE workspace (path-deps on the engine).
@@ -503,6 +504,19 @@ jobs:
           cargo build --locked --all-targets
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+
+      # PT-GPU-UI: the GPU handoff tray icon is a SIDECAR (standalone
+      # workspace) that links nothing of the engine; it runs the CLI and reads
+      # its JSON. Its tests need no session bus, no desktop and no `blut`:
+      # fixtures, stub programs and the menu behind a trait.
+      - name: Build + lint + test blut-tray (standalone workspace)
+        working-directory: crates/blut-tray
+        run: |
+          cargo fmt --all -- --check
+          cargo build --locked --all-targets
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          ./target/debug/blut-tray --help
 
       # General runner (#143, P143-s3): the S3 cache store is a SIDECAR crate
       # (the engine links no network client). A no-op until the crate exists.

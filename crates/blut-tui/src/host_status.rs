@@ -185,17 +185,24 @@ fn caps(p: &serde_json::Value) -> String {
 }
 
 /// The status bar: the presence state and profile in force (and the trigger
-/// that chose it), the caps it wants, and what is pending or frozen.
-pub(crate) fn status_line(h: &HostStatus) -> Line<'static> {
+/// that chose it), who has the GPU (`gpu`, from `presence show --json`; see
+/// `gpu_view::GpuView::segment`), the caps it wants, and what is pending or
+/// frozen.
+pub(crate) fn status_line(h: &HostStatus, gpu: Option<Span<'static>>) -> Line<'static> {
     let Some(p) = &h.participation else {
-        return Line::from(vec![
+        let mut spans = vec![
             Span::styled(" presence ", theme::label()),
             Span::styled("off", theme::dim()),
             Span::styled(
                 " · no [presence] in the broker config, no caps applied",
                 theme::dim(),
             ),
-        ]);
+        ];
+        if let Some(gpu) = gpu {
+            spans.push(Span::styled(" · ", theme::label()));
+            spans.push(gpu);
+        }
+        return Line::from(spans);
     };
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("-").to_string();
     let mut spans = vec![Span::styled(" presence ", theme::label())];
@@ -211,6 +218,10 @@ pub(crate) fn status_line(h: &HostStatus) -> Line<'static> {
             format!(" (trigger {trigger})"),
             theme::warning(),
         ));
+    }
+    if let Some(gpu) = gpu {
+        spans.push(Span::styled(" · ", theme::label()));
+        spans.push(gpu);
     }
     spans.push(Span::styled(" · ", theme::label()));
     spans.push(Span::styled(caps(p), theme::normal()));
@@ -370,7 +381,7 @@ mod tests {
     #[test]
     fn the_status_bar_says_presence_is_off_when_it_is() {
         assert_eq!(
-            text(&status_line(&none())),
+            text(&status_line(&none(), None)),
             " presence off · no [presence] in the broker config, no caps applied"
         );
     }
@@ -396,7 +407,7 @@ mod tests {
             ..none()
         };
         assert_eq!(
-            text(&status_line(&h)),
+            text(&status_line(&h, None)),
             " presence present · profile game (trigger steam) · CPUQuota=200% \
              MemoryHigh=6G MemoryMax=8G · pending MemoryMax=8G (batch frozen until it fits) \
              · 2 frozen"
@@ -413,7 +424,7 @@ mod tests {
             ..none()
         };
         assert_eq!(
-            text(&status_line(&h)),
+            text(&status_line(&h, None)),
             " presence away (override) · profile away · no caps"
         );
     }

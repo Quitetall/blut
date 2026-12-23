@@ -1,0 +1,26 @@
+┌ GPU handoff (b back) ────────────────────────────────────────────────────────────────────────────────────────────────┐
+│GPU: presence is off                                                                                                  │
+│presence is off: no [presence] in the broker config                                                                   │
+│Add [presence] to the broker config to hand the GPU over (docs/HOST_SCHEDULING.md).                                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ presence off · no [presence] in the broker config, no caps applied
+ n GPU at next checkpoint • t GPU now (asks) • g give GPU back • d how long • a automatic • b back • r refresh • J/L/Y/H

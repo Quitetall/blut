@@ -196,6 +196,9 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
     if app.view == View::Queue && queue_view::answer_confirm(app, k) {
         return;
     }
+    if app.view == View::Gpu && gpu_view::answer_confirm(app, k) {
+        return;
+    }
     // On the Build tab, the DAG builder consumes its own keys first (add /
     // wire / delete / validate / write); anything it ignores falls through
     // to the keymap.
@@ -239,6 +242,11 @@ fn perform(app: &mut App, ctx: keymap::Ctx, action: keymap::Action, k: event::Ke
             app.queue.reload();
             app.set_status("refreshed");
         }
+        A::Refresh if ctx == Ctx::Gpu => {
+            app.gpu.force = true;
+            app.gpu.tick(true);
+            app.set_status("reading the GPU status");
+        }
         A::Refresh if exp => {
             app.exp.refresh(true);
             app.set_status("refreshed");
@@ -259,6 +267,9 @@ fn perform(app: &mut App, ctx: keymap::Ctx, action: keymap::Action, k: event::Ke
         A::Back => {
             if ctx == Ctx::Queue {
                 let back = app.queue.back;
+                app.set_view(back);
+            } else if ctx == Ctx::Gpu {
+                let back = app.gpu.back;
                 app.set_view(back);
             } else if exp {
                 exp_view::up(app);
@@ -311,5 +322,18 @@ fn perform(app: &mut App, ctx: keymap::Ctx, action: keymap::Action, k: event::Ke
         A::ExpSeeds => exp_view::toggle_seeds(app),
         A::ExpQueue => exp_view::open_queue(app),
         A::ExpJump(view) => exp_view::jump(app, view),
+        A::Gpu => gpu_view::open(app),
+        A::GpuNext => {
+            let for_ = app.gpu.for_;
+            let release = gpu::Release::NextCheckpoint;
+            gpu_view::act(app, gpu::Action::Take { release, for_ });
+        }
+        A::GpuNow => gpu_view::ask_now(app),
+        A::GpuGive => {
+            let for_ = app.gpu.for_;
+            gpu_view::act(app, gpu::Action::GiveBack { for_ });
+        }
+        A::GpuFor => gpu_view::next_for(app),
+        A::GpuAuto => gpu_view::act(app, gpu::Action::Automatic),
     }
 }

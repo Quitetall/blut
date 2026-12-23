@@ -1,0 +1,48 @@
+{
+  "schema": "blut.presence-show/v2",
+  "configured": true,
+  "state": "away",
+  "source": "live",
+  "since_unix_ms": 1798057800000,
+  "profile": "away",
+  "why": "screen locked for 10m",
+  "frozen": 0,
+  "gpu_jobs": [
+    {
+      "job": "20261223-180000-000000001",
+      "node": 0,
+      "gpus": "0",
+      "class": "batch",
+      "preemptible": true,
+      "drain": true,
+      "state": "running",
+      "release": null,
+      "release_requested_unix_ms": null,
+      "checkpoint": {
+        "schema": "blut.checkpoint-status/v1",
+        "step": 4321,
+        "last_checkpoint_step": 4000,
+        "last_checkpoint_unix_ms": 1798058880000,
+        "next_checkpoint_step": 5000,
+        "next_checkpoint_eta_unix_ms": 1798059960000,
+        "updated_unix_ms": 1798059590000
+      },
+      "lose_if_now_secs": 720,
+      "next_checkpoint_in_secs": 360
+    },
+    {
+      "job": "20261223-190000-000000002",
+      "node": "eval",
+      "gpus": 1,
+      "class": "batch",
+      "preemptible": true,
+      "drain": false,
+      "state": "running",
+      "release": null,
+      "release_requested_unix_ms": null,
+      "checkpoint": null,
+      "lose_if_now_secs": null,
+      "next_checkpoint_in_secs": null
+    }
+  ]
+}

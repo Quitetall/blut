@@ -1,0 +1,26 @@
+┌ GPU handoff (b back) ────────────────────────────────────────────────────────────────────────────────────────────────┐
+│GPU: training (next checkpoint ~6 min)                                                                                │
+│presence away (live) · profile away                                                                                   │
+│why       no session: nobody is logged in                                                                             │
+│                                                                                                                      │
+│JOB                        NODE  GPU    STATE    RELEASE  LAST CHECKPOINT         NEXT    LOSE NOW  NOTE              │
+│20261223-180000-000000001  0     1 GPU  running  -        step 4000, ~12 min ago  ~6 min  ~12 min                     │
+│                                                                                                                      │
+│n  use the GPU at the┌ confirm ─────────────────────────────────────────────────────────────────┐                     │
+│t  use the GPU now, f│Use the GPU now, for 3 hours?                                             │                     │
+│g  give the GPU back │Kills job 20261223-180000-000000001 (node 0) at once (SIGKILL): loses ~12 │                     │
+│a  back to automatic:│min of work since its checkpoint at step 4000.                            │                     │
+│d  how long: for 1 ho│                                                                          │                     │
+│                     │y confirms · any other key leaves it as it is                             │                     │
+│                     └──────────────────────────────────────────────────────────────────────────┘                     │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ presence away · profile away · GPU: training (next checkpoint ~6 min) · no caps
+ use the GPU now, for 3 hours? y confirms  n GPU at next checkpoint • t GPU now (asks) • g give GPU back • d how long •

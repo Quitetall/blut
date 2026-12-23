@@ -122,6 +122,18 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **The GPU handoff in the cockpit and the tray (docs/HOST_SCHEDULING.md,
+  PT-GPU-UI).** `blut tui` gains `U`, the GPU handoff view: who has the GPU
+  and why, each GPU job's state, release, last checkpoint, next checkpoint
+  and what stopping it now would lose, and the keys `n` (use the GPU at the
+  next checkpoint), `t` (now, behind a confirm that states the loss), `g`
+  (give it back), `a` (back to automatic) and `d` (1 hour, 3 hours, until
+  morning). The status bar shows who has the GPU on every view. The new
+  `blut-tray` sidecar shows the same in the desktop's tray (a
+  StatusNotifierItem, KDE Plasma on Wayland included), with the same actions
+  in its menu and "Open BLUT"; `contrib/desktop/blut-tray.desktop` starts it
+  at login. Both read `blut host presence show --json` and act only through
+  `blut host presence set|clear`.
 - **GPU release modes (docs/PARTICIPATION.md P12, PT-REL).** The owner
   chooses how a training job gives the GPU back: `next-checkpoint` (it stops
   at its next scheduled checkpoint, losing nothing), `graceful` (SIGTERM, as

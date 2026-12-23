@@ -1,0 +1,25 @@
+icon: weather-clear-night
+title: GPU: free (presence unknown)
+tooltip: presence unknown (live) · profile away
+tooltip: no fresh presence record
+menu:
+  GPU: free (presence unknown)
+  presence unknown (live) · profile away
+  ----
+  [x] Use GPU at next checkpoint >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Use GPU now >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Give GPU back >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [ ] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray
