@@ -312,7 +312,7 @@ fn run(w: &World, args: &serde_json::Value, stage: &str) -> (String, String) {
 /// `s` in the arguments of a new open run: as a value, a list item, a flag
 /// value and a key. Its output. (A shell line is judged by the script
 /// grammar, and `cd` is outside it: such a run is never Open.)
-fn in_args(w: &World, s: &str) -> String {
+fn in_args(w: &World, s: &str) -> (String, String) {
     let mut args = serde_json::json!({
         "x": s,
         "list": [s, format!("--data={s}")],
@@ -321,13 +321,13 @@ fn in_args(w: &World, s: &str) -> String {
     args.as_object_mut()
         .unwrap()
         .insert(s.to_string(), serde_json::json!(1));
-    run(w, &args, "train").1
+    run(w, &args, "train")
 }
 
 /// `s` as what open rows record: the stage of an open run's artifact (one
 /// run, its artifact recorded again), and the name, modality and a note of
 /// the open record. Its output.
-fn in_words(w: &World, s: &str) -> String {
+fn in_words(w: &World, s: &str) -> (String, String) {
     let (job, hash) = w
         .words
         .get_or_init(|| run(w, &serde_json::json!({ "lr": 1 }), "train"))
@@ -348,7 +348,7 @@ fn in_words(w: &World, s: &str) -> String {
             if e.code == rusqlite::ErrorCode::ConstraintViolation => {}
         Err(e) => panic!("{e}"),
     }
-    hash
+    (job, hash)
 }
 
 /// The ids `text` names in full: job ids and 64-character hex hashes.
@@ -497,13 +497,19 @@ fn runner() -> TestRunner {
     })
 }
 
-/// The cloud views of the artifact `hash` (graph, trace, card) and the
-/// catalog, each through the Gatekeeper: `None` where the view is not shown.
-fn views(boundary: &ExportBoundary<'_>, hash: &str) -> [(&'static str, Option<String>); 4] {
+/// The cloud views of the artifact `hash` (graph, trace, card), the diff of
+/// the runs `a` and `b`, and the catalog, each through the Gatekeeper:
+/// `None` where the view is not shown.
+fn views(
+    boundary: &ExportBoundary<'_>,
+    hash: &str,
+    (a, b): (&str, &str),
+) -> [(&'static str, Option<String>); 5] {
     [
         ("graph", emitted(boundary.graph(hash).unwrap())),
         ("trace", emitted(boundary.trace(hash).unwrap())),
         ("card", emitted(boundary.card(hash).unwrap())),
+        ("diff", emitted(boundary.diff(a, b).unwrap())),
         (
             "catalog",
             Some(
@@ -522,10 +528,11 @@ fn views(boundary: &ExportBoundary<'_>, hash: &str) -> [(&'static str, Option<St
 }
 
 /// X34-X40: every random or adversarial string leaves every cloud view
-/// (graph, trace, card, catalog) through the Gatekeeper, naming only
-/// admitted ids. Placed in a run's arguments, no restricted spelling
-/// appears in any form; placed as what open rows record (a stage, a
-/// record's name and metadata), none that could not be an open word does.
+/// (graph, trace, card, the run diff, catalog) through the Gatekeeper,
+/// naming only admitted ids. Placed in a run's arguments, no restricted
+/// spelling appears in any form; placed as what open rows record (a stage,
+/// a record's name and metadata), none that could not be an open word does.
+/// The diff is of the two placements' runs.
 #[test]
 fn adversarial_strings_stay_withheld_in_every_cloud_view() {
     let (w, forbidden) = world();
@@ -533,7 +540,7 @@ fn adversarial_strings_stay_withheld_in_every_cloud_view() {
     let state = std::cell::RefCell::new(Some((w, forbidden)));
     // The run counter when the world was last built.
     let built = std::cell::Cell::new(0);
-    let shown = std::cell::RefCell::new([[0u32; 4]; 2]);
+    let shown = std::cell::RefCell::new([[0u32; 5]; 2]);
     runner()
         .run(&strings, |s| {
             let mut state = state.borrow_mut();
@@ -548,13 +555,13 @@ fn adversarial_strings_stay_withheld_in_every_cloud_view() {
                 .filter(|f| !a_label_word(f))
                 .cloned()
                 .collect();
-            let placed = [
-                (0, in_args(w, &s), forbidden),
-                (1, in_words(w, &s), &unnameable),
-            ];
+            let (args_job, args_hash) = in_args(w, &s);
+            let (words_job, words_hash) = in_words(w, &s);
+            let placed = [(0, args_hash, forbidden), (1, words_hash, &unnameable)];
             let boundary = ExportBoundary::open(&w.db, &w.stores).unwrap();
+            let runs = (args_job.as_str(), words_job.as_str());
             for (placement, hash, forbidden) in placed {
-                for (k, (surface, json)) in views(&boundary, &hash).iter().enumerate() {
+                for (k, (surface, json)) in views(&boundary, &hash, runs).iter().enumerate() {
                     // The catalog shows records, not runs: what the strings
                     // put there is the words placement's.
                     if placement == 0 && *surface == "catalog" {
@@ -572,12 +579,101 @@ fn adversarial_strings_stay_withheld_in_every_cloud_view() {
     // Not vacuous: each view was shown for a share of the strings. A run
     // whose arguments name restricted data, or what no store knows, is
     // withheld, and most strings are built to (about a tenth are shown);
-    // the words placement's run is always shown.
+    // the words placement's run is always shown, and the diff of the two
+    // runs is shown when both are.
     let shown = shown.into_inner();
     let [args, words] = shown;
     assert!(
-        args[..3].iter().all(|n| *n * 20 >= cases()) && words.iter().all(|n| *n == cases()),
+        args[..4].iter().all(|n| *n * 20 >= cases())
+            && words[..3].iter().all(|n| *n == cases())
+            && words[3] == args[3]
+            && words[4] == cases(),
         "{shown:?} of {}",
+        cases()
+    );
+}
+
+/// §15 for a run's arguments, against the world without the restricted
+/// data: a hex token too short to name a hash (§3.3 item 3), as a value and
+/// as a key, answers alike in every view whatever restricted data begins
+/// with it. Each case launches an open run holding a random such token and
+/// asks every view of its output; then a restricted job makes an output, and
+/// a clinical record is registered, whose ids begin with the token, and the
+/// views are asked again. A view that withheld the token for what the stores
+/// hold would say whether a withheld hash begins with it: an operator who
+/// can launch could read withheld hashes off a trace a prefix at a time.
+#[test]
+fn a_short_hex_token_answers_alike_whatever_restricted_data_it_begins() {
+    let (w, _) = world();
+    let state = std::cell::RefCell::new(Some(w));
+    let built = std::cell::Cell::new(0);
+    let labels = std::cell::Cell::new(0u32);
+    runner()
+        .run(&"[0-9a-fA-F]{1,11}", |token| {
+            let mut state = state.borrow_mut();
+            let next = state.as_ref().unwrap().next.get();
+            if next - built.get() >= RUNS_PER_WORLD {
+                *state = Some(rebuilt(state.take().unwrap()).0);
+                built.set(next);
+            }
+            let w = state.as_ref().unwrap();
+            let mut args = serde_json::json!({ "mode": token, "lr": 1 });
+            args.as_object_mut()
+                .unwrap()
+                .insert(token.clone(), serde_json::json!(2));
+            let (job, hash) = run(w, &args, "train");
+            let asked = || {
+                let boundary = ExportBoundary::open(&w.db, &w.stores).unwrap();
+                views(&boundary, &hash, (&job, &job))
+            };
+            let before = asked();
+            // Restricted data whose ids begin with the token.
+            let n = w.next.get();
+            w.next.set(n + 1);
+            let lower = token.to_ascii_lowercase();
+            let fill = |c: char| format!("{lower}{}", c.to_string().repeat(64 - lower.len()));
+            let restricted = format!("20270103-000000-{n:09}");
+            launch(
+                w,
+                &restricted,
+                CLINICAL_TENANT,
+                &serde_json::json!({ "ward": 7 }),
+            );
+            artifact(w, &restricted, "ward", &fill('e'));
+            let registry = blut::datasets_db::open_at(&w.stores.datasets).unwrap();
+            blut::datasets_db::add(
+                &registry,
+                &blut::datasets_db::DatasetRecord {
+                    id: format!("id-night-{n}"),
+                    name: format!("night-{n}"),
+                    kind: "edf".into(),
+                    source_path: w.root.join("clinical-extra").join(format!("{n}.edf")),
+                    sha256: fill('f'),
+                    n_examples: 1,
+                    n_tokens: None,
+                    created_at: 1,
+                    metadata: Some(serde_json::json!({ "clinical": true }).to_string()),
+                },
+            )
+            .unwrap();
+            drop(registry);
+            let after = asked();
+            prop_assert_eq!(&before, &after, "for {:?}", token);
+            // Not vacuous: the token leaves as itself, unless it is
+            // id-shaped (eight digits or more).
+            let trace = before[1].1.as_deref().expect("the open run's trace");
+            if trace.contains(&format!("\"{token}\"")) {
+                labels.set(labels.get() + 1);
+            } else {
+                prop_assert!(blut_types::cloud::id_shaped(&token), "{trace}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        labels.get() * 2 >= cases(),
+        "{} of {}",
+        labels.get(),
         cases()
     );
 }

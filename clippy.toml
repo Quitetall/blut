@@ -14,10 +14,22 @@
 # and each crate named below is resolved by some workspace. A path is valid
 # only in the crates that depend on its crate, so each entry allows the
 # others (`allow-invalid`).
+#
+# Clippy resolves a path here through a type's inherent impls only: a
+# constructor of a trait impl (`reqwest::Client::default()`,
+# `AmazonS3Builder::default()`) cannot be named, and an entry for one would
+# never fire (measured with clippy 1.100.1). Those calls, a socket that
+# dials out (`TcpStream::connect_timeout`, `TcpSocket::new_v4`) and every
+# `Command::new` are held by the export matrix's source scan instead
+# (`egress_in`, `PROGRAMS`): any path into an off-box crate, in a file EGRESS
+# does not list, fails it, inside a macro too
+# (`guards_see_code_inside_macros_and_every_socket`).
 disallowed-methods = [
     { path = "reqwest::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::blocking::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::blocking::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::get", reason = "an HTTP request leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::blocking::get", reason = "an HTTP request leaves the box: only in a file EGRESS lists", allow-invalid = true },
@@ -25,6 +37,12 @@ disallowed-methods = [
     { path = "lettre::SmtpTransport::starttls_relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "lettre::SmtpTransport::builder_dangerous", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "lettre::SmtpTransport::from_url", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::SmtpTransport::unencrypted_localhost", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::starttls_relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::builder_dangerous", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::from_url", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::unencrypted_localhost", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "quinn::Endpoint::client", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "quinn::Endpoint::server", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "quinn::Endpoint::new", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
@@ -33,6 +51,7 @@ disallowed-methods = [
     { path = "object_store::parse_url", reason = "a URL store may leave the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "object_store::parse_url_opts", reason = "a URL store may leave the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "hyper_util::client::legacy::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "hyper_util::client::legacy::Builder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "kube::Client::try_default", reason = "a Kubernetes API client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "kube::Client::new", reason = "a Kubernetes API client leaves the box: only in a file EGRESS lists", allow-invalid = true },
 ]

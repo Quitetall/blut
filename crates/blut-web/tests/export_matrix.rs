@@ -145,10 +145,24 @@ const LAUNCH_FILES: [&str; 3] = [
     blut_types::trust::CUSTODY_MARKER,
 ];
 
+/// The broker's pools in every world ([`World::lease`]): one pool with two
+/// slots.
+const BROKER: &str = "[pools.licence]\nslots = 2\n";
+
+/// The boot every lease of a world was made in, and the matrix child runs
+/// in.
+const BOOT: &str = "boot-1";
+
+/// 2100-01-01, in Unix seconds: when the files of A's and B's restricted
+/// jobs were last changed ([`far_future`]), so a time drawn from one is
+/// far from every time Ø holds or [`normalize`] hides.
+const FAR_FUTURE: u64 = 4_102_444_800;
+
 impl World {
     fn new(root: &Path) -> Self {
         std::fs::create_dir_all(root.join("train-jobs")).unwrap();
         std::fs::create_dir_all(root.join(GUI_WORKSPACE)).unwrap();
+        std::fs::write(root.join("broker.toml"), BROKER).unwrap();
         let db = LineageDb::open_at(root.join("lineage.db")).unwrap();
         Self {
             root: root.to_path_buf(),
@@ -288,6 +302,28 @@ impl World {
             }]),
             None => blut::custody::Verdict::Open,
         };
+        // The class of each leaf, as the CLI's launch judge finds it with
+        // the stores as they are at launch (§3.3): an open run's tokens
+        // leave as labels, so a view that withholds one for what restricted
+        // data holds answers otherwise than Ø. A world whose registry does
+        // not open (S17) classes none, and every string leaf is withheld.
+        let leaves = args
+            .as_ref()
+            .and_then(|args| {
+                let stores = blut::export::Stores::under(&self.root);
+                let boundary = blut::export::ExportBoundary::open(&self.db, &stores).ok()?;
+                Some(
+                    boundary
+                        .judge_launch_from(
+                            &parsed,
+                            blut::custody::Origin::RecipeArgs,
+                            args.clone(),
+                            &self.root,
+                        )
+                        .leaves,
+                )
+            })
+            .unwrap_or_default();
         let mut inputs = blut::custody::LaunchInputs::default();
         if let Some(args) = args {
             inputs.push(blut::custody::Origin::RecipeArgs, args);
@@ -296,7 +332,7 @@ impl World {
             verdict,
             grants: Vec::new(),
             reads: reads.to_vec(),
-            leaves: Default::default(),
+            leaves,
         };
         let staged = self.root.join(STAGING).join(job);
         std::fs::create_dir_all(&staged).unwrap();
@@ -486,6 +522,79 @@ impl World {
             .open(self.root.join("run-ledger.jsonl"))
             .unwrap();
         writeln!(file, "{line}").unwrap();
+    }
+
+    /// `job`, running, holds a lease of one slot of the pool `licence`
+    /// ([`BROKER`]) for its node 0, labelled `label`: live while the
+    /// matrix child holds its lock ([`hold_ledger_locks`]).
+    fn lease(&self, job: &str, n: u64, label: &str) {
+        use std::io::Write as _;
+        let dir = self.jobs().join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state"), "running").unwrap();
+        let admitted = 1_796_119_501_500 + n;
+        let needs = serde_json::json!({
+            "cpu_millis": 1000,
+            "ram_bytes": 1u64 << 30,
+            "pools": { "licence": 1 },
+        });
+        // Its plan's one node, begun and admitted with the slot.
+        std::fs::write(
+            dir.join("plan.json"),
+            serde_json::json!({
+                "name": "pooled",
+                "nodes": [{
+                    "idx": 0,
+                    "stage_name": "command",
+                    "args_summary": "",
+                    "label": label,
+                    "needs": needs,
+                }],
+                "edges": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut status = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("status.jsonl"))
+            .unwrap();
+        for line in [
+            serde_json::json!({
+                "kind": "stage_begin", "node_idx": 0, "stage_name": "command",
+                "input_hash": "b0", "at_ms": admitted - 500,
+            }),
+            serde_json::json!({
+                "kind": "stage_admitted", "node_idx": 0, "stage_name": "command",
+                "waited_ms": 0, "grant": needs, "at_ms": admitted,
+            }),
+        ] {
+            writeln!(status, "{line}").unwrap();
+        }
+        let leases = self.root.join("admission").join("leases");
+        std::fs::create_dir_all(&leases).unwrap();
+        let lease_id = format!("{admitted:013}-{}-0", 4_000 + n);
+        let lease = serde_json::json!({
+            "schema": "blut.ledger.lease/v1",
+            "job_id": job,
+            "node_idx": 0,
+            "stage": "command",
+            "label": label,
+            "class": "interactive",
+            "needs": needs,
+            "enqueued_ms": admitted - 500,
+            "pid": 4_000 + n,
+            "boot_id": BOOT,
+            "host": "builder-1",
+            "lease_id": lease_id,
+            "admitted_ms": admitted,
+        });
+        std::fs::write(
+            leases.join(format!("{lease_id}.json")),
+            serde_json::to_vec_pretty(&lease).unwrap(),
+        )
+        .unwrap();
     }
 
     /// `job` (marked `tenant`) runs one node held by `--after` on the job
@@ -1761,6 +1870,7 @@ fn probes(a: &Overlay, b: &Overlay) -> Vec<Probe> {
         o.model.clone(),
         o.raw.clone(),
         o.src_file.clone(),
+        token_hash(),
     ];
     for ov in [a, b] {
         ids.extend(ov.hashes.iter().cloned());
@@ -1774,7 +1884,14 @@ fn probes(a: &Overlay, b: &Overlay) -> Vec<Probe> {
             out.push(id[..n].to_string());
         }
     }
-    let mut jobs = vec![o.o1.clone(), o.o2.clone(), old_job(41)];
+    let mut jobs = vec![
+        o.o1.clone(),
+        o.o2.clone(),
+        old_job(41),
+        old_job(DOWN_JOB),
+        new_job(UPHOP_JOB),
+        new_job(TOKEN_JOB),
+    ];
     for ov in [a, b] {
         jobs.extend(
             ov.words
@@ -1874,6 +1991,19 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
             cli(&["exp", "card", "digits", "ctrl"]),
             cli(&["exp", "card", "digits", "conv", "--json"]),
             cli(&["exp", "card", "ward", "--json"]),
+            // Asked in a tenant: the open one, and each restricted tenant
+            // A or B holds an experiment's trial in.
+            cli(&["exp", "card", "digits", "--tenant", OPEN_TENANT, "--json"]),
+            cli(&["exp", "card", "digits", "ctrl", "--tenant", OPEN_TENANT]),
+            cli(&[
+                "exp",
+                "card",
+                "digits",
+                "--tenant",
+                "clinical/trial",
+                "--json",
+            ]),
+            cli(&["exp", "card", "digits", "--tenant", "restricted/trial"]),
         ],
         ExportSurface::WebLineageGraph => each_id(&|p| {
             vec![
@@ -1905,7 +2035,14 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
         },
         ExportSurface::WebExp => {
             let mut asks = Vec::new();
-            for format in ["", "?format=html"] {
+            for format in [
+                "",
+                "?format=html",
+                "?tenant=research/dev",
+                "?tenant=clinical/trial",
+                "?metric=acc",
+                "?metric=acc&tenant=restricted/trial",
+            ] {
                 for path in [
                     "/api/exp".to_string(),
                     "/api/exp/digits".into(),
@@ -1931,9 +2068,15 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
         ExportSurface::WebJobEvents => each_id(&|p| vec![get(format!("/api/jobs/{p}/events"))]),
         ExportSurface::WebQueue => each_id(&|p| {
             vec![
+                get("/api/queue".into()),
+                get("/api/queue?format=text".into()),
+                get("/api/queue?all=false".into()),
+                get(format!("/api/queue?job={p}")),
+                get(format!("/api/queue?job={p}&format=text")),
                 get("/api/queue?all=true".into()),
                 get("/api/queue?all=true&format=text".into()),
                 get(format!("/api/queue?all=true&job={p}")),
+                get(format!("/api/queue?all=true&job={p}&format=text")),
             ]
         }),
         ExportSurface::WebCancel => each_id(&|p| {
@@ -2056,6 +2199,86 @@ const CHILD_OUT: &str = "BLUT_EXPORT_MATRIX_OUT";
 const CHILD_IDS: &str = "BLUT_EXPORT_MATRIX_IDS";
 const OP_SECRET: &str = "export-matrix-operator";
 
+/// What a launch's arguments name for [`cli_stub`] to refuse it: a refusal
+/// only the CLI's own judgement makes, which the web's first look does not.
+const CLI_REFUSES: &str = "cli-refuses";
+
+/// The file [`cli_stub`] writes each launch's argv to, in a world's data
+/// directory: one argument a line, a blank line after each launch.
+const CLI_ARGV: &str = "cli-argv.log";
+
+/// The CLI the web sidecar starts, in `root`: it writes its argv to
+/// [`CLI_ARGV`], then answers as the CLI does with `--require-open`
+/// (docs/EXPORT_BOUNDARY.md §4.1): `custody: restricted` and exit 77 when
+/// its arguments, or a file they name (a plan run's snapshot), hold
+/// [`CLI_REFUSES`]; `custody: open` and success otherwise. Without
+/// `--require-open` it refuses nothing, as the CLI does not.
+fn cli_stub(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let stub = root.join("cli-stub.sh");
+    let log = root.join(CLI_ARGV);
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{log}'\n\
+             printf '\\n' >> '{log}'\n\
+             require=no\nrefuse=no\n\
+             for a in \"$@\"; do\n  \
+               case \"$a\" in\n    \
+                 --require-open) require=yes ;;\n    \
+                 *{CLI_REFUSES}*) refuse=yes ;;\n  \
+               esac\n  \
+               if [ -f \"$a\" ] && grep -q '{CLI_REFUSES}' \"$a\"; then refuse=yes; fi\n\
+             done\n\
+             if [ $require = yes ] && [ $refuse = yes ]; then\n  \
+               echo 'custody: restricted (matrix)' >&2\n  exit 77\nfi\n\
+             echo 'custody: open' >&2\n",
+            log = log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub
+}
+
+/// The locks of every ticket and lease under `admission`, held: an entry
+/// is live while the broker that wrote it holds its lock, and the matrix
+/// child stands in for that broker.
+fn hold_ledger_locks(admission: &Path) -> Vec<std::fs::File> {
+    let mut held = Vec::new();
+    for sub in ["tickets", "leases"] {
+        let Ok(entries) = std::fs::read_dir(admission.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "json") {
+                let file = std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path.with_extension("lock"))
+                    .unwrap();
+                file.try_lock().expect("the entry lock is free");
+                held.push(file);
+            }
+        }
+    }
+    held
+}
+
+/// The argv of each launch [`cli_stub`] was started for in `root`.
+fn cli_launches(root: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(root.join(CLI_ARGV))
+        .unwrap_or_default()
+        .split("\n\n")
+        .filter(|launch| !launch.trim().is_empty())
+        .map(|launch| launch.lines().map(str::to_string).collect())
+        .collect()
+}
+
 fn marker(i: usize, what: &str) -> String {
     format!("\n@@EXPORT-MATRIX {i} {what}@@\n")
 }
@@ -2094,6 +2317,7 @@ fn export_matrix_child() {
             }
         })
         .collect();
+    let _entry_locks = hold_ledger_locks(&Path::new(&root).join("admission"));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2106,7 +2330,7 @@ fn export_matrix_child() {
     let state = blut_web::AppState {
         tokens: Some(std::sync::Arc::new(store)),
         lineage_path: None,
-        cli: PathBuf::from("/bin/true"),
+        cli: cli_stub(Path::new(&root)),
         audit_path: std::env::temp_dir().join("audit.jsonl"),
         triggers: Default::default(),
     };
@@ -2308,7 +2532,8 @@ fn ask_world(root: &Path, asks: &[(ExportSurface, Ask, Check)]) -> Vec<Answer> {
     .env(CHILD_IDS, &ids)
     .env("BLUT_TRAIN_DATA_DIR", root)
     .env("BLUT_COST_LEDGER", root.join("cost.jsonl"))
-    .env("BLUT_BROKER_CONFIG", root.join("absent-broker.toml"))
+    .env("BLUT_BROKER_CONFIG", root.join("broker.toml"))
+    .env("BLUT_BOOT_ID", BOOT)
     .env("BLUT_ADMISSION_DIR", root.join("admission"))
     .env("BLUT_EXP_STATE_DIR", root.join("exp"))
     .env("BLUT_SYSTEMCTL", root.join("no-systemctl"))
@@ -2413,8 +2638,24 @@ fn normalize(text: &str, root: &Path) -> String {
     let text = text.replace(&root.display().to_string(), "<root>");
     let mut out = String::with_capacity(text.len());
     let mut digits = String::new();
+    // A time of the clock now, in seconds, milliseconds, microseconds or
+    // nanoseconds since the epoch: what each world's build or answer
+    // stamped. Any other number is compared, so a time drawn from a
+    // restricted job ([`FAR_FUTURE`]) differs from Ø's.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let near_now = |digits: &str| {
+        digits.len() >= 10
+            && digits.parse::<u128>().is_ok_and(|n| {
+                [1u128, 1_000, 1_000_000, 1_000_000_000]
+                    .iter()
+                    .any(|scale| (n / scale).abs_diff(u128::from(now)) <= 2 * 86_400)
+            })
+    };
     let flush = |digits: &mut String, out: &mut String| {
-        if digits.len() >= 10 {
+        if near_now(digits) {
             out.push_str("<n>");
         } else {
             out.push_str(digits);
@@ -2470,9 +2711,39 @@ fn normalize(text: &str, root: &Path) -> String {
                 }
             }
         }
+        // How long a running node has run, which reads the clock: as the
+        // queue's JSON counts it, and as its text frame ends a row
+        // (`23d10h`, `2h05m`, `3m04s`, `12s`).
+        let key = "\"elapsed_ms\":";
+        let mut from = 0;
+        while let Some(at) = line[from..].find(key).map(|a| from + a + key.len()) {
+            let digits = line[at..].bytes().take_while(u8::is_ascii_digit).count();
+            line.replace_range(at..at + digits, "<ms>");
+            from = at;
+        }
+        if let Some((row, last)) = line.rsplit_once("  ")
+            && elapsed_shaped(last.trim())
+        {
+            line = format!("{row}  <elapsed>");
+        }
         lines.push(line);
     }
     lines.join("\n")
+}
+
+/// Whether `token` is a duration as the queue's text frame prints one
+/// (`blut::queue::render::elapsed`): `12s`, `3m04s`, `2h05m`, `23d10h`.
+fn elapsed_shaped(token: &str) -> bool {
+    let lead = token.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &token[lead..];
+    let two_digits = |s: &str, unit: char| {
+        s.len() == 3 && s[..2].bytes().all(|b| b.is_ascii_digit()) && s.ends_with(unit)
+    };
+    lead > 0
+        && (rest == "s"
+            || rest.strip_prefix('m').is_some_and(|r| two_digits(r, 's'))
+            || rest.strip_prefix('h').is_some_and(|r| two_digits(r, 'm'))
+            || rest.strip_prefix('d').is_some_and(|r| two_digits(r, 'h')))
 }
 
 // ── the detector ────────────────────────────────────────────────────
@@ -2921,6 +3192,24 @@ shape_tests! {
 /// so Ø holds the job and not the output.
 const UPHOP_JOB: u32 = 61;
 
+/// The open job whose tokens and keys are short hex that begins hashes A
+/// and B withhold (§7.2): in every world each leaves as itself. Its output
+/// is [`token_hash`].
+const TOKEN_JOB: u32 = 62;
+
+/// The tokens and keys of [`TOKEN_JOB`]'s arguments: `c0a` begins A's
+/// restricted output, `c1` both worlds' restricted record files, `c0b` B's
+/// output. Each is too short to name a hash (§3.3 item 3).
+const SHORT_HEX: [&str; 3] = ["c0a", "c1", "c0b"];
+
+fn token_hash() -> String {
+    hx("70ce", '5')
+}
+
+/// The open job that holds a slot of the pool `licence` in every world; in
+/// A and B a restricted job holds the other.
+const POOL_JOB: u32 = 63;
+
 /// The open data of every world of the Ø test: the open world, the job
 /// [`UPHOP_JOB`], the downstream job [`DOWN_JOB`] that made
 /// [`down_hash`] (from nothing Ø knows), the open experiment with no
@@ -2935,6 +3224,21 @@ fn build_o(w: &World) {
         &[],
     );
     w.job_dir(&up, Some(OPEN_TENANT), "uphop-status");
+    let tokens = new_job(TOKEN_JOB);
+    let [a, both, b] = SHORT_HEX;
+    w.run(
+        &tokens,
+        OPEN_TENANT,
+        Some(serde_json::json!({ "step": "tokens", "mode": a, "seed": both, b: 1 })),
+        &[],
+    );
+    w.job_dir(&tokens, Some(OPEN_TENANT), "tokens-status");
+    w.art(&tokens, 0, "tokens", &token_hash(), &[]);
+    w.edge(&tokens, 0, &open_ids().src, &token_hash());
+    let pooled = new_job(POOL_JOB);
+    w.run(&pooled, OPEN_TENANT, None, &[]);
+    w.job_dir(&pooled, Some(OPEN_TENANT), "pool-status");
+    w.lease(&pooled, 0, "open sweep");
     let down = old_job(DOWN_JOB);
     w.run_recipe(&down, OPEN_TENANT, "demo --init downstream", None, &[]);
     w.art(&down, 20, "downstream", &down_hash(), &[]);
@@ -3013,6 +3317,19 @@ fn build_restricted(w: &World, variant: u32) -> Overlay {
         Some(ReasonCode::Marker),
     );
     w.cost(&costly, OPEN_TENANT, 70 + 11 * i64::from(variant));
+    // A restricted job running on the pool's other slot.
+    let pooled = ov.word(&old_job(905 + 10 * variant));
+    w.run(&pooled, &tenant, None, &[]);
+    w.job_dir(
+        &pooled,
+        Some(&tenant),
+        &ov.word(&format!("pool-status-{fill}")),
+    );
+    w.lease(
+        &pooled,
+        1 + u64::from(variant),
+        &ov.word(&format!("ward-sweep-{fill}")),
+    );
     // Queue entries: a restricted job held behind another, with a pool's
     // worth of nodes ahead of it.
     let queued = ov.word(&old_job(903 + 10 * variant));
@@ -3093,6 +3410,36 @@ fn build_restricted(w: &World, variant: u32) -> Overlay {
     ov
 }
 
+/// Sets every file of each restricted job of `ov` (its job directory and
+/// what it holds) as last changed at [`FAR_FUTURE`]: a time an export drew
+/// from one (the newest job's, a status file's age) differs from Ø's and
+/// survives [`normalize`].
+fn far_future(w: &World, ov: &Overlay) {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(FAR_FUTURE);
+    let times = std::fs::FileTimes::new().set_modified(at).set_accessed(at);
+    for job in ov
+        .words
+        .iter()
+        .filter(|w| blut::export::looks_like_job_id(w))
+    {
+        let dir = w.jobs().join(job);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // Read-only (a launch's custody files are): an owner sets a
+            // file's times without writing it.
+            if entry.path().is_file() {
+                std::fs::File::open(entry.path())
+                    .unwrap()
+                    .set_times(times)
+                    .unwrap();
+            }
+        }
+        std::fs::File::open(&dir).unwrap().set_times(times).unwrap();
+    }
+}
+
 /// The three worlds: Ø, then A and B, each in its own directory under
 /// `dir`, and A's and B's overlays (their data directory read `<root>`).
 fn build_triplet(dir: &Path) -> (Vec<PathBuf>, Vec<Overlay>) {
@@ -3108,6 +3455,7 @@ fn build_triplet(dir: &Path) -> (Vec<PathBuf>, Vec<Overlay>) {
         } else {
             let mut ov = build_restricted(&w, world - 1);
             w.seal();
+            far_future(&w, &ov);
             // As in each shape's worlds: the workspace holds a plan that
             // reads each restricted record of this world.
             for path in &ov.paths {
@@ -3212,12 +3560,36 @@ fn triplet_problems() -> Vec<String> {
             problems.push(format!("{surface:?}: no ask compared across the worlds"));
         }
     }
-    // Not vacuous: Ø shows its open data where an export shows it.
+    // Not vacuous: Ø shows its open data where an export shows it, the
+    // short hex tokens and keys of TOKEN_JOB as themselves.
     let o = open_ids();
     let shown = |needle: &str| answers[0].iter().any(|a| a.raw.contains(needle));
-    for needle in [o.model.as_str(), o.o1.as_str(), &down_hash()[..16]] {
+    for needle in [
+        o.model.as_str(),
+        o.o1.as_str(),
+        &down_hash()[..16],
+        &new_job(POOL_JOB),
+    ] {
         if !shown(needle) {
             problems.push(format!("world Ø shows {needle} nowhere"));
+        }
+    }
+    // The open job's lease is live: Ø's queue counts its slot, and A and B,
+    // whose restricted job holds the other, answer the same.
+    if !shown(r#"{"name":"licence","capacity":2,"used":1}"#) {
+        problems.push("world Ø's queue counts no slot of the pool".into());
+    }
+    let of_tokens: Vec<&Answer> = answers[0]
+        .iter()
+        .filter(|a| a.ask.contains(&token_hash()))
+        .collect();
+    for token in SHORT_HEX {
+        let quoted = format!("\"{token}\"");
+        if !of_tokens.iter().any(|a| a.raw.contains(&quoted)) {
+            problems.push(format!(
+                "world Ø shows the token {token} in no answer about {}",
+                token_hash()
+            ));
         }
     }
     problems
@@ -3231,6 +3603,71 @@ fn triplet_problems() -> Vec<String> {
 fn every_surface_answers_a_and_b_as_open_only_world_o() {
     let problems = triplet_problems();
     assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+}
+
+/// §15 for the run diff, which no web route serves yet (`lineage_view`
+/// refuses) and the CLI shows only as a local view: the boundary's diff of
+/// each pair of the open runs the triplet's worlds share answers A and B
+/// byte for byte as Ø. In A and B the downstream job read the withheld hop
+/// and the hop's open maker made it, so a diff that showed an input slot
+/// for either (a `withheld` placeholder, or an input of an edge to a
+/// withheld output) answers otherwise.
+#[test]
+fn the_run_diff_answers_a_and_b_as_world_o() {
+    let dir = tempfile::tempdir().unwrap();
+    let (roots, _) = build_triplet(dir.path());
+    let o = open_ids();
+    let runs = [
+        o.o1.clone(),
+        o.o2.clone(),
+        old_job(DOWN_JOB),
+        new_job(UPHOP_JOB),
+        new_job(TOKEN_JOB),
+    ];
+    let diffs = |root: &Path| -> Vec<Option<String>> {
+        let stores = blut::export::Stores::under(root);
+        let db = stores.open_lineage().unwrap().unwrap();
+        let boundary = blut::export::ExportBoundary::open(&db, &stores).unwrap();
+        let mut out = Vec::new();
+        for a in &runs {
+            for b in &runs {
+                out.push(match boundary.diff(a, b).unwrap() {
+                    blut::export::Found::Shown(diff) => Some(
+                        blut_types::cloud::gatekeeper::to_string(&diff)
+                            .unwrap()
+                            .replace(&root.display().to_string(), "<root>"),
+                    ),
+                    _ => None,
+                });
+            }
+        }
+        out
+    };
+    let worlds: Vec<Vec<Option<String>>> = roots.iter().map(|r| diffs(r)).collect();
+    let mut problems = Vec::new();
+    let pairs = runs.iter().flat_map(|a| runs.iter().map(move |b| (a, b)));
+    for (i, (a, b)) in pairs.enumerate() {
+        for (world, name) in [(1, "A"), (2, "B")] {
+            if worlds[world][i] != worlds[0][i] {
+                problems.push(format!(
+                    "diff {a} {b}: world {name} answers otherwise than Ø\n--- Ø\n{:?}\n--- {name}\n{:?}",
+                    worlds[0][i], worlds[world][i]
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+    // Not vacuous: every pair is shown, and a pair whose inputs differ
+    // shows them.
+    assert!(worlds[0].iter().all(Option::is_some), "{:?}", worlds[0]);
+    assert!(
+        worlds[0]
+            .iter()
+            .flatten()
+            .any(|d| d.contains("input_hashes") && d.contains(&o.src)),
+        "{:?}",
+        worlds[0]
+    );
 }
 
 /// The fixtures hold what they withhold: a local view (the lineage index
@@ -3366,13 +3803,49 @@ fn detector_catches_every_form() {
         normalize("behind 3 higher-priority node(s)", Path::new("/r")),
         normalize("behind 5 higher-priority node(s)", Path::new("/r"))
     );
+    // A time of the clock now is hidden, in seconds or milliseconds; any
+    // other long number is not: a restricted job's time ([`FAR_FUTURE`]),
+    // the fixtures' fixed times, a count.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let (s, ms) = (now.as_secs(), now.as_millis());
     assert_eq!(
-        normalize("at 1797248967 and 1797248968123", Path::new("/r")),
-        normalize("at 1797248000 and 1797248000000", Path::new("/r"))
+        normalize(&format!("at {s} and {ms}"), Path::new("/r")),
+        normalize(&format!("at {} and {}", s - 60, ms + 1), Path::new("/r"))
     );
+    for (a, b) in [
+        (s, FAR_FUTURE),
+        (1_796_119_501_500, 1_796_119_501_501),
+        (12_345_678_901, 12_345_678_902),
+    ] {
+        assert_ne!(
+            normalize(&format!("at {a}"), Path::new("/r")),
+            normalize(&format!("at {b}"), Path::new("/r")),
+            "{a} {b}"
+        );
+    }
     assert_eq!(
         normalize("on box at 2026-12-22 19:10:57Z", Path::new("/r")),
         normalize("on box at 2026-12-22 19:10:58Z", Path::new("/r"))
+    );
+    // A running node's elapsed time, in JSON and as a text row ends; a
+    // count beside it is still compared.
+    assert_eq!(
+        normalize(r#"{"elapsed_ms":2026379929,"n":1}"#, Path::new("/r")),
+        normalize(r#"{"elapsed_ms":2026382433,"n":1}"#, Path::new("/r"))
+    );
+    assert_ne!(
+        normalize(r#"{"elapsed_ms":2026379929,"n":1}"#, Path::new("/r")),
+        normalize(r#"{"elapsed_ms":2026379929,"n":2}"#, Path::new("/r"))
+    );
+    assert_eq!(
+        normalize("job  0  running  -        23d10h", Path::new("/r")),
+        normalize("job  0  running  -        23d11h", Path::new("/r"))
+    );
+    assert_ne!(
+        normalize("licence  2      1", Path::new("/r")),
+        normalize("licence  2      2", Path::new("/r"))
     );
     // A refusal is told apart from an answer.
     let answer = |raw: &str| Answer {
@@ -3701,8 +4174,10 @@ fn strip_tests(text: &str, what: &str) -> Option<(syn::File, String)> {
     Some((ast, code))
 }
 
-/// The files and folders of the modules `file` declares under
-/// `#[cfg(test)]` (`mod tests;`, with or without `#[path]`).
+/// The files and folders of the modules `file` declares only under
+/// `#[cfg(test)]` (`mod tests;`, with or without `#[path]`). A file that a
+/// declaration with no `cfg(test)` also names ships
+/// (`#[cfg(test)] mod m; #[cfg(not(test))] mod m;`), and is not one.
 fn test_modules(file: &Path, ast: &syn::File) -> Vec<PathBuf> {
     let dir = file.parent().unwrap();
     let name = file.file_name().unwrap().to_string_lossy();
@@ -3711,12 +4186,13 @@ fn test_modules(file: &Path, ast: &syn::File) -> Vec<PathBuf> {
     } else {
         dir.join(file.file_stem().unwrap())
     };
-    let mut out = Vec::new();
+    let mut test = Vec::new();
+    let mut shipped = Vec::new();
     for item in &ast.items {
         let syn::Item::Mod(module) = item else {
             continue;
         };
-        if module.content.is_some() || !cfg_test(&module.attrs) {
+        if module.content.is_some() {
             continue;
         }
         let explicit = module.attrs.iter().find_map(|attr| {
@@ -3732,19 +4208,21 @@ fn test_modules(file: &Path, ast: &syn::File) -> Vec<PathBuf> {
             };
             meta.path.is_ident("path").then(|| dir.join(path.value()))
         });
-        match explicit {
-            Some(path) => {
-                out.push(path.with_extension(""));
-                out.push(path);
-            }
+        let paths = match explicit {
+            Some(path) => [path.with_extension(""), path],
             None => {
                 let module_dir = base.join(module.ident.to_string());
-                out.push(module_dir.with_extension("rs"));
-                out.push(module_dir);
+                [module_dir.with_extension("rs"), module_dir]
             }
+        };
+        if cfg_test(&module.attrs) {
+            test.extend(paths);
+        } else {
+            shipped.extend(paths);
         }
     }
-    out
+    test.retain(|path| !shipped.contains(path));
+    test
 }
 
 /// A shipped source file, its test items left out.
@@ -3924,6 +4402,88 @@ impl UsesScan<'_> {
         let b = offset(self.text, &self.starts, span.end());
         self.text[a..b].split_whitespace().collect()
     }
+
+    /// The code a macro's `tokens` hold, which `syn` leaves unparsed
+    /// (`vec![…]`, `dbg!(…)`, `tokio::select! { … }`): as expressions or
+    /// statements when they are; otherwise token by token, each path, call
+    /// (`a::f(…)`) and method call (`.m(…)`) parsed and visited on its own,
+    /// and each group scanned again. A path that parses as no expression
+    /// (`$crate::f`) is still a path it names.
+    fn scan_tokens(&mut self, tokens: proc_macro2::TokenStream) {
+        use proc_macro2::{Delimiter, Ident, Punct, Spacing, TokenTree};
+        use syn::parse::Parser as _;
+        use syn::visit::Visit as _;
+        let exprs = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+        if let Ok(exprs) = exprs.parse2(tokens.clone()) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+            return;
+        }
+        if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+            return;
+        }
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0;
+        while i < trees.len() {
+            if !matches!(trees[i], TokenTree::Ident(_)) {
+                if let TokenTree::Group(group) = &trees[i] {
+                    self.scan_tokens(group.stream());
+                }
+                i += 1;
+                continue;
+            }
+            let mut end = i + 1;
+            while let [
+                TokenTree::Punct(a),
+                TokenTree::Punct(b),
+                TokenTree::Ident(_),
+                ..,
+            ] = &trees[end.min(trees.len())..]
+                && a.as_char() == ':'
+                && b.as_char() == ':'
+            {
+                end += 3;
+            }
+            let method = end == i + 1
+                && i > 0
+                && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+            let call = matches!(
+                trees.get(end),
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+            );
+            let taken = if call { end + 1 } else { end };
+            let mut code: Vec<TokenTree> = Vec::new();
+            if method {
+                code.push(TokenTree::Ident(Ident::new(
+                    "receiver",
+                    proc_macro2::Span::call_site(),
+                )));
+                code.push(TokenTree::Punct(Punct::new('.', Spacing::Alone)));
+            }
+            code.extend(trees[i..taken].iter().cloned());
+            match syn::parse2::<syn::Expr>(code.into_iter().collect()) {
+                Ok(expr) => self.visit_expr(&expr),
+                Err(_) => {
+                    let path: Vec<String> = trees[i..end]
+                        .iter()
+                        .filter_map(|t| match t {
+                            TokenTree::Ident(ident) => Some(ident.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    self.uses.paths.insert(path.join("::"));
+                    if call && let TokenTree::Group(group) = &trees[end] {
+                        self.scan_tokens(group.stream());
+                    }
+                }
+            }
+            i = taken;
+        }
+    }
 }
 
 impl<'ast> syn::visit::Visit<'ast> for UsesScan<'_> {
@@ -3982,6 +4542,10 @@ impl<'ast> syn::visit::Visit<'ast> for UsesScan<'_> {
     fn visit_path(&mut self, path: &'ast syn::Path) {
         self.uses.paths.insert(path_text(path));
         syn::visit::visit_path(self, path);
+    }
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        syn::visit::visit_macro(self, mac);
+        self.scan_tokens(mac.tokens.clone());
     }
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         fn walk(tree: &syn::UseTree, prefix: &str, out: &mut BTreeSet<String>) {
@@ -5462,6 +6026,9 @@ fn egress_in(uses: &Uses) -> BTreeSet<String> {
         "Endpoint::server",
         "Endpoint::new",
         "TcpStream::connect",
+        "TcpStream::connect_timeout",
+        "TcpSocket::new_v4",
+        "TcpSocket::new_v6",
         "UdpSocket::bind",
     ] {
         if uses.names(name) {
@@ -5667,11 +6234,95 @@ fn guards_skip_only_cfg_test_items() {
         "{egress:?}"
     );
     // A module file declared under `#[cfg(test)]` is test code; the same
-    // file declared without it is not.
-    let lib = syn::parse_file("#[cfg(test)]\nmod tests;\nmod shipped;\n").unwrap();
+    // file declared without it is not, nor one declared both ways.
+    let lib = syn::parse_file(
+        "#[cfg(test)]\nmod tests;\nmod shipped;\n\
+         #[cfg(test)]\nmod both;\n#[cfg(not(test))]\nmod both;\n",
+    )
+    .unwrap();
     let skipped = test_modules(Path::new("/x/src/lib.rs"), &lib);
     assert!(skipped.contains(&PathBuf::from("/x/src/tests.rs")));
-    assert!(!skipped.contains(&PathBuf::from("/x/src/shipped.rs")));
+    for shipped in ["/x/src/shipped.rs", "/x/src/both.rs", "/x/src/both"] {
+        assert!(!skipped.contains(&PathBuf::from(shipped)), "{skipped:?}");
+    }
+}
+
+/// G13, G14: the program, egress and local-view scans see the code a macro
+/// holds (`vec![…]`, `tokio::select! { … }`, `dbg!(…)`), however it is
+/// written, and each socket constructor that dials out.
+#[test]
+fn guards_see_code_inside_macros_and_every_socket() {
+    let text = "fn sync() { let _ = vec![std::process::Command::new(\"rsync\").status()]; }\n\
+        async fn put() {\n    tokio::select! {\n        \
+        _ = async { object_store::aws::AmazonS3Builder::new().build() } => {}\n    }\n}\n\
+        fn dial(a: &std::net::SocketAddr) {\n    \
+        let _ = std::net::TcpStream::connect_timeout(a, std::time::Duration::ZERO);\n    \
+        let _ = tokio::net::TcpSocket::new_v4();\n}\n\
+        macro_rules! dial6 { () => { tokio::net::TcpSocket::new_v6() }; }\n";
+    let engine = planted_source("src/latest_macro_helpers.rs", text);
+    assert_eq!(engine.uses.commands, ["\"rsync\"".to_string()]);
+    let programs = program_problems(std::slice::from_ref(&engine));
+    assert!(
+        programs
+            .iter()
+            .any(|p| p == "classify the program \"rsync\" in PROGRAMS"),
+        "{programs:?}"
+    );
+    let egress = egress_problems(std::slice::from_ref(&engine));
+    for primitive in [
+        "object_store::aws::",
+        "TcpStream::connect_timeout",
+        "TcpSocket::new_v4",
+        "TcpSocket::new_v6",
+    ] {
+        assert!(
+            egress.iter().any(|p| p.contains(&format!("{primitive:?}"))),
+            "{primitive} not in {egress:?}"
+        );
+    }
+    // The constructors clippy.toml cannot name (a trait impl's `default`)
+    // and those it names, each in a file EGRESS does not list.
+    for (n, call) in [
+        "reqwest::Client::default()",
+        "reqwest::blocking::Client::default()",
+        "reqwest::ClientBuilder::new()",
+        "object_store::aws::AmazonS3Builder::default()",
+        "lettre::AsyncSmtpTransport::<E>::relay(h)",
+        "hyper_util::client::legacy::Builder::new(e)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rel = format!("src/latest_client_{n}.rs");
+        let plant = planted_source(&rel, &format!("fn c() {{ let _ = {call}; }}"));
+        assert!(
+            egress_problems(std::slice::from_ref(&plant))
+                .iter()
+                .any(|p| p.contains(&rel)),
+            "{call} is not egress"
+        );
+    }
+    let imported = planted_source(
+        "src/latest_client_imported.rs",
+        "use reqwest::blocking::Client;\nfn c() { let _ = Client::default(); }",
+    );
+    assert!(
+        egress_problems(std::slice::from_ref(&imported))
+            .iter()
+            .any(|p| p.contains("reqwest::")),
+        "an imported client is not egress"
+    );
+    let builder = planted_source(
+        "src/export/cloud/trace.rs",
+        "fn build() { dbg!(db.graph_upstream(LocalOnly::box_owner(), h)); }",
+    );
+    let found = bypass_problems(std::slice::from_ref(&builder));
+    for want in [
+        "src/export/cloud/trace.rs: LocalOnly",
+        "src/export/cloud/trace.rs: graph_upstream",
+    ] {
+        assert!(found.iter().any(|f| f == want), "{want} not in {found:?}");
+    }
 }
 
 /// The TLS and QUIC stacks: a package that depends on one directly can open
@@ -6013,6 +6664,39 @@ fn every_launch_surface_refuses_every_form_and_an_unknown_reference() {
             Check::Refused,
         ));
     }
+    // Controls, after the forms: an open launch is accepted, and one that
+    // only the CLI's own judgement refuses ([`CLI_REFUSES`]) is refused
+    // with the same text as a launch the web refuses itself. Each starts
+    // the CLI, with `--require-open`.
+    let controls = [
+        (serde_json::json!({ "lr": 2 }), true),
+        (serde_json::json!({ "tag": CLI_REFUSES }), false),
+    ];
+    for (i, (args, _)) in controls.iter().enumerate() {
+        asks.push((
+            ExportSurface::WebRun,
+            Ask::Web(
+                "POST".into(),
+                "/api/jobs".into(),
+                Some(serde_json::json!({ "recipe": "demo", "args": args }).to_string()),
+            ),
+            Check::Invariant,
+        ));
+        let name = format!("control-{i}.json");
+        w.plan(&name, &gui_plan(args.clone()));
+        asks.push((
+            ExportSurface::WebPlanRun,
+            Ask::Web(
+                "POST".into(),
+                "/api/plan/run".into(),
+                Some(
+                    serde_json::json!({ "path": name, "sha256": format!("<sha:{name}>"), "dry_run": true })
+                        .to_string(),
+                ),
+            ),
+            Check::Invariant,
+        ));
+    }
     drop(w);
     // The exhaustive list of launch surfaces: a new one does not compile
     // until it is driven here or in the CLI's test.
@@ -6037,21 +6721,43 @@ fn every_launch_surface_refuses_every_form_and_an_unknown_reference() {
     };
     assert_eq!(EXPORT_SURFACES.iter().filter(|s| driven(**s)).count(), 2);
     let answers = ask_world(&root, &asks);
-    let not_refused: Vec<String> = answers
+    assert_eq!(answers.len(), 2 * forms.len() + 2 * controls.len());
+    let (refusals, answered) = answers.split_at(2 * forms.len());
+    let refused = |a: &Answer| a.out.trim_end() == LAUNCH_REFUSAL;
+    let not_refused: Vec<String> = refusals
         .iter()
         .zip(&forms.iter().flat_map(|f| [f, f]).collect::<Vec<_>>())
-        .filter(|(a, _)| !refused_403(a))
+        .filter(|(a, _)| !refused(a))
         .map(|(a, form)| format!("{} {form:?}: {}", a.surface, a.raw))
         .collect();
     assert!(
         not_refused.is_empty(),
-        "{} of {} launches were not refused:\n{}",
+        "{} of {} launches were not refused with the refusal's text:\n{}",
         not_refused.len(),
-        answers.len(),
+        refusals.len(),
         not_refused.join("\n")
     );
-    assert_eq!(answers.len(), 2 * forms.len());
     assert!(forms.len() >= 40, "{} forms", forms.len());
+    for (pair, (args, open)) in answered.chunks(2).zip(&controls) {
+        let [run, plan] = pair else { unreachable!() };
+        if *open {
+            assert!(run.raw.starts_with("202 "), "{args}: {}", run.raw);
+            assert!(plan.raw.starts_with("200 "), "{args}: {}", plan.raw);
+        } else {
+            assert!(refused(run), "{args}: {}", run.raw);
+            assert!(refused(plan), "{args}: {}", plan.raw);
+        }
+    }
+    // The CLI started for the controls alone, each time with
+    // `--require-open`: no refused form reached it.
+    let launches = cli_launches(&root);
+    assert_eq!(launches.len(), 2 * controls.len(), "{launches:?}");
+    for launch in &launches {
+        assert!(
+            launch.iter().any(|a| a == "--require-open"),
+            "the CLI was started without --require-open: {launch:?}"
+        );
+    }
 }
 
 // ── findings ────────────────────────────────────────────────────────
@@ -6164,7 +6870,11 @@ const FINDINGS: &[(&str, &[&str])] = &[
     ("G8", &["of_record_in_each_sidecar"]),
     (
         "G9",
-        &["every_surface_answers_a_and_b_as_open_only_world_o"],
+        &[
+            "every_surface_answers_a_and_b_as_open_only_world_o",
+            "the_run_diff_answers_a_and_b_as_world_o",
+            "a_short_hex_token_answers_alike_whatever_restricted_data_it_begins",
+        ],
     ),
     (
         "G10",
@@ -6185,12 +6895,17 @@ const FINDINGS: &[(&str, &[&str])] = &[
     ),
     (
         "G12",
-        &["every_launch_surface_refuses_every_form_and_an_unknown_reference"],
+        &[
+            "every_launch_surface_refuses_every_form_and_an_unknown_reference",
+            "post_jobs_passes_require_open_and_maps_the_refusal_to_403",
+            "a_dry_run_calls_plan_run_dry_run_and_answers_with_its_end",
+        ],
     ),
     (
         "G13",
         &[
             "guards_skip_only_cfg_test_items",
+            "guards_see_code_inside_macros_and_every_socket",
             "every_route_comes_from_the_table",
             "the_scan_finds_router_code_wherever_it_is",
             "only_the_boundary_mints_an_open_id",
@@ -6201,6 +6916,7 @@ const FINDINGS: &[(&str, &[&str])] = &[
         "G14",
         &[
             "guards_skip_only_cfg_test_items",
+            "guards_see_code_inside_macros_and_every_socket",
             "every_egress_primitive_is_classified",
             "egress_allowlist_matches_cargo_metadata_both_ways",
         ],

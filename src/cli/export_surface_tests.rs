@@ -184,6 +184,28 @@ async fn every_launch_surface_refuses_every_form_and_an_unknown_reference() {
         "model://no-such-model@research/dev".to_string(),
         "https://example.invalid/export".to_string(),
     ]);
+    // Known references: a job of a restricted tenant, what it made and a
+    // model of that, in each form, are refused; the same of an open job
+    // are the controls below, which run.
+    let (restricted_job, restricted_hash) = ("20261201-000000-000000901", "c0".repeat(32));
+    let (open_job, open_hash) = ("20261201-000000-000000902", "0e".repeat(32));
+    known_run(
+        &stores,
+        restricted_job,
+        "clinical/icu",
+        &restricted_hash,
+        "ward-model",
+    );
+    known_run(&stores, open_job, "research/dev", &open_hash, "open-model");
+    forms.extend([
+        restricted_job.to_string(),
+        format!("run://{restricted_job}"),
+        restricted_hash.clone(),
+        restricted_hash.to_ascii_uppercase(),
+        format!("sha256:{restricted_hash}"),
+        restricted_hash[..16].to_string(),
+        "model://ward-model@staging".to_string(),
+    ]);
     let flags = crate::cli::launch_options::LaunchFlags {
         require_open: true,
         ..Default::default()
@@ -220,31 +242,111 @@ async fn every_launch_surface_refuses_every_form_and_an_unknown_reference() {
         forms.len(),
         not_refused.join("\n")
     );
-    assert_eq!(forms.len(), 32);
-    assert!(
-        crate::jobs::list_jobs().unwrap().is_empty(),
-        "no job directory is left"
-    );
+    assert_eq!(forms.len(), 39);
+    let mut jobs: Vec<String> = crate::jobs::list_jobs()
+        .unwrap()
+        .into_iter()
+        .map(|job| job.id)
+        .collect();
+    jobs.sort();
+    assert_eq!(jobs, [restricted_job, open_job], "no job directory is left");
     assert!(!open.join("ran").exists(), "nothing ran");
-    // An open launch through the same path runs: the refusals are the
-    // forms', not the probe's.
-    let plan = compile_probe(serde_json::json!({ "marker": marker, "tag": "open-tag" })).unwrap();
-    super::recipe::launch_compiled_plan(
-        &registry(),
-        "launcher_probe",
-        plan,
-        None,
-        None,
-        false,
-        crate::config::launcher::LaunchTarget::Local,
-        None,
-        false,
-        false,
-        crate::tenant::Tenant::default(),
-        None,
-        crate::cli::launch_options::LaunchOptions::from_flags(&flags).unwrap(),
+    // An open launch through the same path runs, and so does one that
+    // names the open job, its output or its model: the refusals are the
+    // forms', not the probe's or a reference's.
+    for tag in [
+        "open-tag".to_string(),
+        open_job.to_string(),
+        format!("run://{open_job}"),
+        open_hash.clone(),
+        open_hash[..16].to_string(),
+        "model://open-model@staging".to_string(),
+    ] {
+        let _ = std::fs::remove_file(open.join("ran"));
+        let plan = compile_probe(serde_json::json!({ "marker": marker, "tag": tag })).unwrap();
+        super::recipe::launch_compiled_plan(
+            &registry(),
+            "launcher_probe",
+            plan,
+            None,
+            None,
+            false,
+            crate::config::launcher::LaunchTarget::Local,
+            None,
+            false,
+            false,
+            crate::tenant::Tenant::default(),
+            None,
+            crate::cli::launch_options::LaunchOptions::from_flags(&flags).unwrap(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("an open launch naming {tag:?} runs: {e:?}"));
+        assert!(
+            open.join("ran").exists(),
+            "the open launch naming {tag:?} ran"
+        );
+    }
+}
+
+/// A run of `job` in `tenant`, launched Open with no reads, that made
+/// `hash` (its file list known: none), and the model `model` of `hash`,
+/// staged in the launches' tenant (a handle resolves in the launch's
+/// tenant): references a launch's argument may name.
+fn known_run(stores: &crate::export::Stores, job: &str, tenant: &str, hash: &str, model: &str) {
+    std::fs::create_dir_all(stores.lineage.parent().unwrap()).unwrap();
+    let db = crate::lineage_db::LineageDb::open_at(&stores.lineage).unwrap();
+    db.record_run(&crate::lineage_db::RunRow {
+        job_id: job.into(),
+        recipe: "demo".into(),
+        tenant: tenant.into(),
+        started_unix: Some(1),
+        ended_unix: Some(2),
+        outcome: Some("done".into()),
+        args_json: Some("{}".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let dir = stores.jobs.join(job);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tenant"), tenant).unwrap();
+    std::fs::write(dir.join("state"), "done").unwrap();
+    let mut inputs = crate::custody::LaunchInputs::default();
+    inputs.push(crate::custody::Origin::RecipeArgs, serde_json::json!({}));
+    crate::custody::record::record_launch(
+        &dir,
+        &crate::custody::record::Launch {
+            job_id: job,
+            tenant: &crate::tenant::Tenant::parse(tenant).unwrap(),
+            base: &Default::default(),
+            inputs: &inputs,
+            judgement: &crate::custody::Judgement {
+                verdict: crate::custody::Verdict::Open,
+                grants: Vec::new(),
+                reads: Vec::new(),
+                leaves: Default::default(),
+            },
+            restriction_epoch: 0,
+            minted_unix: 1,
+        },
+        &db,
     )
-    .await
-    .expect("an open launch runs");
-    assert!(open.join("ran").exists(), "the open launch ran");
+    .unwrap();
+    db.mirror_custody_inputs_of(&dir).unwrap();
+    db.record_artifact(&crate::lineage_db::ArtifactRow {
+        job_id: job.into(),
+        stage_idx: 0,
+        stage_name: "train".into(),
+        content_hash: hash.into(),
+        kind: "ckpt".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(100),
+    })
+    .unwrap();
+    db.record_artifact_digests(hash, &[]).unwrap();
+    std::fs::create_dir_all(stores.models.parent().unwrap()).unwrap();
+    let mut models = crate::model_registry::open_at(&stores.models).unwrap();
+    let launches = crate::tenant::Tenant::default().to_string();
+    crate::model_registry::register(&models, hash, model, &launches, None, 1).unwrap();
+    crate::model_registry::promote(&mut models, hash, &launches, model, "staging", 2).unwrap();
 }
