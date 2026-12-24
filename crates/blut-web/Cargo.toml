@@ -55,6 +55,7 @@ http-body-util = "0.1"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
-# The route table's guard (routes.rs) reads the crate's sources as code.
-proc-macro2 = "1"
+# The source guards (routes.rs, tests/export_matrix.rs) read the sources as
+# code; `span-locations` gives the matrix each item's place in its file.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }

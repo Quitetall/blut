@@ -445,9 +445,7 @@ pub const PROGRAMS: &[(&str, Class)] = &[
     ("systemctl", Local("this host's service manager")),
     ("systemd-run", Local("this host's service manager")),
     ("systemd-analyze", Local("this host's service manager")),
-    ("sh", Local("a local shell for a process-group kill")),
     ("git", Local("the local repository")),
-    ("chmod", Local("a local file mode")),
     ("nvidia-smi", Local("this host's GPUs")),
     ("rocm-smi", Local("this host's GPUs")),
     ("df", Local("this host's disks")),
@@ -633,6 +631,264 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
             "the GitHub Actions runner: workflow code runs as this user (residual risk, needs OS \
              isolation)",
         ),
+    ),
+    (
+        "src/broker/probe.rs",
+        "Command::new(&program)",
+        Local("a host probe's reading program on this host"),
+    ),
+    (
+        "src/broker/rules/command.rs",
+        "Command::new(program)",
+        Local("a resource rule's reading command on this host"),
+    ),
+    (
+        "src/cli/doctor.rs",
+        "Command::new(program)",
+        Local("`blut doctor` asks a local tool its version"),
+    ),
+    (
+        "src/cli/external.rs",
+        "Command::new(program)",
+        Local(
+            "a sidecar binary on this host (`blut <cmd>` runs `blut-<cmd>`); each sidecar's own egress is listed here",
+        ),
+    ),
+    (
+        "src/cli/recipe/compile.rs",
+        "Command::new(&bin)",
+        Local("blut-dsl compiling a Starlark recipe on this host"),
+    ),
+    (
+        "src/cli/stale.rs",
+        "Command::new(&cmd[0])",
+        Local("the rebuild of a stale binary on this host"),
+    ),
+    (
+        "src/cli/stale.rs",
+        "Command::new(&exe)",
+        Local("this binary, run again after its rebuild"),
+    ),
+    (
+        "src/commands/cache.rs",
+        "Command::new(&program)",
+        Local("a cache probe command on this host"),
+    ),
+    (
+        "src/containment/bare.rs",
+        "Command::new(program)",
+        Local("a stage's own process on this host"),
+    ),
+    (
+        "src/containment/cgroup2.rs",
+        "Command::new(program)",
+        Local("a stage's own process on this host, in its cgroup"),
+    ),
+    (
+        "src/containment/contained.rs",
+        "Command::new(std_stop.get_program())",
+        Local("the stop command of a contained process on this host"),
+    ),
+    (
+        "src/containment/rlimit.rs",
+        "Command::new(program)",
+        Local("a stage's own process on this host, under rlimits"),
+    ),
+    (
+        "src/containment/windows.rs",
+        "Command::new(program)",
+        Local("a stage's own process on this host, in its job object"),
+    ),
+    (
+        "src/exp/preflight/checks.rs",
+        "Command::new(python)",
+        Local("a preflight asks the stage's interpreter on this host"),
+    ),
+    (
+        "src/exp/unit.rs",
+        "Command::new(&program)",
+        Local("systemd-run starting an experiment unit on this host"),
+    ),
+    (
+        "src/exp/unit.rs",
+        "Command::new(program)",
+        Local("systemd-run asked its version"),
+    ),
+    (
+        "src/framework/gpu_sampler.rs",
+        "Command::new(program)",
+        Local("this host's GPU tools"),
+    ),
+    (
+        "src/host_setup/apply.rs",
+        "Command::new(systemctl)",
+        Local("this host's service manager"),
+    ),
+    (
+        "src/jobs/systemd.rs",
+        "Command::new(program)",
+        Local("this host's service manager"),
+    ),
+    (
+        "src/model_registry/governance.rs",
+        "Command::new(&gate.program)",
+        Local("a promotion gate's command on this host"),
+    ),
+    (
+        "src/python_kill.rs",
+        "Command::new(program)",
+        Local("a bounded local helper (its output capped)"),
+    ),
+    (
+        "src/sensord.rs",
+        "Command::new(cli)",
+        Local(
+            "this binary, launching as `recipe run` or `plan run`, which judge the launch (§4.1)",
+        ),
+    ),
+    (
+        "src/snapshot/env.rs",
+        "Command::new(python)",
+        Local("the stage's interpreter, probing its environment on this host"),
+    ),
+    (
+        "src/snapshot/script.rs",
+        "Command::new(python)",
+        Local("the stage's interpreter, reading a script on this host"),
+    ),
+    (
+        "crates/blut-gha/src/main.rs",
+        "Command::new(program)",
+        Local("a workflow step on this host, as this user (the runner's residual risk, github.rs)"),
+    ),
+    (
+        "crates/blut-gha/src/runner.rs",
+        "Command::new(&run_sh)",
+        Local(
+            "a workflow's run script on this host, as this user (the runner's residual risk, github.rs)",
+        ),
+    ),
+    (
+        "crates/blut-metrics/src/lib.rs",
+        "Command::new(&self.cli)",
+        Local("this host's CLI, running the custody sweep"),
+    ),
+    (
+        "crates/blut-notify/src/lib.rs",
+        "Command::new(&self.cli)",
+        Local("this host's CLI, running the custody sweep"),
+    ),
+    (
+        "crates/blut-track/src/sinks/mod.rs",
+        "Command::new(&self.cli)",
+        Local("this host's CLI, running the custody sweep"),
+    ),
+    (
+        "crates/blut-track/src/tail.rs",
+        "Command::new(blut)",
+        Local("this host's CLI, recording a run's link (`blut exp link`)"),
+    ),
+    (
+        "crates/blut-tui/src/lib.rs",
+        "Command::new(exe)",
+        Local("this binary, running a recipe the cockpit starts, which judges the launch (§4.1)"),
+    ),
+    (
+        "crates/blut-web/src/program.rs",
+        "Command::new(program)",
+        Local(
+            "the GUI's programs on this host (the CLI, blut-dsl), in the environment of docs/GUI.md §2",
+        ),
+    ),
+    (
+        "src/config/launcher.rs",
+        "Command::new(&w.program)",
+        Custody(
+            "a launcher's wrapped command: systemd-run here, or sbatch or ray, reached only by a launch whose custody is Open (custody::gate::require_placeable, refused before minting)",
+        ),
+    ),
+    (
+        "src/config/k8s_cluster.rs",
+        "Command::new(&self.bin)",
+        Custody(
+            "kubectl for `--launcher k8s`: a submission is refused before minting unless its custody is Open (custody::gate::require_placeable); status and cancel name a job already submitted",
+        ),
+    ),
+    (
+        "src/ssh/transport.rs",
+        "Command::new(&self.program)",
+        Custody(
+            "ssh to the host a node is placed on: a node leaves only when the job's effective custody allows it (NodeEnv::may_leave_box)",
+        ),
+    ),
+    (
+        "src/framework/object_store.rs",
+        "object_store::aws::",
+        Custody(
+            "the S3 store of a cloud queue or a remote cache tier (feature s3), reached only through the cloud submitter and a remote tier attached to an Open launch (§10)",
+        ),
+    ),
+    (
+        "src/p2p/transport/server.rs",
+        "Endpoint::server",
+        Custody(
+            "the p2p QUIC listener: it answers only peers the trust registry admits, with what their own tasks produced",
+        ),
+    ),
+    (
+        "crates/blut-notify/src/lib.rs",
+        "Command::new(&self.program)",
+        Custody(
+            "the exec sink: its program gets an envelope only through `deliver`, under the boundary the sink declares",
+        ),
+    ),
+    (
+        "crates/blut-notify/src/sinks.rs",
+        "lettre::",
+        Custody("the SMTP sink, reached only through `deliver`"),
+    ),
+    (
+        "crates/blut-track/src/sinks/bridge.rs",
+        "Command::new(&self.spec.python)",
+        Custody(
+            "the W&B and Trackio bridge, reached only through `deliver`: it gets what a tracker may hold (§8)",
+        ),
+    ),
+    (
+        "crates/blut-store-s3/src/lib.rs",
+        "object_store::aws::",
+        Custody(
+            "the S3 store backend of the remote cache tier, attached only to an Open launch (§10)",
+        ),
+    ),
+    (
+        "crates/blut-web/src/gui/comfy/client.rs",
+        "hyper_util::client::",
+        Custody(
+            "the ComfyUI client of `blut-web comfy run` and `object-info`, a command the operator runs: it sends the server the one prompt it is given; no web route calls it (docs/GUI.md §5)",
+        ),
+    ),
+    (
+        "crates/blut-operator/src/main.rs",
+        "kube::",
+        Custody(
+            "the in-cluster operator: it turns the BlutPlan and BlutWorkerPool resources the cluster holds into Jobs and StatefulSets there, and reads no store of this host; a plan reaches the cluster only by a k8s launch whose custody is Open",
+        ),
+    ),
+    (
+        "crates/blut-operator/src/lib.rs",
+        "kube::",
+        Custody("the operator's controllers, over the cluster client main.rs makes"),
+    ),
+    (
+        "crates/blut-operator/src/crds.rs",
+        "kube::",
+        Custody("the operator's resource types (`CustomResource`), which open nothing"),
+    ),
+    (
+        "crates/blut-operator/src/reconcile.rs",
+        "kube::",
+        Custody("the operator's reconcilers, over the cluster client main.rs makes"),
     ),
 ];
 

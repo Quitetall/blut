@@ -1101,6 +1101,10 @@ pub(crate) fn provider_from_url(
                     .as_deref(),
                 std::env::var("AWS_ALLOW_HTTP").ok().as_deref(),
             )?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the S3 store, an EGRESS entry (export::surfaces)"
+            )]
             let inner = object_store::aws::AmazonS3Builder::from_env()
                 .with_bucket_name(bucket)
                 .build()
