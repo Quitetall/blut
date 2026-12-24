@@ -13,11 +13,13 @@
 //!    included);
 //! 2. finds the Open jobs those changes affect: by path (a prefix query on
 //!    `custody_reads`), by record id, SHA-256, root or URL (through
-//!    `custody_grants`), through the records a change re-judges (those at,
-//!    inside or around a changed path, or of changed bytes), through the
-//!    artifacts that hold changed bytes and the jobs that consume them, by a
-//!    record name newly withheld that their custody inputs spell, and
-//!    transitively through every job revoked or tightened (its grants, its
+//!    `custody_grants`), by the reads their runtime additions name (read
+//!    from each job directory, or from the index once it is pruned),
+//!    through the records a change re-judges (those at, inside or around a
+//!    changed path, or of changed bytes), through the artifacts that hold
+//!    changed bytes and the jobs that consume them, by a record name newly
+//!    withheld that their custody inputs spell, and transitively through
+//!    every job revoked, tightened or left pending (its grants, its
 //!    outputs, the records in its directory). A change it cannot map (a
 //!    binding, a table it does not know) makes the sweep full;
 //! 3. re-judges each with the allow predicate, and appends `Revoked` to the
@@ -25,6 +27,10 @@
 //! 4. writes `custody-validated.json` last, by atomic rename.
 //!
 //! A crash before step 4 leaves the validation stale, so the sidecars hold.
+//! A job the mirror stops holding Open (a revocation, a rejudge, an ingest
+//! of a tightened log) stays pending in the index until a sweep has
+//! re-judged what rests on it, so a crash between a job and its dependents
+//! leaves them for the next sweep (`LineageDb::custody_pending`).
 //! A full sweep (no validation yet, an epoch that went back, `blut export
 //! sweep` without `--quick`) re-judges every Open job.
 
@@ -125,6 +131,10 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
         .collect();
     let epoch = delta.epochs.iter().map(|e| e.epoch).max().unwrap_or(0);
     let boundary = ExportBoundary::open(&lineage, stores)?;
+    let runtime = RuntimeReads::load(stores, &lineage, &open)?;
+    // Jobs the mirror stopped holding Open whose dependents no sweep has
+    // re-judged yet (a sweep that stopped part-way, a rejudge, an ingest).
+    let left = lineage.custody_pending()?;
     // Jobs the mirror holds Open whose own record and log no longer are: a
     // runtime gate tightens the log alone. They are restricted already;
     // what rests on them is affected.
@@ -145,11 +155,11 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
             tightened.insert(job.clone());
         }
     }
-    let mut reach = Reach::default();
+    let mut reach = Reach::new(&runtime);
     if !delta.full {
         reach.changes(&lineage, &boundary, &delta.changes)?;
     }
-    for job in &tightened {
+    for job in tightened.iter().chain(&left) {
         reach.through_job(&lineage, &boundary, job)?;
     }
     let mut pending: BTreeSet<String> = if delta.full {
@@ -157,6 +167,8 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
     } else {
         reach.jobs(&lineage)?
     };
+    // Runtime additions that cannot be read withhold the job (§6.2).
+    pending.extend(runtime.unreadable.iter().cloned());
     // A record name an Open job's inputs spell, newly withheld (§9 step 2):
     // every record a change re-judged, and on a full sweep every withheld
     // record.
@@ -199,7 +211,7 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
             break;
         }
         // Transitively: what rests on a job just revoked.
-        let mut next = Reach::default();
+        let mut next = Reach::new(&runtime);
         for job in std::mem::take(&mut newly) {
             next.through_job(&lineage, &boundary, &job)?;
         }
@@ -209,6 +221,10 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
         name_check(stores, &lineage, &boundary, &open, &records, &mut named)?;
         pending.extend(named.keys().filter(|job| !before.contains(*job)).cloned());
     }
+    // Every job made Restricted here, and every one left pending, has had
+    // what rests on it re-judged.
+    let settled: Vec<String> = left.into_iter().chain(revoked).collect();
+    lineage.settle_custody_pending(&settled)?;
     Ok(Some(delta))
 }
 
@@ -217,17 +233,111 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
 /// pointer, a table a newer binary added) makes the sweep full.
 const MAPPED_TABLES: [&str; 4] = ["datasets", "open_roots", "judged_env", "models"];
 
+/// The reads the runtime additions of each Open job name (§5.2): what the
+/// index's `custody_reads` does not hold, since only the launch's record
+/// is mirrored there. Read from each job's directory, or from the index's
+/// `custody_inputs` once the directory is pruned. A job whose additions
+/// cannot be read is `unreadable`: the predicate withholds it (§6.2), and
+/// the sweep re-judges it so the sidecars hold it too.
+#[derive(Default)]
+struct RuntimeReads {
+    reads: Vec<(String, super::Read)>,
+    unreadable: BTreeSet<String>,
+}
+
+impl RuntimeReads {
+    fn load(stores: &Stores, lineage: &LineageDb, open: &BTreeSet<String>) -> Result<Self> {
+        let mut out = Self::default();
+        for job in open {
+            let dir = stores.jobs.join(job);
+            let reads = if crate::export::looks_like_job_id(job) && dir.is_dir() {
+                match runtime_reads(&dir) {
+                    Ok(reads) => reads,
+                    Err(error) => {
+                        tracing::debug!("runtime custody inputs of {job}: {error}");
+                        out.unreadable.insert(job.clone());
+                        continue;
+                    }
+                }
+            } else {
+                lineage.custody_runtime_reads(job)?.unwrap_or_default()
+            };
+            out.reads
+                .extend(reads.into_iter().map(|(_, read)| (job.clone(), read)));
+        }
+        Ok(out)
+    }
+
+    /// The jobs that read at runtime a path at, inside or around `path`.
+    fn near(&self, path: &Path) -> impl Iterator<Item = String> + '_ {
+        let path = path.to_path_buf();
+        self.reads.iter().filter_map(move |(job, read)| {
+            let read = match read {
+                super::Read::Path { value, .. } => value.clone(),
+                super::Read::Write { value, rest } => value.join(rest),
+                _ => return None,
+            };
+            (read.starts_with(&path) || path.starts_with(&read)).then(|| job.clone())
+        })
+    }
+
+    /// The jobs that read at runtime what `kind` and `value` name, as
+    /// [`LineageDb::open_jobs_naming`] asks the launch's reads: a record,
+    /// a run (`run` or `job`), a hash or model (`hash`, `model` or
+    /// `sha256`, compared without case or a `sha256:` tag), or a URL.
+    fn naming(&self, kind: &str, value: &str) -> impl Iterator<Item = String> + '_ {
+        let bare = |text: &str| {
+            let text = text.trim();
+            text.strip_prefix("sha256:")
+                .unwrap_or(text)
+                .to_ascii_lowercase()
+        };
+        let (kind, value, hash) = (kind.to_string(), value.to_string(), bare(value));
+        self.reads.iter().filter_map(move |(job, read)| {
+            let hit = match (kind.as_str(), read) {
+                ("record", super::Read::Record { value: read }) => *read == value,
+                ("run" | "job", super::Read::Run { value: read }) => *read == value,
+                (
+                    "hash" | "model" | "sha256",
+                    super::Read::Hash { value: read } | super::Read::Model { value: read },
+                ) => bare(read) == hash,
+                ("url", super::Read::Url { value: read }) => *read == value,
+                _ => false,
+            };
+            hit.then(|| job.clone())
+        })
+    }
+
+    /// The jobs that read any URL at runtime: what a changed URL prefix
+    /// may reach, since none of their URLs is granted by one.
+    fn urls(&self) -> impl Iterator<Item = String> + '_ {
+        self.reads
+            .iter()
+            .filter(|(_, read)| matches!(read, super::Read::Url { .. }))
+            .map(|(job, _)| job.clone())
+    }
+}
+
 /// What a set of changes reaches (step 2): Open jobs found directly, the
 /// registry records it re-judges, and the hashes whose judgement it may
 /// change.
-#[derive(Default)]
-struct Reach {
+struct Reach<'a> {
+    runtime: &'a RuntimeReads,
     jobs: BTreeSet<String>,
     records: BTreeSet<String>,
     hashes: BTreeSet<String>,
 }
 
-impl Reach {
+impl<'a> Reach<'a> {
+    fn new(runtime: &'a RuntimeReads) -> Self {
+        Self {
+            runtime,
+            jobs: BTreeSet::new(),
+            records: BTreeSet::new(),
+            hashes: BTreeSet::new(),
+        }
+    }
+
     /// The jobs and records the change rows name, by path, record, bytes,
     /// root, URL or model.
     fn changes(
@@ -251,6 +361,9 @@ impl Reach {
                     if let Some((kind, value)) = change.row.split_once(':') {
                         let kind = if kind == "path" { "root" } else { "url" };
                         self.jobs.extend(lineage.open_jobs_naming(kind, value)?);
+                        if kind == "url" {
+                            self.jobs.extend(self.runtime.urls());
+                        }
                     }
                 }
                 _ => {}
@@ -273,6 +386,7 @@ impl Reach {
             if let Some(text) = form.to_str() {
                 self.jobs.extend(lineage.open_jobs_reading_near(text)?);
             }
+            self.jobs.extend(self.runtime.near(form));
         }
         self.records.extend(boundary.records_near(path));
         if let Some(job) = boundary.job_holding(path) {
@@ -293,6 +407,7 @@ impl Reach {
         for kind in ["sha256", "hash", "model"] {
             self.jobs.extend(lineage.open_jobs_naming(kind, sha)?);
         }
+        self.jobs.extend(self.runtime.naming("hash", sha));
         self.hashes.insert(sha.to_string());
         if lineage.bridge_present()? {
             self.hashes.extend(lineage.content_ids_holding(sha)?);
@@ -302,6 +417,7 @@ impl Reach {
             if let Some(text) = path.to_str() {
                 self.jobs.extend(lineage.open_jobs_reading_near(text)?);
             }
+            self.jobs.extend(self.runtime.near(&path));
         }
         Ok(())
     }
@@ -316,6 +432,7 @@ impl Reach {
     ) -> Result<()> {
         self.jobs.extend(lineage.open_jobs_naming("job", job)?);
         self.jobs.extend(lineage.open_jobs_naming("run", job)?);
+        self.jobs.extend(self.runtime.naming("run", job));
         self.hashes.extend(lineage.outputs_of(job)?);
         for id in boundary.records_in_job(job) {
             if let Some((sha, path)) = boundary.record_by_id(&id) {
@@ -334,11 +451,13 @@ impl Reach {
         let mut jobs = self.jobs.clone();
         for id in &self.records {
             jobs.extend(lineage.open_jobs_naming("record", id)?);
+            jobs.extend(self.runtime.naming("record", id));
         }
         for hash in &self.hashes {
             for kind in ["hash", "model", "sha256"] {
                 jobs.extend(lineage.open_jobs_naming(kind, hash)?);
             }
+            jobs.extend(self.runtime.naming("hash", hash));
             jobs.extend(lineage.open_jobs_consuming(hash)?);
         }
         Ok(jobs)
@@ -398,6 +517,7 @@ fn name_check(
                 continue;
             }
         };
+        let texts: Vec<String> = texts.iter().flat_map(|text| decodings(text)).collect();
         if let Some((id, _)) = spellings.iter().find(|(_, spelling)| {
             texts
                 .iter()
@@ -472,10 +592,10 @@ fn read_delta(stores: &Stores, mode: Mode) -> Result<Option<Delta>> {
 
 /// Every string the custody inputs of the job in `dir` hold, its runtime
 /// additions included, keys too, each as stored and, when it holds a
-/// percent escape, decoded: what the name rule matches a record's
-/// spellings in, one string at a time. An environment value is not stored
-/// (§5.2), so it holds none. An error when the record, its inputs or a
-/// runtime addition cannot be read.
+/// percent escape, decoded ([`decodings`]): what the name rule matches a
+/// record's spellings in, one string at a time. An environment value is
+/// not stored (§5.2), so it holds none. An error when the record, its
+/// inputs or a runtime addition cannot be read.
 pub(crate) fn input_strings(dir: &Path) -> Result<Vec<String>> {
     let record = super::record::read_record(dir)?
         .ok_or_else(|| TrainError::other(format!("{} holds no v2 record", dir.display())))?;
@@ -488,15 +608,7 @@ pub(crate) fn input_strings(dir: &Path) -> Result<Vec<String>> {
         values.extend(file.inputs.into_iter().map(|entry| entry.value));
     }
     let mut out = Vec::new();
-    let mut push = |text: &str| {
-        out.push(text.to_string());
-        if text.contains('%')
-            && let Some(decoded) = super::roots::percent_decode(text)
-            && decoded != text
-        {
-            out.push(decoded);
-        }
-    };
+    let mut push = |text: &str| out.extend(decodings(text));
     let mut pending: Vec<&serde_json::Value> = values.iter().collect();
     while let Some(value) = pending.pop() {
         match value {
@@ -515,6 +627,49 @@ pub(crate) fn input_strings(dir: &Path) -> Result<Vec<String>> {
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+/// `text`, then `text` with each percent escape decoded, again until no
+/// escape is left (at most four times: an escape of an escape is read
+/// through too): the forms the name rule matches a spelling in. Unlike the
+/// URL decoder, a `%` that begins no escape stays as written and bytes
+/// that are not UTF-8 become U+FFFD, so a bad escape anywhere in a string
+/// hides no name elsewhere in it (AL-P10).
+fn decodings(text: &str) -> Vec<String> {
+    let mut out = vec![text.to_string()];
+    for _ in 0..4 {
+        let last = out.last().map_or("", String::as_str);
+        if !last.contains('%') {
+            break;
+        }
+        let bytes = last.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .filter(|_| bytes[i] == b'%')
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match hex {
+                Some(byte) => {
+                    decoded.push(byte);
+                    i += 3;
+                }
+                None => {
+                    decoded.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        }
+        let decoded = String::from_utf8_lossy(&decoded).into_owned();
+        if decoded == *last {
+            break;
+        }
+        out.push(decoded);
+    }
+    out
 }
 
 /// The reads the runtime additions of the job in `dir` name

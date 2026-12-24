@@ -564,6 +564,50 @@ impl ExportBoundary<'_> {
         Ok(out)
     }
 
+    /// Why the path `path` a runtime addition of `job` read is not open
+    /// now: it is not clean (§6.2 item 5), or no grant covers it now. A
+    /// runtime addition records no grants (§5.2), so the grant its gate
+    /// found is found again at every export, as a launch's recorded grants
+    /// are revalidated (§6.2 item 4): the job's own directory or an Open
+    /// job's, an allowed record at it or an allowed directory record around
+    /// it, or an open root (§3.4). A file record's bytes are not hashed
+    /// again, as a launch's record grant's are not. Without this, a path a
+    /// job read at runtime through an open root stayed open after the owner
+    /// removed the root (AL-P8).
+    fn runtime_path_fails(&self, job: &str, path: &Path) -> Result<Option<Withholding>> {
+        if let Some(reason) = self.path_fails(path, Some(job))? {
+            return Ok(Some(reason));
+        }
+        let real = canonical(path);
+        for form in [path, real.as_path()] {
+            if !form.is_absolute() {
+                continue;
+            }
+            // `path_fails` passed, so a job whose directory holds it is
+            // this one or Open.
+            if self.owning_job(form).is_some() || self.root_of(form).is_some() {
+                return Ok(None);
+            }
+            for &index in self.registry.records_at(form) {
+                if self.record_allowed(index)? {
+                    return Ok(None);
+                }
+            }
+            for at in super::snapshot::around(form) {
+                for &index in self.registry.records_at(at) {
+                    if self.registry.records[index].dir && self.record_allowed(index)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(why(
+            ReasonCode::UnknownPath,
+            "",
+            "no grant covers it now: no open root, allowed record or Open job's directory",
+        )))
+    }
+
     /// Why the job `job` may not use the job `other`, if it may not.
     fn other_job_fails(&self, job: &str, other: &str) -> Result<Option<Withholding>> {
         if other == job || self.job_allowed(other)? {
@@ -925,8 +969,10 @@ impl ExportBoundary<'_> {
     }
 
     /// Why the reads of a job's runtime additions (`custody-inputs.d/`,
-    /// §5.2) are no longer clean, each at `/runtime/<file><leaf>`. They
-    /// carry no grants, so an environment URL among them is not clean.
+    /// §5.2) are no longer open, each at `/runtime/<file><leaf>`. They
+    /// carry no grants, so an environment URL among them is not clean, and
+    /// a path among them must be covered now by a grant the launch judge
+    /// would find ([`runtime_path_fails`](Self::runtime_path_fails)).
     pub(crate) fn runtime_reads_fail(
         &self,
         job: &str,
@@ -934,7 +980,16 @@ impl ExportBoundary<'_> {
     ) -> Result<Vec<Withholding>> {
         let mut out = Vec::new();
         for (at, read) in reads {
-            if let Some(reason) = self.read_fails(job, read, false)? {
+            let failed = match read {
+                Read::Path { value, .. } => self.runtime_path_fails(job, value)?,
+                Read::Write { value, rest } => self.runtime_path_fails(job, &value.join(rest))?,
+                Read::Record { .. }
+                | Read::Run { .. }
+                | Read::Hash { .. }
+                | Read::Model { .. }
+                | Read::Url { .. } => self.read_fails(job, read, false)?,
+            };
+            if let Some(reason) = failed {
                 out.push(Withholding {
                     pointer: format!("/runtime/{at}"),
                     ..reason
