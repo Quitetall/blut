@@ -8,8 +8,9 @@ use alloc::vec::Vec;
 use super::contracts::compiled_port_contract_satisfies;
 use super::error::CompileError;
 use super::lower::spend;
+use super::ports::{PortIndex, step_port};
 use super::registry::KernelRegistry;
-use crate::model::{CompiledNode, Graph, NodeDescriptor, NodeId, OutputBinding};
+use crate::model::{CompiledNode, Graph, NodeId, OutputBinding};
 
 /// The index of the step that runs each semantic node: the first step that
 /// lists it, which a scan from the front would find. Built once per pass, so
@@ -34,7 +35,7 @@ fn step_index(steps: &BTreeMap<NodeId, usize>, node: NodeId) -> Result<usize, Co
 
 pub(super) fn align_feedback_layouts(
     graph: &Graph,
-    descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+    ports: &PortIndex<'_>,
     registry: &KernelRegistry,
     nodes: &mut [CompiledNode],
     work: &mut usize,
@@ -50,16 +51,8 @@ pub(super) fn align_feedback_layouts(
     }
     for (source, edges) in groups {
         let from_index = step_index(&steps, source.node)?;
-        let from_port = nodes[from_index]
-            .output_ports
-            .iter()
-            .position(|port| port == &source.port)
-            .ok_or_else(|| CompileError::UnknownPort(source.node, source.port.clone()))?;
-        let from_descriptor = descriptors[&source.node]
-            .outputs
-            .iter()
-            .find(|port| port.name == source.port)
-            .ok_or_else(|| CompileError::UnknownPort(source.node, source.port.clone()))?;
+        let (position, from_descriptor) = ports.output(source.node, &source.port)?;
+        let from_port = step_port(&nodes[from_index].output_ports, position, &source)?;
         let from_kernel = registry
             .kernels
             .get(&nodes[from_index].kernel)
@@ -77,16 +70,8 @@ pub(super) fn align_feedback_layouts(
         let mut consumers = Vec::with_capacity(edges.len());
         for edge in edges {
             let to_index = step_index(&steps, edge.to.node)?;
-            let to_port = nodes[to_index]
-                .input_ports
-                .iter()
-                .position(|port| port == &edge.to.port)
-                .ok_or_else(|| CompileError::UnknownPort(edge.to.node, edge.to.port.clone()))?;
-            let to_descriptor = descriptors[&edge.to.node]
-                .inputs
-                .iter()
-                .find(|port| port.name == edge.to.port)
-                .ok_or_else(|| CompileError::UnknownPort(edge.to.node, edge.to.port.clone()))?;
+            let (position, to_descriptor) = ports.input(edge.to.node, &edge.to.port)?;
+            let to_port = step_port(&nodes[to_index].input_ports, position, &edge.to)?;
             let to_kernel = registry
                 .kernels
                 .get(&nodes[to_index].kernel)
@@ -117,6 +102,7 @@ pub(super) fn align_feedback_layouts(
 
 pub(super) fn feedback_physical_compatible(
     graph: &Graph,
+    ports: &PortIndex<'_>,
     nodes: &[CompiledNode],
     work: &mut usize,
 ) -> Result<bool, CompileError> {
@@ -127,17 +113,11 @@ pub(super) fn feedback_physical_compatible(
     for edge in &graph.feedback {
         spend(work, 1);
         let from = &nodes[step_index(&steps, edge.from.node)?];
-        let from_port = from
-            .output_ports
-            .iter()
-            .position(|port| port == &edge.from.port)
-            .ok_or_else(|| CompileError::UnknownPort(edge.from.node, edge.from.port.clone()))?;
+        let (position, _) = ports.output(edge.from.node, &edge.from.port)?;
+        let from_port = step_port(&from.output_ports, position, &edge.from)?;
         let to = &nodes[step_index(&steps, edge.to.node)?];
-        let to_port = to
-            .input_ports
-            .iter()
-            .position(|port| port == &edge.to.port)
-            .ok_or_else(|| CompileError::UnknownPort(edge.to.node, edge.to.port.clone()))?;
+        let (position, _) = ports.input(edge.to.node, &edge.to.port)?;
+        let to_port = step_port(&to.input_ports, position, &edge.to)?;
         if !compiled_port_contract_satisfies(
             &from.output_contracts[from_port],
             &to.input_contracts[to_port],
@@ -150,6 +130,7 @@ pub(super) fn feedback_physical_compatible(
 
 pub(super) fn lower_feedback(
     graph: &Graph,
+    ports: &PortIndex<'_>,
     nodes: &mut [CompiledNode],
     max_feedback_edges: usize,
     work: &mut usize,
@@ -176,17 +157,11 @@ pub(super) fn lower_feedback(
     for edge in feedback_edges {
         spend(work, 1);
         let from_step_index = step_index(&steps, edge.from.node)?;
-        let from_port = nodes[from_step_index]
-            .output_ports
-            .iter()
-            .position(|port| port == &edge.from.port)
-            .ok_or_else(|| CompileError::UnknownPort(edge.from.node, edge.from.port.clone()))?;
+        let (position, _) = ports.output(edge.from.node, &edge.from.port)?;
+        let from_port = step_port(&nodes[from_step_index].output_ports, position, &edge.from)?;
         let to_step_index = step_index(&steps, edge.to.node)?;
-        let to_port = nodes[to_step_index]
-            .input_ports
-            .iter()
-            .position(|port| port == &edge.to.port)
-            .ok_or_else(|| CompileError::UnknownPort(edge.to.node, edge.to.port.clone()))?;
+        let (position, _) = ports.input(edge.to.node, &edge.to.port)?;
+        let to_port = step_port(&nodes[to_step_index].input_ports, position, &edge.to)?;
         let output_contract = &nodes[from_step_index].output_contracts[from_port];
         let input_contract = &nodes[to_step_index].input_contracts[to_port];
         if !compiled_port_contract_satisfies(output_contract, input_contract) {

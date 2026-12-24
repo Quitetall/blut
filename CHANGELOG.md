@@ -547,6 +547,36 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **`blut-graph-core` 0.4.0 charges a search candidate for what lowering it
+  walks, and checks a plan's contract labels by bisection.**
+  `max_region_states` charged a candidate one per semantic region, but
+  lowering it copied every port of its regions' node types and bound every
+  edge, feedback edge and invocation input of the graph, and each edge's
+  ports were found by scanning its node type's port list, there and in
+  `verify_edges` and the feedback passes. Node types with many ports, bound by
+  many edges, cost far more than they were charged: 12 nodes of 256 inputs
+  and 256 outputs with two kernels each were charged 4.7% of the default
+  budget and compiled in 24 s, and 16 passed every default limit. Each
+  candidate is now charged one per region plus one per port of the graph's
+  nodes and one per edge, feedback edge and invocation input, and ports are
+  found through an index of each node type's port names built once per
+  compile: the 12 nodes are refused with `SearchLimitExceeded` in 0.52 s, and
+  a fan-in of 4,096 ports compiles in 27 ms, where it took 84 ms. A search
+  that fitted the old budget may now exhaust it; raise `max_region_states`
+  for such a graph. `CompiledPlan::from_aot_bytes` checked each consumer
+  port's required proof and policy labels by scanning its producer's, on
+  untrusted bytes before comparing the `PlanId`: 32,000 required against
+  32,000 provided, within the default `PlanLimits`, took 1.39 s per decode
+  attempt. Labels are now found by bisection in the producer's list, which
+  decode already requires sorted (8.7 ms), and `from_authorized_aot_bytes`,
+  and so `decode_authorized_plan`, compares the realm and `PlanId` the bytes
+  claim with the trusted ones before any other check (1.8 ms for those bytes
+  under a wrong `PlanId`, where it took 1.70 s); bytes both malformed and
+  unauthorized now get `RealmMismatch` or `UnauthorizedPlan`. The tests that
+  run by default now catch conversion steps placed by matching every route
+  against every region: unit tests count a region number's uses as they
+  count identifier comparisons. Times are release builds. Plans and
+  `PlanId`s are unchanged.
 - **A ComfyUI import or export renders through a budget and works in the
   editor's slots, and a server's output names are checked for spaces,
   Windows and look-alikes (blut-web GUI).** `POST /api/comfy/export`
@@ -1226,7 +1256,9 @@ release has had.
   graph (conversion steps were placed once per region per route, buffers
   aliased by scanning every slot, fusion windows and feedback ports found by
   scanning every edge or step), so `max_region_states` did not bound the work
-  it charged for; each is now linear up to a logarithmic factor.
+  it charged for; each is now linear up to a logarithmic factor, and a
+  candidate is charged for the ports and edges it walks as well as its regions
+  (the entry on ports and contract labels above).
   `max_subgraph_entries` was reset for every node instance, and
   `decode_authorized_plan`'s `max_contract_entries` for every plan step: both
   are now spent across the whole compile or decode, and a lowering used by

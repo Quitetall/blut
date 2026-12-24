@@ -28,9 +28,10 @@ pub(super) struct RegionBudget<'a> {
 ///
 /// The enumeration is a depth-first backtracking walk over one path of fused
 /// choices, so memory is linear in the graph, not in the number of candidates.
-/// Before a candidate is built its region count is charged to `budget`; more
-/// than `max_candidates` candidates, or a region total above the budget, fails
-/// with `SearchLimitExceeded`. At each position the unfused continuation is
+/// Before a candidate is built, its regions and what lowering it walks besides
+/// them ([`PhysicalLowering::walked`]) are charged to `budget`; more than
+/// `max_candidates` candidates, or a total above the budget, fails with
+/// `SearchLimitExceeded`. At each position the unfused continuation is
 /// tried first and the fused alternatives after it, in their sorted order.
 pub(super) fn for_each_semantic_region_candidate(
     context: &PhysicalLowering<'_>,
@@ -80,6 +81,7 @@ pub(super) fn for_each_semantic_region_candidate(
             *budget.spent = budget
                 .spent
                 .checked_add(order.len() - fused_away)
+                .and_then(|spent| spent.checked_add(context.walked))
                 .ok_or(CompileError::SearchLimitExceeded)?;
             if *budget.spent > budget.max_regions {
                 return Err(CompileError::SearchLimitExceeded);
@@ -415,12 +417,15 @@ mod tests {
                 })
                 .compile(&graph)
         };
-        // 8 partitions, 36 regions between them.
+        // 8 partitions, 36 regions between them. Each partition is also
+        // charged what lowering it walks: the nodes' 9 ports (a source's
+        // output, a process's input and output) and the 3 edges.
+        let charged = 36 + 8 * (9 + 3);
         assert_eq!(
-            compile(&registry, 35),
+            compile(&registry, charged - 1),
             Err(CompileError::SearchLimitExceeded)
         );
-        let plan = compile(&registry, 36).unwrap();
+        let plan = compile(&registry, charged).unwrap();
         assert_eq!(plan.nodes.len(), 3);
 
         // A second process kernel makes 2^3 kernel assignments, each searching
@@ -430,10 +435,10 @@ mod tests {
         second_process.implementation_id = ImplementationId([30; 32]);
         registry.register_kernel(second_process).unwrap();
         assert_eq!(
-            compile(&registry, 8 * 36 - 1),
+            compile(&registry, 8 * charged - 1),
             Err(CompileError::SearchLimitExceeded)
         );
-        assert!(compile(&registry, 8 * 36).is_ok());
+        assert!(compile(&registry, 8 * charged).is_ok());
     }
 
     #[test]

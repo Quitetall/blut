@@ -69,6 +69,10 @@ Raw `CompiledPlan::from_aot_bytes` is structural inspection, not authorization.
 Execution requires `AuthorizedPlan`, produced either by local compilation or by
 `KernelRegistry::decode_authorized_plan` after realm, trusted `PlanId`, kernel
 implementation, resource, determinism, lowering, effect, and conversion checks.
+The realm and `PlanId` the bytes claim are compared with the trusted ones
+before any structural check, so bytes that are not the authorized plan cost
+only their decode; the structural checks then recompute the identity from the
+content.
 Effects distinguish prepare/commit transactions, idempotent work, and
 explicitly weaker at-most-once or at-least-once execution. Invocation-bound
 idempotency keys and partial failure receipts make retries auditable.
@@ -198,18 +202,24 @@ whose 0.3.0 compile stayed inside the search limits, keeps its `PlanId`.
   fewer proofs, and their `PlanId` changes with them.
 - **Search budgets are compile-wide.** `CompileLimits::max_conversion_states`
   is spent across the whole `compile` call, not reset for each candidate
-  lowering, and the new `CompileLimits::max_region_states` bounds the semantic
-  regions built across all candidates. Candidates are built and lowered one at
-  a time, so memory no longer grows with the candidate count. Both defaults
-  are `1 << 20`; `max_conversion_states` was 65,536 per lowering. Exhausting
-  either fails the compile with `SearchLimitExceeded` rather than returning the
-  best of a partial search. Code that builds `CompileLimits` with a struct
-  literal must name the new field or use `..CompileLimits::default()`.
-  Lowering a candidate takes time linear in the graph (placing conversion
-  steps, aliasing buffers, judging fusion windows and finding feedback ports
-  were quadratic), and a candidate's regions carry no instance
-  configuration, which only the selected plan's steps receive, so the region
-  budget bounds the work it stands for.
+  lowering, and the new `CompileLimits::max_region_states` bounds the lowering
+  work of all candidates: each candidate is charged one per semantic region it
+  builds, plus one per port of the graph's nodes and one per edge, feedback
+  edge and invocation input, which its lowering copies or binds. Candidates are
+  built and lowered one at a time, so memory no longer grows with the
+  candidate count. Both defaults are `1 << 20`; `max_conversion_states` was
+  65,536 per lowering. Exhausting either fails the compile with
+  `SearchLimitExceeded` rather than returning the best of a partial search.
+  Code that builds `CompileLimits` with a struct literal must name the new
+  field or use `..CompileLimits::default()`. Lowering a candidate takes time
+  linear in what it is charged, up to a logarithmic factor (placing
+  conversion steps, aliasing buffers, judging fusion windows and finding
+  feedback ports were quadratic in the graph, and finding a port by name was
+  a scan of its node type's ports, quadratic for a type with many ports bound
+  by many edges), and a candidate's regions carry no instance configuration,
+  which only the selected plan's steps receive, so the region budget bounds
+  the work it stands for. A search with many kernel assignments over node
+  types with many ports exhausts it sooner than a count of regions would.
   `max_subgraph_entries` is spent across the whole compile too, where 0.3.0
   reset it for every node instance, and a lowering used by many instances is
   validated once; `decode_authorized_plan` does the same with

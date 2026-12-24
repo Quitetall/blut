@@ -7,19 +7,20 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use super::contracts::{
-    descriptor_layouts_compatible, invocation_contract_satisfies, port_contract_satisfies,
+    GraphContract, descriptor_layouts_compatible, invocation_contract_satisfies,
+    port_contract_satisfies,
 };
 use super::error::CompileError;
 use super::feedback::{align_feedback_layouts, feedback_physical_compatible, lower_feedback};
 use super::identity::{hash_graph, hash_plan};
 use super::lower::{PhysicalLowering, PhysicalSearchLimits, SearchSpent, lower_physical_plan};
 use super::passes::{propagate_contracts, topological_order};
+use super::ports::PortIndex;
 use super::registry::KernelRegistry;
 use super::subgraph::{SubgraphBudget, validate_subgraph_lowering, validate_subgraph_path};
 use crate::model::{
     AuthorizedPlan, BufferPlan, CompiledNode, CompiledPlan, ExecutionRealm, Graph, GraphId,
-    KernelDescriptor, KernelId, NodeDescriptor, NodeId, NodeTypeRef, PlanId, PortDescriptor,
-    StateScope, Target,
+    KernelDescriptor, KernelId, NodeDescriptor, NodeId, NodeTypeRef, PlanId, StateScope, Target,
 };
 
 pub struct Compiler<'a> {
@@ -40,16 +41,21 @@ pub struct CompileLimits {
     /// Layout-conversion search states, summed over every route of every
     /// candidate lowering.
     pub max_conversion_states: usize,
-    /// Semantic regions built, summed over every candidate lowering. Each
-    /// candidate costs one region per semantic step it would have. Lowering a
-    /// candidate takes time linear in the graph, up to a logarithmic factor:
-    /// in its nodes, and in its edges and feedback edges, each of which binds
-    /// a distinct input port. A region stands for at most as many nodes as the
-    /// longest registered fused kernel implements, and copies only what the
-    /// registry declares for its kernel and node types (names, port contracts,
-    /// the lowering), never an instance's configuration, which only the
-    /// selected plan receives. So this bounds the search's work by the size of
-    /// the graph and of the registry, as well as by candidate count.
+    /// Region states charged, summed over every candidate lowering. Each
+    /// candidate costs one per semantic step it would have, plus one per port
+    /// the graph's nodes declare and one per edge, feedback edge and
+    /// invocation input of the graph: what lowering it walks. Its regions copy
+    /// their node types' ports, at most every port of the graph's nodes; it
+    /// binds every edge and invocation input, each to a port found through an
+    /// index built once per compile; and its kernel assignment aligns every
+    /// feedback edge. Lowering a candidate therefore takes time linear in what
+    /// it is charged, up to a logarithmic factor. A region stands for at most
+    /// as many nodes as the longest registered fused kernel implements, and
+    /// copies only what the registry declares for its kernel and node types
+    /// (names, port contracts, the lowering), never an instance's
+    /// configuration, which only the selected plan receives. So this bounds
+    /// the search's work by what it charges, with the registry's fused kernels
+    /// and port contracts as the only other factor.
     pub max_region_states: usize,
     pub max_semantic_nodes: usize,
     /// Labels in the graph's own contract: its `required_proofs` and `policy`
@@ -265,7 +271,10 @@ impl<'a> Compiler<'a> {
             return Err(CompileError::CapabilityUnsupported(extra.0.clone()));
         }
 
-        let invocation_ports = self.verify_edges(&normalized_graph, &descriptors)?;
+        // Every port an edge, feedback edge or invocation input names is found
+        // through this index, built once.
+        let ports = PortIndex::new(&descriptors);
+        let invocation_ports = self.verify_edges(&normalized_graph, &descriptors, &ports)?;
         let order = topological_order(&normalized_graph)?;
         let (proofs, policy, fidelity) =
             propagate_contracts(&normalized_graph, &order, &descriptors, &mut spent.work)?;
@@ -274,7 +283,7 @@ impl<'a> Compiler<'a> {
             &order,
             &nodes,
             &descriptors,
-            target,
+            &ports,
             spent,
         )?;
         // The search builds its candidates without configuration, which is
@@ -289,6 +298,7 @@ impl<'a> Compiler<'a> {
         }
         let (feedback, feedback_bytes) = lower_feedback(
             &normalized_graph,
+            &ports,
             &mut compiled_nodes,
             self.limits.max_feedback_edges,
             &mut spent.work,
@@ -333,17 +343,14 @@ impl<'a> Compiler<'a> {
         &self,
         graph: &Graph,
         descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+        ports: &PortIndex<'_>,
     ) -> Result<Vec<crate::model::PortRef>, CompileError> {
+        // What a value no node produced carries, its labels sorted once.
+        let graph_contract = GraphContract::new(graph);
         let mut bound = BTreeSet::new();
         for edge in &graph.edges {
-            let from = descriptors
-                .get(&edge.from.node)
-                .ok_or_else(|| CompileError::UnknownPort(edge.from.node, edge.from.port.clone()))?;
-            let to = descriptors
-                .get(&edge.to.node)
-                .ok_or_else(|| CompileError::UnknownPort(edge.to.node, edge.to.port.clone()))?;
-            let output = find_port(&from.outputs, edge.from.node, &edge.from.port)?;
-            let input = find_port(&to.inputs, edge.to.node, &edge.to.port)?;
+            let (_, output) = ports.output(edge.from.node, &edge.from.port)?;
+            let (_, input) = ports.input(edge.to.node, &edge.to.port)?;
             if output.max_bytes == 0 {
                 return Err(CompileError::InvalidPortSize(
                     edge.from.node,
@@ -372,14 +379,8 @@ impl<'a> Compiler<'a> {
             }
         }
         for feedback in &graph.feedback {
-            let from = descriptors.get(&feedback.from.node).ok_or_else(|| {
-                CompileError::UnknownPort(feedback.from.node, feedback.from.port.clone())
-            })?;
-            let to = descriptors.get(&feedback.to.node).ok_or_else(|| {
-                CompileError::UnknownPort(feedback.to.node, feedback.to.port.clone())
-            })?;
-            let output = find_port(&from.outputs, feedback.from.node, &feedback.from.port)?;
-            let input = find_port(&to.inputs, feedback.to.node, &feedback.to.port)?;
+            let (_, output) = ports.output(feedback.from.node, &feedback.from.port)?;
+            let (_, input) = ports.input(feedback.to.node, &feedback.to.port)?;
             // Until the delay fills, the port receives the edge's initial
             // value (zeroed, or a blob named by content id), which no node
             // produced. Like a value bound at invocation it carries only the
@@ -387,7 +388,7 @@ impl<'a> Compiler<'a> {
             let initial_value = !matches!(&feedback.delay.initial, crate::DelayInitial::Absent);
             if feedback.delay.invocations == 0
                 || (!initial_value && !input.optional)
-                || (initial_value && !invocation_contract_satisfies(graph, input))
+                || (initial_value && !invocation_contract_satisfies(&graph_contract, input))
                 || !port_contract_satisfies(output, input)
                 || output.max_bytes > input.max_bytes
                 || !bound.insert(feedback.to.clone())
@@ -409,10 +410,7 @@ impl<'a> Compiler<'a> {
             }
         }
         for invocation in &invocation_ports {
-            let descriptor = descriptors.get(&invocation.node).ok_or_else(|| {
-                CompileError::UnknownPort(invocation.node, invocation.port.clone())
-            })?;
-            let input = find_port(&descriptor.inputs, invocation.node, &invocation.port)?;
+            let (_, input) = ports.input(invocation.node, &invocation.port)?;
             if bound.contains(invocation) {
                 return Err(CompileError::DuplicateInput(
                     invocation.node,
@@ -423,7 +421,7 @@ impl<'a> Compiler<'a> {
             // carries only what the graph's contract says. The port's proof,
             // policy and fidelity requirements are judged against that, by the
             // same predicate an edge's producer is judged by.
-            if !invocation_contract_satisfies(graph, input) {
+            if !invocation_contract_satisfies(&graph_contract, input) {
                 return Err(CompileError::InvocationContractMismatch(
                     invocation.node,
                     invocation.port.clone(),
@@ -500,10 +498,33 @@ impl<'a> Compiler<'a> {
         order: &[NodeId],
         instances: &BTreeMap<NodeId, &crate::model::NodeInstance>,
         descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
-        target: Target,
+        ports: &PortIndex<'_>,
         spent: &mut SearchSpent,
     ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
+        let target = self.realm.target();
         let candidates = self.kernel_candidates(order, instances, target)?;
+        // What lowering a candidate walks besides its regions, charged with
+        // them (`CompileLimits::max_region_states`): its regions copy their
+        // node types' ports, which are at most every port of the graph's
+        // nodes, and it binds every edge and invocation input; the assignment
+        // it belongs to then aligns every feedback edge. A sum too large to
+        // count exceeds any budget.
+        let walked = order
+            .iter()
+            .map(|node| {
+                descriptors[node]
+                    .inputs
+                    .len()
+                    .saturating_add(descriptors[node].outputs.len())
+            })
+            .fold(
+                graph
+                    .edges
+                    .len()
+                    .saturating_add(graph.feedback.len())
+                    .saturating_add(graph.invocation_inputs.len()),
+                usize::saturating_add,
+            );
         let assignment_count = order.iter().try_fold(1usize, |count, node| {
             let count = count
                 .checked_mul(candidates[node].len())
@@ -544,6 +565,8 @@ impl<'a> Compiler<'a> {
                     graph,
                     order,
                     descriptors,
+                    ports,
+                    walked,
                     kernels: &assignment,
                     registry: self.registry,
                     target,
@@ -566,7 +589,7 @@ impl<'a> Compiler<'a> {
                 {
                     if !align_feedback_layouts(
                         graph,
-                        descriptors,
+                        ports,
                         self.registry,
                         &mut nodes,
                         &mut spent.work,
@@ -574,7 +597,7 @@ impl<'a> Compiler<'a> {
                         saw_feedback_failure = true;
                         continue;
                     }
-                    if !feedback_physical_compatible(graph, &nodes, &mut spent.work)? {
+                    if !feedback_physical_compatible(graph, ports, &nodes, &mut spent.work)? {
                         saw_feedback_failure = true;
                         continue;
                     }
@@ -618,17 +641,6 @@ impl<'a> Compiler<'a> {
             )),
         }
     }
-}
-
-fn find_port<'a>(
-    ports: &'a [PortDescriptor],
-    node: NodeId,
-    name: &str,
-) -> Result<&'a PortDescriptor, CompileError> {
-    ports
-        .iter()
-        .find(|port| port.name == name)
-        .ok_or_else(|| CompileError::UnknownPort(node, name.to_string()))
 }
 
 #[cfg(test)]

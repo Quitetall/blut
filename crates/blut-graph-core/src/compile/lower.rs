@@ -15,19 +15,60 @@ use super::contracts::conversion_port_contract;
 use super::conversion::{ConversionBudget, ConversionRequest, conversion_path};
 use super::error::CompileError;
 use super::fusion::{RegionBudget, for_each_semantic_region_candidate, fused_alternatives};
+use super::ports::PortIndex;
 use super::registry::KernelRegistry;
 use crate::model::{
     BufferPlan, CompiledNode, Edge, Graph, KernelDescriptor, Layout, NodeDescriptor, NodeId,
     OutputBinding, PortDescriptor, StateContract, StateScope, StepId, Target,
 };
+use region::Region;
 
 pub(super) struct PhysicalLowering<'a> {
     pub(super) graph: &'a Graph,
     pub(super) order: &'a [NodeId],
     pub(super) descriptors: &'a BTreeMap<NodeId, &'a NodeDescriptor>,
+    pub(super) ports: &'a PortIndex<'a>,
+    /// What lowering any candidate walks besides its regions: the ports of the
+    /// graph's nodes, which its regions copy, and the graph's edges, feedback
+    /// edges and invocation inputs, which it binds. Charged to the region
+    /// budget with each candidate's regions.
+    pub(super) walked: usize,
     pub(super) kernels: &'a BTreeMap<NodeId, &'a KernelDescriptor>,
     pub(super) registry: &'a KernelRegistry,
     pub(super) target: Target,
+}
+
+mod region {
+    /// A semantic region's position in a candidate. Unit tests count each
+    /// comparison and each use of one (`crate::probe`), as they count the
+    /// model's identifiers' comparisons: matching routes to regions by
+    /// comparing region numbers, once per region per route, was quadratic
+    /// and, with the plain `usize` this replaced, invisible to that count.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Region(usize);
+
+    impl Region {
+        pub(super) const fn new(position: usize) -> Self {
+            Self(position)
+        }
+
+        /// The position, to index the candidate's per-region tables.
+        pub(super) fn index(self) -> usize {
+            #[cfg(test)]
+            crate::probe::compared();
+            self.0
+        }
+    }
+
+    impl PartialEq for Region {
+        fn eq(&self, other: &Self) -> bool {
+            #[cfg(test)]
+            crate::probe::compared();
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Region {}
 }
 
 #[derive(Clone, Copy)]
@@ -48,17 +89,20 @@ pub(super) struct PhysicalSearchLimits {
 /// renewed by spreading the work over more kernel assignments or candidates.
 #[derive(Default)]
 pub(super) struct SearchSpent {
-    /// Semantic regions built for candidate partitions.
+    /// Region states charged for candidate partitions: each candidate's
+    /// semantic regions, and what its lowering walks besides them
+    /// ([`PhysicalLowering::walked`]).
     pub(super) regions: usize,
     /// Layout-conversion search states.
     pub(super) conversion_states: usize,
     /// Steps of the compile's loops over a graph's routes, buffers, edges and
     /// feedback edges: routes placed, alias slots examined, edges examined
     /// for fusion, feedback edges and steps examined to find their ports.
-    /// Not a budget: each candidate is charged by its regions, which is sound
-    /// only while the lowering's work grows linearly with them. Tests hold it
-    /// there by what no loop can leave out of the count: the identifier
-    /// comparisons a compile makes, and, in an optimized build, its time.
+    /// Not a budget: each candidate is charged by its regions and what it
+    /// walks, which is sound only while the lowering's work grows linearly
+    /// with them. Tests hold it there by what no loop can leave out of the
+    /// count: the identifier and region comparisons a compile makes, and, in
+    /// an optimized build, its time.
     pub(super) work: usize,
 }
 
@@ -69,13 +113,13 @@ pub(super) fn spend(work: &mut usize, steps: usize) {
 
 #[derive(Clone)]
 struct Route<'a> {
-    consumer_region: usize,
+    consumer_region: Region,
     input_index: usize,
     path: Vec<&'a KernelDescriptor>,
 }
 
 struct PortGroup<'a> {
-    producer_region: usize,
+    producer_region: Region,
     output_index: usize,
     layout: Layout,
     capacity_bytes: u64,
@@ -165,13 +209,17 @@ fn lower_semantic_regions(
     work: &mut usize,
 ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
     let graph = context.graph;
-    let descriptors = context.descriptors;
+    let ports = context.ports;
     let registry = context.registry;
     let target = context.target;
     let owner: BTreeMap<_, _> = semantic_regions
         .iter()
         .enumerate()
-        .flat_map(|(index, node)| node.semantic_nodes.iter().map(move |id| (*id, index)))
+        .flat_map(|(index, node)| {
+            node.semantic_nodes
+                .iter()
+                .map(move |id| (*id, Region::new(index)))
+        })
         .collect();
     let mut grouped: BTreeMap<crate::model::PortRef, Vec<&Edge>> = BTreeMap::new();
     for edge in &graph.edges {
@@ -182,20 +230,14 @@ fn lower_semantic_regions(
     let mut groups = Vec::new();
     for (source, mut edges) in grouped {
         edges.sort_by_key(|edge| edge.to.clone());
-        let producer_descriptor = descriptors[&source.node];
-        let output_index = producer_descriptor
-            .outputs
-            .iter()
-            .position(|port| port.name == source.port)
-            .ok_or_else(|| CompileError::UnknownPort(source.node, source.port.clone()))?;
-        let output = &producer_descriptor.outputs[output_index];
+        let (output_index, output) = ports.output(source.node, &source.port)?;
         if output.max_bytes == 0 {
             return Err(CompileError::InvalidPortSize(source.node, source.port));
         }
         let producer_region = owner[&source.node];
         let producer_kernel = registry
             .kernels
-            .get(&semantic_regions[producer_region].kernel)
+            .get(&semantic_regions[producer_region.index()].kernel)
             .expect("compiled kernel is registered");
         let mut source_layouts: Vec<_> = output
             .layouts
@@ -205,6 +247,26 @@ fn lower_semantic_regions(
             .collect();
         source_layouts.sort_unstable();
         source_layouts.dedup();
+        // Each consumer's port, region and accepted layouts, found once
+        // rather than once per source layout.
+        let mut consumers = Vec::with_capacity(edges.len());
+        for edge in &edges {
+            let (input_index, input) = ports.input(edge.to.node, &edge.to.port)?;
+            let consumer_region = owner[&edge.to.node];
+            let consumer_kernel = registry
+                .kernels
+                .get(&semantic_regions[consumer_region.index()].kernel)
+                .expect("compiled kernel is registered");
+            let mut targets: Vec<_> = input
+                .layouts
+                .iter()
+                .filter(|layout| consumer_kernel.input_layouts.contains(layout))
+                .copied()
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            consumers.push((input_index, input, consumer_region, targets));
+        }
 
         let mut best: Option<(usize, u64, Layout, Vec<Route<'_>>)> = None;
         for source_layout in source_layouts {
@@ -212,27 +274,7 @@ fn lower_semantic_regions(
             let mut conversion_count = 0usize;
             let mut conversion_workspace = 0u64;
             let mut valid = true;
-            for edge in &edges {
-                let consumer_descriptor = descriptors[&edge.to.node];
-                let input_index = consumer_descriptor
-                    .inputs
-                    .iter()
-                    .position(|port| port.name == edge.to.port)
-                    .ok_or_else(|| CompileError::UnknownPort(edge.to.node, edge.to.port.clone()))?;
-                let input = &consumer_descriptor.inputs[input_index];
-                let consumer_region = owner[&edge.to.node];
-                let consumer_kernel = registry
-                    .kernels
-                    .get(&semantic_regions[consumer_region].kernel)
-                    .expect("compiled kernel is registered");
-                let mut targets: Vec<_> = input
-                    .layouts
-                    .iter()
-                    .filter(|layout| consumer_kernel.input_layouts.contains(layout))
-                    .copied()
-                    .collect();
-                targets.sort_unstable();
-                targets.dedup();
+            for (input_index, input, consumer_region, targets) in &consumers {
                 let path =
                     if targets.contains(&source_layout) && output.max_bytes <= input.max_bytes {
                         Some(Vec::new())
@@ -244,7 +286,7 @@ fn lower_semantic_regions(
                                 semantic_type: &output.semantic_type,
                                 max_bytes: output.max_bytes,
                                 from: source_layout,
-                                targets: &targets,
+                                targets,
                                 target_max_bytes: input.max_bytes,
                             },
                             conversion_budget,
@@ -267,8 +309,8 @@ fn lower_semantic_regions(
                     );
                 }
                 routes.push(Route {
-                    consumer_region,
-                    input_index,
+                    consumer_region: *consumer_region,
+                    input_index: *input_index,
                     path,
                 });
             }
@@ -301,7 +343,7 @@ fn lower_semantic_regions(
     let mut routes_into: Vec<Vec<(usize, usize)>> = alloc::vec![Vec::new(); semantic_regions.len()];
     for (group_index, group) in groups.iter().enumerate() {
         for (route_index, route) in group.routes.iter().enumerate() {
-            routes_into[route.consumer_region].push((group_index, route_index));
+            routes_into[route.consumer_region.index()].push((group_index, route_index));
         }
     }
     let mut nodes = Vec::new();
@@ -379,37 +421,28 @@ fn lower_semantic_regions(
     invocation_ports.sort_unstable();
     invocation_ports.dedup();
     for (invocation_index, invocation) in invocation_ports.iter().enumerate() {
-        let region = owner[&invocation.node];
-        let semantic = &nodes[semantic_steps[region].0 as usize];
+        let step = semantic_steps[owner[&invocation.node].index()];
+        let semantic = &nodes[step.0 as usize];
         if semantic.semantic_nodes.first() != Some(&invocation.node) {
             return Err(CompileError::DuplicateInput(
                 invocation.node,
                 invocation.port.clone(),
             ));
         }
-        let input_index = descriptors[&invocation.node]
-            .inputs
-            .iter()
-            .position(|port| port.name == invocation.port)
-            .ok_or_else(|| CompileError::UnknownPort(invocation.node, invocation.port.clone()))?;
-        set_invocation(
-            &mut nodes,
-            semantic_steps[region],
-            input_index,
-            invocation_index as u32,
-        )?;
+        let (input_index, _) = ports.input(invocation.node, &invocation.port)?;
+        set_invocation(&mut nodes, step, input_index, invocation_index as u32)?;
     }
 
     let mut buffers = Vec::new();
     for (group_index, group) in groups.iter().enumerate() {
-        let producer = semantic_steps[group.producer_region];
+        let producer = semantic_steps[group.producer_region.index()];
         let mut consumers = Vec::new();
         for (route_index, route) in group.routes.iter().enumerate() {
             let path = &conversion_steps[&(group_index, route_index)];
             consumers.push(
                 path.first()
                     .copied()
-                    .unwrap_or(semantic_steps[route.consumer_region]),
+                    .unwrap_or(semantic_steps[route.consumer_region.index()]),
             );
         }
         consumers.sort_unstable();
@@ -427,7 +460,7 @@ fn lower_semantic_regions(
             if path.is_empty() {
                 set_input(
                     &mut nodes,
-                    semantic_steps[route.consumer_region],
+                    semantic_steps[route.consumer_region.index()],
                     route.input_index,
                     source_buffer,
                 )?;
@@ -438,7 +471,7 @@ fn lower_semantic_regions(
                 let next = path
                     .get(index + 1)
                     .copied()
-                    .unwrap_or(semantic_steps[route.consumer_region]);
+                    .unwrap_or(semantic_steps[route.consumer_region.index()]);
                 let conversion = nodes[step.0 as usize]
                     .conversion
                     .as_ref()
@@ -494,9 +527,11 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec;
 
+    use alloc::vec::Vec;
+
     use super::SearchSpent;
     use crate::compile::test_support::fixture;
-    use crate::compile::{CompileError, Compiler, KernelRegistry};
+    use crate::compile::{CompileError, CompileLimits, Compiler, KernelRegistry};
     use crate::model::{
         Determinism, Edge, ExecutionRealm, Graph, ImplementationId, KernelDescriptor, KernelId,
         Layout, NodeId, NodeInstance, NodeTypeRef, PortDescriptor, PortRef, ResourceEnvelope,
@@ -589,6 +624,142 @@ mod tests {
         (registry, graph)
     }
 
+    /// `count` nodes of a type `wide` with `width` optional inputs and `width`
+    /// outputs, each node's outputs feeding the next node's inputs port by
+    /// port, and two kernels for the type: `2^count` kernel assignments, each
+    /// lowered as one candidate (nothing fuses).
+    fn wide_chain(count: u32, width: usize) -> (KernelRegistry, Graph) {
+        let (mut registry, mut graph) = fixture(false);
+        let ports = |prefix: &str, optional: bool| {
+            (0..width)
+                .map(|index| {
+                    let mut port = PortDescriptor::opaque(
+                        alloc::format!("{prefix}{index}"),
+                        "sample.block",
+                        64,
+                    );
+                    port.optional = optional;
+                    port
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut wide = registry.descriptors[&("process".to_string(), 1)].clone();
+        wide.type_name = "wide".to_string();
+        wide.inputs = ports("in", true);
+        wide.outputs = ports("out", false);
+        registry.register_descriptor(wide).unwrap();
+        for id in [60u8, 61] {
+            registry
+                .register_kernel(KernelDescriptor {
+                    id: KernelId(u32::from(id)),
+                    implements: vec![NodeTypeRef {
+                        type_name: "wide".to_string(),
+                        version: 1,
+                    }],
+                    implementation_id: ImplementationId([id; 32]),
+                    conversion: None,
+                    target: Target::Host,
+                    input_layouts: vec![Layout::Canonical],
+                    output_layouts: vec![Layout::Canonical],
+                    resources: ResourceEnvelope::bounded(64, 0, 1),
+                    determinism: Determinism::BitExact,
+                    lowering: alloc::format!("test.wide.{id}"),
+                })
+                .unwrap();
+        }
+        graph.nodes = (0..count)
+            .map(|id| NodeInstance {
+                id: NodeId(id),
+                descriptor: "wide".to_string(),
+                descriptor_version: 1,
+                config: BTreeMap::new(),
+            })
+            .collect();
+        graph.edges = (1..count)
+            .flat_map(|id| {
+                (0..width).map(move |port| Edge {
+                    from: PortRef {
+                        node: NodeId(id - 1),
+                        port: alloc::format!("out{port}"),
+                    },
+                    to: PortRef {
+                        node: NodeId(id),
+                        port: alloc::format!("in{port}"),
+                    },
+                })
+            })
+            .collect();
+        (registry, graph)
+    }
+
+    /// `source` with `width` outputs, each read by its own input of `sink`.
+    fn wide_fan_in(width: usize) -> (KernelRegistry, Graph) {
+        let (mut registry, mut graph) = fixture(false);
+        let ports = |prefix: &str| {
+            (0..width)
+                .map(|index| {
+                    PortDescriptor::opaque(alloc::format!("{prefix}{index}"), "sample.block", 64)
+                })
+                .collect::<Vec<_>>()
+        };
+        registry
+            .descriptors
+            .get_mut(&("source".to_string(), 1))
+            .unwrap()
+            .outputs = ports("out");
+        registry
+            .descriptors
+            .get_mut(&("sink".to_string(), 1))
+            .unwrap()
+            .inputs = ports("in");
+        graph.nodes.retain(|node| node.id != NodeId(1));
+        graph.edges = (0..width)
+            .map(|index| Edge {
+                from: PortRef {
+                    node: NodeId(0),
+                    port: alloc::format!("out{index}"),
+                },
+                to: PortRef {
+                    node: NodeId(2),
+                    port: alloc::format!("in{index}"),
+                },
+            })
+            .collect();
+        (registry, graph)
+    }
+
+    /// A candidate is charged for what lowering it walks, not only for its
+    /// regions: every port of the graph's nodes, which its regions copy, and
+    /// every edge, which it binds. Charged one per region, a search over
+    /// node types of many ports bound by many edges did far more work than it
+    /// was charged for: 16 nodes of 256 inputs and 256 outputs with two
+    /// kernels each passed every default limit.
+    #[test]
+    fn each_candidate_is_charged_for_the_ports_and_edges_it_walks() {
+        let (count, width) = (4u32, 64usize);
+        let (registry, graph) = wide_chain(count, width);
+        let candidates = 1usize << count;
+        let walked = count as usize * 2 * width + graph.edges.len();
+        let charged = candidates * (count as usize + walked);
+        let compile = |max_region_states| {
+            let mut spent = SearchSpent::default();
+            let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_region_states,
+                    ..CompileLimits::default()
+                })
+                .compile_spending(&graph, &mut spent);
+            (plan, spent.regions)
+        };
+        let (plan, spent) = compile(charged);
+        assert_eq!(plan.unwrap().nodes.len(), count as usize);
+        assert_eq!(spent, charged, "{candidates} candidates of {count} regions");
+        assert_eq!(
+            compile(charged - 1).0,
+            Err(CompileError::SearchLimitExceeded)
+        );
+    }
+
     /// The region budget stands for the lowering's work only while that work
     /// is linear in the graph. Placing conversion steps, aliasing buffers,
     /// judging fusion windows and finding feedback ports each scanned the
@@ -596,10 +767,12 @@ mod tests {
     /// quadratic in a graph like this one.
     ///
     /// What is counted is every comparison of a node, step, buffer, kernel or
-    /// feedback identifier (`crate::probe`), which a scan makes however it is
+    /// feedback identifier, and every comparison or use of a candidate's
+    /// region number (`crate::probe`), which a scan makes however it is
     /// written, not the steps the loops report for themselves (`work`): an
     /// index lookup costs a logarithmic number of comparisons, a scan one per
-    /// element. A graph 64 times larger costs more comparisons per element,
+    /// element. Matching each route to its region by comparing region
+    /// numbers, once per region per route, is such a scan. A graph 64 times larger costs more comparisons per element,
     /// by the growth of the logarithm; each of the old scans cost over four
     /// times as many per element at this size, and more beyond it.
     #[test]
@@ -662,6 +835,79 @@ mod tests {
         assert!(
             large <= 3 * small,
             "{large} ns per element at 16384, {small} ns at 1024"
+        );
+    }
+
+    /// The fastest of three runs of `run`, in nanoseconds.
+    fn fastest<T>(mut run: impl FnMut() -> T) -> u128 {
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                run();
+                start.elapsed().as_nanos()
+            })
+            .min()
+            .expect("three runs")
+    }
+
+    /// A port is found by name through an index of its node type's ports,
+    /// not a scan of them: binding each of `width` edges to its ports by scan
+    /// cost `width` comparisons each, in `verify_edges` and in every
+    /// candidate's lowering. Port names are strings, which `crate::probe`
+    /// does not count, so this is timed, under `cargo test --release`; the
+    /// widths are large enough that one scan, wherever it is, shows.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "times an optimized build; run with cargo test --release"
+    )]
+    fn compile_time_is_linear_in_a_node_types_ports() {
+        let nanos_per_port = |width: usize| {
+            let (registry, graph) = wide_fan_in(width);
+            let compiler = Compiler::new(&registry, ExecutionRealm::HostStream);
+            fastest(|| compiler.compile(&graph).unwrap()) / width as u128
+        };
+        let small = nanos_per_port(4096);
+        let large = nanos_per_port(65_536);
+        std::eprintln!("ns per port {small} at 4096, {large} at 65536");
+        assert!(
+            large <= 3 * small,
+            "{large} ns per port at 65536, {small} ns at 4096"
+        );
+    }
+
+    /// What the region budget charges is what lowering costs, however many
+    /// ports the node types declare: time per region state charged is about
+    /// the same for ten nodes of 256 inputs and 256 outputs, two kernels each,
+    /// as for a long chain of nodes of one or two ports. Charged one per
+    /// region, the ten wide nodes cost hundreds of times as much per state,
+    /// and compiled in seconds where the default budget now refuses them.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "times an optimized build; run with cargo test --release"
+    )]
+    fn compile_time_per_region_state_does_not_grow_with_ports() {
+        let nanos_per_state = |(registry, graph): (KernelRegistry, Graph), refused: bool| {
+            let compiler = Compiler::new(&registry, ExecutionRealm::HostStream);
+            let mut charged = 0;
+            let nanos = fastest(|| {
+                let mut spent = SearchSpent::default();
+                let plan = compiler.compile_spending(&graph, &mut spent);
+                assert_eq!(
+                    plan.as_ref().err(),
+                    refused.then_some(&CompileError::SearchLimitExceeded)
+                );
+                charged = spent.regions;
+            });
+            nanos / charged as u128
+        };
+        let narrow = nanos_per_state(fan_out_chain(1024), false);
+        let wide = nanos_per_state(wide_chain(10, 256), true);
+        std::eprintln!("ns per region state {narrow} narrow, {wide} wide");
+        assert!(
+            wide <= 10 * narrow.max(1),
+            "{wide} ns per region state for wide node types, {narrow} for narrow"
         );
     }
 
