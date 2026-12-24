@@ -619,6 +619,20 @@ pub(super) async fn run_command(
             spec.cwd.display()
         )));
     }
+    // Under Open custody a stage process starts only in one of the record's
+    // bases (docs/EXPORT_BOUNDARY.md §3.2): relative text it reads was judged
+    // against those, and no other.
+    if let Some(run) = ctx.custody.run()
+        && !run.allows_cwd(&spec.cwd)
+    {
+        return Err(StageError::BadInput(format!(
+            "cwd {} is none of the folders job {}'s custody was judged in (the launch's \
+             working directory, a node's declared cwd, the job's directory); under Open \
+             custody a command starts only in one of them",
+            spec.cwd.display(),
+            run.job_id()
+        )));
+    }
     for input in &spec.inputs {
         if !spec.resolve(input).exists() {
             return Err(StageError::BadInput(format!(
@@ -828,6 +842,64 @@ mod tests {
         log.write(b"");
         log.write(b"\xffc");
         assert_eq!(std::fs::read(&path).unwrap(), b"a\rb\xffc");
+    }
+
+    /// Under Open custody a command's relative paths were judged against
+    /// the record's bases (the launch's folder, a node's declared `cwd`,
+    /// the job's directory); a process started anywhere else reads bytes
+    /// no one judged, so it is refused before it starts. A Restricted job
+    /// keeps everything here and is not refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stage_process_in_an_unlisted_cwd_is_refused_under_open_custody() {
+        let _env = NoContain::new();
+        let td = tempfile::tempdir().unwrap();
+        let (job, mut ctx) = job_ctx(&td);
+        let declared = td.path().join("declared");
+        let unlisted = td.path().join("unlisted");
+        std::fs::create_dir_all(&declared).unwrap();
+        std::fs::create_dir_all(&unlisted).unwrap();
+        let plan = crate::framework::plan::CompiledPlan::args_only_for_test(
+            serde_json::json!({}),
+            vec![serde_json::json!({ "cwd": declared })],
+            Vec::new(),
+        );
+        let judged = crate::custody::gate::JudgedLaunch::judge_by(
+            crate::custody::gate::testing::RuleJudge::new(),
+            "job",
+            &job,
+            &crate::tenant::Tenant::default(),
+            crate::custody::LaunchInputs::of_plan(&plan),
+            Some(&plan),
+            &[],
+        );
+        judged
+            .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+            .unwrap();
+        let run = judged.run_custody();
+        ctx.custody = crate::framework::stage::LaunchCustody::recorded(run.clone());
+        let ran = |dir: &Path| dir.join("ran");
+        let touch = |dir: &Path| CommandSpec::from_shell("touch", "touch ran", dir);
+        let err = run_command(&ctx, &touch(&unlisted), "command", false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("none of the folders job job's custody was judged in"),
+            "{err}"
+        );
+        assert!(!ran(&unlisted).exists(), "the process never started");
+        run_command(&ctx, &touch(&declared), "command", false)
+            .await
+            .expect("a declared cwd runs");
+        assert!(ran(&declared).exists());
+        run.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+            .unwrap();
+        run_command(&ctx, &touch(&unlisted), "command", false)
+            .await
+            .expect("a Restricted job is not refused");
+        assert!(ran(&unlisted).exists());
     }
 
     #[cfg(unix)]

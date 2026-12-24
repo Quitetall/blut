@@ -215,15 +215,22 @@ impl Sandbox {
         path
     }
 
-    /// The custody marker of `job`, empty when it has none.
-    fn custody(&self, job: &str) -> String {
-        std::fs::read_to_string(
-            crate::paths::jobs_dir()
-                .unwrap()
-                .join(job)
-                .join(blut_types::trust::CUSTODY_MARKER),
-        )
-        .unwrap_or_default()
+    /// The effective custody of `job` (its record and log), `None` when it
+    /// has no record (a legacy job, withheld).
+    fn custody(&self, job: &str) -> Option<blut_types::trust::VerdictWord> {
+        let dir = crate::paths::jobs_dir().unwrap().join(job);
+        crate::custody::record::read_record(&dir)
+            .unwrap()
+            .map(|_| crate::custody::record::effective_in(&dir).unwrap())
+    }
+
+    /// Judge this thread's launches by a rule that holds every leaf under
+    /// the sandbox's clinical folder ([`Self::clinical_record`]) Restricted,
+    /// as the registry would, until the guard drops.
+    pub(super) fn judge(&self) -> crate::custody::gate::TestJudgeGuard {
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        judge.restrict(self.dir.path().join("ward7").display().to_string());
+        crate::custody::gate::judge_launches_by(judge)
     }
 
     pub(super) fn args(&self) -> String {
@@ -726,14 +733,16 @@ async fn the_probe_recipe_runs_and_writes_its_marker_locally() {
 
 /// `--launcher k8s` submits the whole plan to a cluster. A launch whose
 /// arguments read a record marked clinical must be refused before kubectl
-/// is asked anything, whether it names a recipe or a recipe file; an open
-/// one goes on to the cluster (here, a kubectl that does not exist).
+/// is asked anything, whether it names a recipe (judged on its compile
+/// here) or a recipe file; an open one goes on to the cluster (here, a
+/// kubectl that does not exist).
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn k8s_refuses_a_launch_whose_custody_is_restricted_before_kubectl() {
     let _lock = lock();
     let reg = registry();
     let mut sandbox = Sandbox::new();
+    let _judged = sandbox.judge();
     sandbox.set("BLUT_K8S_IMAGE", "img:1");
     sandbox.set("BLUT_KUBECTL", sandbox.dir.path().join("no-kubectl"));
     let clinical = sandbox.clinical_record();
@@ -797,6 +806,7 @@ async fn ray_refuses_a_launch_whose_custody_is_restricted() {
     let _lock = lock();
     let reg = registry();
     let sandbox = Sandbox::new();
+    let _judged = sandbox.judge();
     let clinical = sandbox.clinical_record();
     let args = json!({ "marker": sandbox.marker(), "tag": clinical }).to_string();
     let argv = [
@@ -835,11 +845,10 @@ async fn ray_refuses_a_launch_whose_custody_is_restricted() {
     assert!(sandbox.marker().exists(), "an open ray launch ran");
 }
 
-/// An hpo study records its launch custody, judged over its search space as
-/// well as its arguments: a choice that names a record marked clinical makes
-/// the study Restricted, even when the trials drawn so far did not take it.
-/// Nothing but a call writing the markers held this; an Internal custody
-/// passed every test.
+/// An hpo study records its custody (`custody.json`), judged over its
+/// search space as well as its arguments: a choice that names a record
+/// marked clinical makes the study Restricted, even when the trials drawn
+/// so far did not take it.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn an_hpo_study_records_the_custody_of_its_search_space() {
@@ -847,6 +856,7 @@ async fn an_hpo_study_records_the_custody_of_its_search_space() {
     let reg = registry();
     for restricted in [true, false] {
         let sandbox = Sandbox::new();
+        let _judged = sandbox.judge();
         let clinical = sandbox.clinical_record();
         let args = sandbox.args();
         let param = if restricted {
@@ -884,23 +894,29 @@ async fn an_hpo_study_records_the_custody_of_its_search_space() {
         .expect("the study ends");
         let jobs = crate::jobs::list_jobs().unwrap();
         assert_eq!(jobs.len(), 1, "{jobs:?}");
-        let want = if restricted { "restricted" } else { "internal" };
-        assert_eq!(sandbox.custody(&jobs[0].id), want, "{param}");
+        let want = if restricted {
+            blut_types::trust::VerdictWord::Restricted
+        } else {
+            blut_types::trust::VerdictWord::Open
+        };
+        assert_eq!(sandbox.custody(&jobs[0].id), Some(want), "{param}");
     }
 }
 
 /// `plan resume` judged a job stricter than its launch did (its arguments
 /// now read a record marked clinical) and kept its nodes here, but never
-/// recorded it: notify, track and metrics relayed the resumed run under the
-/// old `internal` marker. A job launched before the marker cutover with no
-/// custody marker was read as Internal too. Both are recorded now, and the
-/// legacy job's open data is judged open.
+/// recorded it, and a job launched with no custody was read as Internal.
+/// A resume is judged into `resume-N` and logged: the job's custody is the
+/// stricter of its record and the resume, and a job with no v2 record is
+/// withheld (Restricted here) and gets none.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
-async fn plan_resume_records_the_custody_it_runs_under() {
+async fn resume_is_the_stricter_verdict_and_a_legacy_job_stays_withheld() {
+    use blut_types::trust::VerdictWord;
     let _lock = lock();
     let reg = registry();
     let sandbox = Sandbox::new();
+    let _judged = sandbox.judge();
     let clinical = sandbox.clinical_record();
     let resume = |job: String| {
         let reg = &reg;
@@ -930,24 +946,86 @@ async fn plan_resume_records_the_custody_it_runs_under() {
         .unwrap();
         crate::jobs::write_state(job, crate::jobs::JobState::Failed).unwrap();
     };
+    let record_open = |job: &str| {
+        crate::custody::gate::JudgedLaunch::judge(
+            job,
+            &crate::paths::jobs_dir().unwrap().join(job),
+            &crate::tenant::Tenant::default(),
+            crate::custody::LaunchInputs::default(),
+            None,
+            &[],
+        )
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap()
+    };
     // Launched open; its arguments now read a clinical record.
     let job = crate::jobs::new_job_id();
     launch(&job, json!({ "marker": sandbox.marker(), "tag": clinical }));
-    crate::jobs::write_markers_in(
-        &crate::paths::job_dir(&job).unwrap(),
-        &crate::tenant::Tenant::default(),
-        blut_types::trust::DataClass::Internal,
-    )
-    .unwrap();
+    record_open(&job);
+    assert_eq!(sandbox.custody(&job), Some(VerdictWord::Open));
+    crate::custody::gate::printed_verdicts();
     resume(job.clone()).await.unwrap();
-    assert_eq!(sandbox.custody(&job), "restricted");
-    // Launched before the cutover, recording nothing; its data is open.
+    assert_eq!(sandbox.custody(&job), Some(VerdictWord::Restricted));
+    let printed = crate::custody::gate::printed_verdicts();
+    assert!(
+        printed
+            .iter()
+            .any(|line| line.starts_with("custody: restricted (") && line.contains(&job)),
+        "the resume prints its verdict: {printed:?}"
+    );
+    let dir = crate::paths::jobs_dir().unwrap().join(&job);
+    assert!(
+        crate::custody::record::read_log(&dir)
+            .unwrap()
+            .iter()
+            .any(|entry| matches!(entry, crate::custody::LogEntry::Resumed { .. })),
+        "the resume is logged"
+    );
+    assert_eq!(
+        crate::custody::record::read_runtime_inputs(&dir)
+            .unwrap()
+            .len(),
+        1,
+        "and judged into resume-1"
+    );
+    // Launched open, resumed open: it stays open.
+    let open = crate::jobs::new_job_id();
+    launch(
+        &open,
+        json!({ "marker": sandbox.dir.path().join("open-ran") }),
+    );
+    record_open(&open);
+    resume(open.clone()).await.unwrap();
+    assert_eq!(sandbox.custody(&open), Some(VerdictWord::Open));
+    // A job with no custody record: withheld, and Restricted while it runs.
     let legacy = "20261201-000000-000000001";
     launch(
         legacy,
         json!({ "marker": sandbox.dir.path().join("legacy-ran") }),
     );
-    assert_eq!(sandbox.custody(legacy), "");
     resume(legacy.to_string()).await.unwrap();
-    assert_eq!(sandbox.custody(legacy), "internal");
+    assert_eq!(sandbox.custody(legacy), None, "no record is made up for it");
+    let printed = crate::custody::gate::printed_verdicts();
+    assert!(
+        printed
+            .iter()
+            .any(|line| line.starts_with("custody: restricted (unjudgeable")),
+        "{printed:?}"
+    );
+    // Nothing of a v2 record is made up for it, so every reader of one
+    // (the sidecars, the export) withholds it (§12).
+    let legacy_dir = crate::paths::jobs_dir().unwrap().join(legacy);
+    for file in [
+        blut_types::trust::CUSTODY_RECORD,
+        blut_types::trust::CUSTODY_INPUTS,
+        blut_types::trust::CUSTODY_INPUTS_DIR,
+        blut_types::trust::CUSTODY_LOG,
+    ] {
+        assert!(!legacy_dir.join(file).exists(), "{file}");
+    }
+    assert_eq!(
+        crate::custody::record::effective_in(&legacy_dir).unwrap(),
+        VerdictWord::Restricted,
+        "a legacy job stays withheld"
+    );
 }

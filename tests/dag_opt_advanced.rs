@@ -6,6 +6,8 @@
 //! linear coalescing, private conditional speculation, and manifest-certified
 //! pipeline parallelism each have an independently named gate.
 
+mod support;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -18,7 +20,9 @@ use blut::framework::cache::{CacheHandle, CacheProof};
 use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::dag_opt::DagOptimizer;
 use blut::framework::executor::{ExecCtx, ParallelExecutor};
-use blut::framework::object_store::{ObjectKey, ObjectStore, ObjectStoreAdapter, StoreError};
+use blut::framework::object_store::{
+    BlockingObjectStore, ObjectKey, ObjectStore, ObjectStoreAdapter, StoreError,
+};
 use blut::framework::plan::CompiledPlan;
 use blut::framework::plan_spec::{
     ConditionGateSpec, MapSpec, PLAN_SPEC_VERSION, PlanSpec, SpecNode,
@@ -3192,6 +3196,15 @@ async fn dag_opt_advanced_gate_force_recompute_makes_every_ready_node_cold() {
     assert_eq!(output_hash, ContentHash::of_bytes(b"warm"));
 }
 
+/// The job cache of `job_dir` over the remote tier `remote`, used under an
+/// Open custody recorded for the job, as a launch's is
+/// (docs/EXPORT_BOUNDARY.md §10).
+fn open_remote(job_dir: &std::path::Path, remote: BlockingObjectStore) -> CacheHandle {
+    CacheHandle::job_local(job_dir.join("_cache"))
+        .with_remote(remote)
+        .with_custody(support::custody::open_custody(job_dir))
+}
+
 #[tokio::test]
 async fn dag_opt_advanced_gate_probes_each_cold_key_at_most_twice() {
     let _guard = TEST_LOCK.lock().await;
@@ -3204,7 +3217,7 @@ async fn dag_opt_advanced_gate_probes_each_cold_key_at_most_twice() {
     let remote = ObjectStore::adapter(remote).blocking();
     let job_dir = temp.path().join("measured");
     let mut ctx = ExecCtx::new(job_dir.clone()).with_max_in_flight(1);
-    ctx.cache = Arc::new(CacheHandle::job_local(job_dir.join("_cache")).with_remote(remote));
+    ctx.cache = Arc::new(open_remote(&job_dir, remote));
     ctx.dag_optimizer = Some(cache_only(true));
     let labels: Vec<String> = (0..4).map(|i| format!("cold-{i}")).collect();
     let nodes: Vec<(&str, Option<i32>)> =
@@ -3230,15 +3243,14 @@ async fn dag_opt_advanced_gate_reprobes_key_after_miss_to_hit_race() {
     let remote = ObjectStore::adapter(remote_adapter.clone()).blocking();
     let prewarm_dir = temp.path().join("prewarm");
     let mut prewarm = ExecCtx::new(prewarm_dir.clone()).with_max_in_flight(1);
-    prewarm.cache =
-        Arc::new(CacheHandle::job_local(prewarm_dir.join("_cache")).with_remote(remote.clone()));
+    prewarm.cache = Arc::new(open_remote(&prewarm_dir, remote.clone()));
     ParallelExecutor::execute(compiled_nodes(&[("race-warm", None)]), prewarm)
         .await
         .expect("seed raced portable cache artifact");
     remote_adapter.arm();
     let job_dir = temp.path().join("measured");
     let mut ctx = ExecCtx::new(job_dir.clone()).with_max_in_flight(1);
-    ctx.cache = Arc::new(CacheHandle::job_local(job_dir.join("_cache")).with_remote(remote));
+    ctx.cache = Arc::new(open_remote(&job_dir, remote));
     ctx.dag_optimizer = Some(cache_only(true));
 
     let (result, order) = execute_observed(
@@ -3274,7 +3286,7 @@ async fn dag_opt_advanced_gate_slow_remote_probe_does_not_block_runtime() {
     let remote = ObjectStore::adapter(remote).blocking();
     let job_dir = temp.path().join("measured");
     let mut ctx = ExecCtx::new(job_dir.clone()).with_max_in_flight(1);
-    ctx.cache = Arc::new(CacheHandle::job_local(job_dir.join("_cache")).with_remote(remote));
+    ctx.cache = Arc::new(open_remote(&job_dir, remote));
     ctx.dag_optimizer = Some(cache_only(true));
 
     let started = std::time::Instant::now();
@@ -3308,7 +3320,7 @@ async fn dag_opt_advanced_gate_slow_probe_honors_plan_deadline_before_stage_begi
     let mut ctx = ExecCtx::new(job_dir.clone())
         .with_max_in_flight(1)
         .with_deadline(std::time::Duration::from_millis(25));
-    ctx.cache = Arc::new(CacheHandle::job_local(job_dir.join("_cache")).with_remote(remote));
+    ctx.cache = Arc::new(open_remote(&job_dir, remote));
     ctx.dag_optimizer = Some(cache_only(true));
     let mut events = ctx.status.subscribe();
 

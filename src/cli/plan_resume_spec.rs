@@ -109,7 +109,6 @@ pub(super) async fn resume(
     let mut ctx = launch
         .apply(ExecCtx::new(job_dir.to_path_buf()))
         .with_tenant(tenant.clone())
-        .with_custody(crate::export::resume_custody(job_id, &tenant, &plan, None))
         .with_sync_io(false);
     if let Some(budget) = tenant_admission
         .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
@@ -143,6 +142,19 @@ pub(super) async fn resume(
         snapshot,
         local,
     )?;
+    // The resume, judged over what its plan gives its stages now and
+    // recorded in its job directory: its custody is the stricter of that
+    // and its record (docs/EXPORT_BOUNDARY.md §4.3).
+    let run = super::recipe::judge_resume(
+        job_id,
+        job_dir,
+        &tenant,
+        &plan,
+        local,
+        &format!("resume '{name}'"),
+    )?;
+    ctx = ctx.with_run_custody(run.clone());
+    ctx.cache = std::sync::Arc::new((*ctx.cache).clone().with_custody(run));
 
     // Admission and the scheduler lock come before the job is marked
     // running, as in the recipe resume: a resume refused here keeps the state

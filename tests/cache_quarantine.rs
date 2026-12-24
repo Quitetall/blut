@@ -7,6 +7,8 @@
 //! entry without its payload. A hit from the remote tier reports tier
 //! `remote` on `stage_skipped`.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -358,8 +360,13 @@ async fn the_remote_local_dir_tier_reports_remote_hits_and_deletes_a_corrupt_ent
         .unwrap();
     let remote_root = remote_dir.join("cache");
     // A fresh job-local cache per run, so only the remote tier can hit.
-    let cold =
-        |job: &Path| CacheHandle::job_local(job.join("_cache")).with_remote_tier(tier.clone());
+    // Each run records an Open custody: only that uses the remote tier
+    // (docs/EXPORT_BOUNDARY.md §10).
+    let cold = |job: &Path| {
+        CacheHandle::job_local(job.join("_cache"))
+            .with_remote_tier(tier.clone())
+            .with_custody(support::custody::open_custody(job))
+    };
     RUNS.store(0, Ordering::SeqCst);
 
     let first = sandbox.job("first");

@@ -148,24 +148,11 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
     )
 }
 
-/// The file a job directory records every argument its launch gave its
-/// stages in, as the launch custody judged them
-/// ([`crate::export::LaunchCustody`]): each compiled node's and map
-/// template's, an HPO trial's and search space, a cluster launch's file. The
-/// export boundary reads it as the run's arguments (J2, J4).
+/// The file a job directory launched before the v2 custody record
+/// recorded every argument its launch gave its stages in. No launch writes
+/// it now (`custody-inputs.json` holds what a launch judged,
+/// docs/EXPORT_BOUNDARY.md §5.2); an older job's is still read.
 pub(crate) const LAUNCH_ARGS_FILE: &str = "launch-args.json";
-
-/// Persist the job's launch custody (`blut_types::trust::CUSTODY_MARKER`):
-/// what the export boundary judged its launch to read
-/// ([`crate::export::launch_custody`]). The sidecars that relay a job off
-/// the box (notify, track, metrics) obey it as well as the tenant.
-pub fn write_custody(job_id: &str, custody: blut_types::trust::DataClass) -> Result<()> {
-    write_marker(
-        &paths::job_dir(job_id)?,
-        blut_types::trust::CUSTODY_MARKER,
-        custody.marker(),
-    )
-}
 
 /// Write `text` to the marker `name` of the job directory `dir`, atomically.
 fn write_marker(dir: &std::path::Path, name: &str, text: &str) -> Result<()> {
@@ -178,30 +165,11 @@ fn write_marker(dir: &std::path::Path, name: &str, text: &str) -> Result<()> {
     std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
 }
 
-/// Write the markers every launch records before its run starts: the owning
-/// tenant and the launch custody (what [`crate::export::launch_custody`]
-/// judged the launch to read), with every argument the custody judged
-/// ([`LAUNCH_ARGS_FILE`], which an export reads as the run's arguments). The
-/// sidecars that relay a job off the box (notify, track, metrics) read both
-/// markers by one rule ([`blut_types::trust::JobCustody::of_markers`]), and a
-/// job without both stays on the box. Every path that mints a job writes
-/// them through this one function (docs/EXPORT_BOUNDARY.md, launch custody).
-/// The arguments are written first: a job whose write failed has no tenant,
-/// which withholds it.
-pub(crate) fn write_launch_markers(
-    job_id: &str,
-    tenant: &Tenant,
-    custody: &crate::export::LaunchCustody,
-) -> Result<()> {
-    let dir = paths::job_dir(job_id)?;
-    let body = serde_json::to_string(&custody.record())
-        .map_err(|e| TrainError::other(format!("serialize {LAUNCH_ARGS_FILE}: {e}")))?;
-    write_marker(&dir, LAUNCH_ARGS_FILE, &body)?;
-    write_markers_in(&dir, tenant, custody.class())
-}
-
-/// [`write_launch_markers`] in the job directory `dir`, which a host that
-/// runs another host's node names after that node (`blut node-exec`).
+/// Write the owning tenant and a legacy custody word to the job directory
+/// `dir`, as a launch did before the v2 custody record
+/// (docs/EXPORT_BOUNDARY.md §12): the fixture of a pre-v2 job. A launch
+/// records its custody with `custody::gate::JudgedLaunch::record` only.
+#[cfg(test)]
 pub(crate) fn write_markers_in(
     dir: &std::path::Path,
     tenant: &Tenant,
@@ -213,10 +181,9 @@ pub(crate) fn write_markers_in(
 
 /// Record `custody` in the existing job directory `dir` unless its custody
 /// marker already records one at least as strict: a recorded custody is
-/// only ever made stricter, never looser. A resume that judged its job
-/// stricter than its launch did, and the export boundary's judgement of a
-/// job launched before the marker cutover that records none, are what the
-/// sidecars then read. Whether it wrote.
+/// only ever made stricter, never looser. The export boundary's judgement
+/// of a job launched before the marker cutover that records none is what
+/// the sidecars then read. Whether it wrote.
 pub(crate) fn record_custody_at(
     dir: &std::path::Path,
     custody: blut_types::trust::DataClass,

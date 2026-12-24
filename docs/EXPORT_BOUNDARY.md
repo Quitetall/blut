@@ -124,9 +124,14 @@ against:
 - for the leaves of a config file, the folder that file is in.
 
 A leading `~` resolves against the launch's home. The stage environment is
-the launch environment plus the run-facts variables. The record keeps the
-names of these variables and a digest of their values, never the values
-themselves, and the inputs keep an `Env` value only as its digest (§5.2).
+the launch environment plus the run-facts variables every process of the
+run is handed (`BLUT_JOB_ID`, `BLUT_JOB_DIR`, `BLUT_RUN_UID`,
+`BLUT_TRIAL_DIR` and the rest of `RunFacts::env`), which win, as they do
+when a stage starts. The launch, each node-start gate and a resume judge
+with it: `$NAME` expands from it, and an `env_pass` or `judged_env` value is
+the value it holds. The record keeps the names of these variables and a
+digest of their values, never the values themselves, and the inputs keep an
+`Env` value only as its digest (§5.2).
 
 Under Open custody, the executor refuses to start a stage process in a working
 directory that is not one of these bases.
@@ -465,6 +470,9 @@ The exec bridge and the GUI also reach this path. `POST /api/jobs` reaches
 **When.** After the plan's last launch-time change (default needs,
 training-I/O admission) and before anything runs. The job id may be chosen
 earlier, but the job directory records nothing until the judgement exists.
+The record names the restriction epoch read **before** the judgement, so a
+restriction that commits while the judge runs is newer than the record
+says.
 
 **What is written.** `custody::record_launch` is the only writer of
 `custody.json`, `custody-inputs.json`, the `tenant` marker and the `custody`
@@ -474,12 +482,18 @@ index (§5.6), so the sweep finds the job while it runs (§9).
 returns, so no run start is recorded without a custody record. If any of
 these writes fails, the launch is refused.
 
+Once the record is in the index, an Open launch whose restriction epoch
+moved since its judgement (a restriction that committed while it was judged
+or while it waited for the scheduler lock) is judged again, and one no
+longer Open is revoked (`Revoked{epoch}`) before anything of it runs. A
+revocation the log cannot record refuses the launch.
+
 **Refusals before the record.** A launch that is not Open is refused before
 any of its records is written, and nothing runs, when either:
 
 - it was given `--require-open` (the exec bridge and the GUI give it); or
 - its launcher runs the whole plan off the box (slurm, ray, k8s, cloud:
-  `export::require_placeable`).
+  `custody::gate::require_placeable`).
 
 A k8s named recipe is compiled locally in judge mode. If that compile fails,
 the launch is Restricted, so it is refused.
@@ -493,20 +507,38 @@ the launch is Restricted, so it is refused.
   Open **tightens** the job: the log gets `Tightened{spawn}`, and the job runs
   on under Restricted custody. From then on it has no off-box dispatch and no
   remote cache, and exports withhold it.
-- **Node-start gate.** Under Open custody the executor checks each node just
-  before it starts:
+- **Node-start gate.** Under Open custody the executor checks each node as
+  its task begins and again just before each attempt starts: after the cache
+  lookup, the pause gate, a host's hold, admission and any retry's wait, any
+  of which can last hours. Each time:
+  - when the registry's restriction epoch moved since the job was last
+    judged, everything judged so far is judged again (launch options, the
+    HPO space, marker and environment values included, not only node args);
   - every string leaf of the node's args must be judged, by digest;
   - any leaf that was not judged is judged now as a `Delta`, because the DAG
     optimizer and training-I/O admission may rewrite args;
+  - the environment values the node is handed (its `env_pass` names and the
+    owner's `judged_env` list, from the stage environment as it is now,
+    §3.2) are judged with its args, and recorded in a `Delta` when new;
   - the node's reads are re-judged against the filesystem and the registries
     as they are now.
 
   A delta or a re-judgement that is not Open tightens the job the same way
-  (`Tightened{node}`).
+  (`Tightened{node}`). A node placed on an SSH host or a peer whose job
+  tightened while it waited is placed again, and so stays on this machine;
+  the request an SSH host gets carries the custody and record digest as they
+  are just before it is sent.
+- **A tightening the log cannot record.** The log is the only durable carrier
+  of a tightening: every reader off the process (exports, sidecars, another
+  job's cache lookup) sees the job Open without it. When a `Tightened`,
+  `Revoked` or `Resumed` line cannot be appended, the run is cancelled and
+  what was about to run under it (the spawn, the node, the resume) does
+  not.
 - **Working directory.** Under Open custody, a stage process may start only in
   one of the record's bases (§3.2).
 - **No record.** A run whose launcher gave no record (a library caller of
-  `execute_plan`) is Restricted for every dispatch.
+  `execute_plan`) is Restricted for every dispatch and uses no remote cache
+  tier. No caller can declare a class in place of a record.
 
 ### 4.3 Resume and remote nodes
 
@@ -514,11 +546,16 @@ the launch is Restricted, so it is refused.
   process's bases into `custody-inputs.d/resume-N.json`, and appends
   `Resumed{verdict}`. The effective custody is the stricter of the two. A job
   without a v2 record stays withheld (§12).
-- **Remote nodes.** `node-exec`, SSH workers and cloud workers receive the
-  submitting job's record digest and effective custody. They refuse anything
-  that is not Open. Each writes `custody.remote.json`, which points at the
-  origin's record. A peer's own exports withhold that work, because the peer
-  cannot judge the origin's registry.
+- **Remote nodes.** `node-exec` and SSH workers receive the submitting
+  job's record digest and effective custody. They refuse anything that is
+  not Open, or that names no record. Each writes `custody.remote.json`, which
+  points at the origin's record. A peer's own exports withhold that work,
+  because the peer cannot judge the origin's registry. Cloud workers receive
+  the effective custody (the job's class at dispatch) and refuse anything
+  that is not Open; carrying the record digest to them needs a field on
+  `ExecutionRequest` and `CloudJob`, so they write no `custody.remote.json`
+  yet. A worker's stage directory is not a job directory: no export reads
+  it, and it is removed when the stage ends.
 
 ## 5. Records
 
@@ -586,7 +623,7 @@ The log is append-only. Its entries:
 | Entry | Written by |
 |---|---|
 | `Tightened{cause, reasons}` (cause: `spawn{seq}` or `node{node}`) | The spawn gate and the node-start gate |
-| `Revoked{epoch, reasons}` | The sweep (§9) |
+| `Revoked{epoch, reasons}` | The sweep (§9), and a launch whose restriction epoch moved before its record was in the index (§4.1) |
 | `Resumed{seq, verdict, reasons}` | `plan resume` |
 | `Rejudged{verdict, judge, by, reasons}` | The owner, with `blut export rejudge` only |
 | `Attested{note, by}` | The owner, with `blut export attest` only, local CLI only, never the web |
@@ -1114,19 +1151,25 @@ The stage cache is partitioned so that Open work never reuses Restricted
 work:
 
 - **Remote tier.** Attached only to an Open launch, under the key prefix
-  `custody-v2/open/`. Entries written before this prefix existed are never
-  read.
+  `custody-v2/open/` (after the tenant's `cache/<tenant>/`). Entries written
+  before this prefix existed are never read. A job that tightens stops
+  reading and writing it, and a cache with no custody record (a library
+  caller of `execute_plan`) never uses it.
 - **Global shared cache.** Namespaced
-  `<global>/<tenant>/custody-v2/{open,restricted}/`. An Open launch reads and
+  `<global>/<tenant>/custody-v2/{open,restricted}/` (the default tenant's
+  `<tenant>/` is empty, as for every tenant-scoped cache entry: its
+  partitions sit at `<global>/custody-v2/`). An Open launch reads and
   writes `open` only.
   - Every entry records the job that wrote it. A lookup accepts an `open`
     entry only while its writer is effectively Open.
   - A tightened job writes to `restricted` from then on.
-- **Command cache.** Partitioned the same way.
+- **Command cache.** Partitioned the same way: a command node's entry is
+  a stage-cache entry, in the same tiers.
 - **Cache keys.** The cache key of an Open launch's node also covers a digest
   of the node's resolved reads: canonical paths with their stat identity, and
   record ids. One argument text resolved in two folders therefore never
-  shares an entry.
+  shares an entry. The digest is the one the gate found just before the
+  attempt that produced the entry started (§4.2).
 
 ## 11. Local views
 

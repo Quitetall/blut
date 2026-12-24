@@ -84,6 +84,7 @@ constants (`blut-web comfy` does).
 | 2 | usage error or refusal |
 | 3 | not comparable, not ready or not certain |
 | 75 | temporarily unavailable (not admitted); try again later |
+| 77 | refused: the launch's custody is not open (`--require-open`) |
 | 127 | a needed program is not installed |
 | 130 | interrupted (Ctrl-C, a signal, a cancel) |
 
@@ -100,7 +101,7 @@ hint: <the exact command to run next>
 - Every error has a `code` from an append-only registry: a published code is
   never renamed, reused or removed. Codes so far: `failed`, `usage`,
   `not_comparable`, `not_admitted`, `not_installed`, `interrupted`, `moved`,
-  `json_unsupported`.
+  `json_unsupported`, `not_open`.
 - A check that already printed its finding exits non-zero without a second
   message.
 

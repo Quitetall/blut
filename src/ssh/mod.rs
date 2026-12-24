@@ -381,15 +381,22 @@ where
             request.stage
         ));
     }
-    // Nor does a node of a job whose tenant or launch custody is restricted,
-    // whatever the submitter decided: the same second check.
+    // Nor does a node of a job whose tenant or effective custody is not
+    // Open, or that names no custody record, whatever the submitter decided:
+    // the same second check (docs/EXPORT_BOUNDARY.md §4.3).
     if !blut_types::trust::custody_allows_off_box(&request.tenant, request.custody) {
         return Err(format!(
-            "job {}'s tenant or launch custody is restricted, and restricted data never runs \
-             on another host",
+            "job {}'s tenant or custody is restricted, and restricted data never runs on \
+             another host",
             request.job_id
         ));
     }
+    let Some(origin_record) = request.origin_record.as_deref() else {
+        return Err(format!(
+            "job {} names no custody record, and only an Open job's node runs on another host",
+            request.job_id
+        ));
+    };
     let input = match &request.input {
         Some(_) => None,
         None => {
@@ -404,10 +411,12 @@ where
         }
     };
     let job_dir = create_job_dir(&cfg.jobs_root, &request.job_id, request.node_idx)?;
-    // The node's directory records the submitting job's tenant and custody,
-    // as every job directory does: this host's sidecars relay its lines by
-    // them, and keep a directory without them on the box.
-    crate::jobs::write_markers_in(&job_dir, &request.tenant, request.custody)
+    // The node's directory points at the origin's custody record
+    // (`custody.remote.json`). It has no record of its own, so this host's
+    // exports and sidecars withhold it: this host cannot judge the origin's
+    // registry.
+    crate::custody::gate::RemoteCustody::new(&request.job_id, origin_record, &request.tenant)
+        .write_in(&job_dir)
         .map_err(|e| format!("record the custody of {}: {e}", job_dir.display()))?;
     let input = match (input, &request.input) {
         (Some(unit), _) => unit,
@@ -438,7 +447,6 @@ where
 
     let mut ctx = crate::framework::ExecCtx::new(job_dir.clone())
         .with_tenant(request.tenant.clone())
-        .with_custody(request.custody)
         .with_class(request.class)
         .with_host_admission(cfg.admission.clone());
     if let Some(broker) = &cfg.broker {
@@ -819,18 +827,25 @@ mod tests {
         }
     }
 
-    /// [`NodeExecRequest::new`] of a job in the default tenant whose launch
-    /// custody lets it leave, as the executor sends only such a node.
+    /// The custody record digest the open requests point at.
+    static ORIGIN_RECORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "5e".repeat(32));
+
+    /// [`NodeExecRequest::new`] of a job in the default tenant whose
+    /// custody is Open, pointing at its record, as the executor sends only
+    /// such a node.
     fn open_request(
         job_id: &str,
         node_idx: u32,
         stage: &str,
         args: serde_json::Value,
     ) -> NodeExecRequest {
-        NodeExecRequest::new(job_id, node_idx, stage, args).with_custody(
-            crate::tenant::Tenant::default(),
-            blut_types::trust::DataClass::Internal,
-        )
+        NodeExecRequest::new(job_id, node_idx, stage, args)
+            .with_custody(
+                crate::tenant::Tenant::default(),
+                blut_types::trust::DataClass::Internal,
+            )
+            .with_origin_record(Some(ORIGIN_RECORD.clone()))
     }
 
     impl Drop for Sandbox {
@@ -948,25 +963,29 @@ mod tests {
         let jobs = sandbox.dir.path().join("remote-jobs");
         assert!(jobs.join("job-1.n2").join("status.jsonl").is_file());
         assert!(jobs.join("job-1.n3").is_dir());
-        // Each records the submitting job's tenant and custody, which the
-        // host's sidecars read: a directory without them stays on the box,
-        // and these had none.
+        // Each points at the origin's custody record (custody.remote.json)
+        // and has no record of its own, so this host's exports and sidecars
+        // withhold it (docs/EXPORT_BOUNDARY.md §4.3).
         for node in ["job-1.n2", "job-1.n3"] {
             let dir = jobs.join(node);
-            let read = |name: &str| std::fs::read_to_string(dir.join(name));
-            let (tenant, custody) = (
-                read(blut_types::trust::TENANT_MARKER),
-                read(blut_types::trust::CUSTODY_MARKER),
+            let remote = crate::custody::gate::RemoteCustody::read_in(&dir)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                remote,
+                crate::custody::gate::RemoteCustody::new(
+                    "job-1",
+                    &ORIGIN_RECORD,
+                    &crate::tenant::Tenant::default()
+                ),
+                "{node}"
             );
-            assert_eq!(tenant.as_deref().ok(), Some("default"), "{node}");
-            assert_eq!(custody.as_deref().ok(), Some("internal"), "{node}");
             assert!(
-                blut_types::trust::JobCustody::of_markers(
-                    node,
-                    blut_types::trust::MarkerRead::of(&tenant),
-                    blut_types::trust::MarkerRead::of(&custody),
-                )
-                .allows_off_box(),
+                !dir.join(blut_types::trust::CUSTODY_RECORD).exists(),
+                "{node}"
+            );
+            assert!(
+                !dir.join(blut_types::trust::TENANT_MARKER).exists(),
                 "{node}"
             );
         }
@@ -1240,6 +1259,59 @@ mod tests {
         );
     }
 
+    /// X41, §4.3: a remote host runs a node only for an origin whose
+    /// custody is Open and that names its record. Any other is refused
+    /// before anything is written; one it runs gets the origin it ran for
+    /// in `custody.remote.json`, never a custody record of its own, so this
+    /// host's exports withhold it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_node_refuses_a_not_open_origin_and_records_custody_remote_json() {
+        let sandbox = Sandbox::new();
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let dir = sandbox.dir.path().join("remote-jobs").join("job-r.n0");
+        let say = || {
+            open_request(
+                "job-r",
+                0,
+                "ssh-test.say",
+                serde_json::json!({"text": "hi"}),
+            )
+        };
+        for request in [
+            say().with_custody(
+                crate::tenant::Tenant::default(),
+                blut_types::trust::DataClass::Restricted,
+            ),
+            say().with_origin_record(None),
+        ] {
+            let err =
+                tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
+            assert!(!dir.exists(), "a refused node leaves nothing");
+        }
+        tokio::time::timeout(BOUND, remote.run(&target(), &say(), &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::custody::gate::RemoteCustody::read_in(&dir)
+                .unwrap()
+                .unwrap(),
+            crate::custody::gate::RemoteCustody::new(
+                "job-r",
+                &ORIGIN_RECORD,
+                &crate::tenant::Tenant::default()
+            )
+        );
+        assert!(!dir.join(blut_types::trust::CUSTODY_RECORD).exists());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bad_requests_are_answered_with_errors() {
         let sandbox = Sandbox::new();
@@ -1264,25 +1336,31 @@ mod tests {
                 open_request("job-6", 0, "ssh-test.secret", serde_json::json!({})),
                 "restricted data",
             ),
-            // A node of a job whose custody is restricted, or that names
-            // none, is refused here too, whatever the submitter decided.
+            // A node of a job whose custody is not Open, that names none,
+            // or that names no custody record, is refused here too, whatever
+            // the submitter decided.
             (
                 open_request("job-6", 0, "ssh-test.say", serde_json::json!({})).with_custody(
                     crate::tenant::Tenant::default(),
                     blut_types::trust::DataClass::Restricted,
                 ),
-                "launch custody is restricted",
+                "custody is restricted",
             ),
             (
                 NodeExecRequest::new("job-6", 0, "ssh-test.say", serde_json::json!({})),
-                "launch custody is restricted",
+                "custody is restricted",
             ),
             (
                 open_request("job-6", 0, "ssh-test.say", serde_json::json!({})).with_custody(
                     crate::tenant::Tenant::parse("clinical/prod").unwrap(),
                     blut_types::trust::DataClass::Internal,
                 ),
-                "launch custody is restricted",
+                "custody is restricted",
+            ),
+            (
+                open_request("job-6", 0, "ssh-test.say", serde_json::json!({}))
+                    .with_origin_record(None),
+                "names no custody record",
             ),
         ] {
             let err =

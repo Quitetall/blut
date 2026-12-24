@@ -81,7 +81,12 @@ pub fn mirror(
             ))
         })
     };
-    let tx = conn.unchecked_transaction().map_err(fail)?;
+    // IMMEDIATE: the write lock is taken (waiting out the busy timeout) when
+    // the transaction begins. A deferred one reads first, and its upgrade
+    // to a writer fails at once with "database is locked" when launches
+    // record their custody at the same time.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(fail)?;
     let held: Option<String> = tx
         .query_row(
             "SELECT record_digest FROM custody_records WHERE job_id = ?1",

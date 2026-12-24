@@ -64,5 +64,6 @@ Exit codes:
   2    usage error or refusal
   3    not comparable, not ready or not certain
   75   temporarily unavailable; try again later
+  77   refused: the launch's custody is not open
   127  a needed program is not installed
   130  interrupted

@@ -20,6 +20,8 @@
 
 mod config_files;
 mod forms;
+pub mod gate;
+pub mod inputs;
 pub mod judge;
 pub mod markers;
 pub mod names;

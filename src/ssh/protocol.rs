@@ -101,12 +101,17 @@ pub(crate) struct NodeExecRequest {
     /// records it in the node's job directory, which its sidecars read.
     #[serde(default)]
     pub tenant: crate::tenant::Tenant,
-    /// The submitting job's launch custody (docs/EXPORT_BOUNDARY.md, "Launch
-    /// custody"). The submitter sends only a node it may leave with; the
-    /// server refuses one whose tenant or custody is restricted, and records
-    /// it beside the tenant. Missing reads Restricted.
+    /// The submitting job's effective custody when it sent the node
+    /// (docs/EXPORT_BOUNDARY.md §4.3): Internal when Open. The submitter
+    /// sends only a node it may leave with; the server refuses one whose
+    /// tenant or custody is restricted. Missing reads Restricted.
     #[serde(default = "restricted")]
     pub custody: blut_types::trust::DataClass,
+    /// The SHA-256 of the submitting job's `custody.json`, which the server
+    /// records in `custody.remote.json`. Missing: the server refuses the
+    /// node, as it has no record to point at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_record: Option<String>,
 }
 
 /// A request that names no custody is Restricted.
@@ -136,6 +141,7 @@ impl NodeExecRequest {
             timeout: None,
             tenant: crate::tenant::Tenant::default(),
             custody: restricted(),
+            origin_record: None,
         }
     }
 
@@ -147,6 +153,12 @@ impl NodeExecRequest {
     ) -> Self {
         self.tenant = tenant;
         self.custody = custody;
+        self
+    }
+
+    /// Point at the submitting job's custody record (its digest).
+    pub(crate) fn with_origin_record(mut self, record: Option<String>) -> Self {
+        self.origin_record = record;
         self
     }
 
@@ -449,7 +461,8 @@ mod tests {
             .with_custody(
                 crate::tenant::Tenant::parse("research/dev").unwrap(),
                 blut_types::trust::DataClass::Internal,
-            );
+            )
+            .with_origin_record(Some("ab".repeat(32)));
         let borrowed = serde_json::to_value(RequestLine::new(&request)).unwrap();
         let msg = ClientMsg::NodeExecRequest(Box::new(request));
         let json = serde_json::to_value(&msg).unwrap();
@@ -471,6 +484,7 @@ mod tests {
                 assert!(back.timeout.unwrap().hard.is_some());
                 assert_eq!(back.tenant.to_string(), "research/dev");
                 assert_eq!(back.custody, blut_types::trust::DataClass::Internal);
+                assert_eq!(back.origin_record, Some("ab".repeat(32)));
             }
             other => panic!("{other:?}"),
         }
@@ -486,6 +500,7 @@ mod tests {
                 // A request that names no custody is Restricted.
                 assert!(r.tenant.is_default());
                 assert_eq!(r.custody, blut_types::trust::DataClass::Restricted);
+                assert_eq!(r.origin_record, None);
             }
             other => panic!("{other:?}"),
         }

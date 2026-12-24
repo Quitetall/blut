@@ -1,0 +1,1393 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The launch gate (docs/EXPORT_BOUNDARY.md §4): where the judge runs.
+//!
+//! - [`JudgedLaunch`]: a launch judged once, after its plan's last
+//!   launch-time change and before anything of it is written or runs
+//!   (§4.1). It prints its verdict line, refuses a `--require-open` launch
+//!   or a whole-plan off-box launcher that is not Open, and records itself
+//!   ([`JudgedLaunch::record`], the only way to a [`CustodyReceipt`]).
+//! - [`RunCustody`]: the job's custody while it runs (§4.2, §4.3). Every way
+//!   off the box asks it ([`RunCustody::is_open`]: the record and the log, as
+//!   they are now). It admits a spawned sub-plan, gates each node as it
+//!   starts, and holds a stage process to the record's bases; anything not
+//!   Open tightens the job (`Tightened` in its log) and it runs on
+//!   Restricted.
+//! - [`RemoteCustody`]: what a host that runs another host's node records
+//!   (`custody.remote.json`).
+//!
+//! The judge is a [`LaunchJudge`]: over this host's stores
+//! ([`StoreJudge`]), or a test's.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::inputs::{LeafDigest, leaf_digests};
+use super::judge::{Bounds, JudgeBase};
+use super::record::{self, RuntimeInputs};
+use super::{
+    Cause, CustodyReceipt, JobScope, Judgement, LaunchBase, LaunchInputs, LogEntry, Origin, Read,
+    Reason, ReasonCode, Verdict, VerdictWord,
+};
+use crate::error::{Result, TrainError};
+use crate::framework::plan::CompiledPlan;
+use crate::tenant::Tenant;
+use blut_types::trust::DataClass;
+
+/// The schema of `custody.remote.json`.
+pub const CUSTODY_REMOTE_SCHEMA: &str = "blut.custody-remote/v1";
+
+/// What judges a launch (§3): [`StoreJudge`] over this host's stores, or a
+/// test's.
+pub trait LaunchJudge: Send + Sync + std::fmt::Debug {
+    /// Judge `inputs`, resolved against `base` (its bases, the stage
+    /// environment and the job), in `tenant`.
+    fn judge(&self, base: &JudgeBase<'_>, inputs: &LaunchInputs, tenant: &Tenant) -> Judgement;
+
+    /// The owner's `judged_env` list (§5.5): inherited variables whose
+    /// values are judged as sources.
+    fn judged_env(&self) -> Result<Vec<String>>;
+
+    /// The dataset registry's restriction epoch now; 0 when unknown. Read
+    /// it before judging: a record names the epoch its judgement saw at
+    /// most.
+    fn restriction_epoch(&self) -> u64;
+}
+
+/// The judge over this host's stores, read-only.
+#[derive(Debug)]
+pub struct StoreJudge {
+    stores: crate::export::Stores,
+}
+
+impl StoreJudge {
+    /// Over the stores `stores` names.
+    pub fn new(stores: crate::export::Stores) -> Self {
+        Self { stores }
+    }
+
+    /// Over this host's stores.
+    pub fn from_env() -> Result<Self> {
+        Ok(Self::new(crate::export::Stores::from_env()?))
+    }
+
+    /// The dataset registry, read-only: `None` when there is none.
+    fn registry(&self) -> Result<Option<rusqlite::Connection>> {
+        if !self.stores.datasets.exists() {
+            return Ok(None);
+        }
+        rusqlite::Connection::open_with_flags(
+            &self.stores.datasets,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map(Some)
+        .map_err(|e| TrainError::other(format!("custody: open the dataset registry: {e}")))
+    }
+}
+
+impl LaunchJudge for StoreJudge {
+    fn judge(&self, base: &JudgeBase<'_>, inputs: &LaunchInputs, tenant: &Tenant) -> Judgement {
+        match crate::export::authorities::StoreAuthorities::open(&self.stores) {
+            Ok(authorities) => super::judge::judge_launch(base, inputs, tenant, &authorities),
+            Err(error) => {
+                tracing::warn!("custody: the stores cannot be read: {error}");
+                restricted(ReasonCode::Store)
+            }
+        }
+    }
+
+    fn judged_env(&self) -> Result<Vec<String>> {
+        let read = |e: rusqlite::Error| TrainError::other(format!("custody: read judged_env: {e}"));
+        let Some(conn) = self.registry()? else {
+            return Ok(Vec::new());
+        };
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'judged_env')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(read)?;
+        if !present {
+            return Ok(Vec::new());
+        }
+        let mut statement = conn
+            .prepare("SELECT name FROM judged_env ORDER BY name")
+            .map_err(read)?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect)
+            .map_err(read)?;
+        Ok(names)
+    }
+
+    fn restriction_epoch(&self) -> u64 {
+        self.registry()
+            .ok()
+            .flatten()
+            .and_then(|conn| {
+                super::schema::restriction_epoch(&conn, super::schema::Store::Registry).ok()
+            })
+            .flatten()
+            .unwrap_or(0)
+    }
+}
+
+/// A Restricted judgement with one reason of `code` and nothing else.
+fn restricted(code: ReasonCode) -> Judgement {
+    Judgement {
+        verdict: Verdict::Restricted(vec![reason(code)]),
+        grants: Vec::new(),
+        reads: Vec::new(),
+        leaves: Default::default(),
+    }
+}
+
+fn reason(code: ReasonCode) -> Reason {
+    Reason {
+        code,
+        origin: None,
+        pointer: String::new(),
+    }
+}
+
+/// `verdict` with one more reason of `code`: Restricted.
+fn with_reason(verdict: &Verdict, code: ReasonCode) -> Verdict {
+    let mut reasons = verdict.reasons().to_vec();
+    reasons.push(reason(code));
+    Verdict::Restricted(reasons)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_JUDGE: std::cell::RefCell<Option<Arc<dyn LaunchJudge>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, launches on this thread are judged by a test's judge.
+#[cfg(test)]
+pub(crate) struct TestJudgeGuard(Option<Arc<dyn LaunchJudge>>);
+
+#[cfg(test)]
+impl Drop for TestJudgeGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        TEST_JUDGE.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Judge this thread's launches by `judge` until the guard drops.
+#[cfg(test)]
+pub(crate) fn judge_launches_by(judge: Arc<dyn LaunchJudge>) -> TestJudgeGuard {
+    TestJudgeGuard(TEST_JUDGE.with(|slot| slot.borrow_mut().replace(judge)))
+}
+
+/// The judge a launch on this host uses: [`StoreJudge`], or a test's. A
+/// host whose stores cannot be named judges every launch Restricted
+/// (`store`).
+pub fn launch_judge() -> Arc<dyn LaunchJudge> {
+    #[cfg(test)]
+    if let Some(judge) = TEST_JUDGE.with(|slot| slot.borrow().clone()) {
+        return judge;
+    }
+    match StoreJudge::from_env() {
+        Ok(judge) => Arc::new(judge),
+        Err(error) => {
+            tracing::warn!("custody: this host's stores cannot be named: {error}");
+            Arc::new(Unreadable)
+        }
+    }
+}
+
+/// The judge of a host whose stores cannot be named: Restricted (`store`).
+#[derive(Debug)]
+struct Unreadable;
+
+impl LaunchJudge for Unreadable {
+    fn judge(&self, _: &JudgeBase<'_>, _: &LaunchInputs, _: &Tenant) -> Judgement {
+        restricted(ReasonCode::Store)
+    }
+    fn judged_env(&self) -> Result<Vec<String>> {
+        Err(TrainError::other("custody: no stores"))
+    }
+    fn restriction_epoch(&self) -> u64 {
+        0
+    }
+}
+
+/// The working directory of this process, canonical when it can be.
+fn process_cwd() -> PathBuf {
+    std::env::current_dir()
+        .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
+        .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+/// The stage environment of a run from this process (§3.2): this
+/// process's environment, then the run-facts variables `run_env` every
+/// process of the run is given (`BLUT_JOB_DIR`, `BLUT_TRIAL_DIR`, ...),
+/// which win, as they do when a stage starts.
+pub fn stage_env(run_env: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars_os()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    env.extend(run_env.iter().cloned());
+    env
+}
+
+/// The bases of a launch from this process (§3.2): its working directory
+/// and home, and each node's working directory of `plan`, all canonical;
+/// the names of the stage environment `env` ([`stage_env`]) and a digest
+/// of their values, never the values.
+pub fn launch_base(plan: Option<&CompiledPlan>, env: &BTreeMap<String, String>) -> LaunchBase {
+    let cwd = process_cwd();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| home.canonicalize().ok());
+    let mut digest = Sha256::new();
+    for (name, value) in env {
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name.as_bytes());
+        digest.update((value.len() as u64).to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    LaunchBase {
+        node_cwds: plan
+            .map(|plan| super::inputs::node_cwds(plan, &cwd))
+            .unwrap_or_default(),
+        cwd,
+        home,
+        workspace: None,
+        env_names: env.keys().cloned().collect(),
+        env_digest: faster_hex::hex_string(&digest.finalize()),
+        host_id: crate::host_identity::hostname(),
+    }
+}
+
+/// Add the environment values a launch's stages are handed by name (§3.1,
+/// `Env`): each name of `names` (the `env_pass` names of the command nodes
+/// judged) and each name of the owner's `judged_env` list, as the stage
+/// environment `env` ([`stage_env`], read now) holds them, which is what a
+/// stage started now is handed. `Err` when that list cannot be read.
+fn add_env(
+    inputs: &mut LaunchInputs,
+    mut names: BTreeSet<String>,
+    judge: &dyn LaunchJudge,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let listed = judge.judged_env();
+    if let Ok(listed) = &listed {
+        names.extend(listed.iter().cloned());
+    }
+    inputs.add_env(names, |name| env.get(name).cloned());
+    listed.map(|_| ())
+}
+
+/// The `env_pass` names of a node's `args`: a command node is handed their
+/// values by name.
+fn node_env_pass(args: &serde_json::Value) -> BTreeSet<String> {
+    match args.get("env_pass") {
+        Some(serde_json::Value::Array(passed)) => passed
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// A launch refused before it was minted because it is not Open
+/// (`--require-open`, §4.1).
+#[derive(Debug)]
+pub struct NotOpen {
+    /// What was launched (`recipe 'train'`).
+    pub what: String,
+    /// Its verdict line.
+    pub line: String,
+}
+
+impl std::fmt::Display for NotOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: --require-open refuses a launch that is not Open ({}). Nothing ran",
+            self.what, self.line
+        )
+    }
+}
+
+impl std::error::Error for NotOpen {}
+
+/// One launch, judged (§4.1). Nothing of it is written until
+/// [`record`](Self::record).
+#[derive(Debug)]
+pub struct JudgedLaunch {
+    job_id: String,
+    job_dir: PathBuf,
+    tenant: Tenant,
+    base: LaunchBase,
+    inputs: LaunchInputs,
+    judgement: Judgement,
+    restriction_epoch: u64,
+    run: Arc<RunCustody>,
+}
+
+impl JudgedLaunch {
+    /// Judge the launch of `job_id` (its directory `job_dir`, not yet
+    /// written) in `tenant` with `inputs`, by [`launch_judge`]. `plan` is
+    /// the plan it runs: it names the nodes' working directories (bases)
+    /// and the environment its command nodes are handed (added to
+    /// `inputs` here). `run_env` is the run-facts variables every process
+    /// of the run is given (`RunFacts::env`): with this process's
+    /// environment, the stage environment `$NAME` expands from (§3.2).
+    pub fn judge(
+        job_id: &str,
+        job_dir: &Path,
+        tenant: &Tenant,
+        inputs: LaunchInputs,
+        plan: Option<&CompiledPlan>,
+        run_env: &[(String, String)],
+    ) -> Self {
+        Self::judge_by(
+            launch_judge(),
+            job_id,
+            job_dir,
+            tenant,
+            inputs,
+            plan,
+            run_env,
+        )
+    }
+
+    /// [`judge`](Self::judge) by `judge`.
+    pub fn judge_by(
+        judge: Arc<dyn LaunchJudge>,
+        job_id: &str,
+        job_dir: &Path,
+        tenant: &Tenant,
+        mut inputs: LaunchInputs,
+        plan: Option<&CompiledPlan>,
+        run_env: &[(String, String)],
+    ) -> Self {
+        let env = stage_env(run_env);
+        let base = launch_base(plan, &env);
+        let listed = add_env(
+            &mut inputs,
+            plan.map(super::inputs::env_pass_names).unwrap_or_default(),
+            judge.as_ref(),
+            &env,
+        );
+        let scope = JobScope {
+            job_id: job_id.to_string(),
+            job_dir: job_dir.to_path_buf(),
+        };
+        // The epoch is read before the judgement: a restriction that
+        // commits while it runs is newer than the record says, so the
+        // record is judged again ([`record_in`](Self::record_in)) and a
+        // sweep revisits it, never skips it.
+        let restriction_epoch = judge.restriction_epoch();
+        let mut judgement = judge.judge(
+            &JudgeBase {
+                launch: &base,
+                env: &env,
+                scope: &scope,
+                bounds: Bounds::DEFAULT,
+            },
+            &inputs,
+            tenant,
+        );
+        if let Err(error) = listed {
+            // A value the owner listed went unjudged.
+            tracing::warn!("custody: {error}");
+            judgement.verdict = with_reason(&judgement.verdict, ReasonCode::Store);
+        }
+        let run = Arc::new(RunCustody::new(
+            scope,
+            tenant,
+            base.clone(),
+            run_env.to_vec(),
+            judge,
+            inputs.clone(),
+            restriction_epoch,
+        ));
+        Self {
+            job_id: job_id.to_string(),
+            job_dir: job_dir.to_path_buf(),
+            tenant: tenant.clone(),
+            base,
+            inputs,
+            judgement,
+            restriction_epoch,
+            run,
+        }
+    }
+
+    /// The verdict.
+    pub fn verdict(&self) -> &Verdict {
+        &self.judgement.verdict
+    }
+
+    /// The custody a dispatch obeys: Internal when Open, else Restricted.
+    pub fn class(&self) -> DataClass {
+        class_of(self.verdict().word())
+    }
+
+    /// What was judged.
+    pub fn inputs(&self) -> &LaunchInputs {
+        &self.inputs
+    }
+
+    /// The line every launch prints on stderr (§3.5, G20).
+    pub fn stderr_line(&self) -> String {
+        self.verdict().stderr_line(&self.job_id)
+    }
+
+    /// Print [`stderr_line`](Self::stderr_line) on stderr.
+    pub fn print_verdict(&self) {
+        print_verdict(&self.job_id, self.verdict());
+    }
+
+    /// Refuse a launch given `--require-open` (`required`) that is not
+    /// Open, before anything of it is written (§4.1). `what` names it.
+    pub fn require_open(&self, required: bool, what: &str) -> std::result::Result<(), NotOpen> {
+        if !required || matches!(self.verdict(), Verdict::Open) {
+            return Ok(());
+        }
+        Err(NotOpen {
+            what: what.to_string(),
+            line: self.stderr_line(),
+        })
+    }
+
+    /// Refuse a launch to `target` that runs the whole plan off this
+    /// machine (slurm, ray, k8s, cloud) unless it is Open in an open
+    /// tenant (§4.1, [`require_placeable`]). `what` names the launch.
+    pub fn require_placeable(
+        &self,
+        target: crate::config::launcher::LaunchTarget,
+        what: &str,
+    ) -> Result<()> {
+        require_placeable(&self.tenant, self.class(), target, what)
+    }
+
+    /// The job's custody while it runs, shared by everything that asks.
+    pub fn run_custody(&self) -> Arc<RunCustody> {
+        self.run.clone()
+    }
+
+    /// Record the launch (`custody::record::record_launch`) in its job
+    /// directory and the lineage index at its default place.
+    pub fn record(&self) -> Result<CustodyReceipt> {
+        let index = crate::lineage_db::LineageDb::open()?;
+        self.record_in(&index)
+    }
+
+    /// [`record`](Self::record) into the lineage index `index`.
+    ///
+    /// Once the record is in the index, where a sweep finds it, an Open
+    /// launch is judged again if the registry's restriction epoch moved
+    /// since its judgement (a restriction that committed while it waited
+    /// for the scheduler lock, or while it was judged): one no longer Open
+    /// is revoked (`Revoked{epoch}` in its log) before anything of it
+    /// runs. A revocation the log cannot record refuses the launch.
+    pub fn record_in(&self, index: &crate::lineage_db::LineageDb) -> Result<CustodyReceipt> {
+        let receipt = record::record_launch(
+            &self.job_dir,
+            &record::Launch {
+                job_id: &self.job_id,
+                tenant: &self.tenant,
+                base: &self.base,
+                inputs: &self.inputs,
+                judgement: &self.judgement,
+                restriction_epoch: self.restriction_epoch,
+                minted_unix: now_unix(),
+            },
+            index,
+        )?;
+        if matches!(self.verdict(), Verdict::Open)
+            && let Some((epoch, reasons)) = self.run.judged_again()
+        {
+            self.run.revoke(epoch, reasons.clone())?;
+            print_verdict(&self.job_id, &Verdict::Restricted(reasons));
+        }
+        Ok(receipt)
+    }
+}
+
+/// The class a dispatch obeys for a verdict word.
+fn class_of(word: VerdictWord) -> DataClass {
+    match word {
+        VerdictWord::Open => DataClass::Internal,
+        VerdictWord::Restricted => DataClass::Restricted,
+    }
+}
+
+/// Print job `job_id`'s `verdict` line on stderr (G20): `custody: open`,
+/// or `custody: restricted (<reasons>; blut export why <job>)`. Every
+/// launch and every resume prints one, before anything of it runs.
+pub fn print_verdict(job_id: &str, verdict: &Verdict) {
+    let line = verdict.stderr_line(job_id);
+    #[cfg(test)]
+    PRINTED.with(|printed| printed.borrow_mut().push(line.clone()));
+    eprintln!("{line}");
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every verdict line this thread printed.
+    static PRINTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Every verdict line this thread printed since the last call.
+#[cfg(test)]
+pub(crate) fn printed_verdicts() -> Vec<String> {
+    PRINTED.with(|printed| std::mem::take(&mut *printed.borrow_mut()))
+}
+
+/// Refuse a launch to `target` that runs the whole plan off this machine
+/// (slurm, ray, k8s, cloud:
+/// [`LaunchTarget::runs_plan_off_box`](crate::config::launcher::LaunchTarget::runs_plan_off_box))
+/// when its tenant or `custody` keeps it here ([`require_off_box`]). Every
+/// other target places each stage by itself. `what` names the launch
+/// (`'train'`, `` `plan resume` of <job> ``).
+pub fn require_placeable(
+    tenant: &Tenant,
+    custody: DataClass,
+    target: crate::config::launcher::LaunchTarget,
+    what: &str,
+) -> Result<()> {
+    if !target.runs_plan_off_box() {
+        return Ok(());
+    }
+    require_off_box(
+        tenant,
+        custody,
+        &format!("--launcher {} cannot place {what}", target.as_str()),
+    )
+}
+
+/// Refuse a launch that sends its whole plan off the box (`--launcher
+/// cloud`, k8s) when its tenant or `custody` keeps it on this machine, by
+/// the one custody rule ([`blut_types::trust::custody_allows_off_box`]):
+/// only an Open launch in an open tenant leaves. `what` opens the refusal.
+pub fn require_off_box(tenant: &Tenant, custody: DataClass, what: &str) -> Result<()> {
+    if blut_types::trust::custody_allows_off_box(tenant, custody) {
+        return Ok(());
+    }
+    Err(TrainError::other(format!(
+        "{what}: its tenant '{tenant}' or its launch custody is restricted, and restricted \
+         data never leaves this machine. Nothing ran"
+    )))
+}
+
+/// What the gates hold while the job runs.
+#[derive(Debug, Default)]
+struct GateState {
+    /// Every leaf digest judged so far: the launch's, and each Open
+    /// runtime addition's.
+    judged: BTreeSet<LeafDigest>,
+    /// Everything judged Open so far, as judged: the launch's full argument
+    /// set (its environment values held in memory only, never written) and
+    /// each Open runtime addition. A registry change judges it all again
+    /// ([`RunCustody::judged_again`]).
+    inputs: LaunchInputs,
+    /// The next `spawn-N`, once the directory was read.
+    next_spawn: Option<u32>,
+}
+
+/// A job's custody while it runs (§4.2, §4.3).
+#[derive(Debug)]
+pub struct RunCustody {
+    scope: JobScope,
+    tenant: Tenant,
+    base: LaunchBase,
+    /// The run-facts variables every process of the run is given: with
+    /// this process's environment, the stage environment (§3.2).
+    run_env: Vec<(String, String)>,
+    judge: Arc<dyn LaunchJudge>,
+    tightened: AtomicBool,
+    /// The registry's restriction epoch everything judged so far was judged
+    /// at (read before it was judged).
+    judged_epoch: AtomicU64,
+    /// The run's cancel token, once the executor binds it
+    /// ([`bind_cancel`](Self::bind_cancel)): a tightening the log cannot
+    /// record cancels the run.
+    cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    state: Mutex<GateState>,
+}
+
+impl RunCustody {
+    fn new(
+        scope: JobScope,
+        tenant: &Tenant,
+        base: LaunchBase,
+        run_env: Vec<(String, String)>,
+        judge: Arc<dyn LaunchJudge>,
+        inputs: LaunchInputs,
+        judged_epoch: u64,
+    ) -> Self {
+        Self {
+            scope,
+            tenant: tenant.clone(),
+            base,
+            run_env,
+            judge,
+            tightened: AtomicBool::new(false),
+            judged_epoch: AtomicU64::new(judged_epoch),
+            cancel: Mutex::new(None),
+            state: Mutex::new(GateState {
+                judged: inputs.leaf_digests(),
+                inputs,
+                next_spawn: None,
+            }),
+        }
+    }
+
+    /// Judge `plan`, resumed in the job directory `job_dir` of `job_id` in
+    /// `tenant`, with this process's bases and `run_env`, the run-facts
+    /// variables the resumed run's processes are given (§4.3): its inputs
+    /// go to `custody-inputs.d/resume-N.json` and its verdict to the log
+    /// (`Resumed`), so the job's effective custody is the stricter of the
+    /// two. A job without a v2 record (legacy) is not judged: it stays
+    /// withheld and resumes Restricted. Returns the resume's own verdict.
+    ///
+    /// `Err` when the log cannot record the resume: the log is the only
+    /// durable carrier of a restricted resume, so such a resume is refused.
+    pub fn resume(
+        job_id: &str,
+        job_dir: &Path,
+        tenant: &Tenant,
+        plan: &CompiledPlan,
+        run_env: &[(String, String)],
+    ) -> Result<(Verdict, Arc<Self>)> {
+        Self::resume_by(launch_judge(), job_id, job_dir, tenant, plan, run_env)
+    }
+
+    /// [`resume`](Self::resume) by `judge`.
+    pub fn resume_by(
+        judge: Arc<dyn LaunchJudge>,
+        job_id: &str,
+        job_dir: &Path,
+        tenant: &Tenant,
+        plan: &CompiledPlan,
+        run_env: &[(String, String)],
+    ) -> Result<(Verdict, Arc<Self>)> {
+        let env = stage_env(run_env);
+        let base = launch_base(Some(plan), &env);
+        let scope = JobScope {
+            job_id: job_id.to_string(),
+            job_dir: job_dir.to_path_buf(),
+        };
+        let epoch = judge.restriction_epoch();
+        let (verdict, inputs) = if matches!(record::read_record(job_dir), Ok(Some(_))) {
+            let seq = next_seq(job_dir, RuntimeInputs::Resume);
+            let mut inputs = LaunchInputs::runtime(plan, &Origin::Resume { seq });
+            let listed = add_env(
+                &mut inputs,
+                super::inputs::env_pass_names(plan),
+                judge.as_ref(),
+                &env,
+            );
+            let judgement = judge.judge(
+                &JudgeBase {
+                    launch: &base,
+                    env: &env,
+                    scope: &scope,
+                    bounds: Bounds::DEFAULT,
+                },
+                &inputs,
+                tenant,
+            );
+            let mut verdict = judgement.verdict.clone();
+            if listed.is_err() {
+                verdict = with_reason(&verdict, ReasonCode::Store);
+            }
+            let seq = match record::write_runtime_inputs(
+                job_dir,
+                RuntimeInputs::Resume,
+                &inputs,
+                &judgement.leaves,
+            ) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    tracing::warn!("custody: record the resume of {job_id}: {error}");
+                    verdict = with_reason(&verdict, ReasonCode::Store);
+                    seq
+                }
+            };
+            let entry = LogEntry::Resumed {
+                at_unix: now_unix(),
+                seq,
+                verdict: verdict.word(),
+                reasons: verdict.reasons().to_vec(),
+            };
+            record::append_log(job_dir, &entry).map_err(|error| {
+                TrainError::other(format!(
+                    "custody: the log of job {job_id} cannot record its resume ({error}), \
+                     and the log is all that keeps a restricted resume on this machine. \
+                     Nothing ran"
+                ))
+            })?;
+            (verdict, inputs)
+        } else {
+            // No record to judge against (legacy, §12): withheld, and
+            // Restricted here.
+            (
+                Verdict::Restricted(vec![reason(ReasonCode::Unjudgeable)]),
+                LaunchInputs::default(),
+            )
+        };
+        let run = Arc::new(Self::new(
+            scope,
+            tenant,
+            base,
+            run_env.to_vec(),
+            judge,
+            inputs,
+            epoch,
+        ));
+        if !matches!(verdict, Verdict::Open) {
+            run.tightened.store(true, Ordering::SeqCst);
+        }
+        Ok((verdict, run))
+    }
+
+    /// The job.
+    pub fn job_id(&self) -> &str {
+        &self.scope.job_id
+    }
+
+    /// The job's tenant.
+    pub fn tenant(&self) -> &Tenant {
+        &self.tenant
+    }
+
+    /// Bind the run's cancel token: from now on a tightening the job's log
+    /// cannot record cancels the run (§4.2).
+    pub(crate) fn bind_cancel(&self, token: tokio_util::sync::CancellationToken) {
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+    }
+
+    /// Whether the job's effective custody is Open now: its tenant is open,
+    /// no gate tightened it here, and its record and log say Open (§5.3).
+    /// Anything unreadable is not Open.
+    pub fn is_open(&self) -> bool {
+        !self.tightened.load(Ordering::SeqCst)
+            && !self.tenant.is_restricted()
+            && matches!(
+                record::effective_in(&self.scope.job_dir),
+                Ok(VerdictWord::Open)
+            )
+    }
+
+    /// Whether the job `writer` (of this host's jobs directory, beside this
+    /// job's) is effectively Open now: a shared cache entry it wrote is
+    /// taken by an Open job only then (§10).
+    pub fn writer_open(&self, writer: &str) -> bool {
+        if writer == self.scope.job_id {
+            return self.is_open();
+        }
+        if !crate::export::safe_job_component(writer) {
+            return false;
+        }
+        self.scope.job_dir.parent().is_some_and(|jobs| {
+            matches!(
+                record::effective_in(&jobs.join(writer)),
+                Ok(VerdictWord::Open)
+            )
+        })
+    }
+
+    /// The class a dispatch obeys now: Internal when Open, else
+    /// Restricted.
+    pub fn class(&self) -> DataClass {
+        if self.is_open() {
+            DataClass::Internal
+        } else {
+            DataClass::Restricted
+        }
+    }
+
+    /// The SHA-256 of the job's `custody.json`, which a remote node points
+    /// at; `None` when there is none.
+    pub fn record_digest(&self) -> Option<String> {
+        std::fs::read(self.scope.job_dir.join(super::CUSTODY_RECORD))
+            .ok()
+            .map(|bytes| faster_hex::hex_string(&Sha256::digest(&bytes)))
+    }
+
+    /// Tighten the job (§4.2): from now on it runs Restricted, and its log
+    /// says why (`Tightened{cause}`). An empty `reasons` is logged as
+    /// `unjudgeable` (a log line without reasons does not parse).
+    ///
+    /// The log is the only durable carrier of a tightening: every reader
+    /// off this process (the export judge, the sidecars, another job's
+    /// cache lookup) sees the job Open without it. So when it cannot be
+    /// written the run is cancelled and this is `Err`: what was about to
+    /// run under the tightening (a spawn, a node) must not.
+    pub fn tighten(&self, cause: Cause, mut reasons: Vec<Reason>) -> Result<()> {
+        self.tightened.store(true, Ordering::SeqCst);
+        if reasons.is_empty() {
+            reasons.push(reason(ReasonCode::Unjudgeable));
+        }
+        self.log(&LogEntry::Tightened {
+            at_unix: now_unix(),
+            cause,
+            reasons,
+        })
+    }
+
+    /// Revoke the job's launch judgement (§9): the registry's restriction
+    /// `epoch` no longer holds it Open, for `reasons`. As
+    /// [`tighten`](Self::tighten), `Err` (and the run cancelled) when the
+    /// log cannot record it.
+    fn revoke(&self, epoch: u64, mut reasons: Vec<Reason>) -> Result<()> {
+        self.tightened.store(true, Ordering::SeqCst);
+        if reasons.is_empty() {
+            reasons.push(reason(ReasonCode::Unjudgeable));
+        }
+        self.log(&LogEntry::Revoked {
+            at_unix: now_unix(),
+            epoch,
+            reasons,
+        })
+    }
+
+    /// Append `entry`, a tightening, to the job's log; when it cannot be
+    /// written, cancel the run and say so.
+    fn log(&self, entry: &LogEntry) -> Result<()> {
+        let job_id = &self.scope.job_id;
+        if let Err(error) = record::append_log(&self.scope.job_dir, entry) {
+            tracing::error!(
+                "custody: the log of job {job_id} cannot record that it no longer runs Open \
+                 ({error}); the run is cancelled"
+            );
+            if let Some(token) = self
+                .cancel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                token.cancel();
+            }
+            return Err(TrainError::other(format!(
+                "custody: job {job_id} no longer runs Open, and its log cannot record it \
+                 ({error}): the log is all that keeps its outputs on this machine, so nothing \
+                 more of it runs"
+            )));
+        }
+        tracing::warn!(
+            "custody: job {job_id} tightened to restricted; nothing more of it leaves this machine"
+        );
+        Ok(())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Judge `inputs` with the record's bases, the stage environment as it
+    /// is now and the job's scope.
+    fn judge_now(&self, inputs: &LaunchInputs) -> Judgement {
+        self.judge_in(inputs, &stage_env(&self.run_env))
+    }
+
+    /// Judge `inputs` with the record's bases, the stage environment `env`
+    /// and the job's scope.
+    fn judge_in(&self, inputs: &LaunchInputs, env: &BTreeMap<String, String>) -> Judgement {
+        self.judge.judge(
+            &JudgeBase {
+                launch: &self.base,
+                env,
+                scope: &self.scope,
+                bounds: Bounds::DEFAULT,
+            },
+            inputs,
+            &self.tenant,
+        )
+    }
+
+    /// When the registry's restriction epoch moved since everything judged
+    /// so far was judged, judge it all again (a restriction that committed
+    /// after the launch was judged: a long wait for the scheduler lock, a
+    /// long queue): `Some` with the epoch and the reasons when it is no
+    /// longer Open. The epoch is read before judging.
+    fn judged_again(&self) -> Option<(u64, Vec<Reason>)> {
+        let epoch = self.judge.restriction_epoch();
+        if epoch == self.judged_epoch.load(Ordering::SeqCst) {
+            return None;
+        }
+        let inputs = self.lock().inputs.clone();
+        match self.judge_now(&inputs).verdict {
+            Verdict::Open => {
+                self.judged_epoch.store(epoch, Ordering::SeqCst);
+                None
+            }
+            Verdict::Restricted(reasons) => Some((epoch, reasons)),
+        }
+    }
+
+    /// Spawn admission (§4.2): judge the sub-plan `plan` with the record's
+    /// bases before it is injected, and record it
+    /// (`custody-inputs.d/spawn-N.json`). Under Open custody a sub-plan that
+    /// is not Open tightens the job (`Tightened{spawn}`), and it is injected
+    /// all the same (O12). `Err` when the tightening cannot be logged: the
+    /// run is cancelled, and the sub-plan must not be injected.
+    pub fn admit_spawn(&self, plan: &CompiledPlan) -> Result<()> {
+        let mut state = self.lock();
+        let seq = *state
+            .next_spawn
+            .get_or_insert_with(|| next_seq(&self.scope.job_dir, RuntimeInputs::Spawn));
+        let inputs = LaunchInputs::runtime(plan, &Origin::Spawn { seq });
+        let judgement = self.is_open().then(|| self.judge_now(&inputs));
+        let leaves = judgement
+            .as_ref()
+            .map(|judgement| judgement.leaves.clone())
+            .unwrap_or_default();
+        let seq = match record::write_runtime_inputs(
+            &self.scope.job_dir,
+            RuntimeInputs::Spawn,
+            &inputs,
+            &leaves,
+        ) {
+            Ok(written) => {
+                state.next_spawn = Some(written.saturating_add(1));
+                written
+            }
+            Err(error) => {
+                drop(state);
+                tracing::warn!(
+                    "custody: record spawn {seq} of {}: {error}",
+                    self.scope.job_id
+                );
+                return self.tighten(Cause::Spawn { seq }, vec![reason(ReasonCode::Store)]);
+            }
+        };
+        match judgement.map(|judgement| judgement.verdict) {
+            Some(Verdict::Open) => {
+                state.judged.extend(inputs.leaf_digests());
+                state.inputs.values.extend(inputs.values);
+                Ok(())
+            }
+            Some(Verdict::Restricted(reasons)) => {
+                drop(state);
+                self.tighten(Cause::Spawn { seq }, reasons)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The node-start gate (§4.2), just before node `node` starts with
+    /// `args`, under Open custody:
+    ///
+    /// - when the registry's restriction epoch moved, everything judged so
+    ///   far is judged again: the launch's launch options, HPO space,
+    ///   marker and environment values included, not only node args;
+    /// - the node's args and the environment values it is handed now (its
+    ///   `env_pass` names and the owner's `judged_env` list, as this
+    ///   process holds them) are judged as they are now, and its reads
+    ///   with them; a leaf not judged yet is recorded as a `Delta`
+    ///   (`custody-inputs.d/delta-N.json`, environment values as digests).
+    ///
+    /// Anything not Open tightens the job (`Tightened{node}`). Returns the
+    /// digest of the node's resolved reads, environment values' included,
+    /// which salts its cache key (§10), while the job stays Open; `None`
+    /// otherwise. `Err` when a tightening cannot be logged: the run is
+    /// cancelled, and the node must not start.
+    pub fn gate_node(&self, node: &str, args: &serde_json::Value) -> Result<Option<[u8; 32]>> {
+        if !self.is_open() {
+            return Ok(None);
+        }
+        let cause = || Cause::Node {
+            node: node.to_string(),
+        };
+        if let Some((_, reasons)) = self.judged_again() {
+            self.tighten(cause(), reasons)?;
+            return Ok(None);
+        }
+        // The environment a stage started now is handed, read once: its
+        // values are judged with the args, against it.
+        let stage_env = stage_env(&self.run_env);
+        let mut env = LaunchInputs::default();
+        let listed = add_env(
+            &mut env,
+            node_env_pass(args),
+            self.judge.as_ref(),
+            &stage_env,
+        );
+        let digests = leaf_digests(args);
+        let (unjudged, env_unjudged) = {
+            let state = self.lock();
+            (
+                digests.iter().any(|digest| !state.judged.contains(digest)),
+                env.leaf_digests()
+                    .iter()
+                    .any(|digest| !state.judged.contains(digest)),
+            )
+        };
+        let origin = if unjudged {
+            Origin::Delta {
+                node: node.to_string(),
+            }
+        } else {
+            Origin::Node {
+                id: node.to_string(),
+            }
+        };
+        let mut inputs = LaunchInputs::default();
+        inputs.push(origin, args.clone());
+        inputs.values.extend(env.values);
+        let judgement = self.judge_in(&inputs, &stage_env);
+        if (unjudged || env_unjudged)
+            && let Err(error) = record::write_runtime_inputs(
+                &self.scope.job_dir,
+                RuntimeInputs::Delta,
+                &inputs,
+                &judgement.leaves,
+            )
+        {
+            tracing::warn!("custody: record the args of node {node}: {error}");
+            self.tighten(cause(), vec![reason(ReasonCode::Store)])?;
+            return Ok(None);
+        }
+        if let Err(error) = listed {
+            // A value the owner listed went unjudged.
+            tracing::warn!("custody: {error}");
+            self.tighten(cause(), vec![reason(ReasonCode::Store)])?;
+            return Ok(None);
+        }
+        match judgement.verdict {
+            Verdict::Open => {
+                if unjudged || env_unjudged {
+                    let mut state = self.lock();
+                    state.judged.extend(inputs.leaf_digests());
+                    state.inputs.values.extend(inputs.values);
+                }
+                Ok(Some(reads_digest(&judgement.reads)))
+            }
+            Verdict::Restricted(reasons) => {
+                self.tighten(cause(), reasons)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether a stage process may start in `cwd` (§3.2, §4.2): always
+    /// while the job is Restricted; under Open custody only in one of the
+    /// record's bases (the launch's working directory, the GUI workspace, a
+    /// node's own working directory) or within the job's own directory.
+    pub fn allows_cwd(&self, cwd: &Path) -> bool {
+        if !self.is_open() {
+            return true;
+        }
+        let Ok(cwd) = cwd.canonicalize() else {
+            return false;
+        };
+        let job_dir = self
+            .scope
+            .job_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.scope.job_dir.clone());
+        cwd.starts_with(&job_dir)
+            || cwd == self.base.cwd
+            || self.base.workspace.as_deref() == Some(cwd.as_path())
+            || self.base.node_cwds.contains(&cwd)
+    }
+}
+
+/// The next free N of `kind` under the job's `custody-inputs.d/` (1 when
+/// none, or when it cannot be read: the write takes the first free one).
+fn next_seq(job_dir: &Path, kind: RuntimeInputs) -> u32 {
+    record::read_runtime_inputs(job_dir)
+        .ok()
+        .and_then(|found| {
+            found
+                .iter()
+                .filter(|(k, _, _)| *k == kind)
+                .map(|(_, seq, _)| *seq)
+                .max()
+        })
+        .map_or(1, |max| max.saturating_add(1))
+}
+
+/// The digest of a node's resolved reads (§10): each canonical path with
+/// its stat identity and each record id, in a canonical order.
+fn reads_digest(reads: &[Read]) -> [u8; 32] {
+    let mut each: Vec<Vec<u8>> = reads
+        .iter()
+        .map(|read| serde_json::to_vec(read).unwrap_or_default())
+        .collect();
+    each.sort();
+    each.dedup();
+    let mut digest = Sha256::new();
+    digest.update(b"blut.custody.reads.v1\0");
+    for read in each {
+        digest.update((read.len() as u64).to_le_bytes());
+        digest.update(&read);
+    }
+    digest.finalize().into()
+}
+
+/// What a host that runs another host's node records beside it
+/// (`custody.remote.json`, §4.3): the origin job and the digest of its
+/// record. Only an Open origin is ever run. It is never a grant: this
+/// host's own exports withhold the work, as it cannot judge the origin's
+/// registry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCustody {
+    pub schema: String,
+    /// The job on the origin host.
+    pub origin_job: String,
+    /// The SHA-256 of the origin's `custody.json`.
+    pub origin_record: String,
+    /// The origin's tenant.
+    pub tenant: String,
+    /// The origin's effective custody when it sent the node: always Open.
+    pub verdict: VerdictWord,
+}
+
+impl RemoteCustody {
+    /// The record of a node of `origin_job` (record digest `origin_record`)
+    /// in `tenant`.
+    pub fn new(origin_job: &str, origin_record: &str, tenant: &Tenant) -> Self {
+        Self {
+            schema: CUSTODY_REMOTE_SCHEMA.to_string(),
+            origin_job: origin_job.to_string(),
+            origin_record: origin_record.to_string(),
+            tenant: tenant.to_string(),
+            verdict: VerdictWord::Open,
+        }
+    }
+
+    /// Write it to `dir/custody.remote.json`, created once, mode 0400.
+    pub fn write_in(&self, dir: &Path) -> Result<()> {
+        use std::io::Write as _;
+        let path = dir.join(super::CUSTODY_REMOTE);
+        let bytes = serde_json::to_vec(self)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o400);
+        let io = |source| TrainError::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut file = options.open(&path).map_err(io)?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(io)
+    }
+
+    /// Read `dir/custody.remote.json`: `None` when there is none.
+    pub fn read_in(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join(super::CUSTODY_REMOTE);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|e| {
+                TrainError::other(format!("custody: {}: {e}", path.display()))
+            })?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(TrainError::Io { path, source }),
+        }
+    }
+}
+
+/// A judge for tests, by rule: Restricted when the tenant is restricted, a
+/// value is marked, or a string leaf, or the canonical path it names,
+/// starts with one of its restricted prefixes (`tenant`, `marker`,
+/// `restricted-record`); Open otherwise. Each path a leaf names (an
+/// absolute one, or a relative one that exists under the launch's folder or
+/// a node's `cwd`) is one of the judgement's reads, by its canonical path
+/// with a digest of the bytes it holds when judged, so a read that changes
+/// changes the digest of a node's reads. Its restriction epoch is what a
+/// test sets.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    #[derive(Debug)]
+    pub(crate) struct RuleJudge {
+        restricted: Mutex<Vec<String>>,
+        seen: Mutex<Vec<LaunchInputs>>,
+        envs: Mutex<Vec<BTreeMap<String, String>>>,
+        epoch: AtomicU64,
+        /// A restriction that commits as the next judgement ends.
+        committing: Mutex<Option<String>>,
+    }
+
+    impl RuleJudge {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                restricted: Mutex::default(),
+                seen: Mutex::default(),
+                envs: Mutex::default(),
+                epoch: AtomicU64::new(1),
+                committing: Mutex::default(),
+            })
+        }
+
+        /// A restriction of `prefix` that commits, moving the epoch on, as
+        /// the next judgement ends: after it saw the registry, before its
+        /// launch is recorded.
+        pub(crate) fn restrict_while_judging(&self, prefix: impl Into<String>) {
+            *self.committing.lock().unwrap() = Some(prefix.into());
+        }
+
+        /// Judge a leaf that starts with `prefix`, or that names a path
+        /// whose canonical form does, Restricted from now on.
+        pub(crate) fn restrict(&self, prefix: impl Into<String>) {
+            self.restricted.lock().unwrap().push(prefix.into());
+        }
+
+        /// A registry change: the restriction epoch moves on.
+        pub(crate) fn bump_epoch(&self) {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// Every value judged so far, with its origin.
+        pub(crate) fn judged(&self) -> Vec<(Origin, serde_json::Value)> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|inputs| inputs.values.clone())
+                .collect()
+        }
+
+        /// The stage environment of each judgement so far.
+        pub(crate) fn envs(&self) -> Vec<BTreeMap<String, String>> {
+            self.envs.lock().unwrap().clone()
+        }
+    }
+
+    impl LaunchJudge for RuleJudge {
+        fn judge(&self, base: &JudgeBase<'_>, inputs: &LaunchInputs, tenant: &Tenant) -> Judgement {
+            self.seen.lock().unwrap().push(inputs.clone());
+            self.envs.lock().unwrap().push(base.env.clone());
+            let restricted = self.restricted.lock().unwrap().clone();
+            let is_restricted =
+                |text: &str| restricted.iter().any(|prefix| text.starts_with(prefix));
+            let mut reasons = Vec::new();
+            let mut reads = Vec::new();
+            if tenant.is_restricted() {
+                reasons.push(reason(ReasonCode::Tenant));
+            }
+            for (origin, value) in &inputs.values {
+                let at = |code| Reason {
+                    code,
+                    origin: Some(origin.clone()),
+                    pointer: String::new(),
+                };
+                if crate::custody::markers::marked(value) {
+                    reasons.push(at(ReasonCode::Marker));
+                }
+                let mut pending = vec![value];
+                while let Some(value) = pending.pop() {
+                    match value {
+                        serde_json::Value::String(text) => {
+                            // A path, as the resolver reads one: an
+                            // absolute one, or a relative one that exists
+                            // under the launch's folder or a node's `cwd`,
+                            // by its canonical path and bytes.
+                            let found = if text.starts_with('/') {
+                                Some(std::path::PathBuf::from(text))
+                            } else {
+                                std::iter::once(&base.launch.cwd)
+                                    .chain(&base.launch.node_cwds)
+                                    .map(|dir| dir.join(text))
+                                    .find(|path| path.exists())
+                            };
+                            let found = found.map(|path| path.canonicalize().unwrap_or(path));
+                            let canonical = found
+                                .as_deref()
+                                .is_some_and(|path| is_restricted(&path.to_string_lossy()));
+                            if is_restricted(text) || canonical {
+                                reasons.push(at(ReasonCode::RestrictedRecord));
+                            }
+                            if let Some(path) = found {
+                                let bytes = std::fs::read(&path).unwrap_or_default();
+                                reads.push(Read::Record {
+                                    value: format!(
+                                        "{}:{}",
+                                        path.display(),
+                                        faster_hex::hex_string(&Sha256::digest(&bytes))
+                                    ),
+                                });
+                            }
+                        }
+                        serde_json::Value::Array(values) => pending.extend(values),
+                        serde_json::Value::Object(object) => pending.extend(object.values()),
+                        serde_json::Value::Null
+                        | serde_json::Value::Bool(_)
+                        | serde_json::Value::Number(_) => {}
+                    }
+                }
+            }
+            if let Some(prefix) = self.committing.lock().unwrap().take() {
+                self.restrict(prefix);
+                self.bump_epoch();
+            }
+            Judgement {
+                verdict: if reasons.is_empty() {
+                    Verdict::Open
+                } else {
+                    Verdict::Restricted(reasons)
+                },
+                grants: Vec::new(),
+                reads,
+                leaves: Default::default(),
+            }
+        }
+
+        fn judged_env(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn restriction_epoch(&self) -> u64 {
+            self.epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    /// An Open job `id` under `root`, judged by `judge` with no inputs and
+    /// recorded: a run whose dispatches may leave the box, for tests that
+    /// do not judge.
+    pub(crate) fn open_run(judge: Arc<RuleJudge>, root: &Path, id: &str) -> Arc<RunCustody> {
+        let judged = JudgedLaunch::judge_by(
+            judge,
+            id,
+            &root.join(id),
+            &Tenant::default(),
+            LaunchInputs::default(),
+            None,
+            &[],
+        );
+        judged
+            .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+            .unwrap();
+        judged.run_custody()
+    }
+}
+
+#[cfg(test)]
+mod tests;

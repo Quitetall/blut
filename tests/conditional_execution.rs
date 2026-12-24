@@ -6,6 +6,8 @@
 //! gate is control metadata: it may delay or prune a data-ready node, but must
 //! not become a typed predecessor or change that node's cache identity.
 
+mod support;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1813,7 +1815,11 @@ async fn selected_publication_contains_remote_cache_plugin_panic() {
         target: ObjectKey::CacheInvocation(target_key),
     }))
     .blocking();
-    ctx.cache = Arc::new(CacheHandle::job_local(job_dir.join("_cache")).with_remote(remote));
+    ctx.cache = Arc::new(
+        CacheHandle::job_local(job_dir.join("_cache"))
+            .with_remote(remote)
+            .with_custody(support::custody::open_custody(&job_dir)),
+    );
     let handle = tokio::spawn(execute_plan(
         speculation_spec(true)
             .compile(&registry)

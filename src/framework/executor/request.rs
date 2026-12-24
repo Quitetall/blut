@@ -16,22 +16,16 @@ pub(super) const SEEDED_STAYS_LOCAL: &str =
 pub(super) const STAYS_FOR_CUSTODY: &str =
     "its tenant or launch custody is restricted, and restricted data never leaves this machine";
 
-/// The custody every way of `plan` off the box obeys, with the tenant
-/// ([`NodeEnv::may_leave_box`], `StageContext::may_leave_box`): the launch
-/// custody the launcher recorded ([`ExecCtx::with_custody`]). A caller that
-/// gave none (a library caller of `execute_plan`) gets the export boundary's
-/// judgement of the plan's arguments, every node's and map template's
-/// included ([`crate::export::launch_custody`] over
-/// [`crate::export::plan_judged_args`], Restricted when it cannot judge),
-/// made the first time a dispatch, a cluster launch target or a stage asks
-/// whether anything may leave.
-pub(super) fn plan_custody(
-    ctx: &ExecCtx,
-    plan: &CompiledPlan,
-) -> crate::framework::stage::LaunchCustody {
-    match ctx.custody {
-        Some(custody) => crate::framework::stage::LaunchCustody::given(custody),
-        None => crate::framework::stage::LaunchCustody::of_plan(&ctx.tenant, plan),
+/// The custody every way of the plan off the box obeys, with the tenant
+/// ([`NodeEnv::may_leave_box`], `StageContext::may_leave_box`): the custody
+/// the launch recorded ([`ExecCtx::with_run_custody`]); else Restricted: a
+/// library caller of `execute_plan` without a record dispatches nothing off
+/// the box (docs/EXPORT_BOUNDARY.md §4.2, O8).
+pub(super) fn plan_custody(ctx: &ExecCtx) -> crate::framework::stage::LaunchCustody {
+    use crate::framework::stage::LaunchCustody;
+    match &ctx.run_custody {
+        Some(run) => LaunchCustody::recorded(run.clone()),
+        None => LaunchCustody::unrecorded(),
     }
 }
 
@@ -46,17 +40,14 @@ pub(super) fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDea
     ExecutionDeadline::from_now(task.timeout.soft, hard)
 }
 
-/// The class a request that runs here carries: Restricted when the tenant is
-/// restricted or the launch custody is known to be. It never leaves, and the
-/// local adapter does not act on it, so it does not have the boundary judge
-/// a run whose launcher gave no custody.
+/// The class a request that runs here carries: Restricted unless the
+/// tenant and the custody allow it off the box now. It never leaves, and
+/// the local adapter does not act on it.
 pub(super) fn local_class(env: &NodeEnv) -> DataClassification {
-    let restricted = env.tenant.is_restricted()
-        || env.custody.known() == Some(blut_types::trust::DataClass::Restricted);
-    if restricted {
-        DataClassification::Restricted
-    } else {
+    if env.may_leave_box() {
         DataClassification::Internal
+    } else {
+        DataClassification::Restricted
     }
 }
 

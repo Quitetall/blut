@@ -491,10 +491,9 @@ async fn a_secret_env_value_never_reaches_the_cache_the_job_or_the_log() {
         sandbox
             .path()
             .join("remote")
-            .join("cache")
-            .join("v1")
+            .join("cache/custody-v2/open/v1")
             .is_dir(),
-        "the remote tier was written"
+        "the remote tier was written, at the Open partition"
     );
 
     let leaks = files_containing(sandbox.path(), secret.as_bytes());

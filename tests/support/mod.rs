@@ -5,4 +5,5 @@
 // Each test binary uses only part of the helpers.
 #![allow(dead_code)]
 
+pub mod custody;
 pub mod trace_synth;

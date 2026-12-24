@@ -33,6 +33,8 @@ pub(in crate::cli) async fn run_one_recipe(
     experiment: Option<String>,
     // EX-runrec: why the run was launched, for the run ledger (`--intent`).
     intent: crate::run_ledger::Intent,
+    // `--require-open`: refuse the launch unless its custody is Open.
+    require_open: bool,
 ) -> Result<String> {
     let source_args = args.clone();
     let (args, resolved_handles) =
@@ -54,6 +56,7 @@ pub(in crate::cli) async fn run_one_recipe(
         experiment,
         None,
         intent,
+        require_open,
     )
     .await
     .map(|(job_id, _, _)| job_id)
@@ -209,6 +212,7 @@ pub(super) async fn run_one_recipe_resolved(
     experiment: Option<String>,
     partition: Option<blut_types::partition::PartitionKey>,
     intent: crate::run_ledger::Intent,
+    require_open: bool,
 ) -> Result<(String, serde_json::Value, String)> {
     let r = lookup_recipe(reg, name)?;
     let mut plan =
@@ -247,6 +251,7 @@ pub(super) async fn run_one_recipe_resolved(
         // A `recipe run` records its run (D10).
         super::launch_options::LaunchOptions::default()
             .with_run_facts(crate::run_record::surface_facts(reg, name, intent))
+            .with_require_open(require_open)
             .resolve()?,
     )
     .await

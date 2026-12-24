@@ -413,16 +413,21 @@ mod dispatch {
             tiers.contains(&Vec::new()) && tiers.contains(&vec!["remote".to_string()]),
             "{tiers:?}"
         );
+        // An Open launch opens the tier at its Open partition
+        // (docs/EXPORT_BOUNDARY.md §10).
         let opened = backend.opened.lock().unwrap().clone();
+        let partition = "cache/custody-v2/open".to_string();
         assert_eq!(
             opened,
             vec![
-                ("mem://shared".to_string(), "cache".to_string()),
-                ("mem://shared".to_string(), "cache".to_string())
+                ("mem://shared".to_string(), partition.clone()),
+                ("mem://shared".to_string(), partition)
             ]
         );
         let tiers = backend.tiers.lock().unwrap();
-        let tier = tiers.get("mem://shared/cache").expect("the tier");
+        let tier = tiers
+            .get("mem://shared/cache/custody-v2/open")
+            .expect("the tier");
         assert!(
             !tier.list_prefix("v1/artifacts/").unwrap().is_empty(),
             "outputs were written through to it"
@@ -473,6 +478,6 @@ mod dispatch {
         plan_run(&sandbox, registry(None)).await;
         plan_run(&sandbox, registry(None)).await;
         assert_eq!(RUNS.load(Ordering::SeqCst), 1, "the second job hit");
-        assert!(remote.path().join("cache").join("v1").is_dir());
+        assert!(remote.path().join("cache/custody-v2/open/v1").is_dir());
     }
 }

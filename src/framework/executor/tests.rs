@@ -359,7 +359,12 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
     let remote_root = temp.path().join("remote");
     let cache = Arc::new(
         CacheHandle::job_local(job_dir.join("_cache"))
-            .with_remote(BlockingObjectStore::filesystem(remote_root.clone())),
+            .with_remote(BlockingObjectStore::filesystem(remote_root.clone()))
+            .with_custody(crate::custody::gate::testing::open_run(
+                crate::custody::gate::testing::RuleJudge::new(),
+                temp.path(),
+                "job",
+            )),
     );
     let mut ctx = ExecCtx::new(job_dir.clone());
     ctx.cache = cache.clone();
@@ -373,8 +378,7 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         cache: ctx.cache,
         tenant: ctx.tenant,
         custody: crate::framework::stage::LaunchCustody::given(
-            ctx.custody
-                .unwrap_or(blut_types::trust::DataClass::Internal),
+            blut_types::trust::DataClass::Internal,
         ),
         status: ctx.status,
         cancel: ctx.cancel,
@@ -495,7 +499,12 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
     let remote_root = temp.path().join("remote");
     let cache = Arc::new(
         CacheHandle::job_local(job_dir.join("_cache"))
-            .with_remote(BlockingObjectStore::filesystem(remote_root.clone())),
+            .with_remote(BlockingObjectStore::filesystem(remote_root.clone()))
+            .with_custody(crate::custody::gate::testing::open_run(
+                crate::custody::gate::testing::RuleJudge::new(),
+                temp.path(),
+                "job",
+            )),
     );
     let mut ctx = ExecCtx::new(job_dir.clone());
     ctx.cache = cache.clone();
@@ -509,8 +518,7 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         cache: ctx.cache,
         tenant: ctx.tenant,
         custody: crate::framework::stage::LaunchCustody::given(
-            ctx.custody
-                .unwrap_or(blut_types::trust::DataClass::Internal),
+            blut_types::trust::DataClass::Internal,
         ),
         status: ctx.status,
         cancel: ctx.cancel,
@@ -639,8 +647,7 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         cache: ctx.cache,
         tenant: ctx.tenant,
         custody: crate::framework::stage::LaunchCustody::given(
-            ctx.custody
-                .unwrap_or(blut_types::trust::DataClass::Internal),
+            blut_types::trust::DataClass::Internal,
         ),
         status: ctx.status,
         cancel: ctx.cancel,
@@ -972,13 +979,26 @@ impl Stage for AdvisoryGate {
 }
 impl Compatible<LamuTrainerBackend> for AdvisoryGate {}
 
-/// A context in a new directory, launched with an Internal custody (the
-/// launcher's verdict, which these tests do not judge).
+/// A context in a new directory, with no custody record: Restricted for
+/// every dispatch, which these tests do not make.
 fn fresh_ctx() -> (tempfile::TempDir, ExecCtx) {
     let td = tempfile::tempdir().unwrap();
-    let ctx =
-        ExecCtx::new(td.path().to_path_buf()).with_custody(blut_types::trust::DataClass::Internal);
+    let ctx = ExecCtx::new(td.path().to_path_buf());
     (td, ctx)
+}
+
+/// A context in a new directory whose launch was judged and recorded Open:
+/// what a dispatch to a peer or the cloud needs (docs/EXPORT_BOUNDARY.md
+/// §4.2).
+#[cfg(feature = "p2p")]
+fn open_ctx() -> (tempfile::TempDir, ExecCtx) {
+    let (td, ctx) = fresh_ctx();
+    let run = crate::custody::gate::testing::open_run(
+        crate::custody::gate::testing::RuleJudge::new(),
+        td.path(),
+        "job",
+    );
+    (td, ctx.with_run_custody(run))
 }
 
 #[tokio::test]

@@ -55,7 +55,7 @@ impl LaunchTarget {
     /// Whether this target runs the whole plan off this machine: a slurm or
     /// ray cluster, a k8s cluster, or the cloud workers. A launch whose
     /// tenant or launch custody keeps it here is refused before anything
-    /// runs (`crate::export::require_placeable`). `local` runs here, and
+    /// runs (`crate::custody::gate::require_placeable`). `local` runs here, and
     /// `p2p` places each stage by itself, keeping on this machine every
     /// stage that may not leave it.
     pub fn runs_plan_off_box(self) -> bool {
