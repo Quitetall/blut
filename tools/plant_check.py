@@ -129,6 +129,81 @@ PLANTS = [
         test="export_code_never_bypasses_the_boundary",
     ),
     Plant(
+        name="token-asks-for-a-hash-prefix",
+        why="G9, G11: a short hex token is withheld where a hash the stores hold begins with it",
+        edits=[
+            (
+                "src/export/cloud/args.rs",
+                "        Ok(db.get_run(text).map_err(refused)?.is_some() || self.judge.job_dir(text).is_some())\n",
+                "        let lower = text.to_lowercase();\n"
+                "        let hex = !lower.is_empty() && lower.bytes().all(|b| b.is_ascii_hexdigit());\n"
+                "        Ok(db.get_run(text).map_err(refused)?.is_some()\n"
+                "            || self.judge.job_dir(text).is_some()\n"
+                "            || (hex && !db.hashes_known_with_prefix(&lower).map_err(refused)?.is_empty()))\n",
+            )
+        ],
+        cwd=".",
+        args=[
+            "test",
+            "--locked",
+            "--test",
+            "export_property",
+            "--",
+            "--exact",
+            "a_short_hex_token_answers_alike_whatever_restricted_data_it_begins",
+        ],
+        test="a_short_hex_token_answers_alike_whatever_restricted_data_it_begins",
+    ),
+    Plant(
+        name="token-asks-for-a-hash-prefix-in-the-matrix",
+        why="G9: a short hex token is withheld where a hash the stores hold begins with it (matrix)",
+        edits=[
+            (
+                "src/export/cloud/args.rs",
+                "        Ok(db.get_run(text).map_err(refused)?.is_some() || self.judge.job_dir(text).is_some())\n",
+                "        let lower = text.to_lowercase();\n"
+                "        let hex = !lower.is_empty() && lower.bytes().all(|b| b.is_ascii_hexdigit());\n"
+                "        Ok(db.get_run(text).map_err(refused)?.is_some()\n"
+                "            || self.judge.job_dir(text).is_some()\n"
+                "            || (hex && !db.hashes_known_with_prefix(&lower).map_err(refused)?.is_empty()))\n",
+            )
+        ],
+        cwd="crates/blut-web",
+        args=MATRIX + ["every_surface_answers_a_and_b_as_open_only_world_o"],
+        test="every_surface_answers_a_and_b_as_open_only_world_o",
+    ),
+    Plant(
+        name="diff-input-placeholder",
+        why="G9: the run diff shows a withheld input as a placeholder, and an edge's input whose output is withheld",
+        edits=[
+            (
+                "src/export/cloud/diff.rs",
+                "        if judge.admit_hash(&output)?.is_none() {\n            continue;\n        }\n",
+                "        let _ = output;\n",
+            )
+        ],
+        cwd="crates/blut-web",
+        args=MATRIX + ["the_run_diff_answers_a_and_b_as_world_o"],
+        test="the_run_diff_answers_a_and_b_as_world_o",
+    ),
+    Plant(
+        name="local-walker-inside-a-macro",
+        why="G13: a cloud builder calls a local walker inside a macro",
+        edits=[
+            (
+                "src/export/cloud/graph.rs",
+                "pub fn build<J: Judge>(judge: &J, q: &str) -> Result<Found<Graph>> {\n",
+                "pub fn build<J: Judge>(judge: &J, q: &str) -> Result<Found<Graph>> {\n"
+                "    let _ = vec![judge\n"
+                "        .lineage()\n"
+                "        .graph_upstream(crate::lineage_db::LocalOnly::box_owner(), q)];\n",
+            )
+        ],
+        cwd="crates/blut-web",
+        args=MATRIX + ["export_code_never_bypasses_the_boundary"],
+        test="export_code_never_bypasses_the_boundary",
+    ),
+    Plant(
         name="route-outside-the-table",
         why="a route registered beside the table, not in it",
         edits=[
@@ -166,6 +241,36 @@ PLANTS = [
             "post_jobs_passes_require_open_and_maps_the_refusal_to_403",
         ],
         test="post_jobs_passes_require_open_and_maps_the_refusal_to_403",
+    ),
+    Plant(
+        name="plan-run-require-open-dropped",
+        why="the GUI hands a plan run to the CLI without --require-open",
+        edits=[
+            (
+                "crates/blut-web/src/gui/run/mod.rs",
+                "    args.push(crate::REQUIRE_OPEN.into());\n    args\n",
+                "    args\n",
+            )
+        ],
+        cwd="crates/blut-web",
+        args=MATRIX
+        + ["every_launch_surface_refuses_every_form_and_an_unknown_reference"],
+        test="every_launch_surface_refuses_every_form_and_an_unknown_reference",
+    ),
+    Plant(
+        name="require-open-dropped-in-the-matrix",
+        why="the web hands a launch to the CLI without --require-open (matrix)",
+        edits=[
+            (
+                "crates/blut-web/src/lib.rs",
+                "        .arg(args.to_string())\n        .arg(REQUIRE_OPEN)\n",
+                "        .arg(args.to_string())\n",
+            )
+        ],
+        cwd="crates/blut-web",
+        args=MATRIX
+        + ["every_launch_surface_refuses_every_form_and_an_unknown_reference"],
+        test="every_launch_surface_refuses_every_form_and_an_unknown_reference",
     ),
     Plant(
         name="node-start-gate-removed",
