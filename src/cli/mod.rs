@@ -656,9 +656,14 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             ensure_resume_registry_snapshot(&marker, &args)?;
             let r = recipe::lookup_recipe(reg, &marker.name)?;
             let plan = (r.compile_fn)(args.clone()).map_err(|e| anyhow!("recipe compile: {e}"))?;
-            let tenant_admission =
-                crate::broker::tenant_quota::TenantAdmission::prepare(tenant.clone())
-                    .map_err(|e| anyhow!("tenant admission: {e}"))?;
+            let tenant_admission = recipe::launch_tenant_admission(
+                &marker.name,
+                &plan,
+                launch_target,
+                &launch,
+                tenant.clone(),
+            )
+            .await?;
             let snapshot = tenant_admission.snapshot();
             let declared = plan.max_declared_envelope();
             let admitted_workers =

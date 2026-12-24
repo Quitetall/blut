@@ -90,6 +90,17 @@ cpu = true
   and a `cpu=` above the machine's cores is not an error. Memory permits
   are unchanged: they are the job's own reserved budget (`--memory`, the
   tenant reservation), not the host's capacity.
+- **The launch-wide RAM gates follow the ram switch.** A launch whose class
+  does not gate ram is never held or refused for the box's free RAM
+  (`MemAvailable`) at that instant: its executor memory budget is the
+  tenant's share of the box (`MemTotal` less the 6 GiB floor), and only a
+  footprint larger than the box less the floor is refused. A class that
+  gates ram is held on `free_ram` within `--wait` (GENERAL_RUNNER.md section
+  13). Until 2026-12-24 every launch on the queue was gated on its free RAM:
+  the trace13 bake-off of 2026-12-20 had jobs p11 to p13 exit 1 ("effective
+  RAM ceiling 0.000 GiB (tenant 56.554 GiB, live 0.000 GiB)") because the
+  jobs started before them held the box (1.5 GiB free), and #309 then held
+  them instead, a limit the default does not set.
 - **Replaying a trace**: `blut queue simulate` replays a trace whose
   recorded `[queue]` table has no `admission` key with cpu and ram gated,
   which is what the host that recorded it did. `--config` replays under
