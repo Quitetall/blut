@@ -857,6 +857,37 @@ async fn plan_run_is_judged_in_the_workspace() {
     assert_eq!(left, 0, "a refused launch left files");
 }
 
+/// AL-W3: a plan with a key twice in one object has no one reading. The
+/// judge's parser keeps the last value (here a number), while the first
+/// names a clinical record, so the plan is refused (403) before anything
+/// is copied or started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_run_refuses_a_plan_with_a_key_twice() {
+    let fx = fixture();
+    std::fs::write(fx.root.join("release"), "").unwrap();
+    let ward = clinical_path();
+    std::fs::create_dir_all(ward.parent().unwrap()).unwrap();
+    std::fs::write(&ward, "0").unwrap();
+    let text = template_plan(json!({"data": ward.display().to_string(), "datb": 1}))
+        .replace("\"datb\"", "\"data\"");
+    assert!(text.contains("\"data\":1"), "{text}");
+    std::fs::write(fx.workspace.join("plans").join("twice.json"), &text).unwrap();
+    for dry_run in [false, true] {
+        let body = json!({
+            "path": "plans/twice.json",
+            "sha256": sha256_hex(text.as_bytes()),
+            "dry_run": dry_run,
+        });
+        let (status, answer) = run(&fx, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{dry_run}: {answer}");
+        assert_eq!(answer, json!({"error": LAUNCH_REFUSED}));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fx.spawned(), "a refused launch started the CLI");
+    let left = std::fs::read_dir(fx.runs()).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "a refused launch left files");
+}
+
 /// The exec bridge's fake CLI: its argv to `argv`, then by the recipe it
 /// is asked for: `refused` is the CLI's own refusal of a launch that is not
 /// Open (exit 77), `slow-refused` the same refusal after 6 s (a judgement

@@ -1090,6 +1090,69 @@ async fn remote_gui_workspace_answers_are_judged() {
     assert!(served.text.contains("ward.edf"), "{}", served.text);
 }
 
+/// AL-W3: with `--allow-remote-gui`, a workspace file whose JSON holds a
+/// key twice in one object is refused. The judge's parser keeps the last
+/// value (here a number), but the answer sends the file's bytes, the first
+/// value (a clinical record's path) with them. On a loopback bind the
+/// same answer is local and served.
+#[tokio::test]
+async fn remote_gui_workspace_answers_with_a_key_twice_are_refused() {
+    let stores = clinical_stores();
+    let ward = stores.join("sources").join("ward.edf");
+    let fx = fixture();
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.workspace.join("twice.json"),
+        format!(
+            "{{\"name\":\"p\",\"nodes\":[{{\"stage\":\"s\",\"args\":{{\"data\":\"{}\",\"data\":1}}}}]}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    // The control: a file without the duplicate is served.
+    let open = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=plan.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.text);
+    let twice = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=twice.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(twice.status, StatusCode::FORBIDDEN, "{}", twice.text);
+    assert_eq!(
+        twice.text,
+        r#"{"error":"this launch reads restricted data; run it on this host's CLI"}"#
+    );
+    assert!(!twice.text.contains("ward.edf"), "{}", twice.text);
+
+    let local = workspace_app(&fx.workspace, &fx.audit, HOST);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let served = send(&local, "GET", "/api/plan/file?path=twice.json", None, here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
 /// G3: `POST /api/comfy/import` reads the workspace file it is named and
 /// answers it converted (an API-format prompt is taken as it is), so it is
 /// a workspace route: with `--allow-remote-gui` an import of a workflow
