@@ -69,10 +69,8 @@ pub fn lru_prune_protected(
             .get(entry.key)
             .ok()
             .flatten()
-            .and_then(|bytes| {
-                deserialize_capped::<CacheRecord>(&bytes, MAX_CACHE_RECORD_BYTES).ok()
-            })
-            .filter(|record| record.version == CACHE_RECORD_VERSION)
+            .and_then(|bytes| decode_record(&bytes).ok())
+            .filter(known_version)
             .map(|record| record.content_id);
         if let Some(content_id) = content_id {
             *references.entry(content_id).or_default() += 1;

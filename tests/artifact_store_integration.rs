@@ -207,10 +207,27 @@ async fn shared_cache_rehydrates_file_and_directory_after_producer_deletion() {
         "portable ArtifactContentId is independent from the artifact logical hash"
     );
 
-    std::fs::remove_dir_all(&host_a).unwrap();
+    // Every producer path is gone: host A's stage directories and its local
+    // cache. Its custody record stays, because a remote entry is taken only
+    // while the job that wrote it is Open on this host (docs/EXPORT_BOUNDARY.md
+    // §10); once the job is gone its entry is a miss (below).
+    for entry in std::fs::read_dir(&host_a).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("custody"))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
     assert!(
-        !host_a.exists(),
-        "host A job and every producer path are gone"
+        !cold_typed.file_path.exists() && !cold_typed.directory_path.exists(),
+        "every producer path of host A's job is gone"
     );
 
     let host_b = workspace.path().join("host-b-job");
@@ -259,6 +276,21 @@ async fn shared_cache_rehydrates_file_and_directory_after_producer_deletion() {
         .next()
         .unwrap();
     assert_ne!(invocation.key.digest().to_hex(), cold_id.to_hex());
+
+    // Once the job that wrote it is gone, nothing can tell whether it is
+    // still Open: its remote entry is a miss, and the stage runs again.
+    std::fs::remove_dir_all(&host_a).unwrap();
+    let host_c = workspace.path().join("host-c-job");
+    let cache_c = Arc::new(
+        CacheHandle::job_local(host_c.join("_cache"))
+            .with_remote(remote.clone())
+            .with_custody(support::custody::open_custody(&host_c)),
+    );
+    let rerun = SequentialExecutor::execute(plan(), context(&host_c, cache_c))
+        .await
+        .unwrap();
+    assert_eq!(rerun.n_cache_hits, 0);
+    assert_eq!(RUNS.load(Ordering::SeqCst), 2, "the stage ran again");
 
     // Build a known invocation entry for direct missing/corruption assertions.
     let fault_root = workspace.path().join("fault-cache");

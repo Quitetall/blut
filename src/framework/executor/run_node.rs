@@ -775,6 +775,31 @@ pub(super) async fn run_node_with_admission(
                 rekey = true;
             }
         }
+        // A launcher that runs the plan off this machine (slurm, ray: the
+        // stage submits itself to the cluster though it is placed here)
+        // sends nothing of a job that is no longer Open (§4.1, §4.2): this
+        // gate, another node's or a spawn tightened it, or a sweep revoked
+        // it, after the launch was let through Open. The node fails rather
+        // than leave; a Restricted launch never got this far.
+        if env.launch_target.runs_plan_off_box() && !env.may_leave_box() {
+            let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+            let source = crate::broker::placement::refusal(format!(
+                "node {idx} ({stage_name}): --launcher {} runs it off this machine and its \
+                 job's custody is no longer Open; it was not run",
+                env.launch_target.as_str()
+            ));
+            env.status.emit(StageEvent::StageFailed {
+                node_idx: idx,
+                stage_name: stage_name.clone(),
+                error: source.to_string(),
+                failure: None,
+            });
+            return Err(NodeFailure::Stage {
+                idx,
+                stage: stage_name,
+                source,
+            });
+        }
         // The host is sent what it records of the origin (§4.3): the job's
         // custody and record digest as they are now, after any hold.
         ssh_run = ssh_run.map(|mut placed| {

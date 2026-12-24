@@ -363,9 +363,9 @@ fn require_open_names_the_verdict() {
             &[],
         )
     };
-    let open = judged("open", "/srv/site");
+    let mut open = judged("open", "/srv/site");
     open.require_open(true, "'r'").unwrap();
-    let restricted = judged("restricted", "/srv/ward/x");
+    let mut restricted = judged("restricted", "/srv/ward/x");
     restricted.require_open(false, "'r'").unwrap();
     let refused = restricted
         .require_open(true, "'r'")
@@ -975,6 +975,231 @@ fn a_node_env_pass_value_is_judged_as_the_node_starts() {
             entry,
             LogEntry::Tightened { reasons, .. }
                 if reasons.iter().any(|reason| reason.origin == Some(Origin::Env { name: name.clone() }))
+        )),
+        "{log:?}"
+    );
+}
+
+/// AL-L2: a spawned sub-plan was judged by its args alone: the values of
+/// the environment variables its command nodes are handed by name
+/// (`env_pass`) were never judged at admission, so a sub-plan whose node
+/// is handed a variable naming a restricted folder was admitted Open. Its
+/// environment values are judged with it, and recorded as digests.
+#[test]
+fn a_spawned_subplans_env_pass_values_are_judged() {
+    let _env = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = format!("BLUT_SPAWN_TEST_DATA_{}", uuid::Uuid::new_v4().simple());
+    // SAFETY: TEST_ENV_LOCK serializes env mutation; removed below.
+    unsafe { std::env::set_var(&name, "/srv/ward/b") };
+    let td = tempfile::tempdir().unwrap();
+    let judge = RuleJudge::new();
+    judge.restrict("/srv/ward");
+    let (_, run) = launched(
+        judge,
+        td.path(),
+        "spawn-env",
+        LaunchInputs::of_plan(&plan(vec![json!({ "lr": 1 })])),
+        None,
+    );
+    let admitted = run.admit_spawn(&plan(vec![json!({ "env_pass": [name.clone()] })]));
+    // SAFETY: as above.
+    unsafe { std::env::remove_var(&name) };
+    admitted.unwrap();
+    assert!(!run.is_open(), "the value names a restricted folder");
+    let log = log(&run, td.path());
+    assert!(
+        log.iter().any(|entry| matches!(
+            entry,
+            LogEntry::Tightened { cause: Cause::Spawn { seq: 1 }, reasons, .. }
+                if reasons.iter().any(|reason| reason.origin == Some(Origin::Env { name: name.clone() }))
+        )),
+        "{log:?}"
+    );
+    let spawn = &record::read_runtime_inputs(&td.path().join("spawn-env")).unwrap()[0].2;
+    let env = spawn
+        .inputs
+        .iter()
+        .find(|entry| entry.origin == Origin::Env { name: name.clone() })
+        .expect("the environment value is recorded");
+    assert_eq!(env.value, serde_json::Value::Null, "as its digest only");
+    assert!(env.digest.is_some());
+}
+
+/// AL-L2, second half (closed before this round, pinned here): a node whose
+/// args an optimizer rewrote to hand it one more variable by name is judged
+/// with that variable's value as it starts.
+#[test]
+fn a_delta_that_adds_an_env_pass_name_is_judged() {
+    let _env = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = format!("BLUT_DELTA_TEST_DATA_{}", uuid::Uuid::new_v4().simple());
+    // SAFETY: TEST_ENV_LOCK serializes env mutation; removed below.
+    unsafe { std::env::set_var(&name, "/srv/ward/c") };
+    let td = tempfile::tempdir().unwrap();
+    let judge = RuleJudge::new();
+    judge.restrict("/srv/ward");
+    let launch = json!({ "lr": 1 });
+    let (_, run) = launched(
+        judge,
+        td.path(),
+        "delta-env",
+        LaunchInputs::of_plan(&plan(vec![launch])),
+        None,
+    );
+    let gated = run.gate_node("0", &json!({ "lr": 1, "env_pass": [name.clone()] }));
+    // SAFETY: as above.
+    unsafe { std::env::remove_var(&name) };
+    assert_eq!(gated.unwrap(), None);
+    assert!(!run.is_open());
+}
+
+/// AL-L5, AL-L6: a restriction that committed while a launch waited
+/// between its judgement and its record revoked the launch at record time,
+/// printed Restricted, and returned the receipt all the same, so a k8s
+/// launch went on to create its plan in the cluster and a `--require-open`
+/// launch (the GUI's) ran Restricted. A launch admitted only because it was
+/// Open is refused when its record no longer is: nothing more of it is
+/// written and nothing runs. A launch that asked for neither runs on,
+/// Restricted.
+#[test]
+fn a_launch_admitted_open_is_refused_when_its_record_is_not() {
+    use crate::config::launcher::LaunchTarget;
+    let td = tempfile::tempdir().unwrap();
+    let args = json!({ "data": "/srv/site/rec.edf" });
+    let judged_in = |judge: &Arc<RuleJudge>, id: &str| {
+        JudgedLaunch::judge_by(
+            judge.clone(),
+            id,
+            &td.path().join(id),
+            &Tenant::default(),
+            LaunchInputs::of_plan(&plan(vec![args.clone()])),
+            None,
+            &[],
+        )
+    };
+    let index = crate::lineage_db::LineageDb::empty().unwrap();
+    let restrict = |judge: &Arc<RuleJudge>| {
+        judge.restrict("/srv/site");
+        judge.bump_epoch();
+    };
+    for target in [LaunchTarget::K8s, LaunchTarget::Slurm, LaunchTarget::Cloud] {
+        let judge = RuleJudge::new();
+        let id = format!("placed-{}", target.as_str());
+        let mut judged = judged_in(&judge, &id);
+        judged.require_placeable(target, "'r'").unwrap();
+        restrict(&judge);
+        let refused = judged.record_in(&index).unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!("--launcher {} cannot place 'r'", target.as_str()))
+                && refused.contains("Nothing ran"),
+            "{target:?}: {refused}"
+        );
+        assert_eq!(
+            record::effective_in(&td.path().join(&id)).unwrap(),
+            VerdictWord::Restricted
+        );
+    }
+    let judge = RuleJudge::new();
+    let mut judged = judged_in(&judge, "required");
+    judged.require_open(true, "'r'").unwrap();
+    restrict(&judge);
+    let refused = judged.record_in(&index).unwrap_err().to_string();
+    assert!(
+        refused.starts_with("'r': --require-open refuses")
+            && refused
+                .contains("custody: restricted (restricted-record; blut export why required)"),
+        "{refused}"
+    );
+    // Neither asked for: it runs on, Restricted.
+    let judge = RuleJudge::new();
+    let mut judged = judged_in(&judge, "local");
+    judged.require_open(false, "'r'").unwrap();
+    judged
+        .require_placeable(LaunchTarget::Local, "'r'")
+        .unwrap();
+    restrict(&judge);
+    judged.record_in(&index).unwrap();
+    assert!(!judged.run_custody().is_open());
+}
+
+/// AL-L7: a resume judged only the resumed plan, and its gates started from
+/// that alone: what the job's record holds beyond the plan (its launch
+/// options, HPO space, marker, spawns and deltas) was never judged again,
+/// though a restriction committed since. The resume judges everything the
+/// job recorded with the resumed plan, and its gates start from all of it.
+#[test]
+fn a_resume_judges_what_the_job_recorded_again() {
+    let td = tempfile::tempdir().unwrap();
+    let node = json!({ "lr": 1 });
+    let inputs = || {
+        let mut inputs = LaunchInputs::of_plan(&plan(vec![node.clone()]));
+        inputs.push(Origin::LaunchOptions, json!({ "data_root": "/srv/opts" }));
+        inputs
+    };
+    let resume = |judge: &Arc<RuleJudge>, id: &str| {
+        RunCustody::resume_by(
+            judge.clone(),
+            id,
+            &td.path().join(id),
+            &Tenant::default(),
+            &plan(vec![node.clone()]),
+            &[],
+        )
+        .unwrap()
+    };
+    // Restricted since the launch: the resume is Restricted.
+    let judge = RuleJudge::new();
+    let (_, launched_run) = launched(judge.clone(), td.path(), "since", inputs(), None);
+    assert!(launched_run.is_open());
+    judge.restrict("/srv/opts");
+    judge.bump_epoch();
+    let (verdict, run) = resume(&judge, "since");
+    assert!(
+        verdict
+            .reasons()
+            .iter()
+            .any(|reason| reason.origin == Some(Origin::LaunchOptions)),
+        "{verdict:?}"
+    );
+    assert!(!run.is_open());
+    // Restricted while the resumed run runs: its gates judge the launch
+    // options again.
+    let judge = RuleJudge::new();
+    launched(judge.clone(), td.path(), "during", inputs(), None);
+    let (verdict, run) = resume(&judge, "during");
+    assert_eq!(verdict, Verdict::Open);
+    judge.restrict("/srv/opts");
+    judge.bump_epoch();
+    assert_eq!(run.gate_node("0", &node).unwrap(), None);
+    assert!(!run.is_open());
+}
+
+/// AL-L8: the node-start gate read the registry's epoch before it judged
+/// the node, and added what it judged without asking again, so a
+/// restriction that committed while the node was judged (here, of one of
+/// the launch's options) let the node start Open, and no later gate judged
+/// the options again. The gate asks again as it commits, and judges
+/// everything again when the epoch moved.
+#[test]
+fn a_restriction_that_commits_while_a_node_is_judged_is_seen_before_it_starts() {
+    let td = tempfile::tempdir().unwrap();
+    let judge = RuleJudge::new();
+    let mut inputs = LaunchInputs::of_plan(&plan(vec![json!({ "lr": 1 })]));
+    inputs.push(Origin::LaunchOptions, json!({ "data_root": "/srv/opts" }));
+    let (_, run) = launched(judge.clone(), td.path(), "racing", inputs, None);
+    assert!(run.is_open());
+    judge.restrict_while_judging("/srv/opts");
+    assert_eq!(run.gate_node("0", &json!({ "lr": 2 })).unwrap(), None);
+    assert!(!run.is_open());
+    let log = log(&run, td.path());
+    assert!(
+        log.iter().any(|entry| matches!(
+            entry,
+            LogEntry::Tightened { reasons, .. }
+                if reasons.iter().any(|reason| reason.origin == Some(Origin::LaunchOptions))
         )),
         "{log:?}"
     );

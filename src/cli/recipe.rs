@@ -871,9 +871,7 @@ fn persist_launch_records(
     marker: Option<RecipeMarker>,
     run: crate::run_record::LaunchFacts<'_>,
 ) -> Result<()> {
-    let receipt = custody
-        .record()
-        .with_context(|| format!("record the custody of {job_id}"))?;
+    let receipt = launch::record_custody(custody, job_id)?;
     crate::jobs::write_experiment(job_id, experiment)
         .with_context(|| format!("persist experiment for {job_id}"))?;
     crate::jobs::write_provenance(job_id, crate::lineage_db::git_head_sha())
