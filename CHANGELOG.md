@@ -557,13 +557,23 @@ release has had.
   many edges, cost far more than they were charged: 12 nodes of 256 inputs
   and 256 outputs with two kernels each were charged 4.7% of the default
   budget and compiled in 24 s, and 16 passed every default limit. Each
-  candidate is now charged one per region plus one per port of the graph's
-  nodes and one per edge, feedback edge and invocation input, and ports are
-  found through an index of each node type's port names built once per
-  compile: the 12 nodes are refused with `SearchLimitExceeded` in 0.52 s, and
-  a fan-in of 4,096 ports compiles in 27 ms, where it took 84 ms. A search
-  that fitted the old budget may now exhaust it; raise `max_region_states`
-  for such a graph. `CompiledPlan::from_aot_bytes` checked each consumer
+  candidate after the compile's first is now charged one per region plus one
+  per port of the graph's nodes and one per edge, feedback edge and
+  invocation input, and ports are found through an index of each node type's
+  port names built once per compile: the 12 nodes are refused with
+  `SearchLimitExceeded` in 0.52 s, and a fan-in of 4,096 ports compiles in
+  27 ms, where it took 84 ms. The first candidate, which a compile with
+  nothing to search lowers alone, is charged its regions only, so any graph
+  within `max_semantic_nodes` still fits the default budget. A search that
+  fitted the old budget may now exhaust it; raise `max_region_states` for
+  such a graph. The fused kernels that may start a region at each node are
+  found once per compile, among the registered fused kernels whose first node
+  type is that node's, and each node's kernels among those for its type:
+  they were found for every kernel assignment by examining every registered
+  kernel at every node, so kernels for node types the graph does not use
+  multiplied the time per region state charged (4,000 of them made the 1,024
+  assignments of a 10-node chain 47 times slower in an unoptimized build).
+  `CompiledPlan::from_aot_bytes` checked each consumer
   port's required proof and policy labels by scanning its producer's, on
   untrusted bytes before comparing the `PlanId`: 32,000 required against
   32,000 provided, within the default `PlanLimits`, took 1.39 s per decode
@@ -574,8 +584,11 @@ release has had.
   under a wrong `PlanId`, where it took 1.70 s); bytes both malformed and
   unauthorized now get `RealmMismatch` or `UnauthorizedPlan`. The tests that
   run by default now catch conversion steps placed by matching every route
-  against every region: unit tests count a region number's uses as they
-  count identifier comparisons. Times are release builds. Plans and
+  against every region (unit tests count a region number's uses as they
+  count identifier comparisons), a port found by scanning its node type's
+  ports (unit tests count the port index's lookups, one per binding, and
+  time a node type of 65,536 ports in every build), and kernels examined
+  for every assignment. Times are release builds unless marked. Plans and
   `PlanId`s are unchanged.
 - **A ComfyUI import or export renders through a budget and works in the
   editor's slots, and a server's output names are checked for spaces,

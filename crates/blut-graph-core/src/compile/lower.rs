@@ -14,7 +14,7 @@ use super::compiler::LoweredCandidate;
 use super::contracts::conversion_port_contract;
 use super::conversion::{ConversionBudget, ConversionRequest, conversion_path};
 use super::error::CompileError;
-use super::fusion::{RegionBudget, for_each_semantic_region_candidate, fused_alternatives};
+use super::fusion::{RegionBudget, for_each_semantic_region_candidate};
 use super::ports::PortIndex;
 use super::registry::KernelRegistry;
 use crate::model::{
@@ -31,8 +31,13 @@ pub(super) struct PhysicalLowering<'a> {
     /// What lowering any candidate walks besides its regions: the ports of the
     /// graph's nodes, which its regions copy, and the graph's edges, feedback
     /// edges and invocation inputs, which it binds. Charged to the region
-    /// budget with each candidate's regions.
+    /// budget with the regions of every candidate after the compile's first.
     pub(super) walked: usize,
+    /// For each position of `order`, the fused kernels that may start a
+    /// region there (`fusion::fused_alternatives`), found once per compile:
+    /// they depend on the graph and the registry, not on the kernel
+    /// assignment.
+    pub(super) alternatives: &'a [Vec<&'a KernelDescriptor>],
     pub(super) kernels: &'a BTreeMap<NodeId, &'a KernelDescriptor>,
     pub(super) registry: &'a KernelRegistry,
     pub(super) target: Target,
@@ -90,9 +95,13 @@ pub(super) struct PhysicalSearchLimits {
 #[derive(Default)]
 pub(super) struct SearchSpent {
     /// Region states charged for candidate partitions: each candidate's
-    /// semantic regions, and what its lowering walks besides them
-    /// ([`PhysicalLowering::walked`]).
+    /// semantic regions, and, for every candidate after the first, what its
+    /// lowering walks besides them ([`PhysicalLowering::walked`]).
     pub(super) regions: usize,
+    /// Candidates charged so far. The first walks the graph once, as checking
+    /// its edges does, and is charged only its regions; a compile with no
+    /// search lowers that one alone.
+    pub(super) candidates: usize,
     /// Layout-conversion search states.
     pub(super) conversion_states: usize,
     /// Steps of the compile's loops over a graph's routes, buffers, edges and
@@ -101,8 +110,12 @@ pub(super) struct SearchSpent {
     /// Not a budget: each candidate is charged by its regions and what it
     /// walks, which is sound only while the lowering's work grows linearly
     /// with them. Tests hold it there by what no loop can leave out of the
-    /// count: the identifier and region comparisons a compile makes, and, in
-    /// an optimized build, its time.
+    /// count: the identifier and region comparisons a compile makes
+    /// (`crate::probe`), and its time. Port names are strings, which the probe
+    /// cannot count; a test holds every binding of an edge, feedback edge or
+    /// invocation input to one lookup in the port index (`PortIndex`), and
+    /// times a node type of 65,536 ports, where a scan of its ports shows in
+    /// any build.
     pub(super) work: usize,
 }
 
@@ -134,7 +147,6 @@ struct PortGroup<'a> {
 /// (`SearchLimitExceeded`) rather than returning the best of a partial one.
 pub(super) fn lower_physical_plan(
     context: PhysicalLowering<'_>,
-    fuse: bool,
     limits: PhysicalSearchLimits,
     spent: &mut SearchSpent,
 ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
@@ -144,6 +156,7 @@ pub(super) fn lower_physical_plan(
     let mut saw_compile_limit = false;
     let SearchSpent {
         regions,
+        candidates,
         conversion_states,
         work,
     } = spent;
@@ -151,13 +164,12 @@ pub(super) fn lower_physical_plan(
         searched: conversion_states,
         max_states: limits.max_conversion_states,
     };
-    let alternatives = fused_alternatives(&context, fuse, work);
     for_each_semantic_region_candidate(
         &context,
-        &alternatives,
         limits.region_candidates,
         RegionBudget {
             spent: regions,
+            candidates,
             max_regions: limits.max_region_states,
         },
         |semantic_regions| {
@@ -728,34 +740,66 @@ mod tests {
         (registry, graph)
     }
 
-    /// A candidate is charged for what lowering it walks, not only for its
-    /// regions: every port of the graph's nodes, which its regions copy, and
-    /// every edge, which it binds. Charged one per region, a search over
-    /// node types of many ports bound by many edges did far more work than it
-    /// was charged for: 16 nodes of 256 inputs and 256 outputs with two
-    /// kernels each passed every default limit.
+    /// Compile `graph` with `max_region_states`, and say what was charged and
+    /// how many candidates.
+    fn compile_charged(
+        registry: &KernelRegistry,
+        graph: &Graph,
+        max_region_states: usize,
+    ) -> (Result<crate::AuthorizedPlan, CompileError>, usize, usize) {
+        let mut spent = SearchSpent::default();
+        let plan = Compiler::new(registry, ExecutionRealm::HostStream)
+            .with_limits(CompileLimits {
+                max_region_states,
+                ..CompileLimits::default()
+            })
+            .compile_spending(graph, &mut spent);
+        (plan, spent.regions, spent.candidates)
+    }
+
+    /// A search's candidates are charged for what lowering them walks, not
+    /// only for their regions: every port of the graph's nodes, which their
+    /// regions copy, and every edge, which they bind. Charged one per region,
+    /// a search over node types of many ports bound by many edges did far
+    /// more work than it was charged for: 16 nodes of 256 inputs and 256
+    /// outputs with two kernels each passed every default limit. The first
+    /// candidate's walk is the compile's own, and is not charged.
     #[test]
     fn each_candidate_is_charged_for_the_ports_and_edges_it_walks() {
         let (count, width) = (4u32, 64usize);
         let (registry, graph) = wide_chain(count, width);
         let candidates = 1usize << count;
         let walked = count as usize * 2 * width + graph.edges.len();
-        let charged = candidates * (count as usize + walked);
-        let compile = |max_region_states| {
-            let mut spent = SearchSpent::default();
-            let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
-                .with_limits(CompileLimits {
-                    max_region_states,
-                    ..CompileLimits::default()
-                })
-                .compile_spending(&graph, &mut spent);
-            (plan, spent.regions)
-        };
-        let (plan, spent) = compile(charged);
+        let charged = candidates * count as usize + (candidates - 1) * walked;
+        let (plan, spent, lowered) = compile_charged(&registry, &graph, charged);
         assert_eq!(plan.unwrap().nodes.len(), count as usize);
+        assert_eq!(lowered, candidates);
         assert_eq!(spent, charged, "{candidates} candidates of {count} regions");
         assert_eq!(
-            compile(charged - 1).0,
+            compile_charged(&registry, &graph, charged - 1).0,
+            Err(CompileError::SearchLimitExceeded)
+        );
+    }
+
+    /// A compile with nothing to search, one kernel per node and nothing to
+    /// fuse, lowers one candidate and is charged its regions alone, so a
+    /// graph within `max_semantic_nodes` always fits the default budget.
+    /// Charged its walk too, 4,096 nodes of 128 inputs and 128 outputs, one
+    /// edge between each pair, were refused with `SearchLimitExceeded` under
+    /// the default limits, though nothing was searched.
+    #[test]
+    fn a_compile_with_one_candidate_is_charged_its_regions_alone() {
+        let (count, width) = (8u32, 128usize);
+        let (mut registry, mut graph) = wide_chain(count, width);
+        registry.kernels.remove(&KernelId(61));
+        graph.edges.retain(|edge| edge.to.port == "in0");
+        let walked = count as usize * 2 * width + graph.edges.len();
+        assert!(walked > 16 * count as usize);
+        let (plan, spent, lowered) = compile_charged(&registry, &graph, count as usize);
+        assert_eq!(plan.unwrap().nodes.len(), count as usize);
+        assert_eq!((spent, lowered), (count as usize, 1));
+        assert_eq!(
+            compile_charged(&registry, &graph, count as usize - 1).0,
             Err(CompileError::SearchLimitExceeded)
         );
     }
@@ -772,9 +816,10 @@ mod tests {
     /// written, not the steps the loops report for themselves (`work`): an
     /// index lookup costs a logarithmic number of comparisons, a scan one per
     /// element. Matching each route to its region by comparing region
-    /// numbers, once per region per route, is such a scan. A graph 64 times larger costs more comparisons per element,
-    /// by the growth of the logarithm; each of the old scans cost over four
-    /// times as many per element at this size, and more beyond it.
+    /// numbers, once per region per route, is such a scan. A graph 64 times
+    /// larger costs more comparisons per element, by the growth of the
+    /// logarithm; each of the old scans cost over four times as many per
+    /// element at this size, and more beyond it.
     #[test]
     fn compile_work_is_linear_in_the_graph() {
         let measure = |count| {
@@ -805,10 +850,10 @@ mod tests {
         );
     }
 
-    /// Wall time is the one measure no scan can skip, the loop that places
-    /// conversion steps included: it compares region numbers, not
-    /// identifiers. An unoptimized build's timings are dominated by overhead
-    /// the optimizer removes, so this runs under `cargo test --release`.
+    /// Wall time is the one measure no scan can skip, a scan of what the
+    /// probe does not count (port names, layouts, labels) included. At these
+    /// sizes an unoptimized build's timings are dominated by overhead the
+    /// optimizer removes, so this runs under `cargo test --release`.
     #[test]
     #[cfg_attr(
         debug_assertions,
@@ -838,6 +883,108 @@ mod tests {
         );
     }
 
+    /// How many distinct ports `ports` names.
+    fn distinct<'p>(ports: impl Iterator<Item = &'p PortRef>) -> u64 {
+        ports.collect::<alloc::collections::BTreeSet<_>>().len() as u64
+    }
+
+    /// Every edge, feedback edge and invocation input the compile binds finds
+    /// its port through the port index, once per binding: checking the
+    /// graph's edges, lowering each candidate, aligning and checking the
+    /// feedback edges of each kernel assignment, and lowering the selected
+    /// plan's feedback. A port name is a string, whose comparisons the probe
+    /// cannot count, so a binding that finds its port by scanning its node
+    /// type's ports, quadratic for a type with many ports bound by many
+    /// edges, would not show in `compile_work_is_linear_in_the_graph`; it
+    /// shows here, missing from the count of lookups.
+    #[test]
+    fn every_port_binding_goes_through_the_port_index() {
+        let count = 16u32;
+        let (registry, mut graph) = fan_out_chain(count);
+        // The first process's input is bound at invocation, not by an edge.
+        graph.nodes.retain(|node| node.id != NodeId(0));
+        graph.edges.retain(|edge| edge.from.node != NodeId(0));
+        graph.invocation_inputs = vec![PortRef {
+            node: NodeId(1),
+            port: "in".to_string(),
+        }];
+        let edges = graph.edges.len() as u64;
+        let edge_sources = distinct(graph.edges.iter().map(|edge| &edge.from));
+        let feedback = graph.feedback.len() as u64;
+        let feedback_sources = distinct(graph.feedback.iter().map(|edge| &edge.from));
+        let invocations = graph.invocation_inputs.len() as u64;
+        // Without fusion every edge joins two regions, and there is one
+        // kernel assignment of one candidate.
+        let mut spent = SearchSpent::default();
+        let (plan, lookups) = crate::probe::port_lookups(|| {
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .with_fusion(false)
+                .compile_spending(&graph, &mut spent)
+        });
+        assert_eq!(plan.unwrap().feedback.len(), count as usize);
+        assert_eq!(spent.candidates, 1);
+        let checked = 2 * edges + 2 * feedback + invocations;
+        let lowered = edge_sources + edges + invocations;
+        let aligned = feedback_sources + feedback;
+        let compatible = 2 * feedback;
+        let feedback_lowered = 2 * feedback;
+        assert_eq!(
+            lookups,
+            checked + lowered + aligned + compatible + feedback_lowered,
+            "ports found through the index: {checked} expected checking edges, \
+             {lowered} lowering, {aligned} aligning feedback, {compatible} \
+             checking it, {feedback_lowered} lowering it"
+        );
+    }
+
+    /// The fused kernels that may start a region at each node are found once
+    /// per compile, among those whose first node type is the node's. Found
+    /// for every kernel assignment, by examining every registered kernel at
+    /// every node, they made the registry's size a factor of the time per
+    /// region state charged: with 4,000 kernels for a node type this graph
+    /// does not use, half of them fused, its 1,024 assignments took about 14
+    /// times as long in an unoptimized build. Timed in any build: the scan
+    /// outweighs the overhead an optimizer removes.
+    #[test]
+    fn compile_time_does_not_grow_with_unrelated_kernels() {
+        let (registry, graph) = wide_chain(10, 1);
+        let mut crowded = registry.clone();
+        for index in 0..4_000u32 {
+            let length = if index % 2 == 0 { 1 } else { 2 };
+            crowded
+                .register_kernel(KernelDescriptor {
+                    id: KernelId(10_000 + index),
+                    implements: vec![
+                        NodeTypeRef {
+                            type_name: "process".to_string(),
+                            version: 1,
+                        };
+                        length
+                    ],
+                    implementation_id: ImplementationId([200; 32]),
+                    conversion: None,
+                    target: Target::Host,
+                    input_layouts: vec![Layout::Canonical],
+                    output_layouts: vec![Layout::Canonical],
+                    resources: ResourceEnvelope::bounded(64, 0, 1),
+                    determinism: Determinism::BitExact,
+                    lowering: "test.unrelated".to_string(),
+                })
+                .unwrap();
+        }
+        let nanos = |registry: &KernelRegistry| {
+            let compiler = Compiler::new(registry, ExecutionRealm::HostStream);
+            fastest(|| compiler.compile(&graph).unwrap())
+        };
+        let base = nanos(&registry);
+        let with_unrelated = nanos(&crowded);
+        std::eprintln!("ns per compile {base}, {with_unrelated} with 4,000 unrelated kernels");
+        assert!(
+            with_unrelated <= 3 * base,
+            "{with_unrelated} ns with 4,000 unrelated kernels, {base} ns without"
+        );
+    }
+
     /// The fastest of three runs of `run`, in nanoseconds.
     fn fastest<T>(mut run: impl FnMut() -> T) -> u128 {
         (0..3)
@@ -854,13 +1001,14 @@ mod tests {
     /// not a scan of them: binding each of `width` edges to its ports by scan
     /// cost `width` comparisons each, in `verify_edges` and in every
     /// candidate's lowering. Port names are strings, which `crate::probe`
-    /// does not count, so this is timed, under `cargo test --release`; the
-    /// widths are large enough that one scan, wherever it is, shows.
+    /// does not count, so besides the count of index lookups
+    /// (`every_port_binding_goes_through_the_port_index`), which a scan
+    /// added beside a lookup would not change, this is timed. It runs in any
+    /// build: at 65,536 ports one scan, wherever it is, outweighs what an
+    /// optimizer removes. Unoptimized, a scan per edge in the lowering and in
+    /// `verify_edges` cost 75 and 590 microseconds per port at 4,096 and
+    /// 65,536 ports; through the index, 20 to 36 at either width.
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "times an optimized build; run with cargo test --release"
-    )]
     fn compile_time_is_linear_in_a_node_types_ports() {
         let nanos_per_port = |width: usize| {
             let (registry, graph) = wide_fan_in(width);

@@ -12,6 +12,7 @@ use super::contracts::{
 };
 use super::error::CompileError;
 use super::feedback::{align_feedback_layouts, feedback_physical_compatible, lower_feedback};
+use super::fusion::{FusionScope, fused_alternatives};
 use super::identity::{hash_graph, hash_plan};
 use super::lower::{PhysicalLowering, PhysicalSearchLimits, SearchSpent, lower_physical_plan};
 use super::passes::{propagate_contracts, topological_order};
@@ -20,7 +21,7 @@ use super::registry::KernelRegistry;
 use super::subgraph::{SubgraphBudget, validate_subgraph_lowering, validate_subgraph_path};
 use crate::model::{
     AuthorizedPlan, BufferPlan, CompiledNode, CompiledPlan, ExecutionRealm, Graph, GraphId,
-    KernelDescriptor, KernelId, NodeDescriptor, NodeId, NodeTypeRef, PlanId, StateScope, Target,
+    KernelDescriptor, KernelId, NodeDescriptor, NodeId, PlanId, StateScope, Target,
 };
 
 pub struct Compiler<'a> {
@@ -42,20 +43,32 @@ pub struct CompileLimits {
     /// candidate lowering.
     pub max_conversion_states: usize,
     /// Region states charged, summed over every candidate lowering. Each
-    /// candidate costs one per semantic step it would have, plus one per port
-    /// the graph's nodes declare and one per edge, feedback edge and
-    /// invocation input of the graph: what lowering it walks. Its regions copy
-    /// their node types' ports, at most every port of the graph's nodes; it
-    /// binds every edge and invocation input, each to a port found through an
-    /// index built once per compile; and its kernel assignment aligns every
-    /// feedback edge. Lowering a candidate therefore takes time linear in what
-    /// it is charged, up to a logarithmic factor. A region stands for at most
-    /// as many nodes as the longest registered fused kernel implements, and
-    /// copies only what the registry declares for its kernel and node types
-    /// (names, port contracts, the lowering), never an instance's
-    /// configuration, which only the selected plan receives. So this bounds
-    /// the search's work by what it charges, with the registry's fused kernels
-    /// and port contracts as the only other factor.
+    /// candidate costs one per semantic step it would have. Every candidate
+    /// after the compile's first also costs one per port the graph's nodes
+    /// declare and one per edge, feedback edge and invocation input of the
+    /// graph: what lowering it walks. Its regions copy their node types'
+    /// ports, at most every port of the graph's nodes; it binds every edge
+    /// and invocation input, each to a port found through an index built once
+    /// per compile; and its kernel assignment aligns every feedback edge. The
+    /// first candidate's walk is not charged: like checking the graph's edges
+    /// before the search, it is done once per compile, and `max_semantic_nodes`
+    /// and the ports of the registry's node types bound it (each input port
+    /// is bound at most once). A compile with no search (one kernel per node,
+    /// nothing to fuse) is charged its regions alone, at most one per node, so
+    /// any graph within `max_semantic_nodes` fits a budget at least as large.
+    ///
+    /// Lowering a candidate takes time linear in its regions and its walk, up
+    /// to a logarithmic factor, which for every candidate after the first is
+    /// what it is charged. A region stands for at most as many nodes as the
+    /// longest registered fused kernel implements, and copies only what the
+    /// registry declares for its kernel and node types (names, port
+    /// contracts, the lowering), never an instance's configuration, which
+    /// only the selected plan receives. The fused kernels that may start a
+    /// region at each node are found once per compile, among the registered
+    /// fused kernels whose first node type is that node's. So this bounds the
+    /// search's work by what it charges, with the registry's declarations
+    /// (how many nodes its fused kernels implement, its node types' port
+    /// contracts) as the only other factor.
     pub max_region_states: usize,
     pub max_semantic_nodes: usize,
     /// Labels in the graph's own contract: its `required_proofs` and `policy`
@@ -449,31 +462,36 @@ impl<'a> Compiler<'a> {
         nodes: &BTreeMap<NodeId, &crate::model::NodeInstance>,
         target: Target,
     ) -> Result<BTreeMap<NodeId, Vec<&KernelDescriptor>>, CompileError> {
+        // The registry's single-node kernels for the target, by the node type
+        // they implement: each node examines its own type's kernels, not
+        // every registered kernel.
+        let mut by_type: BTreeMap<(&str, u32), Vec<&KernelDescriptor>> = BTreeMap::new();
+        for kernel in self.registry.kernels.values() {
+            if let [implemented] = kernel.implements.as_slice()
+                && kernel.target == target
+            {
+                by_type
+                    .entry((implemented.type_name.as_str(), implemented.version))
+                    .or_default()
+                    .push(kernel);
+            }
+        }
         let mut candidates = BTreeMap::new();
         for node_id in order {
             let node = nodes[node_id];
-            let mut node_candidates: Vec<_> = self
+            let descriptor = self
                 .registry
-                .kernels
-                .values()
+                .descriptors
+                .get(&(node.descriptor.clone(), node.descriptor_version))
+                .expect("descriptor was verified");
+            let mut node_candidates: Vec<_> = by_type
+                .get(&(node.descriptor.as_str(), node.descriptor_version))
+                .into_iter()
+                .flatten()
+                .copied()
                 .filter(|kernel| {
-                    kernel.implements.as_slice()
-                        == [NodeTypeRef {
-                            type_name: node.descriptor.clone(),
-                            version: node.descriptor_version,
-                        }]
-                        && kernel.target == target
-                        && kernel.determinism
-                            <= self.registry.descriptors
-                                [&(node.descriptor.clone(), node.descriptor_version)]
-                                .determinism
-                        && descriptor_layouts_compatible(
-                            self.registry
-                                .descriptors
-                                .get(&(node.descriptor.clone(), node.descriptor_version))
-                                .expect("descriptor was verified"),
-                            kernel,
-                        )
+                    kernel.determinism <= descriptor.determinism
+                        && descriptor_layouts_compatible(descriptor, kernel)
                 })
                 .collect();
             node_candidates.sort_by_key(|kernel| {
@@ -503,11 +521,28 @@ impl<'a> Compiler<'a> {
     ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
         let target = self.realm.target();
         let candidates = self.kernel_candidates(order, instances, target)?;
+        // Which fused kernels may start a region at each node depends on the
+        // graph and the registry, not on the kernel assignment: found once.
+        let alternatives = if self.fuse {
+            fused_alternatives(
+                &FusionScope {
+                    graph,
+                    order,
+                    descriptors,
+                    registry: self.registry,
+                    target,
+                },
+                &mut spent.work,
+            )
+        } else {
+            alloc::vec![Vec::new(); order.len()]
+        };
         // What lowering a candidate walks besides its regions, charged with
-        // them (`CompileLimits::max_region_states`): its regions copy their
-        // node types' ports, which are at most every port of the graph's
-        // nodes, and it binds every edge and invocation input; the assignment
-        // it belongs to then aligns every feedback edge. A sum too large to
+        // the regions of every candidate after the first
+        // (`CompileLimits::max_region_states`): its regions copy their node
+        // types' ports, which are at most every port of the graph's nodes,
+        // and it binds every edge and invocation input; the assignment it
+        // belongs to then aligns every feedback edge. A sum too large to
         // count exceeds any budget.
         let walked = order
             .iter()
@@ -567,11 +602,11 @@ impl<'a> Compiler<'a> {
                     descriptors,
                     ports,
                     walked,
+                    alternatives: &alternatives,
                     kernels: &assignment,
                     registry: self.registry,
                     target,
                 },
-                self.fuse,
                 PhysicalSearchLimits {
                     region_candidates: region_limit,
                     max_region_states: self.limits.max_region_states,

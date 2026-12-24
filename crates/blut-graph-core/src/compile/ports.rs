@@ -64,6 +64,11 @@ impl<'a> PortIndex<'a> {
     }
 
     fn of(&self, node: NodeId, port: &str) -> Result<&TypePorts<'a>, CompileError> {
+        // Unit tests count each port found here (`crate::probe`), and hold a
+        // compile to one lookup per binding: a binding that scans its node
+        // type's ports instead is missing from the count.
+        #[cfg(test)]
+        crate::probe::looked_up_port();
         self.of_node
             .get(&node)
             .map(|position| &self.types[*position])
