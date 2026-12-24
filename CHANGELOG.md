@@ -581,6 +581,37 @@ release has had.
   for another and could not fake its extension; neither held, and it is
   corrected. No shipped binary was affected by the Windows path:
   blut-web is built for Linux only.
+- **A ComfyUI output name's ends are judged by what shows of them, and an
+  export holds no copy of the plan (blut-web GUI).** The entry above refused
+  a space at either end of a plain name by its first and last characters
+  only, so a space followed by a variation selector or a joiner, which
+  draws nothing, passed: a server could list `a.png \u{fe0f}` (or
+  `a.png\u{a0}\u{200d}`, `\u{200c} a.png`) beside `a.png` for one node,
+  and `comfy run` fetched both into one folder, since the look-alike key
+  dropped the selector and kept the space. A name made only of such
+  characters (`\u{fe0f}`) passed too, and one starting with one
+  (`\u{200d}.png`, shown as `.png`). Now the rules for a name's ends (not
+  empty, no leading `-`, no blank at either end, no trailing `.`, no
+  Windows device name) hold for what shows of it, the name without the
+  joiners and selectors it keeps, and a joiner or selector may not start a
+  name. The Braille blank (U+2800) and the musical null notehead (U+1D159)
+  draw blank space and are neither whitespace nor default-ignorable, so
+  nothing took them: they now count as a space, at a name's ends (refused:
+  `a.png\u{2800}`) and in the look-alike key (`a b.png` and
+  `a\u{2800}b.png` of one node are refused together). And `POST
+  /api/comfy/export` and `blut-web comfy export` made a `serde_json::Value`
+  copy of the whole plan, held to the end, and one of the node, to read
+  their fields, before the prompt was measured: a body of a file and 64 KiB
+  could hold its bulk in an argument the prompt does not use, or in an
+  expansion, and be held as three `Value` trees, the parsed plan and two
+  copies (a plan holding 200,000 numbers: 12.8 MB held by the export beyond
+  the plan, 392 bytes now, `tests/gui_comfy_memory.rs`). The fields and
+  knobs are now read from the typed plan, each by name, so a field added to
+  `PlanSpec` or `SpecNode` does not compile until export refuses it. The
+  path checks are tested where they are made (each output's folder and file
+  one entry inside `--out`); a test of a drive in a name (`C:evil.exe`) is
+  compiled for Windows and runs only there, since no CI job runs blut-web's
+  tests on Windows.
 - **The export backstop replaces what it missed, and keeps what it must
   not replace.** `redact` and `scrub` now replace a withheld registry
   record's path or name where spaces or delimiters are in it
@@ -1162,8 +1193,10 @@ release has had.
   spelling, emoji sequences such as the astronaut), the variation
   selectors, the Mongolian selectors and vowel separator, and the
   combining grapheme joiner. A plain name can still look like another
-  (letters of two scripts, or a joiner where it changes nothing); the entry
-  below narrows that.
+  (letters of two scripts, or a joiner where it changes nothing); the
+  entries "A ComfyUI import or export renders through a budget" and "A
+  ComfyUI output name's ends are judged by what shows of them", at the top
+  of this section, narrow that.
 - **A ComfyUI server's answer costs `comfy run` and `object-info` its bytes,
   not a hundred times them (blut-web GUI).** The client parsed every answer
   of up to 64 MiB into a `serde_json::Value`, which for many small values

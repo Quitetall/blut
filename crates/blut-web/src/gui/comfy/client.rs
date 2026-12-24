@@ -16,14 +16,14 @@
 //! 3. `GET /view?filename&subfolder&type` for each output file, into
 //!    `<out>/<node id>/<file name>`. The server is not trusted for names:
 //!    every node must be one of the prompt's and every file name a plain base
-//!    name ([`is_plain_name`]: no path, no leading `-`, no leading or
-//!    trailing space, no trailing `.`, no Windows device name, no character
-//!    that reorders text or only hides), no two names of a node may look
-//!    alike ([`look_alike_key`]), and each path must be one entry in its
-//!    folder, all checked before the first file is fetched. Nor for
-//!    amounts: one run fetches at most [`Limits::max_files`] files (also
-//!    checked before the first) and [`Limits::max_bytes`] bytes over all of
-//!    them.
+//!    name ([`is_plain_name`]: no path, no character that reorders text or
+//!    only hides, and, in what shows of it, no leading `-`, no blank at
+//!    either end, no trailing `.`, no Windows device name), no two names of
+//!    a node may look alike ([`look_alike_key`]), and each path must be one
+//!    entry in its folder, all checked before the first file is fetched.
+//!    Nor for amounts: one run fetches at most [`Limits::max_files`] files
+//!    (also checked before the first) and [`Limits::max_bytes`] bytes over
+//!    all of them.
 //! 4. `<out>/comfy-result.json` ([`RESULT_SCHEMA`]): the server, the prompt
 //!    id, and each file with its size and SHA-256.
 //!
@@ -1616,17 +1616,7 @@ async fn fetch(
     max_bytes: u64,
     made: &mut Made,
 ) -> Result<Vec<FetchedFile>, RunError> {
-    // Every path, checked to be one entry in its folder before anything is
-    // made: the names passed `is_plain_name` already, and this holds however
-    // the system reads them.
-    let paths = wanted
-        .iter()
-        .map(|output| {
-            let dir = child(out, &output.node)?;
-            let to = child(&dir, &output.filename)?;
-            Ok((dir, to))
-        })
-        .collect::<Result<Vec<_>, RunError>>()?;
+    let paths = output_paths(&wanted, out)?;
     made.create_dirs(out)?;
     let mut budget = Budget::new(max_bytes);
     let mut files = Vec::with_capacity(wanted.len());
@@ -1650,6 +1640,21 @@ async fn fetch(
         });
     }
     Ok(files)
+}
+
+/// Where each of the `wanted` outputs goes in `out`: its node's folder and
+/// its file, each checked to be one entry in its folder before anything is
+/// made. The names passed `is_plain_name` already, and this holds however
+/// the system reads them.
+fn output_paths(wanted: &[Output], out: &Path) -> Result<Vec<(PathBuf, PathBuf)>, RunError> {
+    wanted
+        .iter()
+        .map(|output| {
+            let dir = child(out, &output.node)?;
+            let to = child(&dir, &output.filename)?;
+            Ok((dir, to))
+        })
+        .collect()
 }
 
 /// `parent` joined with `name`, when that is one entry inside `parent`;
@@ -1739,6 +1744,77 @@ mod tests {
         }
         let https = ServerUrl::parse("https://x").unwrap_err();
         assert!(https.contains("Q6"), "{https}");
+    }
+
+    /// An output of `node` named `filename`, as a server lists it.
+    fn output(node: &str, filename: &str) -> Output {
+        Output {
+            node: node.into(),
+            filename: filename.into(),
+            subfolder: String::new(),
+            kind: "output".into(),
+        }
+    }
+
+    /// Each output's folder and file are one entry inside `--out` and inside
+    /// that folder, or the run is refused before anything is made. The check
+    /// is on the joined path, so it holds for a name the system reads as more
+    /// than one entry even if a plain name let one through. Here such names
+    /// are `..`, `a/b` and an absolute path, which a plain name refuses; on
+    /// Windows a drive (`C:x`) is one too, tried in the test below.
+    #[test]
+    fn each_output_path_is_one_entry_in_its_folder() {
+        let out = Path::new("outputs");
+        let paths = output_paths(&[output("9", "a.png"), output("12", "b c.png")], out).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                (out.join("9"), out.join("9").join("a.png")),
+                (out.join("12"), out.join("12").join("b c.png")),
+            ]
+        );
+        for (node, filename) in [
+            ("..", "a.png"),
+            (".", "a.png"),
+            ("a/b", "a.png"),
+            ("/etc", "a.png"),
+            ("", "a.png"),
+            ("9", ".."),
+            ("9", "x/../../y"),
+            ("9", "/etc/passwd"),
+            ("9", ""),
+        ] {
+            let err =
+                output_paths(&[output("9", "ok.png"), output(node, filename)], out).unwrap_err();
+            let shown = err.to_string();
+            assert!(
+                matches!(err, RunError::Protocol(_)),
+                "{node:?} {filename:?}"
+            );
+            assert!(shown.contains("is not one entry inside"), "{shown}");
+        }
+    }
+
+    /// On Windows a name with a drive (`C:x`) joins to a path on that drive,
+    /// outside `--out`: a plain name has no `:` there, and the joined path is
+    /// refused too. Run only on Windows, where `Path` reads a drive.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_drive_in_an_output_name_is_refused_twice() {
+        let out = Path::new("outputs");
+        for (node, filename) in [("C:", "a.png"), ("9", "C:evil.exe"), ("9", "C:")] {
+            assert!(
+                output_paths(&[output(node, filename)], out).is_err(),
+                "{node:?} {filename:?}"
+            );
+            assert!(
+                !is_plain_name(node) || !is_plain_name(filename),
+                "{node:?} {filename:?}"
+            );
+        }
+        for name in ["a.png:x", "12:3", "x::$DATA"] {
+            assert!(!is_plain_name(name), "{name:?}");
+        }
     }
 
     #[test]

@@ -354,6 +354,47 @@ fn a_prompt_too_deep_to_render_is_refused_holding_no_more_than_a_file_of_its_tex
     );
 }
 
+/// An export judges the plan it is given without copying it: its fields and
+/// a node's knobs are read from the typed plan. It made a `serde_json::Value`
+/// copy of the whole plan, held to the end, and one of the node, before the
+/// prompt was measured; a body of a file and more can hold its bulk in an
+/// argument the prompt does not use or in another field of the plan, so
+/// one export held about three times what parsing the body does.
+#[test]
+fn an_export_holds_no_copy_of_the_plan() {
+    let bulk = Value::Array(vec![json!(0); 200_000]);
+    let prompt = json!({"9": {"class_type": "SaveImage", "inputs": {}}});
+    for (field, plan) in [
+        (
+            "args.bulk",
+            json!({"name": "bulk", "nodes": [
+                {"stage": COMFY_STAGE, "args": {"prompt": prompt, "bulk": bulk}}
+            ]}),
+        ),
+        (
+            "expansions",
+            json!({"name": "bulk", "nodes": [
+                {"stage": COMFY_STAGE, "args": {"prompt": prompt}}
+            ], "expansions": [
+                {"parent": 0, "template": {"name": "each", "nodes": [{"stage": "x", "args": bulk}]}}
+            ]}),
+        ),
+    ] {
+        let plan: PlanSpec = serde_json::from_value(plan).unwrap();
+        let (copy, copying) = peak_during(|| serde_json::to_value(&plan).unwrap());
+        drop(copy);
+        let (exported, peak) = peak_during(|| convert::export(&plan));
+        let problems = exported.unwrap_err();
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert_eq!(problems[0].field.as_deref(), Some(field), "{problems:#?}");
+        println!("{field}: export held {peak} bytes at once; a copy of the plan is {copying}");
+        assert!(
+            copying > 4 << 20 && peak < copying / 16,
+            "{field}: export held {peak} bytes at once; a copy of the plan is {copying}"
+        );
+    }
+}
+
 // ── what a server's answers hold ────────────────────────────────────
 
 /// The bytes of each answer below: more than a real answer of its kind

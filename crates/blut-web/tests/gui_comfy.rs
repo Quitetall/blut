@@ -2195,11 +2195,45 @@ async fn a_servers_file_name_with_a_space_at_an_end_a_trailing_dot_or_a_device_i
     }
 }
 
+/// A file name from the server whose ends an invisible character hides (a
+/// space, then a variation selector or a joiner that draws nothing), that
+/// starts or ends with a blank that is not whitespace (the Braille blank),
+/// or that starts with a joiner or selector, which joins or selects nothing
+/// there (`\u{200d}.png` shows as `.png`, `\u{fe0f}` as nothing), is not a
+/// plain name: the run is refused before any file is fetched. Each was
+/// fetched before, beside the name it looks like.
+#[tokio::test]
+async fn a_servers_file_name_whose_end_an_invisible_character_or_a_blank_hides_is_refused() {
+    for name in [
+        "lighthouse_00001_.png \u{fe0f}",
+        "lighthouse_00001_.png\u{a0}\u{200d}",
+        "lighthouse_00001_.png \u{34f}",
+        "\u{200c} lighthouse_00001_.png",
+        "\u{fe0f}\u{3000}lighthouse_00001_.png",
+        "lighthouse_00001_.png\u{2800}",
+        "\u{2800}lighthouse_00001_.png",
+        "\u{200d}.png",
+        "\u{fe0f}",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("outputs");
+        let (ran, views) = run_naming(&["lighthouse_00001_.png", name], &out).await;
+        let err = ran.unwrap_err();
+        let shown = err.to_string();
+        assert!(matches!(err, RunError::Protocol(_)), "{name:?}: {shown}");
+        assert!(shown.contains("not a plain file name"), "{shown}");
+        assert!(!unsafe_on_a_terminal(&shown), "{shown:?}");
+        assert_eq!(views, 0, "{name:?}");
+        assert!(!out.exists(), "{name:?}");
+    }
+}
+
 /// Two outputs of one node whose names differ only in the invisible
 /// characters a plain name keeps (a joiner, a variation selector, the
-/// combining grapheme joiner, a Mongolian selector) or in which space they
-/// use would sit in one folder looking the same: the run is refused before
-/// any file is fetched. Each pair was fetched before, as two files.
+/// combining grapheme joiner, a Mongolian selector) or in which blank they
+/// use (a space, a no-break space, the Braille blank) would sit in one
+/// folder looking the same: the run is refused before any file is fetched.
+/// Each pair was fetched before, as two files.
 #[tokio::test]
 async fn two_outputs_of_a_node_whose_names_look_the_same_are_refused() {
     for (first, second) in [
@@ -2210,6 +2244,8 @@ async fn two_outputs_of_a_node_whose_names_look_the_same_are_refused() {
         ("x.png", "x\u{180b}.png"),
         ("x.png", "x.png\u{e0100}"),
         ("a b.png", "a\u{a0}b.png"),
+        ("a b.png", "a\u{2800}b.png"),
+        ("a b.png", "a \u{fe0f}b.png"),
         ("\u{2764}\u{fe0f}.png", "\u{2764}.png"),
     ] {
         let dir = tempfile::tempdir().unwrap();
