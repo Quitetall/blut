@@ -167,8 +167,74 @@ A **shell script** is a command node's `shell` field, and each entry of an
 holds a command list a program could hand to a shell (a `;`, `&`, `|`, line
 break, backquote or `$(`: `sbatch --wrap 'cd x; cat y'`). Any other `argv`
 entry is exec'd as it is: it is shell-unquoted, and may hold shell operators,
-but the script rules (the unbalanced quote, `cd`, variables and `?` below)
-do not apply to it.
+but the script rules (the unbalanced quote and the script grammar below) do
+not apply to it.
+
+**The script grammar.** A shell script is judged only when every form of it
+parses into a narrow grammar (`custody::shell::script`). The grammar is an
+allowlist: whatever it does not name is outside it, and a script with
+anything outside it is unjudgeable. It holds:
+
+- commands separated by `;`, `&`, `&&`, `||`, `|`, `|&` and line breaks,
+  each a list of words and redirections: `>`, `>>`, `<`, `>|`, `<>`, `&>`
+  and `&>>`, with a descriptor before them or not, then a target word; and
+  `>&N`, `<&N` and `>&-`;
+- words made of unquoted characters, `'…'`, `"…"` (holding only `$NAME`,
+  `${NAME}` and the escapes ``\$ \` \" \\``), a backslash-escaped character,
+  and `$NAME` or `${NAME}`;
+- leading `NAME=word` and `NAME+=word` assignments, and `export` of
+  `NAME=word` or `NAME`, for a `NAME` the shell does not read itself (`IFS`,
+  `HOME`, `PWD`, `OLDPWD`, `CDPATH`, `ENV`, `SHELLOPTS`, `GLOBIGNORE`,
+  `POSIXLY_CORRECT`, `PS4`, `PROMPT_COMMAND`, `FPATH`, `HISTFILE`, every
+  `BASH…`);
+- the reserved words `!`, `time`, `if`, `then`, `else`, `elif`, `while`,
+  `until` and `do` before a command, `fi` and `done` alone, and `set` with
+  the flags `e`, `u`, `x`, `v`, `f` and `C` and `-o` of `errexit`,
+  `nounset`, `pipefail`, `xtrace`, `verbose`, `noclobber` or `noglob` only
+  (`set -euo pipefail`).
+
+Outside it, among others:
+
+- an unquoted glob (`*`, `?`, `[`, `]`), brace (`{a,b}`), parenthesis (a
+  subshell, a function), `~`, `#`, or `!` inside a word (`!`, `[`, `]`,
+  `[[` and `]]` alone are words: `[ -e go ]`); a backquote, `$(`
+  and any other `$` form; a here-document or here-string; process
+  substitution; `;;`;
+- `cd`, `pushd`, `popd`, `chdir`, `source`, `eval`, `exec`, `command` and
+  `builtin` anywhere in the script, in any quoting (`c'd'`, `"c"d`, `\cd`),
+  since any word may be a command to a program that hands it to a shell;
+- as a command, `.` and each builtin that binds a variable, runs code or
+  changes the shell (`declare`, `typeset`, `local`, `readonly`, `read`,
+  `mapfile`, `readarray`, `getopts`, `let`, `unset`, `alias`, `unalias`,
+  `for`, `select`, `case`, `function`, `coproc`, `trap`, `shopt`,
+  `enable`, `hash`, and `fc` and `history`, which re-run a command edited),
+  `printf -v`, `wait -p` and `export` with a flag;
+- a word that binds a name it computes: a `$NAME` before its first `=`
+  (`env $N=…`, `declare "$N=…"`);
+- after a program that hands its arguments to a shell (those that make an
+  `argv` a script, above), any later word that is one of those commands,
+  or later words whose text, read as a script from any word on where the
+  shell's command may begin, falls outside the grammar
+  (`ssh h cd /x \; cat y`, `watch . f`, `ssh h printf -v "$N" x`), and more
+  than 128 such words.
+
+A command that runs a script may not set a variable the shell reads itself
+(those above) through its `env` or `env_pass` (`"env": {"BASH_ENV": …}`).
+Each quoted part of a word is read as a script of its own as well, since a
+program may hand it to a shell (`sh -c 'cd x'`), four levels deep at most.
+An `argv` that runs a shell is read whole as well, each entry one quoted
+word, so a name bound in one entry and read in another is seen
+(`env D=… sh -c 'cat $D'`).
+
+**A script's variables.** A `$NAME` or `${NAME}` a script reads, at any
+depth of quoting, must be one the stage environment holds, must not be one
+the shell sets itself (`$_`, `$REPLY`, `$OPTARG`, `$MAPFILE`, `$PWD`,
+`$OLDPWD`, every `BASH…`, …), and must not be spelled anywhere in the
+launch's inputs other than as a reference: not in an assignment, not as a
+binder's word (`for D in`, `read D`, `env D=…` in another `argv` entry), not
+as a key of a node's `env`. The script's value is then not the
+environment's. An `env_pass` entry may name it: it passes the environment's
+value.
 
 **Spans.** In each form the judge finds every span that names something:
 
@@ -269,7 +335,13 @@ do not apply to it.
    when they answer only that the path is not open, the word is inert.
    The stores, not the disk, decide what a relative name reaches: a
    folder a restricted record was registered in names it after the
-   folder is gone.
+   folder is gone. A word that ends in `?` (after its other trailing
+   punctuation) is a glob to a stage that globs it: each entry it matches,
+   in a base or in the directory a path reached (`../open/ic?`), is an
+   existing read (`ic?`, `i??` and `???` read `icu`), in any field; a
+   directory that cannot be listed in full, and `.?` (which matches `..`),
+   are unresolvable. A question in prose that matches
+   nothing (`is it ready?`) names nothing.
 7. **Config files.** An existing read named `.json`, `.yaml`, `.yml` or
    `.toml`, by the name the leaf spells it with (a symlink's name) or else by
    its target's, is parsed in that format. Its leaves are judged as origin
@@ -315,16 +387,12 @@ Anything else makes the leaf unjudgeable. That includes:
 - a glob outside a span;
 - a quote inside a word, `+` alone, `%s` and other code (`'a'+'b'`);
 - a control character;
-- `cd`, `pushd`, `popd`, `chdir`, `$PWD`, `$OLDPWD`, `~+` or `~-` in any form
-  of a shell script (`c'd'`, `"c"d` and `\cd` included), since each moves
-  the base;
-- in a shell script, a `$NAME` or `${NAME}` the stage environment does not
-  hold, one the shell sets itself (`$_`, `$REPLY`, `$OPTARG`, `$MAPFILE`,
-  `$BASH_REMATCH` and every `BASH…`, `$PWD`, …), or one the script names
-  other than by reference (`D=…`, `for D in`, `read D`, `export D`,
-  `env D=… sh -c '…$D'`); and every variable of a script that runs code
-  (`eval`, `source`, `.`) or binds a name it computes (`declare $N=…`,
-  `printf -v "$N"`). The script's value is not the environment's.
+- in a shell script, anything outside the script grammar (`eval`,
+  `source`, `.`, `declare $N=…`, `printf -v "$N"`), and a variable it may
+  not read: one the stage environment does not hold, one the shell sets
+  itself, or one the launch names other than by reference (`D=…`,
+  `export D`, `env D=… sh -c '…$D'`, a node's `env`). The script grammar
+  and a script's variables are above.
 
 **Markers.** One classifier, `custody::markers`, is shared with the registry.
 A marker makes the launch Restricted. It runs over every object of every

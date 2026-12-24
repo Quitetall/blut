@@ -515,9 +515,16 @@ fn al_r1_a_glob_question_mark_is_not_punctuation() {
             json!({"shell": "ls ic*"}),
             json!({"shell": "ls [i]cu"}),
             json!({"argv": ["sh", "-c", "ls ic?"]}),
-            json!("--data={T}/srv/open/ic?"),
+            json!("--data={T}/srv/open/zz?"),
         ],
         ReasonCode::Unjudgeable,
+    );
+    // A glob that matches reads what it matches (fix_resolver::al_r1).
+    all_have(
+        &w,
+        &in_open,
+        &[json!("--data={T}/srv/open/ic?")],
+        ReasonCode::RestrictedRecord,
     );
     all_open(
         &w,
