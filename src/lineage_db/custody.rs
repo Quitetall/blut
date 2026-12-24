@@ -37,10 +37,11 @@ fn word(text: &str) -> crate::custody::VerdictWord {
 
 impl LineageDb {
     /// Mirror an Open v2 record that reads and is granted nothing for
-    /// `job`, in the tenant its run row names (`default` without one), for
-    /// a job whose directory is not on this host: how a fixture stands up a
-    /// job the allowlist opens (§6.2). A job whose directory is here is
-    /// judged by the record in it instead.
+    /// `job`, in the tenant its run row names (`default` without one), and
+    /// its empty custody inputs, as ingest mirrors a job before its
+    /// directory is pruned, for a job whose directory is not on this host:
+    /// how a fixture stands up a job the allowlist opens (§6.2). A job
+    /// whose directory is here is judged by the record in it instead.
     #[doc(hidden)]
     pub fn mirror_open_custody(&self, job: &str) -> Result<()> {
         let tenant = match self.get_run(job)? {
@@ -64,7 +65,8 @@ impl LineageDb {
         };
         let digest =
             faster_hex::hex_string(&<sha2::Sha256 as sha2::Digest>::digest(job.as_bytes()));
-        self.mirror_custody(&record, &digest, crate::custody::VerdictWord::Open)
+        self.mirror_custody(&record, &digest, crate::custody::VerdictWord::Open)?;
+        self.mirror_custody_inputs(job, &[], &[])
     }
 
     /// Write an Open v2 record that reads and is granted nothing into the
@@ -399,7 +401,9 @@ impl LineageDb {
     /// Mirror the custody inputs of `job_id` (module docs): `texts`, every
     /// string its launch and runtime inputs hold, and `reads`, the reads
     /// its runtime additions name, each at its `<file><leaf>/reads/<i>`.
-    /// Mirroring again replaces them.
+    /// Mirroring again replaces them. A job whose directory is pruned and
+    /// whose inputs were never mirrored cannot be checked by the sweep's
+    /// name rule, and is revoked when a record is withheld (§9).
     pub(crate) fn mirror_custody_inputs(
         &self,
         job_id: &str,
