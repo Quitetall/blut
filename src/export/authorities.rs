@@ -35,6 +35,10 @@ pub fn judge_by_stores<T>(stores: &Stores, judge: impl FnOnce(&dyn Authorities) 
     Ok(judge(&boundary))
 }
 
+/// The job a launch judged before the CLI mints it is judged as: no job
+/// id is spelled so.
+const NOT_YET_MINTED: &str = "launch-not-yet-minted";
+
 impl ExportBoundary<'_> {
     /// Judge `value`, which a launch in `tenant` run in the folder `dir`
     /// hands its stages from `origin`, as the CLI that launch runs in will
@@ -52,7 +56,9 @@ impl ExportBoundary<'_> {
         let env = crate::custody::gate::stage_env(&[]);
         let mut launch = crate::custody::gate::launch_base(None, &env);
         launch.cwd = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let job_id = crate::jobs::new_job_id();
+        // The CLI mints the job; until then it is a directory in the jobs
+        // root that no job id names, so no other job's is taken for it.
+        let job_id = NOT_YET_MINTED.to_string();
         let scope = JobScope {
             job_dir: self.jobs_dir.join(&job_id),
             job_id,

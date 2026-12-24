@@ -495,7 +495,9 @@ async fn start_authorized(
     let root = gui.workspace.root().to_path_buf();
     if !on_boundary(move |b| {
         crate::launch_is_open(b, blut::custody::Origin::PlanSpec, &plan, &root)
-    }).await? {
+    })
+    .await?
+    {
         return Err(CloudResponse::error(
             StatusCode::FORBIDDEN,
             crate::LAUNCH_REFUSED,
