@@ -1116,10 +1116,17 @@ Until those forms and the lineage builders are wired into blut-web, its
 (503), for open data too, and the export matrix holds them to reaching no
 store (`REFUSING_EXPORTS`).
 
-A queue hold is `{kind, resource Label, current, limit, unit}`. `current`
-leaves only for an ambient reading of this host (load, memory, a metric);
-`limit` for an ambient rule and for the cap of a capacity or presence hold.
-A `host` hold is another host's hold relabelled, so neither leaves for it.
+A queue hold is `{kind, resource Label, current, limit, unit}`. A number
+leaves only when the hold's maker stated it is this host's own
+(`HoldReason::numbers`, set where the hold is made; the default states
+none): `current` for a probe of the whole host (free memory or disk, load, a
+GPU's memory in use, the host's pressure, the owner's session), `limit` for
+such a rule's (whose credits are such probes too) and for the cap of a
+capacity or presence hold. A reading that sums live leases, a fair share, a
+count of processes or queued work, one process's GPU memory, a cgroup's
+pressure and a command's output state nothing, and neither number leaves.
+A hold another host took (a `host` hold, relabelled, or a p2p worker's,
+which keeps its kind) shows neither, whatever it states.
 A dependency hold names its job only as an `Open<Job>`; otherwise it reads
 "waits for an earlier job". A project appears only as the job's own, and
 only for an admitted job.

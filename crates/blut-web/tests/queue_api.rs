@@ -250,10 +250,13 @@ fn plant_restricted(root: &Path) {
     .unwrap();
 }
 
-/// Job A's holds, in its status stream: a fair cap that names a restricted
-/// project, dependencies on the restricted job and on job B, a capacity and
-/// a presence cap whose readings sum every live lease (the restricted
-/// job's included), and a remote host's fair cap relabelled `host`.
+/// Job A's holds, in its status stream, beside the fixture's rule over the
+/// largest GPU process (an older line that states no number as the host's
+/// own): a fair cap that names a restricted project, dependencies on the
+/// restricted job and on job B, a capacity and a presence cap whose
+/// readings sum every live lease (the restricted job's included), a remote
+/// host's fair cap relabelled `host`, this host's free RAM, and a p2p
+/// worker's free RAM, which keeps its kind.
 fn plant_holds(root: &Path) {
     // Job A's node 1 is held, by its status stream's `stage_held` line.
     let status = root.join("jobs").join(JOB_A).join("status.jsonl");
@@ -292,6 +295,7 @@ fn plant_holds(root: &Path) {
                 "cmp": "<=",
                 "unit": "",
                 "reason": "needs 1",
+                "numbers": "cap",
             }));
             holds.push(serde_json::json!({
                 "rule": "presence.gpu",
@@ -302,6 +306,7 @@ fn plant_holds(root: &Path) {
                 "cmp": "<=",
                 "unit": "",
                 "reason": "needs 2; present (live): the desk profile caps batch",
+                "numbers": "cap",
             }));
             holds.push(serde_json::json!({
                 "rule": "fair.cap",
@@ -313,7 +318,24 @@ fn plant_holds(root: &Path) {
                 "unit": "%",
                 "host": "builder-1",
                 "reason": "project clinical-ward7 holds 75% of gpu in class ci; this project waits",
+                "numbers": "sensor",
             }));
+            for host in [None, Some("builder-1")] {
+                let mut ram = serde_json::json!({
+                    "rule": "free_ram",
+                    "kind": "ambient",
+                    "resource": "ram",
+                    "current": 3.5,
+                    "limit": 9.0,
+                    "cmp": ">=",
+                    "unit": "G",
+                    "numbers": "sensor",
+                });
+                if let Some(host) = host {
+                    ram["host"] = host.into();
+                }
+                holds.push(ram);
+            }
         }
         lines.push(serde_json::to_string(&value).unwrap());
     }
@@ -392,9 +414,13 @@ async fn the_queue_is_the_admitted_jobs_typed() {
 /// X18, E1, X21: a fair cap that names a restricted project and a
 /// dependency on a withheld job leave as their kind and resource only; a
 /// dependency on a shown job names it; the text frame is drawn from that
-/// value. AL-W1, AL-W2: a capacity or presence cap leaves its limit but
-/// not its reading, a sum over every live lease, and a remote host's hold
-/// relabelled `host` leaves neither.
+/// value. AL-W1, AL-W2: a number leaves only when its hold states it is
+/// this host's own: a rule over the largest GPU process (perhaps a withheld
+/// job's) states none and leaves neither, a capacity or presence cap
+/// leaves its limit but not its reading, a sum over every live lease, this
+/// host's free RAM leaves both, and a hold another host took (relabelled
+/// `host`, or a p2p worker's that keeps its kind) leaves neither, whatever
+/// it states.
 #[tokio::test]
 async fn queue_holds_are_typed_and_name_no_rival_project() {
     let _sb = Sandbox::new();
@@ -406,13 +432,15 @@ async fn queue_holds_are_typed_and_name_no_rival_project() {
     assert_eq!(
         held,
         serde_json::json!([
-            {"kind": "ambient", "current": 9800.0, "cmp": "<=", "limit": 6144.0, "unit": "MiB"},
+            {"kind": "ambient", "unit": "MiB"},
             {"kind": "queue", "resource": "gpu", "unit": "%"},
             {"kind": "dependency", "resource": "job", "waits": "waits for an earlier job"},
             {"kind": "dependency", "resource": "job", "after": JOB_B},
             {"kind": "capacity", "resource": "gpu", "cmp": "<=", "limit": 2.0},
             {"kind": "presence", "resource": "gpu", "cmp": "<=", "limit": 4.0},
             {"kind": "host", "resource": "gpu", "unit": "%"},
+            {"kind": "ambient", "resource": "ram", "current": 3.5, "cmp": ">=", "limit": 9.0, "unit": "G"},
+            {"kind": "ambient", "resource": "ram", "unit": "G"},
         ]),
         "{body}"
     );
