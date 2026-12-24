@@ -29,25 +29,79 @@ release has had.
 - **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
   `profile` field** (the participation profile, PT-EST). Code that builds
   them names it, usually `profile: None`. Status lines without it still parse.
-- **`LineageDb::graph_upstream` and `LineageDb::model_card` take a
-  `Visibility` in place of `exclude_restricted: bool`.** `Visibility::All` is
-  the old `false`. `Visibility::Export(&boundary)` is the old `true`; it
-  carries a `blut::export::ExportBoundary` built over the same index
-  (`ExportBoundary::open(&db, &Stores::from_env()?)`), and a view refuses a
-  boundary built over another index.
-- **`LineageDb::trace` and `LineageDb::run_diff` take a `Visibility`.**
-  `trace(hash, Visibility::All)` walks every artifact and no longer refuses a
-  restricted one; `Visibility::Export` ends the chain, silently, at the first
-  artifact the boundary withholds. `run_diff(a, b, Visibility::All)` keeps the
-  old refusals; under `Visibility::Export` both runs must pass the boundary
-  and every refusal reads `unknown run` (recorded in
+- **The export boundary is an allowlist: what it does not know is withheld
+  (D9 reversed).** In 0.4.0-alpha.1 an export showed what no marker
+  restricted, and a hash no store knew was shown. Now a job, hash, record,
+  model, tenant or path is shown only when the boundary can vouch for it
+  (docs/EXPORT_BOUNDARY.md), and a launch argument that names what no store
+  knows (a hash, a job, a `run://`, `dataset://` or `model://` handle, a
+  remote URL outside the open prefixes) makes the launch Restricted, so
+  `--require-open` and the web's launches refuse it.
+- **Legacy jobs are withheld.** A job minted by 0.4.0-alpha.1 or earlier
+  has no v2 custody record, so it leaves no export, no web answer and no
+  sidecar line, and its outputs are not shown, until it is re-run or `blut
+  export attest <job> --open --note TEXT` opens it on the owner's word
+  (`--before DATE --tenant T` lists first and needs `--yes`). `blut export
+  migrate` (run by the first `lineage reindex`) rewrites every `custody`
+  word to `restricted`; `why`, `audit` and `rejudge` say what is withheld
+  and why (docs/EXPORT_BOUNDARY.md §12).
+- **A job's custody is its v2 record, `custody.json`.** A launch writes it
+  once, before the run (owner-only, read-only, beside `custody-inputs.json`
+  and the append-only `custody.log.jsonl`), through
+  `custody::record::record_launch`, the one writer; the unreleased
+  `write_custody` and `write_launch_markers` are removed. The job's
+  `custody` marker holds the word `v2`, which `DataClass::from_marker` reads
+  as Restricted, so a 0.4.0-alpha.1 binary or sidecar keeps every new job on
+  the box. `blut_types::trust::JobCustody::of_markers` (new this cycle)
+  reads a missing custody marker as Restricted for every job and an
+  unreadable one as Restricted; the sidecars admit a job only by
+  `JobCustody::of_record`.
+- **The lineage walkers take a `LocalOnly`.** `LineageDb::trace(local,
+  hash)`, `graph_upstream(local, hash)`, `model_card(local, hash)` and
+  `run_diff(local, a, b)`, and `dataset_sources::upstream_licences(local,
+  lineage, datasets, hash)` and `model_card_with_licences`, take the
+  capability of a view that stays on this box (`LocalOnly::box_owner()`) in
+  place of the trailing `exclude_restricted: bool` (`trace` and `run_diff`
+  had none), and walk every artifact: `trace` no longer refuses a restricted
+  one, and `run_diff` keeps its refusals. blut-web cannot make a
+  `LocalOnly`; an export builds its views through `ExportBoundary` (`graph`,
+  `card`, `trace`, `diff`, `catalog`). `trace` and `run_diff` gain a
+  parameter (recorded in `scripts/semver_exemptions.tsv`).
+- **Exports print typed cloud forms.** `lineage graph|card|trace --json`,
+  `dataset catalog search --cloud`, `exp card --json`, the experiment export
+  forms and every blut-web export answer are the `blut_types::cloud` forms,
+  built only of admitted ids and classed values and emitted through
+  `cloud::gatekeeper`: a graph or trace ends at the first withheld hop with
+  no placeholder, no form counts what it leaves out, and a refusal is a
+  kind and fixed text. The unreleased backstop (`export::redact`, `scrub`,
+  the `WITHHELD` placeholder) is removed.
+- **`--include-error-text` reaches local sinks only.** In 0.4.0-alpha.1
+  blut-notify put an event's error text and a verdict's reason text in
+  every sink's summary, off-box ones included, where custody allowed. Now
+  an off-box sink receives only an `OffBoxBody`, the JSON of a typed
+  `Notice` about a job `JobCustody::of_record` admitted, never free text,
+  and the flag adds the text to local sinks' summaries alone, never for
+  restricted data.
+- **blut-notify holds what it cannot send.** `NotifyError::RestrictedOutbound`
+  is replaced by `NotifyError::Held` (an off-box sink, and nothing typed of
+  an admitted job to send it); `breach_to_envelope` is removed, and
+  `notify_breaches(sink, breaches, jobs_dir, custodian)` admits each
+  breach's job before a breach leaves the box. `SlaBreach` gains `admitted`,
+  written only when the producer's boundary admitted the job (recorded in
   `scripts/semver_exemptions.tsv`).
-- **`catalog::project` and `catalog::build_index` take a `Visibility`.**
-  `Visibility::All` is the old behaviour. Under `Visibility::Export`
-  `build_index` holds only the entries the boundary allows, and `project`
-  refuses a record the boundary withholds instead of marking it `clinical`.
-- **`dataset_sources::upstream_licences` and `model_card_with_licences` take
-  a `Visibility` in place of `exclude_restricted: bool`.**
+- **The stage cache has custody namespaces.** The remote tier is read and
+  written under `custody-v2/open/` (after the tenant's `cache/<tenant>/`),
+  only by an Open launch, and the global cache under
+  `<global>/<tenant>/custody-v2/{open,restricted}/`; entries written before
+  are never read, so the first runs after the upgrade miss. An invocation
+  record is version 2 and names its writer (`CacheRecord` gains `writer`,
+  recorded in `scripts/semver_exemptions.tsv`): the host, job id and
+  SHA-256 of `custody.json`, and a lookup takes an `open` entry only on the
+  writer's host while that job is Open (docs/EXPORT_BOUNDARY.md §10).
+- **`TrainError` gains `NotOpen`**: a launch let through by `--require-open`
+  that is not Open once recorded. `TrainError` is not `#[non_exhaustive]`,
+  so an exhaustive `match` needs the arm (recorded in
+  `scripts/semver_exemptions.tsv`).
 - **`ArtifactMetadata` gains `files`**, each file of the artifact by its
   plain SHA-256 (`FileDigest`), `None` when unknown. Code that builds it uses
   `ArtifactMetadata::new` or `legacy`, which leave it `None` (recorded in
@@ -82,11 +136,12 @@ release has had.
   /api/jobs/{id}/cancel` answers `message` in place of the CLI's `stdout`
   and `stderr`, and `404 no such job` for a job it does not know or the
   boundary withholds. `POST /api/jobs` drops `log`, and answers 403 for a
-  launch that reads restricted data. The job
-  routes answer `no such job` where they answered `job is not exportable`,
-  the lineage card `unknown artifact` where it answered `no card for
-  artifact`, and the run diff `404 unknown run` for a run it does not know
-  or the boundary withholds, where it answered the engine's error. A launch
+  launch that reads restricted data or names what no store knows. The job
+  routes answer `no such job` where they answered `job is not exportable`.
+  The lineage graph, card and run diff and every `/api/exp` route answer
+  `503 export refused` to every request until their typed forms are served:
+  the card's `no card for artifact` and the run diff's engine errors are
+  gone. A launch
   or cancel whose CLI process fails to start answers 502 with a fixed text
   where it answered `exec <cli> failed: <error>`; in the GUI (`blut-web
   --workspace`, new in this cycle), a CLI that was not found when blut-web
@@ -97,8 +152,9 @@ release has had.
   claimed by a key (`p2p::rotation::check_key` over its registry and node
   bindings); `|_, _| KeyCheck::Unbound` refuses nothing. Code that builds a
   `StatusRow` names the new fields (`false`, `None`, `None` for a node that
-  answered itself). `MeshFrame` gains `AdvertGossip` (recorded in
-  `scripts/semver_exemptions.tsv`).
+  answered itself). `MeshFrame` gains `AdvertGossip` and, with key
+  rotation (see Added), `KeyRotation`; it is not `#[non_exhaustive]`
+  (recorded in `scripts/semver_exemptions.tsv`).
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
@@ -512,6 +568,7 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **The export matrix holds the allowlist to its claims, and the egress allowlist to `cargo metadata`.** Every export surface answers two worlds that add only restricted data (jobs, records, pins, models, trials, a withheld job's cost row in an open tenant, queue entries, pool grants, malformed ledger lines, an upstream hop behind a withheld hash) byte for byte as the open-only world does, with no store changed, every id an answer names minted by the boundary and every answer through the Gatekeeper (`KNOWN_LEAKS` and the text heuristics are gone); the web's launches and `recipe`/`plan run --require-open` refuse each read kind and form and an unknown reference; a property test puts adversarial strings (path, percent, JSON and shell encodings, id shapes, hex runs, multi-word names) in arguments, names, stages, log lines, holds, hypotheses and refusals, 10,000 cases per surface (200,000 in the slow tier); the `syn` guards skip only `#[cfg(test)]` items, and a by-hand `impl Classified` stays in the files listed; every off-box client constructor (reqwest, lettre, quinn, the S3 store, hyper's client, kube) is a clippy `disallowed-methods` entry allowed only under an `#[expect]` in a file `EGRESS` classifies, every `Command::new` and off-box crate use is classified, the program runners and transports that were not included, and the list matches the crates `cargo metadata` resolves both ways; `tools/plant_check.py` plants each known bug in the slow tier and requires its guard to fail.
 - **blut-notify backs a verdict only with ledger lines it reads.** A verdict, a champion move or an arm disposition resting on one left an off-box sink when a trial behind it had no job line this build could parse (a newer shape, another schema, a later kind, a torn line), since that trial then had no job to admit; now any such line holds every verdict of the experiment it names (of every experiment when it names none), a seed whose outcome says a job ran needs a recorded job of its trial, the verdict judged must be in the ledger read, and a line of another schema leaves in no form (AL-S3).
 - **The experiment and argument exports close what the views review left open.** A champion move shown from a checkpoint the boundary withholds reads as the move from the champion shown before it, not as a move from nothing that says one was withheld; `exp card` keeps the verdict and scorecard records the experiment's export shows, not every record under a shown id, so a second record under that id, computed from a withheld checkpoint, no longer puts its decision on the card; a token or an object key that holds a withheld record's spelling as a word (`ward7_eeg`, `WARD7.v2`, the key `data/ward7`) is withheld, matched as the launch judge and the sweep match registry names; and a token that begins a hash only a run's custody record read or was granted is withheld (`LineageDb::names_hash_prefix` reads `custody_reads` and `custody_grants`, and no longer the legacy `run_reads`, which nothing reads now).
 - **A queue hold's numbers leave only when its maker states they are the host's own, and the web judges no JSON with a key twice.** `HoldReason::numbers` (default: none) is set where a hold is made: `/api/queue` shows a reading only for a probe of the whole host and a limit only for such a rule's or a capacity or presence cap, so a lease sum, a process count, one process's GPU memory, a command's output and any hold another host took (relabelled `host`, or a p2p worker's) leave no number (AL-W1, AL-W2); a remote workspace answer and a GUI plan run whose JSON holds a key twice in one object are refused (403), since the judge read only the last value (AL-W3).

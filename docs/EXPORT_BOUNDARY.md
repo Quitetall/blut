@@ -1565,11 +1565,17 @@ These risks remain:
     marked `#[cfg(test)]`.
   - The web router is the route table, and the stamp middleware is exercised
     by a planted unstamped route.
-  - Off-box crates (`reqwest`, `lettre`, `object_store`, `quinn`, the cloud
-    SDKs and any other `cargo metadata` lists) and `Command::new` with a
-    non-literal program may be used only in the files `EGRESS` lists. Clippy
-    `disallowed-types` and `disallowed-methods` enforce this across the
-    workspace.
+  - Off-box crates (`reqwest`, `lettre`, `object_store`'s S3 store, `quinn`,
+    hyper's client, `kube`, and any other crate `cargo metadata` resolves that
+    is or speaks a TLS or QUIC stack) and `Command::new` with a non-literal
+    program may be used only in the files `EGRESS` lists. Clippy
+    `disallowed-methods` (the repository's clippy.toml, and the web
+    sidecar's own) holds each client's constructors to those files, each
+    call under an `#[expect]` that fails the build once it no longer fires,
+    and `egress_allowlist_matches_cargo_metadata_both_ways` holds that list
+    to `cargo metadata` both ways. `disallowed-types` is not used: the types
+    appear in signatures and test code that open nothing, and the egress
+    scan reads the shipped code.
   - `Open<K>` may be constructed only in `src/export/token.rs`, and only
     `export::admit`, its parent, reaches its minting function.
   - The typed emission's guard (`the_typed_emission_is_held_to_its_files`,
@@ -1587,7 +1593,10 @@ These risks remain:
     `custody::conformance::names_in_misses`: it finds a record by each of
     `custody::record_spellings` (§3.3 item 5).
   - A test enumerates every path that mints a job.
-- **Plant tests in CI.** Each plant must make a test fail:
+- **Plant tests in CI.** `tools/plant_check.py` (the slow tier) plants each
+  in the shipped code, runs the test that guards it and restores the file;
+  each plant must make that test fail:
+  - a trace walked past a withheld hop;
   - a cloud builder calling a local walker;
   - the cost filter dropped;
   - the spawn gate or the node-start gate removed;

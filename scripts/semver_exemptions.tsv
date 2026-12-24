@@ -133,12 +133,6 @@ blut	0.3.0-alpha.1	function_missing	function blut::paths::stranded_stores
 blut	0.3.0-alpha.1	function_missing	function blut::paths::warn_stranded_stores
 blut	0.3.0-alpha.1	struct_missing	struct blut::paths::StrandedStore
 
-# EXPORT-GAPS (four fail-open paths past the lineage export boundary): the
-# catalog projection judges the lineage it shows (CHANGELOG, Breaking). This
-# lint's item ends in a comma: its template is "... instead of N, in FILE:LINE".
-blut	0.3.0-alpha.1	function_parameter_count_changed	blut::catalog::build_index now takes 3 parameters instead of 2,
-blut	0.3.0-alpha.1	function_parameter_count_changed	blut::catalog::project now takes 3 parameters instead of 2,
-
 # GUI-DESIGN (the 0.5 GUI, docs/GUI.md): `rbac::Action` gains `PlanEdit`, the
 # editor's workspace writes, audited as `plan_edit`.
 blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
@@ -148,11 +142,13 @@ blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
 blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertGossip
 
 # EXPORT-BOUNDARY (one fail-closed export predicate, ExportBoundary): lineage
-# trace and run diff take the boundary; sidecars record file digests
-# (CHANGELOG, Breaking). The method lint's item ends in a comma, like the
-# function lint's above; its counts include `self`.
-blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::trace now takes 3 parameters instead of 2,
-blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff now takes 4 parameters instead of 3,
+# trace and run diff take a `LocalOnly`; sidecars record file digests
+# (CHANGELOG, Breaking). The method lint's template names the baseline's
+# file mid-item ("X takes 2 parameters in FILE:LINE, but now takes 3
+# parameters in FILE:LINE"); semver_exempt.py drops it, and the counts
+# include `self`.
+blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::trace takes 2 parameters, but now takes 3 parameters
+blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff takes 3 parameters, but now takes 4 parameters
 blut	0.3.0-alpha.1	constructible_struct_adds_field	field ArtifactMetadata.files
 blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHit.files
 
@@ -162,3 +158,30 @@ blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHit.files
 # label that is not canonical ("   ", " lamquant"); blut-web's HTTP answers
 # (cost, cancel, launch, 404 texts, a 503 for every refused export, the 502
 # texts) changed shape, and blut-web is unpublished.
+
+# Since 0.4.0-alpha.1, the newest release, which the gate compares against
+# once it moves there. Every finding the published API shows against it
+# (rustdoc JSON of blut-v0.4.0-alpha.1 and blut-types-v0.4.0-alpha.1 against
+# this tree, each item as cargo-semver-checks 0.50.0's template prints it),
+# each named in CHANGELOG.md's Breaking section. tools/test_semver_exempt.py
+# holds the rows and those findings to each other both ways.
+blut	0.4.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::trace takes 2 parameters, but now takes 3 parameters
+blut	0.4.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff takes 3 parameters, but now takes 4 parameters
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field ArtifactMetadata.files
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field CacheHit.files
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field CacheRecord.writer
+blut	0.4.0-alpha.1	enum_variant_added	variant TrainError:NotOpen
+blut	0.4.0-alpha.1	enum_variant_added	variant StageError:Preempted
+blut	0.4.0-alpha.1	enum_variant_added	variant Outcome:Preempted
+blut	0.4.0-alpha.1	enum_variant_added	variant Action:PlanEdit
+blut	0.4.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertGossip
+blut	0.4.0-alpha.1	enum_variant_added	variant MeshFrame:KeyRotation
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field StatusRow.indirect
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field StatusRow.via
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field StatusRow.age_secs
+blut	0.4.0-alpha.1	function_parameter_count_changed	blut::p2p::cluster::status now takes 7 parameters instead of 6,
+blut-types	0.4.0-alpha.1	constructible_struct_adds_field	field SlaBreach.admitted
+blut-notify	0.4.0-alpha.1	enum_variant_missing	variant NotifyError::RestrictedOutbound
+blut-notify	0.4.0-alpha.1	enum_variant_added	variant NotifyError:Held
+blut-notify	0.4.0-alpha.1	function_missing	function blut_notify::breach_to_envelope
+blut-notify	0.4.0-alpha.1	function_parameter_count_changed	blut_notify::notify_breaches now takes 4 parameters instead of 2,

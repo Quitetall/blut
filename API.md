@@ -651,14 +651,15 @@ refuses to wire a stage tagged for a different backend.
 | Module | Role |
 |---|---|
 | `hpo` | hyperparameter search (TPE / median / PBT samplers + schedulers) over a recipe |
-| `lineage_db` | content-addressed artifact lineage index |
+| `lineage_db` | content-addressed artifact lineage index; its walkers (`trace`, `graph_upstream`, `model_card`, `run_diff`) take `LocalOnly`, the capability of a view that never leaves the box |
 | `tenant` | validated `project[/domain]` isolation axis; `clinical`/`restricted` are sealed |
 | `trust` | transport-independent `DataClass`/`TrustLevel` custody matrix; Restricted is always node-local |
 | `datasets_db` | raw local dataset source records |
 | `dataset_registry` | immutable tenant-scoped `dataset://name@version` bindings with live hash verification |
 | `model_registry` | governed `model://name@alias` checkpoint pointers with append-only history |
 | `experiment_registry` | tenant-scoped `run://recipe/run` lineage views and latest-run comparison (`experiment://` still resolves on read) |
-| `export` | the one fail-closed export boundary: `ExportBoundary::allows` judges every hash, job, dataset, model and tenant an export names; the export views (`graph`, `card`, `trace`, `diff`, `catalog`) and `Stores::from_env` (docs/EXPORT_BOUNDARY.md) |
+| `export` | the allowlist export boundary: `ExportBoundary::open(&lineage, &Stores)` allows (`allows`) only what it can vouch for, and what it does not know is withheld. `admit_job`, `admit_hash`, `admit_record`, `admit_model`, `admit_tenant`, `admit_experiment` and `admit_path` mint an `Open<K>` id (constructible only in `export::token`), `admit(row)` an `Admitted<R>` row. The export views (`graph`, `card`, `trace`, `diff`, `catalog`) return the typed `export::cloud` forms, built only of admitted ids and classes and emitted through `blut_types::cloud::gatekeeper`; `Stores::from_env` (docs/EXPORT_BOUNDARY.md) |
+| `custody` | the launch judge (`judge_launch`, every leaf of a launch's inputs) and its records: `custody::record::record_launch` is the one writer of a job's v2 record (`custody.json`, created once and read-only, with `custody-inputs.json` and the append-only `custody.log.jsonl`); `custody::markers`, the one restriction-marker classifier; the open roots (`custody::roots`) (docs/EXPORT_BOUNDARY.md §3 to §5) |
 | `registry_args` | recursive registry-URI resolution before recipe args are typed/deserialized |
 | `sensor`, `sensord`, `trigger`, `schedule`, `policy` | readiness sensors; file/spool/cron event dispatch with durable dedupe + exact admission acknowledgement; systemd schedules; auto-retrain policy |
 | `sla` | max-runtime, deadline, and fail-closed measured artifact-freshness rules; deduplicated `sla.jsonl` breaches |
@@ -670,8 +671,10 @@ The separate `crates/blut-notify` sidecar consumes the same keystone-owned
 `status.jsonl` (including rotation) and `sla.jsonl`, applies declarative field
 rules, and routes to Slack, Discord, ntfy, SMTP, or exec. Its `deliver` function
 checks custody before a sink receives an envelope; Restricted payloads may stay
-local but cannot cross an off-box boundary. Network credentials are reference
-names resolved only at send time.
+local but cannot cross an off-box boundary. A job's lines leave only for a job
+`JobCustody::of_record` admits (its v2 custody record, Open and validated), as
+typed `ExportLine`s (docs/EXPORT_BOUNDARY.md §9). Network credentials are
+reference names resolved only at send time.
 
 ## CLI (`cli`)
 
