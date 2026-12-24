@@ -38,8 +38,10 @@ disallowed-methods = [
     # The off-box clients of the repository's clippy.toml, which this file
     # takes the place of here (docs/EXPORT_BOUNDARY.md §15).
     { path = "reqwest::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::blocking::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::blocking::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::get", reason = "an HTTP request leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "reqwest::blocking::get", reason = "an HTTP request leaves the box: only in a file EGRESS lists", allow-invalid = true },
@@ -47,6 +49,12 @@ disallowed-methods = [
     { path = "lettre::SmtpTransport::starttls_relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "lettre::SmtpTransport::builder_dangerous", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "lettre::SmtpTransport::from_url", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::SmtpTransport::unencrypted_localhost", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::starttls_relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::builder_dangerous", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::from_url", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::unencrypted_localhost", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "quinn::Endpoint::client", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "quinn::Endpoint::server", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "quinn::Endpoint::new", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
@@ -55,6 +63,7 @@ disallowed-methods = [
     { path = "object_store::parse_url", reason = "a URL store may leave the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "object_store::parse_url_opts", reason = "a URL store may leave the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "hyper_util::client::legacy::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "hyper_util::client::legacy::Builder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "kube::Client::try_default", reason = "a Kubernetes API client leaves the box: only in a file EGRESS lists", allow-invalid = true },
     { path = "kube::Client::new", reason = "a Kubernetes API client leaves the box: only in a file EGRESS lists", allow-invalid = true },
 ]
