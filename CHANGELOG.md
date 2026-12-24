@@ -547,6 +547,21 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **A test holds the key fingerprint `blut p2p keys` prints to the one
+  `blut p2p peers rotate` checks (PARTICIPATION.md P11).** Nothing tied
+  the pubkey line and fingerprint that `keys generate`, `keys show` and
+  `keys rotate` print, in JSON or in text, to what `peers rotate
+  --fingerprint` checks: with all six outputs printing the peer id as the
+  fingerprint, as before blake3 over both halves of the line, every test
+  passed. Such a slip fails closed (no owner could accept a new key by
+  hand; no wrong key is taken), and no release had one.
+  `cli::json_schema_tests::every_printed_p2p_key_is_accepted_by_hand_on_another_machine`
+  runs the commands for two scratch machines: one trusts the other's key,
+  then accepts a new key by hand with the pubkey line and fingerprint read
+  from each of the six outputs in turn. Each `keys rotate` must print the
+  key `keys show` then reads from the key file, and the new key's whole
+  peer id (the fingerprint before) and its 16-hex short form are each
+  refused as the fingerprint.
 - **`blut-graph-core` 0.4.0 charges a search candidate for what lowering it
   walks, and checks a plan's contract labels by bisection.**
   `max_region_states` charged a candidate one per semantic region, but
