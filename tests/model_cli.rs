@@ -621,7 +621,10 @@ fn model_show_lists_origins_pointers_and_verdicts() {
     };
     assert_eq!(shown["card_hash"], card.card_hash.as_str());
     // Nothing of it is left out: the exported card's hash is the local one.
-    let local = db.model_card(&w.b).unwrap().unwrap();
+    let local = db
+        .model_card(blut::lineage_db::LocalOnly::box_owner(), &w.b)
+        .unwrap()
+        .unwrap();
     assert_eq!(local.card_hash, card.card_hash.as_str());
 
     // The champion, by bare hash: the same verdict cites it as the champion.

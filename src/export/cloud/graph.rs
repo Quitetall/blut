@@ -167,7 +167,7 @@ pub(crate) fn upstream<J: Judge>(judge: &J, root: &Open<Hash>) -> Result<(Graph,
 
 /// The node of the admitted hash `content_hash`: the stage, kind and job
 /// of its artifact row, each when there is one and the boundary admits the
-/// row (its hash and its job).
+/// row and its run ([`Produced::admitted`]).
 pub(crate) fn described<J: Judge>(
     judge: &J,
     content_hash: Open<Hash>,
@@ -180,17 +180,17 @@ pub(crate) fn described<J: Judge>(
         job_id: None,
     };
     let row = match artifact {
-        Some(artifact) => judge.admit(Produced(artifact))?,
+        Some(artifact) => Produced::admitted(judge, artifact)?,
         None => None,
     };
-    let Some(row) = row else {
+    let Some((row, job)) = row else {
         return Ok(node);
     };
     let words = Recorded::of(&row, Produced::words);
     let a = &row.row().0;
     node.stage_name = words.label(&a.stage_name);
     node.kind = words.label(&a.kind);
-    node.job_id = judge.admit_job(&a.job_id)?;
+    node.job_id = Some(job);
     Ok(node)
 }
 

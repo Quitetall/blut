@@ -89,6 +89,26 @@ pub trait Judge {
     fn content_ids_of(&self, record: &DatasetRecord) -> Result<Vec<String>>;
     /// The job directory of `job`, when it has one here.
     fn job_dir(&self, job: &str) -> Option<PathBuf>;
+    /// Whether `prefix` (lowercase hex) begins a hash any store holds,
+    /// admitted or not: the index's content ids and digests
+    /// (`LineageDb::names_hash_prefix`), the registry's records and pins,
+    /// and the model registry's checkpoints. A token that does is withheld
+    /// (§7.2).
+    fn names_a_hash(&self, prefix: &str) -> Result<bool>;
+}
+
+/// The job `job`, when an export may name it and its run is not hidden
+/// ([`args::hidden`]: the index's arguments are none of its custody
+/// inputs). Every view that names a job, or shows a row drawn from one,
+/// asks this first, so a hidden run is in none of them.
+pub(crate) fn admit_run<J: Judge>(judge: &J, job: &str) -> Result<Option<Open<token::Job>>> {
+    let Some(open) = judge.admit_job(job)? else {
+        return Ok(None);
+    };
+    if args::hidden(judge, job)? {
+        return Ok(None);
+    }
+    Ok(Some(open))
 }
 
 impl Judge for ExportBoundary<'_> {
@@ -156,6 +176,20 @@ impl Judge for ExportBoundary<'_> {
     fn job_dir(&self, job: &str) -> Option<PathBuf> {
         ExportBoundary::job_dir(self, job)
     }
+
+    fn names_a_hash(&self, prefix: &str) -> Result<bool> {
+        if self.lineage.names_hash_prefix(prefix).map_err(refused)? {
+            return Ok(true);
+        }
+        let begins = |hash: &str| super::judge::normal_hash(hash).starts_with(prefix);
+        Ok(self
+            .registry
+            .records
+            .iter()
+            .any(|r| begins(&r.record.sha256))
+            || self.registry.pinned().any(begins)
+            || self.models.hashes().any(begins))
+    }
 }
 
 /// An artifact row of the index: about its hash and the job that wrote it.
@@ -171,6 +205,18 @@ impl Admissible for Produced {
 }
 
 impl Produced {
+    /// `artifact`'s row, when the boundary admits it and the run that wrote
+    /// it is not hidden ([`admit_run`]), with that run's job.
+    pub(crate) fn admitted<J: Judge>(
+        judge: &J,
+        artifact: ArtifactRow,
+    ) -> Result<Option<(Admitted<Self>, Open<token::Job>)>> {
+        let Some(job) = admit_run(judge, &artifact.job_id)? else {
+            return Ok(None);
+        };
+        Ok(judge.admit(Self(artifact))?.map(|row| (row, job)))
+    }
+
     /// The words the row recorded: its stage and its kind.
     fn words(row: &Self) -> Vec<&str> {
         vec![row.0.stage_name.as_str(), row.0.kind.as_str()]

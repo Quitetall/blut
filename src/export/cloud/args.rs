@@ -7,17 +7,20 @@
 //! - A number or a boolean is a [`Measure`].
 //! - A token is a label of the run's recorded tokens ([`RunTokens`]),
 //!   unless it now matches, without case, a spelling of a record the
-//!   boundary does not allow, a job id or a hash prefix: then it is
-//!   `withheld`. The check is a lookup in the stores as they are now.
+//!   boundary does not allow, a job id or the prefix of a hash any store
+//!   holds ([`Judge::names_a_hash`]): then it is `withheld`. The check is a
+//!   lookup in the stores as they are now.
 //! - Multi-word text is the fixed word `text`.
 //! - A read is the admitted id of what it names, or `withheld`.
-//! - An object member whose key is not a parameter key (`Ident`) is left
-//!   out; an environment value, which custody never stores, is left out.
+//! - An object member whose key is not a parameter key (`Ident`), or whose
+//!   key matches what a token is withheld for, is left out; an environment
+//!   value, which custody never stores, is left out.
 //!
 //! A run with no custody record, or whose record is not Open, has no
 //! arguments to show. A run whose index row holds arguments that are none of
-//! its custody inputs is hidden ([`for_run`] answers `Hidden`): the index
-//! and the record disagree about what it was given.
+//! its custody inputs is hidden ([`for_run`] answers `Hidden`, `hidden`
+//! says so): the index and the record disagree about what it was given, so
+//! no view names it (`admit_run`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +29,7 @@ use serde::Serialize;
 
 use super::vocab::RunTokens;
 use super::{Judge, Slot};
-use crate::custody::record::{InputEntry, read_inputs, read_record};
+use crate::custody::record::{InputEntry, InputsFile, read_inputs, read_record};
 use crate::custody::{LeafClass, Origin, Read};
 use crate::error::Result;
 use crate::export::admit::Admissible;
@@ -127,30 +130,32 @@ impl Admissible for Number<'_> {
     }
 }
 
-/// The arguments of the admitted run `job`, whose index row recorded
-/// `index_args` (`RunRow::args_json`).
-pub fn for_run<J: Judge>(
-    judge: &J,
-    job: &Open<token::Job>,
-    tenant: &str,
-    index_args: Option<&str>,
-) -> Result<RunArgs> {
-    let Some(dir) = judge.job_dir(job.as_str()) else {
-        return Ok(if index_args.is_some() {
-            RunArgs::Hidden
-        } else {
-            RunArgs::None
-        });
+/// What a run's custody records of its inputs, as an export reads it.
+enum Custody {
+    /// The inputs of an Open record, which the index's arguments agree
+    /// with.
+    Inputs(InputsFile),
+    /// No inputs it may show ([`RunArgs::None`]).
+    None,
+    /// The index's arguments are none of them ([`RunArgs::Hidden`]).
+    Hidden,
+}
+
+/// What the custody of `job`, whose index row recorded `index_args`
+/// (`RunRow::args_json`), records of its inputs.
+fn custody<J: Judge>(judge: &J, job: &str, index_args: Option<&str>) -> Result<Custody> {
+    let unrecorded = || match index_args {
+        Some(_) => Custody::Hidden,
+        None => Custody::None,
+    };
+    let Some(dir) = judge.job_dir(job) else {
+        return Ok(unrecorded());
     };
     let Some(record) = read_record(&dir).map_err(refused)? else {
-        return Ok(if index_args.is_some() {
-            RunArgs::Hidden
-        } else {
-            RunArgs::None
-        });
+        return Ok(unrecorded());
     };
     if record.verdict != blut_types::trust::VerdictWord::Open {
-        return Ok(RunArgs::None);
+        return Ok(Custody::None);
     }
     let inputs = read_inputs(&dir, &record).map_err(refused)?;
     if let Some(raw) = index_args {
@@ -162,9 +167,38 @@ pub fn for_run<J: Judge>(
             .filter(|entry| !matches!(entry.origin, Origin::Env { .. }))
             .any(|entry| canonical(&entry.value) == digest);
         if !agrees {
-            return Ok(RunArgs::Hidden);
+            return Ok(Custody::Hidden);
         }
     }
+    Ok(Custody::Inputs(inputs))
+}
+
+/// Whether the run `job` is hidden: its index row holds arguments that are
+/// none of its custody inputs ([`RunArgs::Hidden`]).
+pub(crate) fn hidden<J: Judge>(judge: &J, job: &str) -> Result<bool> {
+    let row = judge.lineage().get_run(job).map_err(refused)?;
+    let Some(index_args) = row.and_then(|row| row.args_json) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        custody(judge, job, Some(&index_args))?,
+        Custody::Hidden
+    ))
+}
+
+/// The arguments of the admitted run `job`, whose index row recorded
+/// `index_args` (`RunRow::args_json`).
+pub fn for_run<J: Judge>(
+    judge: &J,
+    job: &Open<token::Job>,
+    tenant: &str,
+    index_args: Option<&str>,
+) -> Result<RunArgs> {
+    let inputs = match custody(judge, job.as_str(), index_args)? {
+        Custody::Inputs(inputs) => inputs,
+        Custody::None => return Ok(RunArgs::None),
+        Custody::Hidden => return Ok(RunArgs::Hidden),
+    };
     let tokens: BTreeSet<String> = inputs
         .leaves
         .iter()
@@ -278,9 +312,14 @@ impl<J: Judge> Builder<'_, J> {
             Value::Object(members) => {
                 let mut out = BTreeMap::new();
                 for (key, v) in members {
+                    // A key is checked as a token is: the text a token is
+                    // withheld for does not leave as a key either.
                     let Some(name) = Name::<Ident>::parse(key) else {
                         continue;
                     };
+                    if self.names_withheld(key)? {
+                        continue;
+                    }
                     let escaped = key.replace('~', "~0").replace('/', "~1");
                     out.insert(name, self.arg(v, &format!("{pointer}/{escaped}"))?);
                 }
@@ -341,25 +380,26 @@ impl<J: Judge> Builder<'_, J> {
     /// A token, unless it now names a withheld record, a job or a hash
     /// (§7.2).
     fn token(&self, text: &str) -> Result<Option<Label<RunTokens>>> {
-        let lower = text.to_lowercase();
-        if self.withheld.contains(&lower) {
-            return Ok(None);
-        }
-        let db = self.judge.lineage();
-        if db.get_run(text).map_err(refused)?.is_some() || self.judge.job_dir(text).is_some() {
-            return Ok(None);
-        }
-        if lower.bytes().all(|b| b.is_ascii_hexdigit())
-            && (!db.hashes_with_prefix(&lower).map_err(refused)?.is_empty()
-                || self
-                    .judge
-                    .records()
-                    .iter()
-                    .any(|r| r.sha256.to_lowercase().starts_with(&lower)))
-        {
+        if self.names_withheld(text)? {
             return Ok(None);
         }
         Ok(self.tokens.label(text))
+    }
+
+    /// Whether `text` now matches, without case, a spelling of a record the
+    /// boundary does not allow, a job id, or the prefix of a hash any store
+    /// holds (§7.2).
+    fn names_withheld(&self, text: &str) -> Result<bool> {
+        let lower = text.to_lowercase();
+        if self.withheld.contains(&lower) {
+            return Ok(true);
+        }
+        let db = self.judge.lineage();
+        if db.get_run(text).map_err(refused)?.is_some() || self.judge.job_dir(text).is_some() {
+            return Ok(true);
+        }
+        let hex = !lower.is_empty() && lower.bytes().all(|b| b.is_ascii_hexdigit());
+        Ok(hex && self.judge.names_a_hash(&lower)?)
     }
 
     /// What `read` names, when the boundary admits it.

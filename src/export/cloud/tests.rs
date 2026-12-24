@@ -130,6 +130,14 @@ impl Judge for Fake {
         let dir = self.jobs.as_ref()?.join(job);
         dir.is_dir().then_some(dir)
     }
+
+    fn names_a_hash(&self, prefix: &str) -> Result<bool> {
+        Ok(self.db.names_hash_prefix(prefix)?
+            || self
+                .records
+                .iter()
+                .any(|r| r.sha256.to_lowercase().starts_with(prefix)))
+    }
 }
 
 pub(crate) fn h(c: char) -> String {
@@ -303,9 +311,14 @@ fn every_exported_card_verifies_and_equals_the_local_card_hash_when_nothing_is_l
         ),
     ];
     let datasets = registry(dir.path(), &fake.records);
-    let local = crate::dataset_sources::model_card_with_licences(&fake.db, &datasets, &leaf)
-        .unwrap()
-        .unwrap();
+    let local = crate::dataset_sources::model_card_with_licences(
+        crate::lineage_db::LocalOnly::box_owner(),
+        &fake.db,
+        &datasets,
+        &leaf,
+    )
+    .unwrap()
+    .unwrap();
     assert!(local.verify());
 
     let Found::Shown(card) = card::build(&fake, &leaf).unwrap() else {
@@ -620,6 +633,210 @@ fn no_view_emits_a_naked_leaf() {
     }
 }
 
+/// AL-V4: an object key is checked as a token is. A key that is a spelling
+/// of a record the boundary withholds is left out with its value, in the
+/// arguments and in a diff's paths: the text a value is `withheld` for does
+/// not leave as a key.
+#[test]
+fn a_key_naming_a_withheld_record_is_left_out_as_its_value_is_withheld() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut fake, _) = chain();
+    fake.jobs = Some(dir.path().to_path_buf());
+    fake.db.record_run(&run(OTHER)).unwrap();
+    fake.records = vec![record(
+        "ward7@v1",
+        &h('d'),
+        serde_json::json!({"clinical": true}),
+    )];
+    fake.withhold("ward7@v1");
+    let args = serde_json::json!({"ward7": {"lr": 0.5}, "x": "ward7", "keep": {"lr": 0.5}});
+    let leaves = [("/0/x".to_string(), LeafClass::Token)]
+        .into_iter()
+        .collect();
+    launched(
+        dir.path(),
+        &fake.db,
+        JOB,
+        vec![(Origin::RecipeArgs, args)],
+        leaves,
+    );
+    let args::RunArgs::Shown(shown) =
+        args::for_run(&fake, &mint_unjudged(JOB), TENANT, None).unwrap()
+    else {
+        panic!("the arguments are shown");
+    };
+    assert_eq!(
+        to_value(&shown).unwrap(),
+        serde_json::json!({"inputs": [{"origin": "recipe-args", "value": {
+            "keep": {"lr": 0.5},
+            "x": "withheld",
+        }}]})
+    );
+    let Found::Shown(diff) = diff::build(&fake, JOB, OTHER).unwrap() else {
+        panic!("both runs are shown");
+    };
+    let text = to_value(&diff).unwrap().to_string();
+    assert!(text.contains("0/keep/lr"), "the diff has paths: {text}");
+    assert!(!text.to_lowercase().contains("ward7"), "{text}");
+}
+
+/// AL-V5: a token that begins a hash any store holds is `withheld`, however
+/// short it is: here a withheld hash the index knows only as an edge's
+/// input. A token that begins none leaves.
+#[test]
+fn a_token_that_begins_a_hash_only_an_edge_input_holds_is_withheld() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut fake, _) = chain();
+    fake.jobs = Some(dir.path().to_path_buf());
+    let held = format!("abcdef0123{}", "4".repeat(54));
+    fake.db
+        .record_edge(&edge(OTHER, 0, &held, &h('7')))
+        .unwrap();
+    fake.withhold(&held);
+    let args = serde_json::json!({"tag": "AbCdEf0123", "free": "fedcba9876"});
+    let leaves = [
+        ("/0/tag".to_string(), LeafClass::Token),
+        ("/0/free".to_string(), LeafClass::Token),
+    ]
+    .into_iter()
+    .collect();
+    launched(
+        dir.path(),
+        &fake.db,
+        JOB,
+        vec![(Origin::RecipeArgs, args)],
+        leaves,
+    );
+    let args::RunArgs::Shown(shown) =
+        args::for_run(&fake, &mint_unjudged(JOB), TENANT, None).unwrap()
+    else {
+        panic!("the arguments are shown");
+    };
+    assert_eq!(
+        to_value(&shown).unwrap(),
+        serde_json::json!({"inputs": [{"origin": "recipe-args", "value": {
+            "tag": "withheld",
+            "free": "fedcba9876",
+        }}]})
+    );
+}
+
+/// AL-V5: the boundary's hash lookup reads every store: the index (here an
+/// edge's input), the model registry's checkpoints and the dataset
+/// registry's pins, `sha256:` or bare, in any case.
+#[test]
+fn the_boundary_names_a_hash_any_store_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = crate::export::Stores::under(dir.path());
+    let db = LineageDb::open_at(&stores.lineage).unwrap();
+    db.record_edge(&edge(
+        JOB,
+        0,
+        &format!("sha256:0A1B2C3D4E{}", "5".repeat(54)),
+        &h('7'),
+    ))
+    .unwrap();
+    let models = crate::model_registry::open_at(&stores.models).unwrap();
+    crate::model_registry::register(
+        &models,
+        &format!("feedface12{}", "6".repeat(54)),
+        "m",
+        "default",
+        None,
+        1,
+    )
+    .unwrap();
+    drop(models);
+    let datasets = crate::datasets_db::open_at(&stores.datasets).unwrap();
+    datasets
+        .execute_batch(&format!(
+            "CREATE TABLE dataset_refs (
+                tenant TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
+                dataset_id TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
+                clinical INTEGER NOT NULL, pinned_at INTEGER NOT NULL,
+                PRIMARY KEY (tenant, name, version));
+             INSERT INTO dataset_refs VALUES
+                ('clinical/icu', 'ward', 'v1', 'id-ward', 'c0ffee1234{}', 1, 1);",
+            "7".repeat(54)
+        ))
+        .unwrap();
+    drop(datasets);
+    let boundary = ExportBoundary::open(&db, &stores).unwrap();
+    for (prefix, held) in [
+        ("0a1b2c3d4e", true),
+        ("feedface12", true),
+        ("c0ffee1234", true),
+        ("9999999999", false),
+    ] {
+        assert_eq!(
+            Judge::names_a_hash(&boundary, prefix).unwrap(),
+            held,
+            "{prefix}"
+        );
+    }
+}
+
+/// AL-V3: a hidden run (the index's arguments are none of its custody
+/// inputs) is in no view. The card names neither its job nor its recipe,
+/// fingerprint or metrics; no graph node or trace step names its job, and
+/// no catalog entry its stage. Before it is hidden, each does.
+#[test]
+fn a_hidden_run_is_named_by_no_view() {
+    let (mut fake, _dir, _) = argued();
+    let [src, _, leaf] = [h('a'), h('b'), h('c')];
+    fake.records
+        .push(record("open@v1", &src, serde_json::json!({})));
+    let views = |fake: &Fake| {
+        let Found::Shown(card) = card::build(fake, &leaf).unwrap() else {
+            panic!("the card is shown");
+        };
+        let Found::Shown(graph) = graph::build(fake, &leaf).unwrap() else {
+            panic!("the graph is shown");
+        };
+        let Found::Shown(trace) = trace::build(fake, &leaf).unwrap() else {
+            panic!("the trace is shown");
+        };
+        let entries: Vec<serde_json::Value> = catalog::entries(fake)
+            .unwrap()
+            .iter()
+            .map(|p| to_value(&p.entry).unwrap())
+            .collect();
+        (card, graph, trace, entries)
+    };
+    let (card, graph, trace, entries) = views(&fake);
+    assert!(card.job_id.is_some() && card.recipe.is_some() && !card.metrics.is_empty());
+    assert!(graph.nodes.iter().all(|n| n.job_id.is_some()));
+    assert!(trace.steps.iter().all(|s| s.run.is_some()));
+    let open = entries.iter().find(|e| e["name"] == "open").unwrap();
+    assert_eq!(open["produced_by"], "gen");
+
+    let mut row = run(JOB);
+    row.args_json = Some(serde_json::json!({"lr": 0.5}).to_string());
+    fake.db.record_run(&row).unwrap();
+    let (card, graph, trace, entries) = views(&fake);
+    assert_eq!(
+        (&card.job_id, &card.recipe, &card.config_fingerprint),
+        (&None, &None, &None)
+    );
+    assert!(card.metrics.is_empty());
+    assert!(graph.nodes.iter().all(|n| n.job_id.is_none()));
+    assert!(
+        trace
+            .steps
+            .iter()
+            .all(|s| s.run.is_none() && s.artifact.job_id.is_none())
+    );
+    let open = entries.iter().find(|e| e["name"] == "open").unwrap();
+    assert!(open["produced_by"].is_null(), "{open}");
+    for text in [
+        to_value(&card).unwrap().to_string(),
+        to_value(&graph).unwrap().to_string(),
+        to_value(&trace).unwrap().to_string(),
+    ] {
+        assert!(!text.contains(JOB), "{text}");
+    }
+}
+
 /// A diff shows the differences of two admitted runs, the input hashes as
 /// admitted or `withheld`; a withheld run is not found.
 #[test]
@@ -699,4 +916,39 @@ fn redact_rs_and_visibility_export_are_gone() {
         }
     }
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// The lineage walkers skip the boundary, so they take a capability only a
+/// local view makes (docs/EXPORT_BOUNDARY.md §11): `LocalOnly::box_owner`
+/// is called, outside tests, only in the local views listed here, and the
+/// web sidecar names neither it nor `LocalOnly`. A file that needs one adds
+/// itself to the list, where review sees it.
+#[test]
+fn only_a_local_view_makes_the_walkers_capability() {
+    use crate::export::token::source_guard::{Watch, sources, uses};
+    const LOCAL_VIEWS: &[&str] = &["src/cli/lineage.rs"];
+    let watch = Watch {
+        idents: &["box_owner", "LocalOnly"],
+        ..Default::default()
+    };
+    // The scan sees a call: the guard can fail.
+    let planted =
+        syn::parse_file("fn leak() { let _ = blut::lineage_db::LocalOnly::box_owner(); }").unwrap();
+    assert!(uses(&planted, watch).contains("box_owner"));
+    let mut found = Vec::new();
+    let mut minted = Vec::new();
+    for (file, ast) in sources() {
+        let named = uses(&ast, watch);
+        if file.starts_with("crates/blut-web/") && !named.is_empty() {
+            found.push(format!("{file}: {named:?}"));
+        }
+        if named.contains("box_owner") {
+            minted.push(file.clone());
+            if !LOCAL_VIEWS.contains(&file.as_str()) {
+                found.push(format!("{file}: box_owner"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    assert_eq!(minted, LOCAL_VIEWS, "every listed view makes one");
 }

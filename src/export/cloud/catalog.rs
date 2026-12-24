@@ -221,7 +221,7 @@ fn neighbourhood<J: Judge>(
             if produced_by.as_ref().is_some_and(|(t, _)| at <= *t) {
                 continue;
             }
-            let Some(row) = judge.admit(Produced(artifact))? else {
+            let Some((row, _)) = Produced::admitted(judge, artifact)? else {
                 continue;
             };
             let words = Recorded::of(&row, Produced::words);

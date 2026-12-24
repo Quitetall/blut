@@ -1151,13 +1151,14 @@ pub fn card(
     let boundary = crate::export::ExportBoundary::open(&lineage, &stores).map_err(refused)?;
     let declared = find_exported(&boundary, &read, tenant, exp)?;
     let mut f = Folded::of(&read, declared);
-    // What an export of the experiment leaves out for a job it was drawn
-    // from (exp::view): no scorecard or verdict of the card comes from it.
-    let out = super::view::withheld_for_jobs(&read, declared, &boundary)?;
+    // The card shows only what an export of the experiment shows
+    // (exp::view): a scorecard or verdict it leaves out, for whatever part
+    // the boundary withholds, is not the card's either.
+    let shown = super::view::shown(&read, declared, &boundary)?;
     f.scorecards
-        .retain(|s| !out.cards.contains(s.scorecard_id.as_str()));
+        .retain(|s| shown.cards.contains(s.scorecard_id.as_str()));
     f.verdicts
-        .retain(|(_, v)| !out.verdicts.contains(v.verdict_id.as_str()));
+        .retain(|(_, v)| shown.verdicts.contains(v.verdict_id.as_str()));
     let (t, model) = (declared.tenant.as_str(), declared.model.as_str());
     let points_at_nothing = || not_found(format!("model://{model}@{alias} points at nothing"));
     let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(points_at_nothing)?;

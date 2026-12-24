@@ -387,10 +387,10 @@ fn content<J: Judge>(
     Ok(content)
 }
 
-/// Fill `content`'s run part from `job`, when the boundary admits it: its
-/// id, its run's recipe, fingerprint and outcome, and its final metrics.
-/// With `tenant`, only a run the index holds in that tenant counts. Whether
-/// it filled anything.
+/// Fill `content`'s run part from `job`, when the boundary admits it and
+/// its run is not hidden ([`super::admit_run`]): its id, its run's recipe,
+/// fingerprint and outcome, and its final metrics. With `tenant`, only a run
+/// the index holds in that tenant counts. Whether it filled anything.
 fn fill<J: Judge>(
     judge: &J,
     content: &mut Content,
@@ -404,7 +404,7 @@ fn fill<J: Judge>(
     {
         return Ok(false);
     }
-    let Some(job_id) = judge.admit_job(job)? else {
+    let Some(job_id) = super::admit_run(judge, job)? else {
         return Ok(false);
     };
     content.job_id = Some(job_id);

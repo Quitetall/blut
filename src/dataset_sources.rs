@@ -35,7 +35,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TrainError};
-use crate::lineage_db::LineageDb;
+use crate::lineage_db::{LineageDb, LocalOnly};
 use crate::lineage_report::{CardLicence, CardLicences, LicensedModelCard};
 
 /// The metadata key holding a dataset's declared sources.
@@ -247,14 +247,16 @@ pub fn check(dataset: &str, sources: Option<&[SourceLicence]>, allowed: &[String
 /// inputs and no declaration). A declaration covers what lies upstream of it, since
 /// whoever registered the derived dataset declared its sources.
 ///
-/// A local view: an export's card counts only the declarations of records
-/// the boundary allows ([`crate::export::cloud::card`]).
+/// A local view ([`LocalOnly`]): an export's card counts only the
+/// declarations of records the boundary allows
+/// ([`crate::export::cloud::card`]).
 pub fn upstream_licences(
+    local: LocalOnly,
     lineage: &LineageDb,
     datasets: &Connection,
     hash: &str,
 ) -> Result<CardLicences> {
-    let graph = lineage.graph_upstream(hash)?;
+    let graph = lineage.graph_upstream(local, hash)?;
     licences_over(&graph, &|node: &str| records_of(lineage, datasets, node))
 }
 
@@ -345,18 +347,20 @@ fn licences_over(
 }
 
 /// The model card of `hash` ([`LineageDb::model_card`]) with the licences
-/// declared upstream of it ([`upstream_licences`]). A local view: the export
-/// card has its own builder ([`crate::export::cloud::card`]), which hashes
-/// the same shape in the same domains.
+/// declared upstream of it ([`upstream_licences`]). A local view
+/// ([`LocalOnly`]): the export card has its own builder
+/// ([`crate::export::cloud::card`]), which hashes the same shape in the
+/// same domains.
 pub fn model_card_with_licences(
+    local: LocalOnly,
     lineage: &LineageDb,
     datasets: &Connection,
     hash: &str,
 ) -> Result<Option<LicensedModelCard>> {
-    let Some(card) = lineage.model_card(hash)? else {
+    let Some(card) = lineage.model_card(local, hash)? else {
         return Ok(None);
     };
-    let licences = upstream_licences(lineage, datasets, &card.content.model_hash)?;
+    let licences = upstream_licences(local, lineage, datasets, &card.content.model_hash)?;
     Ok(Some(LicensedModelCard::new(card, licences)))
 }
 
@@ -436,7 +440,7 @@ mod tests {
             crate::datasets_db::add(&datasets, &record).unwrap();
         }
         let licences = |lineage: &LineageDb| {
-            upstream_licences(lineage, &datasets, &h('m'))
+            upstream_licences(LocalOnly::box_owner(), lineage, &datasets, &h('m'))
                 .unwrap()
                 .licences
                 .into_iter()

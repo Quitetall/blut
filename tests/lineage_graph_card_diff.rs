@@ -107,7 +107,9 @@ fn fixture() -> (LineageDb, tempfile::TempDir, String) {
 fn graph_returns_full_transitive_producer_set() {
     let (db, _td, leaf) = fixture();
     // WITHOUT the export boundary: the whole ancestry, clinical node included.
-    let g = db.graph_upstream(&leaf).unwrap();
+    let g = db
+        .graph_upstream(blut::lineage_db::LocalOnly::box_owner(), &leaf)
+        .unwrap();
     let mut hashes: Vec<&str> = g.nodes.iter().map(|n| n.content_hash.as_str()).collect();
     hashes.sort_unstable();
     assert_eq!(hashes, vec![h('a'), h('b'), h('c'), h('d')]);
@@ -173,7 +175,10 @@ fn card_is_deterministic_and_a_clinical_input_withholds_it() {
     // Nothing is left out: the local card's hash.
     assert_eq!(
         card.card.card_hash,
-        db.model_card(&leaf).unwrap().unwrap().card_hash
+        db.model_card(blut::lineage_db::LocalOnly::box_owner(), &leaf)
+            .unwrap()
+            .unwrap()
+            .card_hash
     );
 
     // The run read clinical-only bytes: its model has no exported card.
@@ -207,7 +212,9 @@ fn diff_reports_exactly_the_seeded_deltas() {
     ])
     .unwrap();
 
-    let d = db.run_diff("run_a", "run_b").unwrap();
+    let d = db
+        .run_diff(blut::lineage_db::LocalOnly::box_owner(), "run_a", "run_b")
+        .unwrap();
     assert!(d.recipe.is_none(), "identical recipe ⇒ no recipe delta");
     assert_eq!(
         d.config_fingerprint,
@@ -253,14 +260,31 @@ fn generic_run_diff_refuses_cross_tenant_and_restricted_exports() {
     db.record_run(&run("clinical_b", "clinical/prod")).unwrap();
 
     assert!(
-        db.run_diff("research_a", "clinical_a").is_err(),
+        db.run_diff(
+            blut::lineage_db::LocalOnly::box_owner(),
+            "research_a",
+            "clinical_a"
+        )
+        .is_err(),
         "generic diffs may not cross tenant boundaries"
     );
     assert!(
-        db.run_diff("clinical_a", "clinical_b").is_err(),
+        db.run_diff(
+            blut::lineage_db::LocalOnly::box_owner(),
+            "clinical_a",
+            "clinical_b"
+        )
+        .is_err(),
         "generic diffs may not export Restricted args or input hashes"
     );
-    assert!(db.run_diff("research_a", "research_b").is_ok());
+    assert!(
+        db.run_diff(
+            blut::lineage_db::LocalOnly::box_owner(),
+            "research_a",
+            "research_b"
+        )
+        .is_ok()
+    );
 }
 
 #[test]

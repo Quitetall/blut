@@ -10,8 +10,14 @@ impl LineageDb {
     /// that DIFFER. Errors if either run is unknown or persisted args are
     /// malformed, and refuses runs of different tenants and Restricted runs,
     /// which only the exact-tenant seam (`run_diff_for_tenant`) compares. A
-    /// local view: the export builds its own ([`crate::export::cloud::diff`]).
-    pub fn run_diff(&self, a: &str, b: &str) -> Result<crate::lineage_report::RunDiff> {
+    /// local view ([`LocalOnly`]): the export builds its own
+    /// ([`crate::export::cloud::diff`]).
+    pub fn run_diff(
+        &self,
+        _: LocalOnly,
+        a: &str,
+        b: &str,
+    ) -> Result<crate::lineage_report::RunDiff> {
         self.run_diff_scoped(a, b, None)
     }
 

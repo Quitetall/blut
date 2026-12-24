@@ -806,13 +806,23 @@ The routes and commands that export enforce them too:
   case, one of these, checked against the stores as they are now:
   - the name, id, source id or base name of a record that is not allowed;
   - a job id;
-  - a hash prefix.
+  - the prefix of a hash any store holds, admitted or not: the index's
+    artifacts, edge inputs and outputs, file digests, the hashes a run read
+    and configuration fingerprints; the registry's records and pins; the
+    model registry's checkpoints. Bare or after `sha256:`, of any length.
 
   That check is a lookup, not parsing. A token that matches becomes
   `withheld`.
+- **An object key** leaves as a parameter key (`Name<Ident>`). A key that is
+  no parameter key, or that matches what a token is withheld for, is left
+  out with its value.
 - **Multi-word text** becomes the fixed word `text`.
 - **A read** becomes the admitted `Open<…>`. A read that is content-open but
   not name-open (D3) becomes `withheld`.
+
+A run whose index `runs.args_json` is none of its custody inputs is hidden
+(§6.2, item 1): no view names its job, its arguments or a row drawn from it
+(an artifact's stage, a card's run part, a trace step's run).
 
 ### 7.3 Text that never leaves
 
@@ -914,9 +924,14 @@ whose types are in `blut_types::cloud::experiment`:
   (any role, champion-eval included) and its checkpoint are admitted. A
   scorecard with no producer is withheld.
 - A verdict is shown only when its champion and every scorecard it was
-  computed from are admitted. Its label is rebuilt from typed fields.
+  computed from are admitted. A scorecard id the ledger holds no record of
+  (a kind a newer writer added, a line cut short) is not admitted. Its label
+  is rebuilt from typed fields. `exp card` shows only the verdicts and
+  scorecards the experiment's export shows.
 - A champion change is shown only when the checkpoint it moved to is
-  admitted.
+  admitted. Nothing is drawn from a change that is not shown: the champion,
+  an arm's `promoted` state, the curves' champion arm and a verdict's
+  staleness come from the changes shown.
 - Arm hypotheses and reasons are never shown.
 - A refusal is a kind plus fixed text (`{kind, text}`), with no amount, code
   or reason.
@@ -1020,13 +1035,18 @@ reads the stores directly, with no boundary, and no sidecar relays its
 output.
 
 Readers that skip the boundary need a `LocalOnly` capability. blut-web cannot
-construct one: the constructor is in blut-web's `disallowed-methods`. These
-readers include:
+construct one: the constructor (`lineage_db::LocalOnly::box_owner`) is in
+blut-web's `disallowed-methods`, the export matrix's source scan refuses the
+name in web sources and export functions, and the engine's source guard
+(`only_a_local_view_makes_the_walkers_capability`) holds its calls to the
+local views it lists. The walkers take one: `LineageDb::trace`,
+`graph_upstream`, `model_card` and `run_diff`, and
+`dataset_sources::upstream_licences` and `model_card_with_licences` above
+them. These readers skip the boundary but do not take one yet:
 
 - `jobs::list_jobs`;
 - the unfiltered lineage readers: `runs_for_experiment_tenant`,
-  `top_runs_by_metric`, `metric_series`, `params`, `final_metrics` and the
-  walkers.
+  `top_runs_by_metric`, `metric_series`, `params` and `final_metrics`.
 
 ## 12. Legacy jobs and recovery
 

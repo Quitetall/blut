@@ -202,7 +202,9 @@ pub(super) fn run_lineage_diff(a_query: &str, b_query: &str, json: bool) -> Resu
     let b = crate::jobs::resolve_job_id(b_query).map_err(|e| anyhow!("{e}"))?;
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     // A local view: the generic refusals of `run_diff` apply.
-    let diff = db.run_diff(&a, &b).map_err(|e| anyhow!("{e}"))?;
+    let diff = db
+        .run_diff(crate::lineage_db::LocalOnly::box_owner(), &a, &b)
+        .map_err(|e| anyhow!("{e}"))?;
     if json {
         json_out::emit("blut.lineage-diff/v1", &diff)?;
         return Ok(());
