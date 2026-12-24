@@ -4,41 +4,93 @@
 
 use super::*;
 
-/// What a provenance graph, model card, trace or run diff may show.
-#[derive(Clone, Copy)]
-pub enum Visibility<'a> {
-    /// Every indexed artifact, restricted provenance included: a local view
-    /// for a reader trusted with every tenant. Never an export.
-    All,
-    /// The export boundary (ADR 0061), failing closed: everything shown has
-    /// passed [`crate::export::ExportBoundary::allows`], which asks every
-    /// authority (docs/EXPORT_BOUNDARY.md). A withheld artifact is left out
-    /// with every edge touching it and everything upstream of it. A view
-    /// refuses a boundary built over another index.
-    Export(&'a crate::export::ExportBoundary<'a>),
-}
+/// The capability to walk the lineage index with no export boundary: what a
+/// local view holds (docs/EXPORT_BOUNDARY.md §11). The walkers
+/// ([`LineageDb::trace`], [`LineageDb::graph_upstream`],
+/// [`LineageDb::model_card`], [`LineageDb::run_diff`]) take one, so code
+/// that never makes one never reaches them. Export code makes none: the
+/// web sidecar's clippy refuses [`LocalOnly::box_owner`], and the engine's
+/// source guard holds it to the local views that name it.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalOnly(());
 
-impl Visibility<'_> {
-    /// Refuse a boundary that judges another index than `db`.
-    pub(crate) fn check(&self, db: &LineageDb) -> Result<()> {
-        match self {
-            Visibility::Export(boundary) if !std::ptr::eq(boundary.lineage(), db) => Err(
-                crate::export::refused("the export boundary judges another lineage index"),
-            ),
-            _ => Ok(()),
-        }
-    }
-
-    /// Whether this view shows the hash `hash`.
-    pub(crate) fn shows_hash(&self, hash: &str) -> Result<bool> {
-        match self {
-            Visibility::All => Ok(true),
-            Visibility::Export(boundary) => boundary.allows(crate::export::Subject::Hash(hash)),
-        }
+impl LocalOnly {
+    /// The box owner's capability, for a view that never leaves the box.
+    pub fn box_owner() -> Self {
+        Self(())
     }
 }
+
+/// Where the index holds content ids and digests: each a query for a row
+/// whose value begins with `?1` (bare) or `?2` (after `sha256:`), and the
+/// table it reads.
+const HASH_COLUMNS: &[(&str, &str)] = &[
+    (
+        "artifacts",
+        "SELECT 1 FROM artifacts WHERE content_hash LIKE ?1 OR content_hash LIKE ?2 LIMIT 1",
+    ),
+    (
+        "lineage_edges",
+        "SELECT 1 FROM lineage_edges WHERE input_hash LIKE ?1 OR input_hash LIKE ?2
+                                     OR output_hash LIKE ?1 OR output_hash LIKE ?2 LIMIT 1",
+    ),
+    (
+        "artifact_digests",
+        "SELECT 1 FROM artifact_digests WHERE content_hash LIKE ?1 OR content_hash LIKE ?2
+                                       OR file_sha256 LIKE ?1 OR file_sha256 LIKE ?2 LIMIT 1",
+    ),
+    (
+        "run_reads",
+        "SELECT 1 FROM run_reads WHERE kind IN ('pin', 'model', 'hex')
+                                   AND (value LIKE ?1 OR value LIKE ?2) LIMIT 1",
+    ),
+    (
+        "runs",
+        "SELECT 1 FROM runs WHERE config_fingerprint LIKE ?1 OR config_fingerprint LIKE ?2
+                     LIMIT 1",
+    ),
+];
 
 impl LineageDb {
+    /// Whether `prefix` (hex, any case) begins a content id or digest the
+    /// index holds anywhere, bare or after `sha256:`: an artifact, either end
+    /// of an edge, a file digest, a hash a run read, or a configuration
+    /// fingerprint. Text that is not hex begins none. What an export
+    /// withholds a token for (docs/EXPORT_BOUNDARY.md §7.2); a table an older
+    /// index lacks holds nothing.
+    pub(crate) fn names_hash_prefix(&self, prefix: &str) -> Result<bool> {
+        let prefix = prefix.to_ascii_lowercase();
+        // Hex only, so `LIKE` sees no `%` or `_`.
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let (bare, tagged) = (format!("{prefix}%"), format!("sha256:{prefix}%"));
+        for (table, sql) in HASH_COLUMNS {
+            let present = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| TrainError::other(format!("hash prefix tables: {e}")))?
+                .is_some();
+            if !present {
+                continue;
+            }
+            let found = self
+                .conn
+                .query_row(sql, params![bare, tagged], |_| Ok(()))
+                .optional()
+                .map_err(|e| TrainError::other(format!("hash prefix in {table}: {e}")))?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Walk the lineage UPSTREAM from a full content hash: this artifact, then
     /// the input that produced it, recursively, each annotated with its run's
     /// provenance. Cycle-guarded. The first step is the queried artifact.
@@ -47,14 +99,10 @@ impl LineageDb {
     /// this follows ONE (the primary). BLUT plans are predominantly linear
     /// (corpus→train→gate); a full multi-branch `trace_all` is a future add.
     ///
-    /// Under [`Visibility::Export`] the walk ends, silently, at the first
-    /// artifact the boundary withholds, so a withheld queried artifact gives
-    /// an empty chain; every step shown passed the boundary, and so did the
-    /// run of each (each producer of a shown artifact is clean). Bytes no
-    /// indexed artifact holds end the walk and are never a step. Under
-    /// [`Visibility::All`] a step whose run is not indexed has no run.
-    pub fn trace(&self, content_hash: &str, visibility: Visibility<'_>) -> Result<Vec<TraceStep>> {
-        visibility.check(self)?;
+    /// Bytes no indexed artifact holds end the walk and are never a step; a
+    /// step whose run is not indexed has no run. A local view ([`LocalOnly`]):
+    /// the export builds its own ([`crate::export::cloud::trace`]).
+    pub fn trace(&self, _: LocalOnly, content_hash: &str) -> Result<Vec<TraceStep>> {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         let mut current = content_hash.to_lowercase();
@@ -63,9 +111,6 @@ impl LineageDb {
             let Some(artifact) = self.artifact_by_hash(&current)? else {
                 break;
             };
-            if !visibility.shows_hash(&current)? {
-                break;
-            }
             let run = self.get_run(&artifact.job_id)?;
             chain.push(TraceStep { artifact, run });
             match self.inputs_for_output(&current)?.into_iter().next() {
@@ -118,7 +163,7 @@ impl LineageDb {
     ///
     /// One row speaks for a display, never for custody: other runs may have
     /// produced the same bytes ([`producers_of`](Self::producers_of)).
-    fn artifact_by_hash(&self, content_hash: &str) -> Result<Option<ArtifactRow>> {
+    pub(crate) fn artifact_by_hash(&self, content_hash: &str) -> Result<Option<ArtifactRow>> {
         self.conn
             .query_row(
                 "SELECT job_id, stage_idx, stage_name, content_hash, kind, schema_ver,
@@ -158,16 +203,15 @@ impl LineageDb {
     /// plus the edges between them. Unlike [`trace`](Self::trace) (a single-input
     /// linear walk) this follows EVERY input at each fan-in, so a merge node's
     /// whole ancestry is captured. Cycle-guarded (a content-addressed DAG can't
-    /// truly cycle, but a corrupt db must not loop). [`Visibility::Export`]
-    /// drops every artifact the export boundary withholds, every edge
-    /// touching it and everything upstream of it (ADR 0061).
+    /// truly cycle, but a corrupt db must not loop). A local view
+    /// ([`LocalOnly`]): the export builds its own
+    /// ([`crate::export::cloud::graph`]).
     pub fn graph_upstream(
         &self,
+        _: LocalOnly,
         hash: &str,
-        visibility: Visibility<'_>,
     ) -> Result<crate::lineage_report::ProvenanceGraph> {
         use std::collections::VecDeque;
-        visibility.check(self)?;
         let mut nodes: Vec<crate::lineage_report::GraphNode> = Vec::new();
         let mut edges: Vec<(String, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -176,11 +220,6 @@ impl LineageDb {
 
         while let Some(cur) = queue.pop_front() {
             if !seen.insert(cur.clone()) {
-                continue;
-            }
-            // A withheld node is dropped entirely, and its inputs are not
-            // enqueued, so its whole subtree stays out of the export.
-            if !visibility.shows_hash(&cur)? {
                 continue;
             }
             let inputs = self.inputs_for_output(&cur)?;
@@ -198,11 +237,6 @@ impl LineageDb {
                 }
             }
         }
-        // A restricted node is dropped, but an edge INTO it was recorded while
-        // walking its consumer (before the exclusion fired). Drop every edge with
-        // an excluded endpoint so no `clinical → …` edge leaks into the export.
-        let kept: HashSet<&str> = nodes.iter().map(|n| n.content_hash.as_str()).collect();
-        edges.retain(|(from, to)| kept.contains(from.as_str()) && kept.contains(to.as_str()));
         // Deterministic order so a DOT/JSON export is byte-stable across runs.
         nodes.sort_by(|a, b| a.content_hash.cmp(&b.content_hash));
         edges.sort();
@@ -250,18 +284,17 @@ impl LineageDb {
     /// Collate a model artifact's card (ADR 0099): its transitive DATA sources,
     /// producing recipe + config fingerprint (args identity), headline metrics,
     /// and gate outcome — a DETERMINISTIC content-addressed card (rebuilding on
-    /// the same rows yields a byte-identical `card_hash`). [`Visibility::Export`]
-    /// (the export path) leaves out every data source the boundary withholds;
-    /// if it withholds the model itself, this returns `None`. `None` also for
-    /// an unknown hash.
+    /// the same rows yields a byte-identical `card_hash`). `None` for an
+    /// unknown hash. A local view ([`LocalOnly`]): the export builds its own
+    /// ([`crate::export::cloud::card`]).
     pub fn model_card(
         &self,
+        local: LocalOnly,
         hash: &str,
-        visibility: Visibility<'_>,
     ) -> Result<Option<crate::lineage_report::ModelCard>> {
         let root = hash.to_lowercase();
-        let graph = self.graph_upstream(&root, visibility)?;
-        // The model's own node must survive (present + indexed) to build a card.
+        let graph = self.graph_upstream(local, &root)?;
+        // The model's own node must be present and indexed to build a card.
         let Some(node) = graph.nodes.iter().find(|n| n.content_hash == root) else {
             return Ok(None);
         };

@@ -379,7 +379,7 @@ fn an_artifact_is_attributed_to_the_job_that_produced_it() {
     }])
     .unwrap();
     let card = db
-        .model_card("modelhash", Visibility::All)
+        .model_card(crate::lineage_db::LocalOnly::box_owner(), "modelhash")
         .unwrap()
         .expect("a card");
     let rendered = card.render();
@@ -438,7 +438,9 @@ fn trace_walks_upstream_chain() {
     })
     .unwrap();
 
-    let chain = db.trace("gatehash", Visibility::All).unwrap();
+    let chain = db
+        .trace(crate::lineage_db::LocalOnly::box_owner(), "gatehash")
+        .unwrap();
     let hashes: Vec<&str> = chain
         .iter()
         .map(|s| s.artifact.content_hash.as_str())
@@ -496,7 +498,9 @@ fn trace_is_cycle_guarded() {
         output_hash: "b".into(),
     })
     .unwrap();
-    let chain = db.trace("a", Visibility::All).unwrap();
+    let chain = db
+        .trace(crate::lineage_db::LocalOnly::box_owner(), "a")
+        .unwrap();
     assert!(chain.len() <= 2, "cycle guard bounds the walk");
 }
 
@@ -881,11 +885,21 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
     let stores = crate::export::Stores::under(dir.path());
     let exported = |db: &LineageDb| -> Vec<String> {
         let boundary = crate::export::ExportBoundary::open(db, &stores).unwrap();
-        let graph = db
-            .graph_upstream("model", Visibility::Export(&boundary))
-            .unwrap();
-        let mut seen: Vec<String> = graph.nodes.into_iter().map(|n| n.content_hash).collect();
-        seen.extend(graph.edges.into_iter().flat_map(|(a, b)| [a, b]));
+        let Some(root) = boundary.admit_hash("model").unwrap() else {
+            return Vec::new();
+        };
+        let (graph, _) = crate::export::cloud::graph::upstream(&boundary, &root).unwrap();
+        let mut seen: Vec<String> = graph
+            .nodes
+            .iter()
+            .map(|n| n.content_hash.as_str().to_string())
+            .collect();
+        seen.extend(
+            graph
+                .edges
+                .iter()
+                .flat_map(|e| [e.0.as_str().to_string(), e.1.as_str().to_string()]),
+        );
         seen.sort();
         seen.dedup();
         seen
@@ -897,10 +911,8 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
     assert_eq!(exported(&db), ["model"]);
     let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();
     assert!(
-        db.trace("shared", Visibility::Export(&boundary))
-            .unwrap()
-            .is_empty(),
-        "the trace of withheld bytes shows nothing"
+        boundary.admit_hash("shared").unwrap().is_none(),
+        "no view of an export names withheld bytes"
     );
     drop(boundary);
     let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };

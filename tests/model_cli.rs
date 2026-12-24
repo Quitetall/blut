@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 use blut::exp::champion::{self, Sources};
 use blut::exp::ledger::ExpLedger;
-use blut::lineage_db::{ArtifactRow, LineageDb, RunRow, Visibility};
+use blut::lineage_db::{ArtifactRow, LineageDb, RunRow};
 use blut::model_registry::{self as mr, GateVerdict, ModelOrigin};
 use blut_types::experiment::{
     Aggregate, ArmCreated, Author, AuthorKind, Decision, ExpRecord, ExpVerdict, ExperimentDeclared,
@@ -619,12 +619,13 @@ fn model_show_lists_origins_pointers_and_verdicts() {
         blut::export::Found::Shown(card) => card,
         other => panic!("{other:?}"),
     };
-    assert_eq!(shown["card_hash"], card.card.card_hash.as_str());
-    let plain = db
-        .model_card(&w.b, Visibility::Export(&boundary))
+    assert_eq!(shown["card_hash"], card.card_hash.as_str());
+    // Nothing of it is left out: the exported card's hash is the local one.
+    let local = db
+        .model_card(blut::lineage_db::LocalOnly::box_owner(), &w.b)
         .unwrap()
         .unwrap();
-    assert_eq!(plain.card_hash, card.card.card_hash);
+    assert_eq!(local.card_hash, card.card_hash.as_str());
 
     // The champion, by bare hash: the same verdict cites it as the champion.
     let champion = cli_json(&["model", "show", &w.a, "--json"]);
@@ -671,12 +672,12 @@ fn model_show_lists_origins_pointers_and_verdicts() {
     assert!(err.contains("no model"), "{err}");
 }
 
-/// `model show` is a local view: where the export boundary refuses to judge
-/// the card (D6: an indexed run whose job directory resolved a dataset pin,
-/// and no dataset registry), it answers without the card hash instead of
-/// failing with `export refused`.
+/// `model show` is a local view (G19): where the export boundary refuses to
+/// judge the card (D6: an indexed run whose job directory resolved a dataset
+/// pin, and no dataset registry), it answers without the card hash instead
+/// of failing with `export refused`.
 #[test]
-fn model_show_answers_without_the_card_hash_the_boundary_refuses() {
+fn model_show_is_local_and_card_hash_is_none_on_refusal() {
     let sb = Sandbox::new();
     let _w = world(&sb);
     let hash = h('9');

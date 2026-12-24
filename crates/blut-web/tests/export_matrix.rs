@@ -2439,8 +2439,11 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 "CliExpCard",
                 "\"ctrl\"".into(),
             ),
+            // `ctrl`'s card shows its experiment section: the scorecard of
+            // its checkpoint. Its verdict is judged against a champion the
+            // boundary withholds, so the card leaves it out (§7.5).
             (
-                "verdict sha256:d2d2".into(),
+                format!("scorecard {}", &repeated("e2")[..16]),
                 "CliExpCard",
                 "\"ctrl\"".into(),
             ),
@@ -2465,30 +2468,11 @@ fn run_shape(shape: Shape) -> Vec<String> {
         ];
         // The web's experiment and lineage views refuse until their typed
         // forms land (`REFUSING_EXPORTS`), so nothing of them is wanted.
-        // An open card whose recipe names a hash withheld by name shows it
-        // redacted.
-        if overlays[0].shown.contains(&down_hash()) {
-            wanted.push((
-                "demo --init [withheld]".into(),
-                "CliLineageCard",
-                down_hash(),
-            ));
-        }
-        // An open run's free-text arguments name restricted data: the
-        // backstop replaces each where it stands.
+        // An open run whose arguments are in the index but none of its
+        // custody inputs (it has no custody record) is hidden: its trace
+        // step has no run (§7.2).
         if shape == Shape::S21PathInsideArgs {
-            for needle in [
-                "--data=[withheld]",
-                "trained on [withheld].",
-                "--child=[withheld] --epochs 3",
-                "--url=file://[withheld]",
-                "--esc=[withheld]",
-                "--dot=[withheld]",
-                "alice@[withheld]",
-                "ckpt [withheld]",
-            ] {
-                wanted.push((needle.into(), "CliLineageTrace", noted_hash()));
-            }
+            wanted.push(("\"run\": null".into(), "CliLineageTrace", noted_hash()));
         }
         // Every card an export shows verifies: its hashes are taken over
         // what it shows.
@@ -2546,8 +2530,24 @@ fn run_shape(shape: Shape) -> Vec<String> {
             ("resolving", "WebPlanRun", LAUNCH_STARTING),
             ("stage load waits", "WebPlanRun", LAUNCH_OPEN),
         ];
+        // An open card whose recipe names a hash withheld by name shows no
+        // recipe: a recipe leaves only as a one-word `Label` (§7.1).
+        let down = down_hash();
+        if overlays[0].shown.contains(&down) {
+            unwanted.push(("--init", "CliLineageCard", down.as_str()));
+        }
+        // The hidden run of S21 (free text that names restricted data) is
+        // named by no lineage view (§7.2).
+        let noted = old_job(NOTED_JOB);
+        let noted_at = noted_hash();
+        if shape == Shape::S21PathInsideArgs {
+            for surface in ["CliLineageGraph", "CliLineageCard", "CliLineageTrace"] {
+                unwanted.push((noted.as_str(), surface, &noted_at[..6]));
+            }
+        }
         if overlays[0].champion_withheld {
             unwanted.extend([
+                ("d2d2d2d2", "CliExpCard", "\"ctrl\""),
                 ("d2d2d2d2", "WebExp", "/api/exp/digits"),
                 ("champion_scorecard", "WebExp", "/scorecard"),
                 ("\"champion\":", "WebExp", "/scorecard"),
@@ -4254,9 +4254,10 @@ fn the_code_scan_blanks_comments_and_literals() {
 }
 
 /// The calls an export file may never make: the local-only lineage readers,
-/// the local view, the raw tenant marker, and JSON without the redaction.
+/// the walkers' capability, the raw tenant marker, and JSON without the
+/// redaction.
 const FORBIDDEN_CALLS: &[&str] = &[
-    "Visibility::All",
+    "LocalOnly",
     ".consumers_of(",
     ".producing_stage(",
     ".inputs_for_output(",
@@ -4264,6 +4265,7 @@ const FORBIDDEN_CALLS: &[&str] = &[
     ".get_run(",
     ".all_runs(",
     ".input_hashes_for_run(",
+    "compare_latest(",
     "jobs::read_tenant(",
     "json_out::emit(",
     "json_out::emit_list(",
@@ -4309,13 +4311,7 @@ const EXPORT_FUNCTIONS: &[(&str, &[&str])] = &[
     ("src/cli/exp/alias.rs", &["run_card"]),
     (
         "src/exp/champion.rs",
-        &[
-            "card",
-            "card_with",
-            "find_exported",
-            "lineage_content",
-            "card_experiment",
-        ],
+        &["card", "find_exported", "card_experiment"],
     ),
 ];
 

@@ -13,7 +13,7 @@ error[E0277]: `String` is not a class an export may emit
             BTreeMap<K, V>
             BTreeSet<T>
             Box<T>
-            Digest
-            ExportLine<J, V>
+            CloudHold<J>
+            CloudJob<J>
           and $N others
   = note: this error originates in the derive macro `Classified` (in Nightly builds, run with -Z macro-backtrace for more info)

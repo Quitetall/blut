@@ -536,6 +536,7 @@ mod tests {
         const CLOUD: &str = "crates/blut-types/src/cloud/mod.rs";
         const GATEKEEPER: &str = "crates/blut-types/src/cloud/gatekeeper.rs";
         const TOKEN: &str = "src/export/token.rs";
+        const CLOUD_VOCAB: &str = "src/export/cloud/vocab.rs";
         let allowed: [(&str, &[&str]); 6] = [
             // Minting an admitted row: only `admit`, through this module.
             ("admitted_by_the_boundary", &[TOKEN]),
@@ -548,7 +549,8 @@ mod tests {
             ("impl AdmittedJob", &[CLASSES, TOKEN]),
             // A label's vocabulary: the sidecars' own, each read from its
             // configuration or a job's recorded tokens; the queue's
-            // configured pools and resources, and the web's providers.
+            // configured pools and resources, and the web's providers; the
+            // words admitted rows recorded, and an Open run's recorded tokens.
             (
                 "impl Vocabulary",
                 &[
@@ -557,6 +559,7 @@ mod tests {
                     "crates/blut-track/src/sinks/mod.rs",
                     "crates/blut-types/src/cloud/queue.rs",
                     "crates/blut-web/src/lib.rs",
+                    CLOUD_VOCAB,
                 ],
             ),
         ];
@@ -589,6 +592,7 @@ mod tests {
             ("impl AdmittedJob", TOKEN),
             ("ClassTag", GATEKEEPER),
             ("impl Vocabulary", "crates/blut-notify/src/lib.rs"),
+            ("impl Vocabulary", CLOUD_VOCAB),
         ] {
             assert!(
                 seen.contains(&(what.to_string(), file.to_string())),

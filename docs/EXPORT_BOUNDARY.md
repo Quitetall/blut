@@ -837,8 +837,8 @@ Every value that leaves the box has one of these types, from
 | `Open<K>` (K: `Job`, `Hash`, `Record`, `Model`, `Tenant`, `Experiment`, `Path`) | An id the predicate allowed | Only `ExportBoundary::admit_*`. No public constructor |
 | `SidecarJob` | A job id | Only `JobCustody::of_record` (§9) |
 | `Word` | A code literal or an enum variant | `word!("…")`, or `Word::of::<L: Literal>()`: a `const`, which no run-time text can become, leaked or not |
-| `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds; configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
-| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer, metric name, parameter key (O10) | Grammar check |
+| `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds, and a record's name, version, kind, modality and dtype, as an admitted row recorded them (`cloud::vocab::Recorded`); configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
+| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer (`model://<name>@<alias>`), metric name, parameter key (O10), a licence's name and its source (`<record>/<source id>`) | Grammar check |
 | `Measure<T>` | A number of one admitted row | `Admitted<R>::measure(fn(&R) -> T)` |
 | `Agg<T>` | A count, sum, max or rank over admitted rows | `Agg::sum/count/max/rank(&[Admitted<R>], fn(&R) -> T)` |
 | `Digest` | A hash over emitted content, or an admitted row's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<R: Fingerprinted>::digest()`, the one fingerprint the row's type declares |
@@ -898,13 +898,23 @@ The routes and commands that export enforce them too:
   case, one of these, checked against the stores as they are now:
   - the name, id, source id or base name of a record that is not allowed;
   - a job id;
-  - a hash prefix.
+  - the prefix of a hash any store holds, admitted or not: the index's
+    artifacts, edge inputs and outputs, file digests, the hashes a run read
+    and configuration fingerprints; the registry's records and pins; the
+    model registry's checkpoints. Bare or after `sha256:`, of any length.
 
   That check is a lookup, not parsing. A token that matches becomes
   `withheld`.
+- **An object key** leaves as a parameter key (`Name<Ident>`). A key that is
+  no parameter key, or that matches what a token is withheld for, is left
+  out with its value.
 - **Multi-word text** becomes the fixed word `text`.
 - **A read** becomes the admitted `Open<…>`. A read that is content-open but
   not name-open (D3) becomes `withheld`.
+
+A run whose index `runs.args_json` is none of its custody inputs is hidden
+(§6.2, item 1): no view names its job, its arguments or a row drawn from it
+(an artifact's stage, a card's run part, a trace step's run).
 
 ### 7.3 Text that never leaves
 
@@ -935,11 +945,17 @@ live job, and a duration is drawn from every past run of the workload.
 
 ### 7.5 Cards
 
-A card (lineage card, web card, `exp card`) has one builder. The builder uses
-admitted content only, and licences only from allowed records. The card is
-hashed once, on the shape that is emitted, in the local card's hash domain. It
-therefore verifies, and its hash equals the local card's only when nothing was
-left out.
+A card (lineage card, web card, `exp card`) has one builder
+(`export::cloud::card`). The builder uses admitted content only, and licences
+only from allowed records; a licence's name or source its grammar does not
+admit reads `text`. The card is hashed once, on the shape that is emitted, in
+the local card's hash domain. It therefore verifies (`Card::verify`), and its
+hash equals the local card's only when nothing was left out.
+
+An `exp card` adds the experiment section: the arm, the seed, the scorecard
+and suite as digests, and the verdicts whose champion the boundary admits,
+each with its decision as a word. The scorecard is the newest one whose
+producing jobs and checkpoint are admitted (§8).
 
 `blut model show` is a local view: it shows `card_hash: None` when the card
 is refused.
@@ -993,17 +1009,30 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
 
-The experiment routes use the engine's export forms (`view::*_export`):
+The experiment routes use the engine's export forms (`exp::view::*_export`),
+whose types are in `blut_types::cloud::experiment`:
 
 - A trial any of whose jobs is not admitted is left out before any row,
   count or sum is drawn.
 - A scorecard is shown only when it names its producing job, and that job
-  (any role, champion-eval included) and its checkpoint are admitted.
+  (any role, champion-eval included) and its checkpoint are admitted. A
+  scorecard with no producer is withheld.
 - A verdict is shown only when its champion and every scorecard it was
-  computed from are admitted. Its label is rebuilt from typed fields.
+  computed from are admitted. A scorecard id the ledger holds no record of
+  (a kind a newer writer added, a line cut short) is not admitted. Its label
+  is rebuilt from typed fields. `exp card` shows only the verdicts and
+  scorecards the experiment's export shows.
+- A champion change is shown only when the checkpoint it moved to is
+  admitted. Nothing is drawn from a change that is not shown: the champion,
+  an arm's `promoted` state, the curves' champion arm and a verdict's
+  staleness come from the changes shown.
 - Arm hypotheses and reasons are never shown.
-- A refusal is a kind plus fixed text.
+- A refusal is a kind plus fixed text (`{kind, text}`), with no amount, code
+  or reason.
 - Budget limits are numbers; `spent` is an `Agg` over the trials shown.
+- A trial shows no host, phase, holds, project, queue position, estimate or
+  tracker link. An arm shows no parent, preflight code, argument deltas or
+  headline. The board shows no queue error and no ledger counts.
 
 Until those forms and the lineage builders are wired into blut-web, its
 `/api/exp*` and `/api/lineage/*` routes answer only the one fixed refusal
@@ -1108,13 +1137,22 @@ reads the stores directly, with no boundary, and no sidecar relays its
 output.
 
 Readers that skip the boundary need a `LocalOnly` capability. blut-web cannot
-construct one: the constructor is in blut-web's `disallowed-methods`. These
-readers include:
+construct one: the constructor (`lineage_db::LocalOnly::box_owner`) is in
+blut-web's `disallowed-methods`, the export matrix's source scan refuses the
+name in web sources and export functions, and the engine's source guard
+(`only_a_local_view_makes_the_walkers_capability`) holds its calls to the
+local views it lists. The walkers take one: `LineageDb::trace`,
+`graph_upstream`, `model_card` and `run_diff`, and
+`dataset_sources::upstream_licences` and `model_card_with_licences` above
+them. These readers skip the boundary but do not take one yet:
 
 - `jobs::list_jobs`;
 - the unfiltered lineage readers: `runs_for_experiment_tenant`,
-  `top_runs_by_metric`, `metric_series`, `params`, `final_metrics` and the
-  walkers.
+  `top_runs_by_metric`, `metric_series`, `params` and `final_metrics`;
+- `experiment_registry::compare_latest`, which returns the unfiltered run
+  diff of a recipe's two latest runs.
+
+Each is in blut-web's `disallowed-methods`.
 
 ## 12. Legacy jobs and recovery
 
@@ -1284,8 +1322,8 @@ These risks remain:
     `src/export/token.rs`; `serialize_class` and `ClassTag` appear only in
     the class files and there; a manual `impl Classified` or
     `impl AdmittedJob` only in `cloud/classes.rs` and there; an
-    `impl Vocabulary` only in the files it lists (none ships yet). A file
-    that needs one adds itself to the list, where review sees it.
+    `impl Vocabulary` only in `src/export/cloud/vocab.rs`. A file that needs
+    one adds itself to the list, where review sees it.
   - No engine source but `custody::markers` spells a class key, so the
     registry and partitions cannot keep a copy of the classifier; each
     caller answers the whole marker table as it does.

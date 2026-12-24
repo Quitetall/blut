@@ -99,6 +99,21 @@ impl ExportBoundary<'_> {
     }
 }
 
+/// Mint `id` as an admitted id without asking the predicate: for the tests
+/// of the export views, whose fake boundary withholds chosen subjects
+/// (docs/EXPORT_BOUNDARY.md §15). Test builds only.
+#[cfg(test)]
+pub(crate) fn mint_unjudged<K: token::Kind>(id: &str) -> Open<K> {
+    Open::mint(id.to_string())
+}
+
+/// Admit `row` without asking the predicate: the fake boundary's
+/// [`mint_unjudged`] for rows. Test builds only.
+#[cfg(test)]
+pub(crate) fn admit_unjudged<R>(row: R) -> Admitted<R> {
+    token::admit(row)
+}
+
 /// A row an export draws numbers or a digest from, bound to what it is
 /// about: the row's type names its subjects once, so no caller admits it
 /// under another (a run row under an open tenant).

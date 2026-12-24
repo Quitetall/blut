@@ -45,32 +45,41 @@ pub(crate) fn emit<T: Serialize>(schema: &str, body: T) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// [`emit`] for an export (docs/EXPORT_BOUNDARY.md §2.7): the envelope is
-/// printed through [`crate::export::ExportBoundary::export_json_pretty`],
-/// which redacts it as its type serializes it, the type's own field and
-/// variant names kept. Every export command prints its `--json` through
-/// this, never [`emit`].
-pub(crate) fn emit_export<T: Serialize>(
-    boundary: &crate::export::ExportBoundary<'_>,
-    schema: &str,
-    body: T,
+/// [`emit`] for an export (docs/EXPORT_BOUNDARY.md §7.1): `body`, a typed
+/// export ([`blut_types::cloud::Classified`]) that serializes as an object,
+/// printed through the Gatekeeper with `schema` spliced in as its first key.
+/// Every export command prints its `--json` through this, never [`emit`].
+pub(crate) fn emit_export<T: blut_types::cloud::Classified>(
+    schema: blut_types::cloud::Word,
+    body: &T,
 ) -> anyhow::Result<()> {
-    let text = boundary
-        .export_json_pretty(&Envelope::new(schema, body))
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    println!("{text}");
+    println!("{}", export_text(schema, body)?);
     super::error_report::note_stdout_json();
     Ok(())
 }
 
-/// [`emit_list`] for an export ([`emit_export`]).
-pub(crate) fn emit_list_export<T: Serialize>(
-    boundary: &crate::export::ExportBoundary<'_>,
-    schema: &str,
-    key: &str,
-    items: T,
-) -> anyhow::Result<()> {
-    emit_export(boundary, schema, keyed(key, items))
+/// The text [`emit_export`] prints.
+fn export_text<T: blut_types::cloud::Classified>(
+    schema: blut_types::cloud::Word,
+    body: &T,
+) -> anyhow::Result<String> {
+    let refused = || anyhow::anyhow!("{}", crate::export::EXPORT_REFUSED);
+    let text = blut_types::cloud::gatekeeper::to_string_pretty(body).map_err(|_| refused())?;
+    let tag = serde_json::to_string(&schema).map_err(|_| refused())?;
+    let Some(rest) = text.strip_prefix('{') else {
+        return Err(refused());
+    };
+    Ok(match rest {
+        "}" => format!("{{\n  \"schema\": {tag}\n}}"),
+        rest => format!("{{\n  \"schema\": {tag},{rest}"),
+    })
+}
+
+/// Print `rendered`, the text of a typed export
+/// ([`crate::export::cloud::Rendered`]): the only printer of an export
+/// command's text.
+pub(crate) fn print_cloud(rendered: crate::export::cloud::Rendered) {
+    print!("{}", rendered.as_str());
 }
 
 /// Pretty-print `value`, a type that carries its own `schema` field, on

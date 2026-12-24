@@ -15,8 +15,9 @@
 //! sandboxed index that holds restricted artifacts, so what is tested is the
 //! view each command chooses, not one a test builds.
 
-use blut::export::{ExportBoundary, Stores};
-use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, MetricRow, RunRow, Visibility};
+use blut::export::{ExportBoundary, Found, Stores};
+use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, MetricRow, RunRow};
+use blut::lineage_report::LicensedModelCard;
 
 /// A 64-hex content hash built by repeating `c`.
 fn h(c: char) -> String {
@@ -106,7 +107,9 @@ fn fixture() -> (LineageDb, tempfile::TempDir, String) {
 fn graph_returns_full_transitive_producer_set() {
     let (db, _td, leaf) = fixture();
     // WITHOUT the export boundary: the whole ancestry, clinical node included.
-    let g = db.graph_upstream(&leaf, Visibility::All).unwrap();
+    let g = db
+        .graph_upstream(blut::lineage_db::LocalOnly::box_owner(), &leaf)
+        .unwrap();
     let mut hashes: Vec<&str> = g.nodes.iter().map(|n| n.content_hash.as_str()).collect();
     hashes.sort_unstable();
     assert_eq!(hashes, vec![h('a'), h('b'), h('c'), h('d')]);
@@ -133,6 +136,18 @@ fn final_metric(job: &str, name: &str, value: f64) -> MetricRow {
     }
 }
 
+/// The exported card of `leaf`, read back as the local type.
+fn exported_card(db: &LineageDb, td: &tempfile::TempDir, leaf: &str) -> Option<LicensedModelCard> {
+    match boundary(db, td).card(leaf).unwrap() {
+        Found::Shown(card) => {
+            let json = blut_types::cloud::gatekeeper::to_value(&card).unwrap();
+            Some(serde_json::from_value(json).unwrap())
+        }
+        Found::NotFound => None,
+        Found::Ambiguous(list) => panic!("{list:?}"),
+    }
+}
+
 #[test]
 fn card_is_deterministic_and_a_clinical_input_withholds_it() {
     let (db, td, leaf) = fixture_with(false);
@@ -140,38 +155,35 @@ fn card_is_deterministic_and_a_clinical_input_withholds_it() {
     let mut r = run("job_r", "research/dev");
     r.recipe = "train_joint".into();
     r.outcome = Some("PASS".into());
-    r.config_fingerprint = Some("cfg123".into());
+    r.config_fingerprint = Some(h('f'));
     db.record_run(&r).unwrap();
     db.record_metrics(&[final_metric("job_r", "val_r", 0.87)])
         .unwrap();
 
-    let b = boundary(&db, &td);
-    let card = db
-        .model_card(&leaf, Visibility::Export(&b))
-        .unwrap()
-        .unwrap();
+    let card = exported_card(&db, &td, &leaf).unwrap();
     // All four sections populate: data + args + metrics + gate outcome.
-    assert_eq!(card.content.recipe.as_deref(), Some("train_joint"));
-    assert_eq!(card.content.config_fingerprint.as_deref(), Some("cfg123"));
-    assert_eq!(card.content.gate_outcome.as_deref(), Some("PASS"));
-    assert_eq!(card.content.metrics, vec![("val_r".to_string(), 0.87)]);
-    assert_eq!(card.content.data_sources, [h('a')]);
+    let content = &card.card.content;
+    assert_eq!(content.recipe.as_deref(), Some("train_joint"));
+    assert_eq!(content.config_fingerprint, Some(h('f')));
+    assert_eq!(content.gate_outcome.as_deref(), Some("PASS"));
+    assert_eq!(content.metrics, vec![("val_r".to_string(), 0.87)]);
+    assert_eq!(content.data_sources, [h('a')]);
     // Content-addressed determinism: a rebuild on the same rows is byte-identical.
-    let again = db
-        .model_card(&leaf, Visibility::Export(&boundary(&db, &td)))
-        .unwrap()
-        .unwrap();
-    assert_eq!(card.card_hash, again.card_hash);
-    assert!(!card.card_hash.is_empty());
+    let again = exported_card(&db, &td, &leaf).unwrap();
+    assert_eq!(card.card.card_hash, again.card.card_hash);
     assert!(card.verify(), "card_hash must verify against its content");
+    // Nothing is left out: the local card's hash.
+    assert_eq!(
+        card.card.card_hash,
+        db.model_card(blut::lineage_db::LocalOnly::box_owner(), &leaf)
+            .unwrap()
+            .unwrap()
+            .card_hash
+    );
 
     // The run read clinical-only bytes: its model has no exported card.
     db.record_edge(&edge("job_r", 2, &h('d'), &leaf)).unwrap();
-    assert!(
-        db.model_card(&leaf, Visibility::Export(&boundary(&db, &td)))
-            .unwrap()
-            .is_none()
-    );
+    assert!(exported_card(&db, &td, &leaf).is_none());
 }
 
 #[test]
@@ -200,7 +212,9 @@ fn diff_reports_exactly_the_seeded_deltas() {
     ])
     .unwrap();
 
-    let d = db.run_diff("run_a", "run_b", Visibility::All).unwrap();
+    let d = db
+        .run_diff(blut::lineage_db::LocalOnly::box_owner(), "run_a", "run_b")
+        .unwrap();
     assert!(d.recipe.is_none(), "identical recipe ⇒ no recipe delta");
     assert_eq!(
         d.config_fingerprint,
@@ -246,43 +260,50 @@ fn generic_run_diff_refuses_cross_tenant_and_restricted_exports() {
     db.record_run(&run("clinical_b", "clinical/prod")).unwrap();
 
     assert!(
-        db.run_diff("research_a", "clinical_a", Visibility::All)
-            .is_err(),
+        db.run_diff(
+            blut::lineage_db::LocalOnly::box_owner(),
+            "research_a",
+            "clinical_a"
+        )
+        .is_err(),
         "generic diffs may not cross tenant boundaries"
     );
     assert!(
-        db.run_diff("clinical_a", "clinical_b", Visibility::All)
-            .is_err(),
+        db.run_diff(
+            blut::lineage_db::LocalOnly::box_owner(),
+            "clinical_a",
+            "clinical_b"
+        )
+        .is_err(),
         "generic diffs may not export Restricted args or input hashes"
     );
     assert!(
-        db.run_diff("research_a", "research_b", Visibility::All)
-            .is_ok()
+        db.run_diff(
+            blut::lineage_db::LocalOnly::box_owner(),
+            "research_a",
+            "research_b"
+        )
+        .is_ok()
     );
 }
 
 #[test]
 fn clinical_node_never_in_exported_graph() {
     let (db, td, leaf) = fixture();
-    // WITH the export boundary (ADR 0061): the clinical node, its edge, and
-    // the research run that read it are gone.
-    let b = boundary(&db, &td);
-    let g = db.graph_upstream(&leaf, Visibility::Export(&b)).unwrap();
-    assert!(g.nodes.is_empty() && g.edges.is_empty(), "{g:?}");
-    let dot = g.to_dot();
-    assert!(!dot.contains(&h('d')[..12]));
+    // WITH the export boundary (ADR 0061): the research run read the
+    // clinical node, so its leaf is not exported at all.
+    assert_eq!(boundary(&db, &td).graph(&leaf).unwrap(), Found::NotFound);
     // Without the clinical input the research chain is exported whole, and
     // its DOT is deterministic.
     let (db, td, leaf) = fixture_with(false);
-    let b = boundary(&db, &td);
-    let g = db.graph_upstream(&leaf, Visibility::Export(&b)).unwrap();
+    let Found::Shown(g) = boundary(&db, &td).graph(&leaf).unwrap() else {
+        panic!("the research chain is exported");
+    };
     assert_eq!(g.nodes.len(), 3, "the research chain src→mid→leaf");
-    assert_eq!(
-        g.to_dot(),
-        db.graph_upstream(&leaf, Visibility::Export(&boundary(&db, &td)))
-            .unwrap()
-            .to_dot()
-    );
+    let Found::Shown(again) = boundary(&db, &td).graph(&leaf).unwrap() else {
+        panic!("the research chain is exported");
+    };
+    assert_eq!(g.to_dot(), again.to_dot());
 }
 
 // ── The commands at the export boundary ─────────────────────────────
@@ -582,6 +603,11 @@ fn catalog_search_cloud_lists_only_what_an_export_shows() {
     let hit = &cloud["hits"][0];
     assert_eq!(hit["consumers"], serde_json::json!([open_out]), "{cloud}");
     assert_eq!(hit["produced_by"], "ingest", "{cloud}");
+    // Every field of the entry leaves, `clinical: false` included (G16): it
+    // reads back as the local type.
+    assert_eq!(hit["clinical"], false, "{cloud}");
+    let entry: blut::catalog::CatalogEntry = serde_json::from_value(hit.clone()).unwrap();
+    assert_eq!(entry.name, "tuh");
     for hidden in [
         clin_out.as_str(),
         pinned.as_str(),

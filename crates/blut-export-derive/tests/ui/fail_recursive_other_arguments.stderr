@@ -1,0 +1,65 @@
+error[E0277]: `String` is not a class an export may emit
+ --> tests/ui/fail_recursive_other_arguments.rs:6:28
+  |
+6 | #[derive(serde::Serialize, Classified)]
+  |                            ^^^^^^^^^^ no class
+  |
+  = help: the trait `Classified` is not implemented for `String`
+  = note: an export emits only classes (Word, Template, Label, Name, Measure, Agg, Digest, an admitted id) and structures of them: docs/EXPORT_BOUNDARY.md §7.1
+  = help: the following other types implement trait `Classified`:
+            &T
+            ()
+            Agg<T>
+            BTreeMap<K, V>
+            BTreeSet<T>
+            Box<T>
+            CloudHold<J>
+            CloudJob<J>
+          and $N others
+note: required for `Tree<String>` to implement `Classified`
+ --> tests/ui/fail_recursive_other_arguments.rs:8:6
+  |
+6 | #[derive(serde::Serialize, Classified)]
+  |                            ---------- type parameter would need to implement `Classified`
+7 | #[serde(untagged)]
+8 | enum Tree<T> {
+  |      ^^^^^^^
+  = note: 1 redundant requirement hidden
+  = note: required for `Box<Tree<String>>` to implement `Classified`
+  = note: this error originates in the derive macro `Classified` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `String` is not a class an export may emit
+  --> tests/ui/fail_recursive_other_arguments.rs:15:10
+   |
+15 |     emit(&Tree::<Word>::Smuggle(Box::new(Tree::Leaf("patient Alice".to_string()))));
+   |     ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no class
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = help: the trait `Classified` is not implemented for `String`
+   = note: an export emits only classes (Word, Template, Label, Name, Measure, Agg, Digest, an admitted id) and structures of them: docs/EXPORT_BOUNDARY.md §7.1
+   = help: the following other types implement trait `Classified`:
+             &T
+             ()
+             Agg<T>
+             BTreeMap<K, V>
+             BTreeSet<T>
+             Box<T>
+             CloudHold<J>
+             CloudJob<J>
+           and $N others
+note: required for `Tree<String>` to implement `Classified`
+  --> tests/ui/fail_recursive_other_arguments.rs:8:6
+   |
+ 6 | #[derive(serde::Serialize, Classified)]
+   |                            ---------- type parameter would need to implement `Classified`
+ 7 | #[serde(untagged)]
+ 8 | enum Tree<T> {
+   |      ^^^^^^^
+   = note: 2 redundant requirements hidden
+   = note: required for `Tree<Word>` to implement `Classified`
+note: required by a bound in `emit`
+  --> tests/ui/fail_recursive_other_arguments.rs:14:16
+   |
+14 |     fn emit<C: Classified>(_: &C) {}
+   |                ^^^^^^^^^^ required by this bound in `emit`

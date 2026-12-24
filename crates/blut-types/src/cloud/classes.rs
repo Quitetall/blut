@@ -619,6 +619,21 @@ impl Digest {
         Ok(Self(faster_hex::hex_string(&Sha256::digest(&bytes))))
     }
 
+    /// The SHA-256 of `domain` followed by `value`'s JSON: a hash of what is
+    /// emitted, in a hash domain a local type shares (a model card's,
+    /// docs/EXPORT_BOUNDARY.md §7.5), so the two agree when they hash the
+    /// same JSON. `domain` is a code literal.
+    pub fn of_in<T: Classified + ?Sized>(
+        domain: &'static [u8],
+        value: &T,
+    ) -> Result<Self, serde_json::Error> {
+        let bytes = serde_json::to_vec(value)?;
+        let mut hasher = Sha256::new();
+        hasher.update(domain);
+        hasher.update(&bytes);
+        Ok(Self(faster_hex::hex_string(&hasher.finalize())))
+    }
+
     /// Its hex.
     pub fn as_str(&self) -> &str {
         &self.0

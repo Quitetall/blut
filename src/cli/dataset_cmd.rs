@@ -4,11 +4,17 @@
 
 use super::*;
 
+/// The hits of `dataset catalog search --cloud --json`.
+#[derive(serde::Serialize, blut_types::cloud::Classified)]
+struct CloudHits {
+    hits: Vec<crate::export::cloud::CatalogEntry>,
+}
+
 /// `blut dataset catalog search --cloud`: an export. Every store is read
 /// read-only (an export changes nothing; a missing registry or index stays
 /// missing), the boundary decides which entries exist at all and which
-/// producer and consumers each shows, and a `tag:` query matches the tags
-/// of entries it shows only.
+/// producer and consumers each shows ([`crate::export::cloud::catalog`]),
+/// and a query matches what an entry shows and the tags of its record.
 fn run_catalog_search_cloud(query: &str, json: bool) -> Result<()> {
     use crate::catalog;
     let refused = || anyhow!("{}", crate::export::EXPORT_REFUSED);
@@ -18,28 +24,53 @@ fn run_catalog_search_cloud(query: &str, json: bool) -> Result<()> {
     let tags = catalog::open_tags_read_only(&catalog::catalog_db_path().map_err(|_| refused())?)
         .map_err(|_| refused())?;
     let mut hits = Vec::new();
-    for (record, entry) in boundary.catalog_records().map_err(|_| refused())? {
+    for projected in boundary.catalog().map_err(|_| refused())? {
         // Each entry matches with its own record's tags: they are stored
         // under the full record name (`name@version`).
         let entry_tags = match &tags {
-            Some(tags) => catalog::tags_for(tags, &record.name).map_err(|_| refused())?,
+            Some(tags) => catalog::tags_for(tags, &projected.record.name).map_err(|_| refused())?,
             None => Vec::new(),
         };
-        if q.matches(&entry, &entry_tags) {
-            hits.push(entry);
+        if projected.matches(&q, &entry_tags) {
+            hits.push(projected.entry);
         }
     }
+    let hits = CloudHits { hits };
     if json {
-        json_out::emit_list_export(&boundary, "blut.catalog-search/v1", "hits", &hits)?;
-    } else if hits.is_empty() {
-        // The query is not echoed: an echo would pass the scrub in one
-        // world and not in another.
-        println!("no catalog entries match that query");
+        json_out::emit_export(blut_types::word!("blut.catalog-search/v1"), &hits)?;
     } else {
-        let text = render_catalog_hits(query, &hits.iter().collect::<Vec<_>>());
-        print!("{}", boundary.scrub(&text).map_err(|_| refused())?);
+        // The query is not echoed: it is the reader's text, not the export's.
+        json_out::print_cloud(crate::export::cloud::Rendered::of(&hits, render_cloud_hits));
     }
     Ok(())
+}
+
+/// The text of the cloud catalog's hits.
+fn render_cloud_hits(hits: &CloudHits) -> String {
+    use std::fmt::Write as _;
+    if hits.hits.is_empty() {
+        return "no catalog entries match that query\n".to_string();
+    }
+    let mut out = String::new();
+    for e in &hits.hits {
+        let name = match &e.version {
+            Some(v) => format!("{}@{}", e.name.as_str(), v.as_str()),
+            None => e.name.as_str().to_string(),
+        };
+        let hash = e.hash.as_str();
+        writeln!(
+            out,
+            "{name:<24} {:<8} modality={} fs={} kind={}",
+            hash.get(..8).unwrap_or(hash),
+            e.schema.modality.as_ref().map_or("-", |m| m.as_str()),
+            e.schema
+                .fs
+                .map_or_else(|| "-".to_string(), |f| f.get().to_string()),
+            e.kind.as_str(),
+        )
+        .expect("write to String");
+    }
+    out
 }
 
 /// `blut dataset catalog {rebuild,search,show,tag}` (ADRs 0100 and 0170) — a
@@ -68,8 +99,7 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
             let records = crate::datasets_db::list(&datasets).map_err(|e| anyhow!("{e}"))?;
             let mut n = 0usize;
             for r in &records {
-                let entry = catalog::project(r, &lineage, crate::lineage_db::Visibility::All)
-                    .map_err(|e| anyhow!("{e}"))?;
+                let entry = catalog::project(r, &lineage).map_err(|e| anyhow!("{e}"))?;
                 catalog::verify_consistency(&entry, r).map_err(|e| anyhow!("{e}"))?;
                 n += 1;
             }
@@ -94,8 +124,7 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
                 |record: &crate::datasets_db::DatasetRecord| catalog::tags_for(&tags, &record.name);
             let mut hits = Vec::new();
             for record in crate::datasets_db::list(&datasets).map_err(|e| anyhow!("{e}"))? {
-                let entry = catalog::project(&record, &lineage, crate::lineage_db::Visibility::All)
-                    .map_err(|e| anyhow!("{e}"))?;
+                let entry = catalog::project(&record, &lineage).map_err(|e| anyhow!("{e}"))?;
                 let entry_tags = tags_of(&record).map_err(|e| anyhow!("{e}"))?;
                 if q.matches(&entry, &entry_tags) {
                     hits.push(entry);
@@ -114,8 +143,7 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
         CatalogCommand::Show { name, json } => {
             let record = resolve_catalog_record(&datasets, &name)?;
             // A local view: `show` names restricted entries too.
-            let entry = catalog::project(&record, &lineage, crate::lineage_db::Visibility::All)
-                .map_err(|e| anyhow!("{e}"))?;
+            let entry = catalog::project(&record, &lineage).map_err(|e| anyhow!("{e}"))?;
             // Fail-closed consistency: a drifted schema is an error, not a serve.
             catalog::verify_consistency(&entry, &record).map_err(|e| anyhow!("{e}"))?;
             let entry_tags = catalog::tags_for(&tags, &entry.name).map_err(|e| anyhow!("{e}"))?;
