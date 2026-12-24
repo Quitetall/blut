@@ -31,7 +31,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use blut_types::admission::{HoldKind, HoldReason, QueueClass, ResourceNeeds};
+use blut_types::admission::{HoldKind, HoldNumbers, HoldReason, QueueClass, ResourceNeeds};
 use blut_types::queue::Estimate;
 use blut_types::sched::{BackfillMode, QueuePolicyName, TicketMeta};
 
@@ -516,9 +516,11 @@ fn capacity_hold(dim: &Dim, used: u64, capacity: u64, need: u64) -> HoldReason {
     let (current, unit) = dim.shown(used);
     let (limit, _) = dim.shown(capacity);
     let (needed, _) = dim.shown(need);
-    let kind = match dim {
-        Dim::Pool(_) => HoldKind::Pool,
-        _ => HoldKind::Capacity,
+    // The capacity is the host's configuration; the reading sums the
+    // leases, and a pool's limit is left to the pool's own row (AL-W1).
+    let (kind, numbers) = match dim {
+        Dim::Pool(_) => (HoldKind::Pool, HoldNumbers::Unstated),
+        _ => (HoldKind::Capacity, HoldNumbers::Cap),
     };
     HoldReason::new(dim.rule(), kind)
         .with_resource(dim.resource())
@@ -526,6 +528,7 @@ fn capacity_hold(dim: &Dim, used: u64, capacity: u64, need: u64) -> HoldReason {
         .with_limit("<=", limit)
         .with_unit(unit)
         .with_reason(format!("needs {}{unit}", fmt_amount(needed)))
+        .with_numbers(numbers)
 }
 
 /// The text of a queue hold around its count, `behind {n} higher-priority
@@ -753,6 +756,8 @@ mod tests {
                 assert_eq!(h[0].kind, HoldKind::Capacity);
                 assert_eq!(h[0].current, Some(2.0));
                 assert_eq!(h[0].limit, Some(4.0));
+                // AL-W1: the capacity is the host's own, the lease sum is not.
+                assert_eq!(h[0].numbers, HoldNumbers::Cap);
                 assert_eq!(
                     h[0].to_string(),
                     "held by capacity.cpu: 2 (limit <= 4) - needs 3"
@@ -791,6 +796,7 @@ mod tests {
                 assert_eq!(h[0].rule, "pool.lic");
                 assert_eq!(h[0].kind, HoldKind::Pool);
                 assert_eq!((h[0].current, h[0].limit), (Some(1.0), Some(1.0)));
+                assert_eq!(h[0].numbers, HoldNumbers::Unstated);
             }
             other => panic!("{other:?}"),
         }

@@ -538,6 +538,35 @@ pub enum HoldKind {
     Dependency,
 }
 
+/// Which of a hold's numbers are facts of the host that made it, stated
+/// where the hold is made (docs/EXPORT_BOUNDARY.md §8): an export shows a
+/// hold's reading or limit only when this says the number is the host's
+/// own. The default states none, so a hold whose maker said nothing (an
+/// older writer, a new layer) shows neither.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldNumbers {
+    /// Neither number is the host's own: a sum of live leases, a share, a
+    /// count of processes or of queued work, a single process's use, a
+    /// command's output, or a hold that does not say.
+    #[default]
+    Unstated,
+    /// The limit is the host's configured cap; the reading sums leases.
+    Cap,
+    /// The reading is a probe of the whole host (its free memory, its load,
+    /// a GPU's memory in use), and the limit is the rule's, drawn from
+    /// configuration and such probes only.
+    Sensor,
+}
+
+impl HoldNumbers {
+    /// Whether no number is stated as the host's own.
+    pub fn is_unstated(&self) -> bool {
+        *self == Self::Unstated
+    }
+}
+
 /// Why a node is held. `Display` reads
 /// `held by <rule>: <current><unit> (limit <cmp> <limit><unit>)`, followed by
 /// ` on <host>` and ` - <reason>` when present. A missing reading prints
@@ -567,6 +596,10 @@ pub struct HoldReason {
     pub host: Option<String>,
     /// When the reading was taken (unix ms).
     pub observed_unix_ms: Option<u64>,
+    /// Which of the reading and the limit are the host's own; a line
+    /// without it states none.
+    #[serde(skip_serializing_if = "HoldNumbers::is_unstated")]
+    pub numbers: HoldNumbers,
 }
 
 impl Default for HoldReason {
@@ -589,7 +622,14 @@ impl HoldReason {
             reason: None,
             host: None,
             observed_unix_ms: None,
+            numbers: HoldNumbers::Unstated,
         }
+    }
+
+    /// State which of its numbers are the host's own ([`HoldNumbers`]).
+    pub fn with_numbers(mut self, numbers: HoldNumbers) -> Self {
+        self.numbers = numbers;
+        self
     }
 
     /// Set the resource name.
@@ -971,6 +1011,33 @@ mod tests {
         );
         let bare = HoldReason::new("pause", HoldKind::Paused).with_reason("paused by user");
         assert_eq!(bare.to_string(), "held by pause - paused by user");
+    }
+
+    /// AL-W1: a hold states which of its numbers are the host's own, and a
+    /// line that says nothing (an older writer's) states none.
+    #[test]
+    fn a_hold_states_its_numbers_and_an_older_line_states_none() {
+        let sensor = HoldReason::new("free_ram", HoldKind::Ambient)
+            .with_current(3.5)
+            .with_numbers(HoldNumbers::Sensor);
+        let json = serde_json::to_string(&sensor).unwrap();
+        assert!(json.contains(r#""numbers":"sensor""#), "{json}");
+        assert_eq!(serde_json::from_str::<HoldReason>(&json).unwrap(), sensor);
+        let cap =
+            HoldReason::new("capacity.gpu", HoldKind::Capacity).with_numbers(HoldNumbers::Cap);
+        assert!(
+            serde_json::to_string(&cap)
+                .unwrap()
+                .contains(r#""numbers":"cap""#)
+        );
+        let unstated = HoldReason::new("fair.cap", HoldKind::Queue).with_current(75.0);
+        let json = serde_json::to_string(&unstated).unwrap();
+        assert!(!json.contains("numbers"), "{json}");
+        let older: HoldReason = serde_json::from_str(
+            r#"{"rule":"gpu","kind":"ambient","resource":"gpu_largest_proc_mib","current":9800.0,"limit":6144.0}"#,
+        )
+        .unwrap();
+        assert_eq!(older.numbers, HoldNumbers::Unstated);
     }
 
     #[test]

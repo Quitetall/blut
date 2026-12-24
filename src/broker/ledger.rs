@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use blut_types::admission::{HoldKind, HoldReason, NodeResources, ResourceNeeds};
+use blut_types::admission::{HoldKind, HoldNumbers, HoldReason, NodeResources, ResourceNeeds};
 use blut_types::queue::{PoolUsage, QueueEntry, QueueEntryState};
 
 use crate::config::broker::BrokerConfig;
@@ -683,6 +683,8 @@ impl Ledger {
                         .with_resource("gpu")
                         .with_current(busy)
                         .with_limit("<=", host.devices.len() as f64)
+                        // The devices are the host's; the reading sums leases.
+                        .with_numbers(HoldNumbers::Cap)
                         .with_reason(format!(
                             "needs {gpu}; a free device's lock is held outside the ledger"
                         )),

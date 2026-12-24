@@ -372,6 +372,34 @@ impl Metric {
         }
     }
 
+    /// Whether a reading is a probe of the whole host (docs/EXPORT_BOUNDARY.md
+    /// §8, AL-W1): its free memory or disk, its load, a GPU's memory in use,
+    /// the host's pressure, the owner's session and desktop. Not the GPU
+    /// memory of one process (perhaps one job's), a count of processes (of
+    /// jobs, too), a cgroup's pressure (a job's own) or a command's output
+    /// (anything at all): a hold over one of those states no number as the
+    /// host's own, so an export shows neither its reading nor its limit.
+    pub fn is_host_sensor(&self) -> bool {
+        match self {
+            Metric::RamAvailableGib
+            | Metric::Load1
+            | Metric::Load1PerCore
+            | Metric::DiskFreeGib { .. }
+            | Metric::GpuUsedMib
+            | Metric::SessionIdleSecs
+            | Metric::SessionLockedSecs
+            | Metric::RemoteSessions
+            | Metric::RemoteSessionIdleSecs
+            | Metric::GamemodeClients
+            | Metric::FullscreenWindow => true,
+            Metric::Psi { cgroup, .. } => cgroup == "/",
+            Metric::GpuLargestProcMib
+            | Metric::Command { .. }
+            | Metric::ProcessCount { .. }
+            | Metric::GpuForeignMib { .. } => false,
+        }
+    }
+
     /// The key of this reading in a readings file and in `--json` output:
     /// the metric's name, then `:<path>` for `disk_free_gib` and `:<argv
     /// joined by spaces>` for `command` and
