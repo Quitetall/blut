@@ -116,6 +116,11 @@ pub(super) fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, 
         Vec::new()
     };
     let custody = plan_custody(&ctx);
+    // A tightening the job's log cannot record cancels the run
+    // (docs/EXPORT_BOUNDARY.md §4.2).
+    if let Some(run) = custody.run() {
+        run.bind_cancel(ctx.cancel.clone());
+    }
     let env = Arc::new(NodeEnv {
         checkpoint_root,
         invocation: new_invocation_id(),

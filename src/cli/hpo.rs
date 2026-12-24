@@ -427,6 +427,7 @@ pub(super) async fn run_hpo(
         &tenant,
         hpo_inputs(&plan, &marker, &base_args, &sp, &trials)?,
         Some(&plan),
+        ctx.run_env(),
         false,
         launch_target,
         &format!("study '{name}'"),

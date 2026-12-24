@@ -151,7 +151,9 @@ pub struct CacheHandle {
     pub remote_tier: Option<Arc<dyn RemoteTier>>,
     /// The launch's custody, which partitions the shared tiers
     /// (docs/EXPORT_BOUNDARY.md §10, [`with_custody`](Self::with_custody)).
-    /// `None` (a library caller, a test) keeps the unpartitioned layout.
+    /// `None` (a library caller that recorded no launch) keeps the global
+    /// cache's unpartitioned layout, which no Open launch reads, and uses no
+    /// remote tier.
     pub(crate) custody: Option<Arc<crate::custody::gate::RunCustody>>,
 }
 
@@ -202,7 +204,9 @@ impl CacheHandle {
     }
 
     /// Attach a content-addressed remote tier (a shared object store / RWX
-    /// PVC). Checked after the local dirs on lookup; written through on insert.
+    /// PVC). Checked after the local dirs on lookup; written through on
+    /// insert; used only while the launch's custody is Open
+    /// ([`with_custody`](Self::with_custody)).
     pub fn with_remote(self, remote: BlockingObjectStore) -> Self {
         Self {
             remote: Some(remote),
@@ -212,7 +216,8 @@ impl CacheHandle {
 
     /// Attach a remote tier a store backend opened (#143). It takes the place
     /// of any [`with_remote`](Self::with_remote) store: checked after the
-    /// local dirs on lookup, written through on insert.
+    /// local dirs on lookup, written through on insert, and used only while
+    /// the launch's custody is Open ([`with_custody`](Self::with_custody)).
     pub fn with_remote_tier(self, tier: Arc<dyn RemoteTier>) -> Self {
         Self {
             remote_tier: Some(tier),
@@ -258,7 +263,10 @@ impl CacheHandle {
     }
 
     /// The remote tier lookups and inserts use: `remote_tier`, else
-    /// `remote`; with a custody partition, only while the job is Open.
+    /// `remote`, and only while the launch's recorded custody is Open
+    /// (docs/EXPORT_BOUNDARY.md §10). A handle with no custody (a library
+    /// caller that recorded no launch) is Restricted (O8): the shared
+    /// remote tier is off this machine, so it neither reads nor writes it.
     fn remote_view(&self) -> Option<&dyn RemoteTier> {
         let tier: &dyn RemoteTier = match (&self.remote_tier, &self.remote) {
             (Some(tier), _) => tier.as_ref(),
@@ -266,8 +274,8 @@ impl CacheHandle {
             (None, None) => return None,
         };
         match self.partition() {
-            None | Some((true, _)) => Some(tier),
-            Some((false, _)) => None,
+            Some((true, _)) => Some(tier),
+            None | Some((false, _)) => None,
         }
     }
 

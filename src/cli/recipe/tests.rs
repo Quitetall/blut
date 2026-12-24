@@ -942,6 +942,7 @@ mod launch_custody_input_tests {
             &crate::tenant::Tenant::default(),
             inputs,
             Some(plan),
+            &[],
         );
         match judged.verdict() {
             Verdict::Open => Vec::new(),

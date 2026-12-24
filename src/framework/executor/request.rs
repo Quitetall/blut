@@ -18,20 +18,14 @@ pub(super) const STAYS_FOR_CUSTODY: &str =
 
 /// The custody every way of the plan off the box obeys, with the tenant
 /// ([`NodeEnv::may_leave_box`], `StageContext::may_leave_box`): the custody
-/// the launch recorded ([`ExecCtx::with_run_custody`]), unless the caller
-/// declared the run Restricted ([`ExecCtx::with_custody`]: the stricter
-/// wins); else the class the caller declared; else Restricted: a library
-/// caller of `execute_plan` without a record dispatches nothing off the box
-/// (docs/EXPORT_BOUNDARY.md §4.2, O8).
+/// the launch recorded ([`ExecCtx::with_run_custody`]); else Restricted: a
+/// library caller of `execute_plan` without a record dispatches nothing off
+/// the box (docs/EXPORT_BOUNDARY.md §4.2, O8).
 pub(super) fn plan_custody(ctx: &ExecCtx) -> crate::framework::stage::LaunchCustody {
     use crate::framework::stage::LaunchCustody;
-    match (&ctx.run_custody, ctx.custody) {
-        (_, Some(blut_types::trust::DataClass::Restricted)) => {
-            LaunchCustody::given(blut_types::trust::DataClass::Restricted)
-        }
-        (Some(run), _) => LaunchCustody::recorded(run.clone()),
-        (None, Some(class)) => LaunchCustody::given(class),
-        (None, None) => LaunchCustody::unrecorded(),
+    match &ctx.run_custody {
+        Some(run) => LaunchCustody::recorded(run.clone()),
+        None => LaunchCustody::unrecorded(),
     }
 }
 

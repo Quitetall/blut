@@ -41,15 +41,10 @@ pub(super) async fn run_node_with_admission(
     // leaf the optimizer or admission rewrote is recorded as a delta) and
     // its reads judged again; anything not Open tightens the job. While it
     // stays Open, its key also covers the digest of its resolved reads, so
-    // one argument text resolved in two folders never shares an entry.
-    let reads_salt = env
-        .custody
-        .run()
-        .and_then(|run| run.gate_node(&task.node_id.to_string(), &task.args));
-    if let Some(salt) = &reads_salt {
-        task.prepared_cache_hit = None;
-        task.key = crate::framework::cache::salted_with_reads(task.key, salt);
-    }
+    // one argument text resolved in two folders never shares an entry. The
+    // gate runs again just before each attempt starts (below), and the
+    // key follows what it finds then.
+    let mut reads_salt = gate_node(&task, &env)?;
     let mut keyed_extras: Option<Box<KeyedExtras>> = None;
     if task.stage.resolves_cache_extras() {
         task.prepared_cache_hit = None;
@@ -58,10 +53,14 @@ pub(super) async fn run_node_with_admission(
             .map_err(NodeFailure::Other)?;
         let mut keyed = KeyedExtras::new(&task);
         keyed.key(&mut task, extras);
-        if let Some(salt) = &reads_salt {
-            task.key = crate::framework::cache::salted_with_reads(task.key, salt);
-        }
         keyed_extras = Some(Box::new(keyed));
+    }
+    // The key before its reads salt: a salt the gate finds again re-salts
+    // it.
+    let mut unsalted_key = task.key;
+    if let Some(salt) = &reads_salt {
+        task.prepared_cache_hit = None;
+        task.key = crate::framework::cache::salted_with_reads(unsalted_key, salt);
     }
     let mut cache_disabled = cache_disabled_for(&task);
     // Named after the first key; a key taken after admission keeps it.
@@ -120,6 +119,9 @@ pub(super) async fn run_node_with_admission(
     // so no other BLUT process can drive this slot in between.
     let wants_slot = env.checkpoint_root.is_some() && task.stage.checkpoint_slot_erased(&task.args);
     let mut slot_lease: Option<crate::framework::stage_checkpoint::SlotLease> = None;
+    // Whether the node was placed again because its job's custody
+    // tightened while it waited to start off this machine (below).
+    let mut replaced_for_custody = false;
     let (stage_output, run_elapsed, returned_content_id, local_attempt) = loop {
         attempt += 1;
         if env
@@ -202,7 +204,7 @@ pub(super) async fn run_node_with_admission(
         // through the p2p execution adapter; `local` and no `launch` as
         // before. An SSH-placed node runs through `env.remote` and, like a p2p
         // node, takes no local admission lease.
-        let ssh_run = match task.control.launch.as_ref() {
+        let mut ssh_run = match task.control.launch.as_ref() {
             Some(
                 launch @ (blut_types::admission::NodeLaunch::Ssh { .. }
                 | blut_types::admission::NodeLaunch::Auto),
@@ -284,14 +286,7 @@ pub(super) async fn run_node_with_admission(
                 )
                 .await;
                 match placed {
-                    // The host is sent what it records of the origin
-                    // (§4.3): the job's record digest beside its custody.
-                    Ok(placed) => placed.map(|mut run| {
-                        run.request = run.request.with_origin_record(
-                            env.custody.run().and_then(|run| run.record_digest()),
-                        );
-                        run
-                    }),
+                    Ok(placed) => placed,
                     Err(stop) => {
                         use crate::broker::placement::PlacementStop;
                         let _ = std::fs::remove_dir_all(&tmp_stage_dir);
@@ -700,6 +695,7 @@ pub(super) async fn run_node_with_admission(
         // the extras again just before the program starts: on a change the
         // node takes the new key and looks the cache up again, and a hit
         // gives the lease back and skips the run.
+        let mut rekey = false;
         if let Some(keyed) = keyed_extras.as_deref_mut() {
             match Box::pin(recheck_extras_after_admission(
                 &mut task,
@@ -719,36 +715,105 @@ pub(super) async fn run_node_with_admission(
                 }
                 Ok(AdmittedExtras::Same) => {}
                 Ok(AdmittedExtras::Rekeyed) => {
-                    if let Some(salt) = &reads_salt {
-                        task.key = crate::framework::cache::salted_with_reads(task.key, salt);
-                    }
-                    cache_disabled = cache_disabled_for(&task);
-                    stage_ctx.cache_key = task.key;
-                    if let Some(request) = local_request.as_mut() {
-                        rekey_request(request, &task);
-                    }
-                    #[cfg(feature = "p2p")]
-                    if let Some(request) = remote_request.as_mut() {
-                        rekey_request(request, &task);
-                    }
-                    // The slot is keyed too: checkpoints of the new content go
-                    // under the new key.
-                    if wants_slot && !is_remote {
-                        slot_lease = None;
-                        match prepare_checkpoint_slot(
-                            &env,
-                            &task,
-                            &stage_name,
-                            idx,
-                            attempt,
-                            &mut slot_lease,
-                        ) {
-                            Ok(slot) => stage_ctx.checkpoint = slot,
-                            Err(detail) => {
-                                let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                                return Err(checkpoint_busy(&env, idx, stage_name, detail));
-                            }
-                        }
+                    unsalted_key = task.key;
+                    rekey = true;
+                }
+            }
+        }
+
+        // ── Node-start gate, again (docs/EXPORT_BOUNDARY.md §4.2) ───────
+        // Just before the program starts: after the cache lookup, the pause
+        // gate, a host's hold, admission and any retry's wait, any of which
+        // can last hours. A read retargeted, a registry record restricted
+        // or an environment value changed meanwhile is judged now: anything
+        // not Open tightens the job, and while it stays Open the key covers
+        // the reads the node starts with.
+        if env.custody.run().is_some() {
+            let gated = gate_node(&task, &env).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+            })?;
+            if is_remote && !env.may_leave_box() {
+                // Placed on a host or a peer under Open custody, and the
+                // job tightened while it waited (this gate, another node's,
+                // a spawn): a tightened job sends nothing more off this
+                // machine, so the node is placed again, as a Restricted
+                // job's node is (§4.2, §10). The attempt does not count.
+                // Placement keeps a Restricted job's node here, so a second
+                // time is a fault, and the node fails rather than leave.
+                let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                if replaced_for_custody {
+                    let source = crate::broker::placement::refusal(format!(
+                        "node {idx} ({stage_name}) was placed off this machine again after its \
+                         job's custody tightened; it was not sent"
+                    ));
+                    env.status.emit(StageEvent::StageFailed {
+                        node_idx: idx,
+                        stage_name: stage_name.clone(),
+                        error: source.to_string(),
+                        failure: None,
+                    });
+                    return Err(NodeFailure::Stage {
+                        idx,
+                        stage: stage_name,
+                        source,
+                    });
+                }
+                tracing::info!(
+                    "node {idx} ({stage_name}): its job no longer runs Open, so it is not sent \
+                     off this machine; placing it again"
+                );
+                replaced_for_custody = true;
+                attempt = attempt.saturating_sub(1);
+                continue;
+            }
+            // While Open, a changed read set changes the key. A job that
+            // tightened keeps the key it had (its writes go to the
+            // restricted partition, and a retry still finds its
+            // checkpoint).
+            if gated.is_some() && gated != reads_salt {
+                reads_salt = gated;
+                rekey = true;
+            }
+        }
+        // The host is sent what it records of the origin (§4.3): the job's
+        // custody and record digest as they are now, after any hold.
+        ssh_run = ssh_run.map(|mut placed| {
+            placed.request = placed
+                .request
+                .with_custody(env.tenant.clone(), env.custody.class())
+                .with_origin_record(env.custody.run().and_then(|run| run.record_digest()));
+            placed
+        });
+        if rekey {
+            task.key = match &reads_salt {
+                Some(salt) => crate::framework::cache::salted_with_reads(unsalted_key, salt),
+                None => unsalted_key,
+            };
+            cache_disabled = cache_disabled_for(&task);
+            stage_ctx.cache_key = task.key;
+            if let Some(request) = local_request.as_mut() {
+                rekey_request(request, &task);
+            }
+            #[cfg(feature = "p2p")]
+            if let Some(request) = remote_request.as_mut() {
+                rekey_request(request, &task);
+            }
+            // The slot is keyed too: checkpoints of the new content go
+            // under the new key.
+            if wants_slot && !is_remote {
+                slot_lease = None;
+                match prepare_checkpoint_slot(
+                    &env,
+                    &task,
+                    &stage_name,
+                    idx,
+                    attempt,
+                    &mut slot_lease,
+                ) {
+                    Ok(slot) => stage_ctx.checkpoint = slot,
+                    Err(detail) => {
+                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                        return Err(checkpoint_busy(&env, idx, stage_name, detail));
                     }
                 }
             }
@@ -1491,6 +1556,27 @@ pub(super) async fn run_node_with_admission(
         logical,
         cache_hit: false,
     })
+}
+
+/// The node-start gate (docs/EXPORT_BOUNDARY.md §4.2) for `task` under the
+/// job's recorded custody: the digest of the node's resolved reads while
+/// the job stays Open, else `None`. A tightening the job's log cannot
+/// record fails the node (and has cancelled the run): nothing of it may
+/// start.
+fn gate_node(task: &NodeTask, env: &NodeEnv) -> Result<Option<[u8; 32]>, NodeFailure> {
+    let Some(run) = env.custody.run() else {
+        return Ok(None);
+    };
+    run.gate_node(&task.node_id.to_string(), &task.args)
+        .map_err(|error| {
+            env.status.emit(StageEvent::StageFailed {
+                node_idx: task.node_idx,
+                stage_name: task.stage.name().to_string(),
+                error: error.to_string(),
+                failure: None,
+            });
+            NodeFailure::Other(error.to_string())
+        })
 }
 
 /// `scancel` the Slurm job named `name`, logging what happened.

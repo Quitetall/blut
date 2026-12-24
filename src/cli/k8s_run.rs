@@ -425,11 +425,14 @@ fn judge_cluster_launch(
     let mut inputs = crate::custody::LaunchInputs::default();
     inputs.add_cluster(cluster_launch_args(source));
     inputs.add_plan(&plan);
+    // The stages run in the cluster, whose processes this host does not
+    // start: `$NAME` expands from this process's environment alone.
     super::recipe::judge_launch(
         job_id,
         tenant,
         inputs,
         Some(&plan),
+        &[],
         false,
         crate::config::launcher::LaunchTarget::K8s,
         &format!("'{label}'"),

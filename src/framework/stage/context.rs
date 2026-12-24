@@ -99,10 +99,10 @@ pub(crate) fn pipeline_channel(
 /// way off the machine obeys with the tenant
 /// ([`blut_types::trust::custody_allows_off_box`]): the job's recorded
 /// custody as it is now ([`crate::custody::gate::RunCustody`], which a
-/// launch records and the gates may tighten while it runs), or a class a
-/// caller gave (a test, a peer that runs another host's node). A run whose
-/// launcher gave neither (a library caller of `execute_plan`) is Restricted
-/// for every dispatch (O8). Cloning shares it.
+/// launch records and the gates may tighten while it runs). A run whose
+/// launcher recorded none (a library caller of `execute_plan`, a peer
+/// running another host's node) is Restricted for every dispatch (O8).
+/// Cloning shares it.
 #[derive(Clone)]
 pub struct LaunchCustody(Custody);
 
@@ -113,8 +113,10 @@ enum Custody {
 }
 
 impl LaunchCustody {
-    /// A class the caller gave.
-    pub fn given(class: blut_types::trust::DataClass) -> Self {
+    /// A class given to a stage that runs outside any launch: a test's, or
+    /// a p2p peer's for one stage an Open origin sent it
+    /// (`StageContext::for_peer`).
+    pub(crate) fn given(class: blut_types::trust::DataClass) -> Self {
         Self(Custody::Given(class))
     }
 
@@ -123,9 +125,9 @@ impl LaunchCustody {
         Self(Custody::Recorded(run))
     }
 
-    /// The custody of a run no launcher gave one: Restricted.
+    /// The custody of a run no launcher recorded one for: Restricted.
     pub(crate) fn unrecorded() -> Self {
-        Self::given(blut_types::trust::DataClass::Restricted)
+        Self(Custody::Given(blut_types::trust::DataClass::Restricted))
     }
 
     /// The class now: a recorded custody's effective class (Internal when

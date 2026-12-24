@@ -872,6 +872,7 @@ mod tests {
             &crate::tenant::Tenant::default(),
             crate::custody::LaunchInputs::of_plan(&plan),
             Some(&plan),
+            &[],
         );
         judged
             .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
@@ -893,7 +894,8 @@ mod tests {
             .await
             .expect("a declared cwd runs");
         assert!(ran(&declared).exists());
-        run.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new());
+        run.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+            .unwrap();
         run_command(&ctx, &touch(&unlisted), "command", false)
             .await
             .expect("a Restricted job is not refused");

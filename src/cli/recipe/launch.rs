@@ -444,9 +444,11 @@ pub(in crate::cli) fn plan_launch_inputs(
 /// §4.3) by what its recompiled `plan` gives its stages now, recorded as
 /// `resume-N` and logged: its custody is the stricter of its record, its
 /// log and this, and a job with no v2 record stays Restricted (withheld).
-/// Prints the verdict line and refuses a `launch_target` that runs the
-/// whole plan elsewhere unless the job is still Open. `what` names the
-/// resume.
+/// `$NAME` expands from this process's environment and the run-facts
+/// variables the resumed run is given (`run_record::resume_env`). Prints
+/// the verdict line and refuses a `launch_target` that runs the whole plan
+/// elsewhere unless the job is still Open, and a resume the job's log
+/// cannot record. `what` names the resume.
 pub(in crate::cli) fn judge_resume(
     job_id: &str,
     job_dir: &std::path::Path,
@@ -455,7 +457,11 @@ pub(in crate::cli) fn judge_resume(
     launch_target: crate::config::launcher::LaunchTarget,
     what: &str,
 ) -> Result<std::sync::Arc<crate::custody::gate::RunCustody>> {
-    let (verdict, run) = crate::custody::gate::RunCustody::resume(job_id, job_dir, tenant, plan);
+    let run_env = crate::run_record::resume_env(job_id, job_dir)
+        .with_context(|| format!("the run facts of {what}"))?;
+    let (verdict, run) =
+        crate::custody::gate::RunCustody::resume(job_id, job_dir, tenant, plan, &run_env)
+            .map_err(|e| anyhow!("{what}: {e}"))?;
     crate::custody::gate::print_verdict(job_id, &verdict);
     crate::custody::gate::require_placeable(tenant, run.class(), launch_target, what)
         .map_err(|e| anyhow!("{e}"))?;
@@ -464,21 +470,27 @@ pub(in crate::cli) fn judge_resume(
 
 /// Judge a launch (docs/EXPORT_BOUNDARY.md §4.1) of job `job_id` in
 /// `tenant` with `inputs`, `plan` naming its nodes' working directories and
-/// environment: print its verdict line (G20), refuse it when `require_open`
-/// and it is not Open (exit 77), and refuse a `launch_target` that runs the
-/// whole plan off the box unless it is Open. Nothing of the job exists yet,
-/// so a refusal leaves nothing behind. `what` names the launch.
+/// environment, and `run_env` the run-facts variables every process of the
+/// run is given (`$NAME` expands from them and this process's
+/// environment): print its verdict line (G20), refuse it when
+/// `require_open` and it is not Open (exit 77), and refuse a
+/// `launch_target` that runs the whole plan off the box unless it is Open.
+/// Nothing of the job exists yet, so a refusal leaves nothing behind.
+/// `what` names the launch.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::cli) fn judge_launch(
     job_id: &str,
     tenant: &crate::tenant::Tenant,
     inputs: crate::custody::LaunchInputs,
     plan: Option<&crate::framework::plan::CompiledPlan>,
+    run_env: &[(String, String)],
     require_open: bool,
     launch_target: crate::config::launcher::LaunchTarget,
     what: &str,
 ) -> Result<crate::custody::gate::JudgedLaunch> {
     let job_dir = crate::paths::jobs_dir()?.join(job_id);
-    let custody = crate::custody::gate::JudgedLaunch::judge(job_id, &job_dir, tenant, inputs, plan);
+    let custody =
+        crate::custody::gate::JudgedLaunch::judge(job_id, &job_dir, tenant, inputs, plan, run_env);
     custody.print_verdict();
     custody
         .require_open(require_open, what)
@@ -637,6 +649,7 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
         &tenant,
         plan_launch_inputs(&plan, marker.as_ref(), &launch)?,
         Some(&plan),
+        ctx.run_env(),
         launch.require_open,
         launch_target,
         &format!("'{name}'"),

@@ -219,6 +219,25 @@ pub(crate) fn start_run(
     Ok(Some(run_uid))
 }
 
+/// The variables the processes of the next `plan resume` of job `job_id`
+/// (in `job_dir`) get, as [`resume_run`] will return them, without counting
+/// the attempt or touching the ledger: what its custody is judged with
+/// before it holds its admission and lock (docs/EXPORT_BOUNDARY.md §3.2).
+pub(crate) fn resume_env(job_id: &str, job_dir: &Path) -> Result<Vec<(String, String)>> {
+    let (attempt, facts) = resume_facts(job_dir)?;
+    Ok(facts.env(job_id, job_dir, attempt))
+}
+
+/// The next resume's attempt number and run facts: the trial's, from its
+/// `trial.json`, with that attempt.
+fn resume_facts(job_dir: &Path) -> Result<(u32, RunFacts)> {
+    let attempt = current_attempt(job_dir).saturating_add(1);
+    let marker = crate::exp::marker::read_trial_marker(job_dir)?;
+    let mut facts = marker.as_ref().map(facts_of_marker).unwrap_or_default();
+    facts.resume_attempt = Some(attempt);
+    Ok((attempt, facts))
+}
+
 /// A `plan resume` of job `job_id` (in `job_dir`) is about to run: count the
 /// attempt, and start its run when the launch it continues was one. Returns the
 /// variables its processes get (`BLUT_RUN_UID=<job>~a<n>`, `BLUT_JOB_ID=<job>`,
@@ -242,13 +261,10 @@ pub(crate) fn resume_run(job_id: &str, job_dir: &Path) -> Result<Vec<(String, St
         })
         .unwrap_or(JobState::Failed);
     end_run(job_id, previous, &OutcomeSrc::State)?;
-    let attempt = current_attempt(job_dir).saturating_add(1);
+    let (attempt, facts) = resume_facts(job_dir)?;
     let path = job_dir.join(ATTEMPT_FILE);
     crate::framework::cache::write_atomic(&path, attempt.to_string().as_bytes())
         .map_err(|source| TrainError::Io { path, source })?;
-    let marker = crate::exp::marker::read_trial_marker(job_dir)?;
-    let mut facts = marker.as_ref().map(facts_of_marker).unwrap_or_default();
-    facts.resume_attempt = Some(attempt);
 
     let read = ledger()?.read()?;
     let original = read
@@ -620,6 +636,7 @@ pub(crate) mod test_support {
                 &crate::tenant::Tenant::default(),
                 crate::custody::LaunchInputs::default(),
                 None,
+                &[],
             )
             .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
             .unwrap()
