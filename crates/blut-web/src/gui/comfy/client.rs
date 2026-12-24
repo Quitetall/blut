@@ -16,11 +16,14 @@
 //! 3. `GET /view?filename&subfolder&type` for each output file, into
 //!    `<out>/<node id>/<file name>`. The server is not trusted for names:
 //!    every node must be one of the prompt's and every file name a plain base
-//!    name ([`is_plain_name`]: no path, no leading `-`, no character that
-//!    reorders text or only hides), all checked before the first file is
-//!    fetched. Nor for amounts: one run fetches at most
-//!    [`Limits::max_files`] files (also checked before the first) and
-//!    [`Limits::max_bytes`] bytes over all of them.
+//!    name ([`is_plain_name`]: no path, no character that reorders text or
+//!    only hides, and, in what shows of it, no leading `-`, no blank at
+//!    either end, no trailing `.`, no Windows device name), no two names of
+//!    a node may look alike ([`look_alike_key`]), and each path must be one
+//!    entry in its folder, all checked before the first file is fetched.
+//!    Nor for amounts: one run fetches at most [`Limits::max_files`] files
+//!    (also checked before the first) and [`Limits::max_bytes`] bytes over
+//!    all of them.
 //! 4. `<out>/comfy-result.json` ([`RESULT_SCHEMA`]): the server, the prompt
 //!    id, and each file with its size and SHA-256.
 //!
@@ -44,7 +47,9 @@
 //! only their status is used. What one answer costs is its bytes and what
 //! is kept.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -63,7 +68,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::Instant;
 
-use super::convert::is_plain_name;
+use super::convert::{is_plain_name, look_alike_key};
 use super::stream::{self, Field, IsObject, Leaf, LeafPick, Lenient, Pick, Sink, Transcode};
 
 /// The schema of `comfy-result.json`.
@@ -1294,11 +1299,12 @@ struct Output {
 
 /// A history entry's `outputs`, checked as it is read: every node is one of
 /// the prompt's, every file name a plain base name, no two files of a node
-/// share a name, and there are at most `max_files`. Each list of a node
-/// (`images`, `gifs`, `audio`, …) holds file descriptions; anything else
-/// (text, flags) is not a file. Past the first problem the rest is read and
-/// dropped, so what is kept is at most `max_files` descriptions however
-/// much the server lists. Linear in the answer's size.
+/// share a name or look alike ([`look_alike_key`]), and there are at most
+/// `max_files`. Each list of a node (`images`, `gifs`, `audio`, …) holds
+/// file descriptions; anything else (text, flags) is not a file. Past the
+/// first problem the rest is read and dropped, so what is kept is at most
+/// `max_files` descriptions however much the server lists. Linear in the
+/// answer's size.
 struct OutputsSeed<'a> {
     nodes: &'a Map<String, Value>,
     max_files: usize,
@@ -1331,7 +1337,7 @@ impl<'de> Visitor<'de> for OutputsSeed<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut found = Found {
             files: Vec::new(),
-            names: HashSet::new(),
+            names: HashMap::new(),
             max_files: self.max_files,
             problem: None,
         };
@@ -1386,11 +1392,12 @@ impl<'de> Visitor<'de> for OutputsSeed<'_> {
     }
 }
 
-/// The output files found so far, the names each node has used, and the
-/// first problem.
+/// The output files found so far, the names each node has used (by node
+/// and [`look_alike_key`], each the first name with that key), and the first
+/// problem.
 struct Found {
     files: Vec<Output>,
-    names: HashSet<(String, String)>,
+    names: HashMap<(String, String), String>,
     max_files: usize,
     problem: Option<RunError>,
 }
@@ -1411,13 +1418,33 @@ impl Found {
             )));
             return;
         }
-        if !self.names.insert((node.to_string(), filename.clone())) {
-            self.problem = Some(RunError::Protocol(format!(
-                "two outputs of node {} are both named \"{}\"",
-                shown(node),
-                shown(&filename)
-            )));
-            return;
+        // Two names of one node with one key would sit in one folder
+        // looking the same: `a.png` beside `a.png`, or `a\u{fe0f}.png`.
+        match self
+            .names
+            .entry((node.to_string(), look_alike_key(&filename)))
+        {
+            Entry::Occupied(first) if *first.get() == filename => {
+                self.problem = Some(RunError::Protocol(format!(
+                    "two outputs of node {} are both named \"{}\"",
+                    shown(node),
+                    shown(&filename)
+                )));
+                return;
+            }
+            Entry::Occupied(first) => {
+                self.problem = Some(RunError::Protocol(format!(
+                    "two outputs of node {} are named \"{}\" and \"{}\", which look the same; \
+                     refused",
+                    shown(node),
+                    shown(first.get()),
+                    shown(&filename)
+                )));
+                return;
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(filename.clone());
+            }
         }
         if self.files.len() == self.max_files {
             self.problem = Some(RunError::Protocol(format!(
@@ -1589,11 +1616,11 @@ async fn fetch(
     max_bytes: u64,
     made: &mut Made,
 ) -> Result<Vec<FetchedFile>, RunError> {
+    let paths = output_paths(&wanted, out)?;
     made.create_dirs(out)?;
     let mut budget = Budget::new(max_bytes);
     let mut files = Vec::with_capacity(wanted.len());
-    for output in wanted {
-        let dir = out.join(&output.node);
+    for (output, (dir, to)) in wanted.into_iter().zip(paths) {
         made.create_dirs(&dir)?;
         let query = format!(
             "/view?filename={}&subfolder={}&type={}",
@@ -1601,9 +1628,7 @@ async fn fetch(
             encode(&output.subfolder),
             encode(&output.kind)
         );
-        let (bytes, sha256) = http
-            .download(&query, &dir.join(&output.filename), &mut budget, made)
-            .await?;
+        let (bytes, sha256) = http.download(&query, &to, &mut budget, made).await?;
         files.push(FetchedFile {
             path: format!("{}/{}", output.node, output.filename),
             node: output.node,
@@ -1615,6 +1640,41 @@ async fn fetch(
         });
     }
     Ok(files)
+}
+
+/// Where each of the `wanted` outputs goes in `out`: its node's folder and
+/// its file, each checked to be one entry in its folder before anything is
+/// made. The names passed `is_plain_name` already, and this holds however
+/// the system reads them.
+fn output_paths(wanted: &[Output], out: &Path) -> Result<Vec<(PathBuf, PathBuf)>, RunError> {
+    wanted
+        .iter()
+        .map(|output| {
+            let dir = child(out, &output.node)?;
+            let to = child(&dir, &output.filename)?;
+            Ok((dir, to))
+        })
+        .collect()
+}
+
+/// `parent` joined with `name`, when that is one entry inside `parent`;
+/// otherwise a refusal. A node id or a file name joined here is a plain name
+/// already, which on Windows has no `:`; this is checked on the path itself
+/// too, on every system, because `Path::join` with a name a system reads as
+/// more than one entry (on Windows `C:x`, a path on drive C) gives a path
+/// that is not inside `parent` at all.
+fn child(parent: &Path, name: &str) -> Result<PathBuf, RunError> {
+    let path = parent.join(name);
+    if path.parent() == Some(parent) && path.file_name() == Some(OsStr::new(name)) {
+        Ok(path)
+    } else {
+        Err(RunError::Protocol(format!(
+            "the output name \"{}\" is not one entry inside {}; refused before fetching any \
+             file",
+            shown(name),
+            shown(&parent.display().to_string())
+        )))
+    }
 }
 
 /// Write `result` to `<out>/comfy-result.json`, atomically.
@@ -1684,6 +1744,77 @@ mod tests {
         }
         let https = ServerUrl::parse("https://x").unwrap_err();
         assert!(https.contains("Q6"), "{https}");
+    }
+
+    /// An output of `node` named `filename`, as a server lists it.
+    fn output(node: &str, filename: &str) -> Output {
+        Output {
+            node: node.into(),
+            filename: filename.into(),
+            subfolder: String::new(),
+            kind: "output".into(),
+        }
+    }
+
+    /// Each output's folder and file are one entry inside `--out` and inside
+    /// that folder, or the run is refused before anything is made. The check
+    /// is on the joined path, so it holds for a name the system reads as more
+    /// than one entry even if a plain name let one through. Here such names
+    /// are `..`, `a/b` and an absolute path, which a plain name refuses; on
+    /// Windows a drive (`C:x`) is one too, tried in the test below.
+    #[test]
+    fn each_output_path_is_one_entry_in_its_folder() {
+        let out = Path::new("outputs");
+        let paths = output_paths(&[output("9", "a.png"), output("12", "b c.png")], out).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                (out.join("9"), out.join("9").join("a.png")),
+                (out.join("12"), out.join("12").join("b c.png")),
+            ]
+        );
+        for (node, filename) in [
+            ("..", "a.png"),
+            (".", "a.png"),
+            ("a/b", "a.png"),
+            ("/etc", "a.png"),
+            ("", "a.png"),
+            ("9", ".."),
+            ("9", "x/../../y"),
+            ("9", "/etc/passwd"),
+            ("9", ""),
+        ] {
+            let err =
+                output_paths(&[output("9", "ok.png"), output(node, filename)], out).unwrap_err();
+            let shown = err.to_string();
+            assert!(
+                matches!(err, RunError::Protocol(_)),
+                "{node:?} {filename:?}"
+            );
+            assert!(shown.contains("is not one entry inside"), "{shown}");
+        }
+    }
+
+    /// On Windows a name with a drive (`C:x`) joins to a path on that drive,
+    /// outside `--out`: a plain name has no `:` there, and the joined path is
+    /// refused too. Run only on Windows, where `Path` reads a drive.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_drive_in_an_output_name_is_refused_twice() {
+        let out = Path::new("outputs");
+        for (node, filename) in [("C:", "a.png"), ("9", "C:evil.exe"), ("9", "C:")] {
+            assert!(
+                output_paths(&[output(node, filename)], out).is_err(),
+                "{node:?} {filename:?}"
+            );
+            assert!(
+                !is_plain_name(node) || !is_plain_name(filename),
+                "{node:?} {filename:?}"
+            );
+        }
+        for name in ["a.png:x", "12:3", "x::$DATA"] {
+            assert!(!is_plain_name(name), "{name:?}");
+        }
     }
 
     #[test]
@@ -1890,6 +2021,17 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("both named \"a.png\""), "{err}");
+        // Or a name that looks the same: they would sit side by side in one
+        // folder.
+        let alike = ["a.png".to_string(), "a\u{fe0f}.png".into()];
+        let err = outputs(&nodes, &images("9", &alike), 10)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("which look the same"), "{err}");
+        // Each named as `shown` escapes it, so the message shows where
+        // they differ.
+        assert!(err.contains("\"a.png\" and \"a\\u{fe0f}.png\""), "{err}");
         // The same name in two nodes is two files.
         let entry = json!({"outputs": {
             "9": {"images": [{"filename": "a.png"}]},
@@ -2034,5 +2176,23 @@ mod tests {
         assert_eq!(RunError::Protocol(String::new()).exit_code(), 1);
         assert_eq!(RunError::Timeout { stopped: true }.exit_code(), 1);
         assert_eq!(RunError::Cancelled.exit_code(), 130);
+    }
+
+    /// A name joined into a folder must stay one entry in it, whatever the
+    /// system reads in the name: checked on the path, after `Path::join`.
+    #[test]
+    fn a_name_joined_into_a_folder_stays_one_entry_in_it() {
+        let out = Path::new("out");
+        assert_eq!(child(out, "a.png").unwrap(), out.join("a.png"));
+        // One entry as a path: whether a `:` may be in a name is
+        // `is_plain_name`'s to say.
+        assert!(child(out, "12:3").is_ok());
+        for name in ["", ".", "..", "a/b", "a/", "/etc", "../x"] {
+            assert!(child(out, name).is_err(), "{name:?}");
+        }
+        #[cfg(windows)]
+        for name in ["C:evil.exe", "C:", "\\\\?\\C:\\x", "a\\b"] {
+            assert!(child(out, name).is_err(), "{name:?}");
+        }
     }
 }

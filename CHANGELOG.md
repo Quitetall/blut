@@ -547,6 +547,71 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **A ComfyUI import or export renders through a budget and works in the
+  editor's slots, and a server's output names are checked for spaces,
+  Windows and look-alikes (blut-web GUI).** `POST /api/comfy/export`
+  measured the prompt as compact JSON (120 KiB at most) and then rendered it
+  as pretty JSON with no budget, on the server's async workers, with no
+  slot: indentation grows with nesting, so a 120 KiB prompt of arrays
+  nested 119 deep was answered with 200 and 15.1 MB, its text 121 times the
+  prompt, and 40.8 MiB held to make it, as many at once as any admitted
+  token sent (eight held 164.8 MiB). `POST /api/comfy/import` rendered the
+  plan's canonical text the same way, and neither route took a slot. Now an
+  export renders its text through a 2 MiB budget (a file the editor can
+  save) and an import its canonical text, and refuses (422) what would pass
+  it, never rendering it whole; an export's answer is under 4.2 MiB. Both
+  routes read their body as bytes in one of the editor's 8 intake slots (64
+  KiB at most for an import, a file and 64 KiB for an export, whose page
+  sends a whole buffer: one of 2 MiB was refused before) and parse, convert
+  and render only in one of its 4 work slots, on the blocking pool (503 when
+  none is free). And a plain name, which a server's output file and a
+  prompt's node id must be, now refuses a space of any kind at either end
+  (`a.png ` beside `a.png`), a trailing `.` and Windows device names (`NUL`,
+  `con.txt`), and on Windows a `:` (`C:evil.exe` was joined to a path on
+  drive C, outside `--out`, and `a.png:x` would write a hidden stream);
+  each path is checked to be one entry in its folder after it is joined;
+  and two outputs of one node whose names differ only in the joiners and
+  selectors a name keeps, or in which space they use (`a.png` and
+  `a\u{fe0f}.png`), are refused before the first file is fetched. A plain
+  name can still look like another, as docs/GUI.md §5 says: letters of
+  other scripts (`x.\u{435}\u{445}\u{435}` for `x.exe`), the one-dot
+  leader (`invoice\u{2024}pdf`, which has no extension) and an accent
+  composed or decomposed. The entry "What a ComfyUI server or file says
+  costs a bounded amount to show" said a server's file name could not pass
+  for another and could not fake its extension; neither held, and it is
+  corrected. No shipped binary was affected by the Windows path:
+  blut-web is built for Linux only.
+- **A ComfyUI output name's ends are judged by what shows of them, and an
+  export holds no copy of the plan (blut-web GUI).** The entry above refused
+  a space at either end of a plain name by its first and last characters
+  only, so a space followed by a variation selector or a joiner, which
+  draws nothing, passed: a server could list `a.png \u{fe0f}` (or
+  `a.png\u{a0}\u{200d}`, `\u{200c} a.png`) beside `a.png` for one node,
+  and `comfy run` fetched both into one folder, since the look-alike key
+  dropped the selector and kept the space. A name made only of such
+  characters (`\u{fe0f}`) passed too, and one starting with one
+  (`\u{200d}.png`, shown as `.png`). Now the rules for a name's ends (not
+  empty, no leading `-`, no blank at either end, no trailing `.`, no
+  Windows device name) hold for what shows of it, the name without the
+  joiners and selectors it keeps, and a joiner or selector may not start a
+  name. The Braille blank (U+2800) and the musical null notehead (U+1D159)
+  draw blank space and are neither whitespace nor default-ignorable, so
+  nothing took them: they now count as a space, at a name's ends (refused:
+  `a.png\u{2800}`) and in the look-alike key (`a b.png` and
+  `a\u{2800}b.png` of one node are refused together). And `POST
+  /api/comfy/export` and `blut-web comfy export` made a `serde_json::Value`
+  copy of the whole plan, held to the end, and one of the node, to read
+  their fields, before the prompt was measured: a body of a file and 64 KiB
+  could hold its bulk in an argument the prompt does not use, or in an
+  expansion, and be held as three `Value` trees, the parsed plan and two
+  copies (a plan holding 200,000 numbers: 12.8 MB held by the export beyond
+  the plan, 392 bytes now, `tests/gui_comfy_memory.rs`). The fields and
+  knobs are now read from the typed plan, each by name, so a field added to
+  `PlanSpec` or `SpecNode` does not compile until export refuses it. The
+  path checks are tested where they are made (each output's folder and file
+  one entry inside `--out`); a test of a drive in a name (`C:evil.exe`) is
+  compiled for Windows and runs only there, since no CI job runs blut-web's
+  tests on Windows.
 - **The export backstop replaces what it missed, and keeps what it must
   not replace.** `redact` and `scrub` now replace a withheld registry
   record's path or name where spaces or delimiters are in it
@@ -1090,7 +1155,8 @@ release has had.
   escape, and the text parses to the same value. A file name from the server
   in a `comfy run` write error is escaped too.
 - **What a ComfyUI server or file says costs a bounded amount to show, and a
-  server's file name cannot pass for another (blut-web GUI).** A `comfy run`
+  server's file name cannot reorder its text or hide a character (blut-web
+  GUI).** A `comfy run`
   refused with HTTP 400 wrote one line per node error, with no cap, and
   escaped the node's whole id again for each line before cutting it, in a
   step neither the timeout nor SIGTERM could interrupt: an answer of a few
@@ -1127,8 +1193,10 @@ release has had.
   spelling, emoji sequences such as the astronaut), the variation
   selectors, the Mongolian selectors and vowel separator, and the
   combining grapheme joiner. A plain name can still look like another
-  (letters of two scripts, or a joiner where it changes nothing); it cannot
-  fake its extension.
+  (letters of two scripts, or a joiner where it changes nothing); the
+  entries "A ComfyUI import or export renders through a budget" and "A
+  ComfyUI output name's ends are judged by what shows of them", at the top
+  of this section, narrow that.
 - **A ComfyUI server's answer costs `comfy run` and `object-info` its bytes,
   not a hundred times them (blut-web GUI).** The client parsed every answer
   of up to 64 MiB into a `serde_json::Value`, which for many small values

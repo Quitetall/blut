@@ -83,13 +83,18 @@ use layout::Layout;
 const BODY_LIMIT: usize = 2 * MAX_FILE_BYTES + 64 * 1024;
 
 /// Read the request body as bytes, refusing (as an [`ApiError`]) a body
-/// that is not `application/json` or is over [`BODY_LIMIT`]. The body is
-/// read in an intake slot ([`slots::Capacity::intake`], 503 when none is
-/// free) and within [`slots::Capacity::body_timeout`] (408 after), so a
-/// flood of slow bodies holds no more than a few of them, and a stalled one
-/// holds its slot that long at most. Nothing in it is parsed: a route takes
-/// its slot next, then calls [`parse_body`].
-async fn read_body(gui: &GuiState, request: Request) -> Result<Bytes, ApiError> {
+/// that is not `application/json` or is over `limit` bytes (the editor's
+/// routes pass [`BODY_LIMIT`]). The body is read in an intake slot
+/// ([`slots::Capacity::intake`], 503 when none is free) and within
+/// [`slots::Capacity::body_timeout`] (408 after), so a flood of slow bodies
+/// holds no more than a few of them, and a stalled one holds its slot that
+/// long at most. Nothing in it is parsed: a route takes its slot next, then
+/// calls [`parse_body`]. The ComfyUI routes read their bodies here too.
+pub(in crate::gui) async fn read_body(
+    gui: &GuiState,
+    request: Request,
+    limit: usize,
+) -> Result<Bytes, ApiError> {
     let is_json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -104,20 +109,17 @@ async fn read_body(gui: &GuiState, request: Request) -> Result<Bytes, ApiError> 
     }
     let _intake = gui.editor.intake.take()?;
     let timeout = gui.editor.body_timeout;
-    let read = tokio::time::timeout(
-        timeout,
-        axum::body::to_bytes(request.into_body(), BODY_LIMIT),
-    )
-    .await
-    .map_err(|_| {
-        ApiError::new(
-            StatusCode::REQUEST_TIMEOUT,
-            format!(
-                "the request body did not arrive within {} ms",
-                timeout.as_millis()
-            ),
-        )
-    })?;
+    let read = tokio::time::timeout(timeout, axum::body::to_bytes(request.into_body(), limit))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                format!(
+                    "the request body did not arrive within {} ms",
+                    timeout.as_millis()
+                ),
+            )
+        })?;
     read.map_err(|e| {
         let inner = e.into_inner();
         if inner
@@ -126,7 +128,7 @@ async fn read_body(gui: &GuiState, request: Request) -> Result<Bytes, ApiError> 
         {
             ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("the request body is over {BODY_LIMIT} bytes"),
+                format!("the request body is over {limit} bytes"),
             )
         } else {
             ApiError::new(
@@ -140,7 +142,7 @@ async fn read_body(gui: &GuiState, request: Request) -> Result<Bytes, ApiError> 
 /// `body` (from [`read_body`]) as JSON `T`, which may borrow from it, or a
 /// refusal (422) with serde's message, cut by [`types::bounded`]. Call it
 /// only while holding the slot the work needs.
-fn parse_body<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
+pub(in crate::gui) fn parse_body<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
     serde_json::from_slice(body).map_err(|e| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -435,7 +437,7 @@ pub(crate) async fn save_file(
 ) -> Result<Response, ApiError> {
     // Authorize (and audit) before the body is even read.
     security::enforce(&gui, &principal, blut::rbac::Action::PlanEdit)?;
-    let body = read_body(&gui, request).await?;
+    let body = read_body(&gui, request, BODY_LIMIT).await?;
     // The slot is taken before the body is parsed or anything is written,
     // so a busy server refuses a save whole rather than write it and fail
     // to answer.
@@ -616,7 +618,7 @@ pub(crate) async fn apply(
     State(gui): State<Arc<GuiState>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let body = read_body(&gui, request).await?;
+    let body = read_body(&gui, request, BODY_LIMIT).await?;
     let slot = gui.editor.work.take()?;
     slot.run_blocking(move || {
         let (text, edits) = {
@@ -686,7 +688,7 @@ pub(crate) async fn check(
     State(gui): State<Arc<GuiState>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let body = read_body(&gui, request).await?;
+    let body = read_body(&gui, request, BODY_LIMIT).await?;
     // Held until the answer is made: it bounds the bodies and verdicts
     // parsed at once as well as the CLIs running.
     let slot = gui.editor.tools.take()?;
@@ -809,7 +811,7 @@ pub(crate) async fn star(
     State(gui): State<Arc<GuiState>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let body = read_body(&gui, request).await?;
+    let body = read_body(&gui, request, BODY_LIMIT).await?;
     let slot = gui.editor.tools.take()?;
     let (path, args) = {
         let req: StarRequest<'_> = parse_body(&body)?;

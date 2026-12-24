@@ -151,7 +151,9 @@ their own rules unchanged.
      a 413. At most 4 tools run at once, and at most 4 plans are parsed,
      checked, edited and rendered in process at once, on the blocking
      pool; a run's plan is parsed and judged in one of those 4 too, for
-     the launch and for each status. A request's body is read first, as
+     the launch and for each status, and a ComfyUI import or export is
+     parsed, converted and rendered in one (§5), its body read in an
+     intake slot first. A request's body is read first, as
      bytes and at most the body limit, in one of 8 intake slots and
      within 30 s (408 after), so slow clients hold at most 8 bodies and
      no other slot. It is parsed, and a script read, only once the
@@ -557,9 +559,14 @@ is written: the editor saves the result.
   limit holds while a UI-format workflow is converted: each value is measured
   before it is copied, so a primitive's value fed to thousands of inputs is
   refused at 120 KiB, not copied thousands of times first. A prompt over the
-  limit is refused for its size alone, before its nodes are checked. A name
-  from the file (a class, a node id, an input's name) is quoted, escaped and
-  cut to 80 bytes of escaped text in the messages that name it.
+  limit is refused for its size alone, before its nodes are checked. The
+  plan's canonical text is rendered through a 2 MiB budget, a file's limit
+  (`gui::types::canonical_text_within`), and an import whose text would be
+  longer is refused (422) with nothing more rendered: indentation grows with
+  nesting, so a prompt under 120 KiB of nested arrays can be a hundred times
+  that as pretty text, and no file could hold it. A name from the file (a
+  class, a node id, an input's name) is quoted, escaped and cut to 80 bytes
+  of escaped text in the messages that name it.
 - **Problems** are counted in full and listed up to 100: a refusal (and the
   warnings of an import) keeps the first 100 and ends with one more that
   says how many were not listed, on stderr and in the 422 body alike. A file
@@ -585,7 +592,28 @@ diagnostic per problem, all at once:
   `needs`, `launch`, `cache`), named by field, since ComfyUI has no equivalent
   and nothing is dropped silently;
 - a prompt over 120 KiB, which could not run (it travels as one argv
-  element), refused for its size before its nodes are checked.
+  element), refused for its size before its nodes are checked;
+- a prompt whose pretty text would pass 2 MiB, a file's limit (a prompt
+  that nests deep), refused as it is rendered, never rendered whole
+  (`gui::types::pretty_within`).
+
+The plan's fields and the node's knobs are read from the typed plan, each by
+name, never from a `serde_json::Value` copy of the plan, which for a body of
+a file and more is many times its text; a field added to `PlanSpec` or
+`SpecNode` does not compile until export refuses it by name.
+
+So an export's answer is the prompt, at most 120 KiB as compact JSON, and
+its text, at most 2 MiB with its newline, which the JSON answer escapes to
+at most twice that: under 4.2 MiB in all. An import's answer is the plan,
+whose compact JSON is shorter than its text, the text (at most 2 MiB,
+escaped to at most twice that) and at most 101 warnings.
+
+Both routes share the editor's slots (§2, item 5, Limits). A body is read as bytes
+in an intake slot, at most 64 KiB for an import (three short strings) and
+a file and 64 KiB for an export (the page sends the buffer it holds as the
+`spec`, as it is), and is parsed, converted and rendered only in one of the
+4 work slots, on the blocking pool; a request that finds no free slot is
+refused (503).
 
 **Delegate** (`blut-web comfy run`) is the program behind the node. It runs
 under BLUT's containment like any command and needs no GPU of its own; the GPU
@@ -596,20 +624,44 @@ is ComfyUI's.
    `status_str` is `error` (exit 1).
 3. Fetch each output with `GET /view?filename&subfolder&type` into
    `<out>/<node_id>/`. The server is not trusted for file names: only a plain
-   base name is accepted, with no leading `-`, no character that reorders
-   text (the text-direction marks, overrides and isolates) and no invisible
-   character that only hides (the zero-width space, the soft hyphen, the tag
+   base name is accepted. It has no character that reorders text (the
+   text-direction marks, overrides and isolates) and no invisible character
+   that only hides (the zero-width space, the soft hyphen, the tag
    characters, the fillers, the byte-order mark and the rest of Unicode's
    default-ignorable characters). The joiners and selectors that ordinary
-   text needs are accepted, because ComfyUI names an output after the prefix
-   a person typed: the zero-width non-joiner and joiner (Persian and Indic
-   spelling, emoji sequences), the variation selectors, the Mongolian
-   selectors and vowel separator, and the combining grapheme joiner. A
-   plain name can still look like another (letters of two scripts, or a
-   joiner where it changes nothing); it cannot fake its extension. Nor is
-   the server trusted for amounts: one run fetches at most 10,000 files
-   (more are refused before the first is fetched) and 16 GiB over all of
-   them.
+   text needs are accepted, because ComfyUI names an output after the
+   prefix a person typed: the zero-width non-joiner and joiner (Persian and
+   Indic spelling, emoji sequences), the variation selectors, the Mongolian
+   selectors and vowel separator, and the combining grapheme joiner; but
+   not first in a name, where they join or select nothing (`\u{200d}.png`
+   shows as `.png`). The rules for a name's ends hold for what shows of it,
+   the name without those joiners and selectors, so none of them can hide
+   an end: what shows is not empty and has no leading `-`, no blank at
+   either end (a space of any kind, the Braille blank U+2800 or the musical
+   null notehead U+1D159: `a.png `, `a.png \u{fe0f}` and `a.png\u{2800}`
+   would each sit beside `a.png` looking the same), no trailing `.`
+   (Windows drops it, so `x.exe.` would be written as `x.exe`), and is no
+   name Windows reads as a device (`CON`, `PRN`, `AUX`, `NUL`,
+   `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, in any case and with
+   any extension: `con.txt`). On Windows a `:` is refused too, since `C:x`
+   is a path on drive C and `a.png:x` a hidden stream; elsewhere it is
+   accepted, as ComfyUI names a group node's inner nodes with one (`12:3`),
+   and a node id must be a plain name as well. Each path is also checked to
+   be one entry in its folder after it is joined, on every system. (No CI
+   job runs blut-web's tests on Windows: the tests of the Windows rules run
+   their Windows form on Linux, and the one that needs Windows' own paths
+   is compiled for Windows but runs only there.) Two outputs of one node
+   whose names differ only in the joiners and selectors, or in which blank
+   they use (`a b.png`, `a\u{a0}b.png`, `a\u{2800}b.png`), are refused,
+   before the first file is fetched. A plain name can still look like
+   another name: letters and punctuation of other scripts can look like
+   Latin ones (a Cyrillic `\u{435}` for `e`, the one-dot leader `\u{2024}`
+   for `.`, so `invoice\u{2024}pdf` seems to end in `.pdf` and has no
+   extension), an accented letter can be written composed or decomposed,
+   and a font may draw a character blank that is none of those named here.
+   Nothing here compares names by Unicode's confusable skeleton (UTS #39). Nor is the server trusted for amounts: one run fetches at most
+   10,000 files (more are refused before the first is fetched) and 16 GiB
+   over all of them.
 4. Write `comfy-result.json` with the server, the prompt id, and each file with
    its SHA-256.
 

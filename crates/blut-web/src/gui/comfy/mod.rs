@@ -19,16 +19,25 @@
 //! Both routes read and write nothing but the workspace files they are
 //! named, through [`super::workspace::Workspace`]: an import returns the plan
 //! and the editor saves it through its own route.
+//!
+//! And both share the editor's slots ([`super::editor::slots`]), because
+//! what they cost is what the editor's work costs. A request's body is read
+//! as bytes in an intake slot, at most [`IMPORT_BODY_LIMIT`] or
+//! [`EXPORT_BODY_LIMIT`] of it, and parsed, converted and rendered only in a
+//! work slot, on the blocking pool: a `serde_json` value of nested arrays
+//! takes about 60 times their text, and a prompt rendered as pretty JSON can
+//! be a hundred times its compact size (the render is bounded too,
+//! [`convert`]). A request that finds no free slot is refused (503).
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use super::types::{Diagnostic, ExportRequest, ImportRequest};
+use super::editor::{parse_body, read_body};
+use super::types::{Diagnostic, ExportRequest, ImportRequest, MAX_FILE_BYTES};
 use super::{ApiError, GuiState};
 
 pub mod cli;
@@ -36,27 +45,32 @@ pub mod client;
 pub mod convert;
 mod stream;
 
+/// The largest body `POST /api/comfy/import` reads: its request is three
+/// short strings.
+pub const IMPORT_BODY_LIMIT: usize = 64 * 1024;
+
+/// The largest body `POST /api/comfy/export` reads: a plan the editor holds,
+/// which the page sends as it is (a file of at most [`MAX_FILE_BYTES`]), and
+/// the request around it.
+pub const EXPORT_BODY_LIMIT: usize = MAX_FILE_BYTES + 64 * 1024;
+
 /// `POST /api/comfy/import` ([`super::types::ImportRequest`] →
 /// [`super::types::Imported`]): 422 with a diagnostic per problem when the
 /// workflow cannot be imported (the first [`convert::MAX_DIAGNOSTICS`], and
 /// one that counts the rest).
 pub(crate) async fn import(
     State(gui): State<Arc<GuiState>>,
-    body: Result<Json<ImportRequest>, JsonRejection>,
-) -> Response {
-    let Json(request) = match body {
-        Ok(body) => body,
-        Err(rejection) => return bad_body(&rejection),
-    };
-    // Small files, but file system calls: off the async workers.
-    let answer = tokio::task::spawn_blocking(move || import_blocking(&gui, &request)).await;
-    match answer {
-        Ok(Ok(imported)) => Json(imported).into_response(),
-        Ok(Err(error)) => error.into_response(),
-        Err(e) => {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("import: {e}")).into_response()
-        }
-    }
+    request: Request,
+) -> Result<Response, ApiError> {
+    let body = read_body(&gui, request, IMPORT_BODY_LIMIT).await?;
+    let slot = gui.editor.work.take()?;
+    slot.run_blocking(move || {
+        let request: ImportRequest = parse_body(&body)?;
+        drop(body);
+        let imported = import_blocking(&gui, &request)?;
+        Ok(Json(imported).into_response())
+    })
+    .await?
 }
 
 fn import_blocking(
@@ -89,16 +103,26 @@ fn import_blocking(
 
 /// `POST /api/comfy/export` ([`super::types::ExportRequest`] →
 /// [`super::types::Exported`], or 422 with a diagnostic per refusal, the
-/// first [`convert::MAX_DIAGNOSTICS`] and one that counts the rest).
-pub(crate) async fn export(body: Result<Json<ExportRequest>, JsonRejection>) -> Response {
-    let Json(request) = match body {
-        Ok(body) => body,
-        Err(rejection) => return bad_body(&rejection),
-    };
-    match convert::export(&request.spec) {
-        Ok(exported) => Json(exported).into_response(),
-        Err(problems) => refused(problems).into_response(),
-    }
+/// first [`convert::MAX_DIAGNOSTICS`] and one that counts the rest). The
+/// answer is the prompt, at most [`convert::MAX_PROMPT_BYTES`] as compact
+/// JSON, and its pretty text, at most [`MAX_FILE_BYTES`] (escaped in the
+/// answer to at most twice that); a prompt whose text would be longer is
+/// refused.
+pub(crate) async fn export(
+    State(gui): State<Arc<GuiState>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let body = read_body(&gui, request, EXPORT_BODY_LIMIT).await?;
+    let slot = gui.editor.work.take()?;
+    slot.run_blocking(move || {
+        let request: ExportRequest = parse_body(&body)?;
+        drop(body);
+        match convert::export(&request.spec) {
+            Ok(exported) => Ok(Json(exported).into_response()),
+            Err(problems) => Err(refused(problems)),
+        }
+    })
+    .await?
 }
 
 /// 422, counting every problem and listing the first ones (a body bounded
@@ -113,12 +137,4 @@ fn refused(problems: convert::Diagnostics) -> ApiError {
         ),
     )
     .with_diagnostics(problems.into_vec())
-}
-
-/// A body that is not the request's JSON, answered like every GUI error,
-/// with axum's message cut ([`super::types::bounded`]): it holds serde's,
-/// which quotes a string it did not expect in full, up to 7 times its
-/// length.
-fn bad_body(rejection: &JsonRejection) -> Response {
-    ApiError::new(rejection.status(), super::types::bounded(rejection)).into_response()
 }
