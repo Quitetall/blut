@@ -40,11 +40,6 @@ const HASH_COLUMNS: &[(&str, &str)] = &[
                                        OR file_sha256 LIKE ?1 OR file_sha256 LIKE ?2 LIMIT 1",
     ),
     (
-        "run_reads",
-        "SELECT 1 FROM run_reads WHERE kind IN ('pin', 'model', 'hex')
-                                   AND (value LIKE ?1 OR value LIKE ?2) LIMIT 1",
-    ),
-    (
         "custody_reads",
         "SELECT 1 FROM custody_reads WHERE kind IN ('hash', 'model')
                                        AND (value LIKE ?1 OR value LIKE ?2) LIMIT 1",
@@ -65,8 +60,8 @@ impl LineageDb {
     /// Whether `prefix` (hex, any case) begins a content id or digest the
     /// index holds anywhere, bare or after `sha256:`: an artifact, either end
     /// of an edge, a file digest, a hash or model a run read (its custody
-    /// record's reads and grants, and the legacy scan's reads), or a
-    /// configuration fingerprint. Text that is not hex begins none. What an export
+    /// record's reads and grants), or a configuration fingerprint. Text that
+    /// is not hex begins none. What an export
     /// withholds a token for (docs/EXPORT_BOUNDARY.md §7.2); a table an older
     /// index lacks holds nothing.
     pub(crate) fn names_hash_prefix(&self, prefix: &str) -> Result<bool> {
