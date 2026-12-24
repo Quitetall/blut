@@ -349,11 +349,18 @@ pub(crate) async fn mint_workspace(
     let Ok(bytes) = axum::body::to_bytes(body, MAX_WORKSPACE_ANSWER).await else {
         return workspace_refused();
     };
-    let judged = workspace_judged(&asked, &sent, &bytes);
+    let mut judged = workspace_judged(&asked, &sent, &bytes);
+    let mut digests = Vec::new();
+    take_file_digests(&mut judged, &mut digests);
     let root = gui.workspace.root().to_path_buf();
     let open = tokio::task::spawn_blocking(move || {
         let stores = blut::export::Stores::from_env()?;
         crate::with_boundary(&stores, |b| {
+            for digest in &digests {
+                if !digest_unrestricted(b, digest)? {
+                    return Ok(false);
+                }
+            }
             crate::launch_is_open(b, blut::custody::Origin::PlanSpec, &judged, &root)
         })
     })
@@ -409,6 +416,58 @@ fn workspace_judged(asked: &axum::http::Uri, sent: &[u8], answer: &[u8]) -> serd
     serde_json::Value::Object(judged)
 }
 
+/// Take out of `judged` the digest of each workspace file a remote answer
+/// is of (a `FileVersion`: `{path, sha256, bytes}`, whose `sha256` the route
+/// computed from bytes the answer holds and the judge reads as content),
+/// into `out`. The launch judge reads a 64-hex leaf no store knows as an
+/// unknown hash (§3.3 item 3, D9), as every workspace file's digest is, so
+/// the digests are asked of the stores alone ([`digest_unrestricted`]).
+fn take_file_digests(value: &mut serde_json::Value, out: &mut Vec<String>) {
+    use serde_json::Value;
+    match value {
+        Value::Object(members) => {
+            let version = members.len() == 3
+                && members.contains_key("path")
+                && members.contains_key("bytes")
+                && members
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .is_some_and(|hex| {
+                        hex.len() == 64
+                            && hex
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    });
+            if version && let Some(Value::String(digest)) = members.remove("sha256") {
+                out.push(digest);
+            }
+            for member in members.values_mut() {
+                take_file_digests(member, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                take_file_digests(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the stores hold the file digest `digest` withheld for anything
+/// but being unknown: a workspace file whose bytes are a restricted
+/// record's or a withheld job's (a clinical file copied in) refuses the
+/// answer; one no store knows does not.
+fn digest_unrestricted(
+    boundary: &blut::export::ExportBoundary<'_>,
+    digest: &str,
+) -> blut::error::Result<bool> {
+    Ok(match blut::custody::Authorities::hash(boundary, digest)? {
+        blut::custody::Answer::Open(_) => true,
+        blut::custody::Answer::Withheld(code) => code == blut::custody::ReasonCode::UnknownHash,
+    })
+}
+
 /// `bytes` as JSON leaves ([`parsed_leaves`]), or as one text leaf when
 /// they are not JSON.
 fn leaves(bytes: &[u8]) -> serde_json::Value {
@@ -456,6 +515,38 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A workspace answer's own digest of the file it is of is asked of the
+    /// stores alone; any other 64-hex text stays a leaf the judge reads.
+    #[test]
+    fn only_a_file_versions_digest_is_taken_out_of_a_workspace_answer() {
+        let digest = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let mut judged = json!({
+            "answer": {
+                "version": {"path": "plan.json", "sha256": digest, "bytes": 3},
+                "files": [{"path": "a.json", "sha256": digest, "bytes": 1}],
+                "text": {"sha256": other, "path": "x", "bytes": 1, "more": 1},
+                "short": {"path": "p", "sha256": "ab", "bytes": 1},
+            },
+            "query": {"sha256": other},
+        });
+        let mut digests = Vec::new();
+        take_file_digests(&mut judged, &mut digests);
+        assert_eq!(digests, [digest.clone(), digest.clone()]);
+        assert_eq!(
+            judged,
+            json!({
+                "answer": {
+                    "version": {"path": "plan.json", "bytes": 3},
+                    "files": [{"path": "a.json", "bytes": 1}],
+                    "text": {"sha256": other, "path": "x", "bytes": 1, "more": 1},
+                    "short": {"path": "p", "sha256": "ab", "bytes": 1},
+                },
+                "query": {"sha256": other},
+            })
+        );
+    }
 
     /// Finding 5 (O9): a remote GUI's workspace answer is judged as the
     /// file it names (the request's query and body) and its content, each

@@ -134,6 +134,17 @@ struct World {
     db: LineageDb,
 }
 
+/// Where [`World::run`] writes a launch's custody files before
+/// [`World::seal`] moves them into its job directory.
+const STAGING: &str = ".custody-staging";
+
+/// The custody files a launch writes into its job directory.
+const LAUNCH_FILES: [&str; 3] = [
+    blut::custody::CUSTODY_RECORD,
+    blut::custody::CUSTODY_INPUTS,
+    blut_types::trust::CUSTODY_MARKER,
+];
+
 impl World {
     fn new(root: &Path) -> Self {
         std::fs::create_dir_all(root.join("train-jobs")).unwrap();
@@ -142,6 +153,35 @@ impl World {
         Self {
             root: root.to_path_buf(),
             db,
+        }
+    }
+
+    /// Move the custody files `job`'s launch wrote ([`run`](Self::run)) into
+    /// its job directory once both are here, as the launch wrote them there
+    /// (docs/EXPORT_BOUNDARY.md §5.1, §6.2 item 1): the index mirrors them
+    /// already, and a directory without the record its mirror names is
+    /// withheld, which the sweep after any registry write would make a
+    /// revocation. The tenant marker stays as the shape left it (a shape
+    /// whose marker is missing or disagrees changed it after the launch
+    /// wrote it).
+    fn place(&self, job: &str) {
+        let staged = self.root.join(STAGING).join(job);
+        let dir = self.jobs().join(job);
+        if !(staged.is_dir() && dir.is_dir()) {
+            return;
+        }
+        for name in LAUNCH_FILES {
+            std::fs::copy(staged.join(name), dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir_all(&staged).unwrap();
+    }
+
+    /// Drop the custody files of every run whose job has no directory: the
+    /// index mirrors them alone, as ingest leaves a pruned job.
+    fn seal(&self) {
+        let staging = self.root.join(STAGING);
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging).unwrap();
         }
     }
 
@@ -166,8 +206,8 @@ impl World {
         }
     }
 
-    /// A run of `tenant` whose Open v2 custody record read `reads`, with
-    /// `args`.
+    /// A run of `tenant` whose v2 custody record read `reads`, with `args`:
+    /// Open, unless a marker in `args` made its launch Restricted.
     fn run(&self, job: &str, tenant: &str, args: Option<serde_json::Value>, reads: &[Read]) {
         self.run_recipe(job, tenant, "demo", args, reads);
     }
@@ -181,6 +221,20 @@ impl World {
         args: Option<serde_json::Value>,
         reads: &[Read],
     ) {
+        self.run_judged(job, tenant, recipe, args, reads, None);
+    }
+
+    /// [`run_recipe`](Self::run_recipe), its launch judged Restricted for
+    /// `restricted` when one is given.
+    fn run_judged(
+        &self,
+        job: &str,
+        tenant: &str,
+        recipe: &str,
+        args: Option<serde_json::Value>,
+        reads: &[Read],
+        restricted: Option<blut::custody::ReasonCode>,
+    ) {
         self.db
             .record_run(&RunRow {
                 job_id: job.into(),
@@ -189,28 +243,81 @@ impl World {
                 started_unix: Some(1),
                 ended_unix: Some(2),
                 outcome: Some("done".into()),
-                args_json: args.map(|a| a.to_string()),
+                args_json: args.as_ref().map(|a| a.to_string()),
                 ..Default::default()
             })
             .unwrap();
-        let record = blut::custody::CustodyRecordV2 {
-            schema: blut::custody::CUSTODY_SCHEMA_V2.into(),
-            judge: blut::custody::JUDGE_VERSION,
-            resolver: blut::custody::RESOLVER_VERSION,
-            job_id: job.into(),
-            tenant: if tenant.is_empty() { "default" } else { tenant }.into(),
-            minted_unix: 1,
-            verdict: blut::custody::VerdictWord::Open,
-            reasons: Vec::new(),
-            base: Default::default(),
-            inputs_digest: "0".repeat(64),
+        let label = if tenant.is_empty() { "default" } else { tenant };
+        let Some(parsed) = blut::tenant::Tenant::parse(label) else {
+            // No launch runs in a tenant that does not parse (S6): the
+            // index mirrors its record alone.
+            let record = blut::custody::CustodyRecordV2 {
+                schema: blut::custody::CUSTODY_SCHEMA_V2.into(),
+                judge: blut::custody::JUDGE_VERSION,
+                resolver: blut::custody::RESOLVER_VERSION,
+                job_id: job.into(),
+                tenant: label.into(),
+                minted_unix: 1,
+                verdict: blut::custody::VerdictWord::Open,
+                reasons: Vec::new(),
+                base: Default::default(),
+                inputs_digest: "0".repeat(64),
+                grants: Vec::new(),
+                reads: reads.to_vec(),
+                restriction_epoch: 0,
+            };
+            self.db
+                .mirror_custody(&record, &"d".repeat(64), blut::custody::VerdictWord::Open)
+                .unwrap();
+            return;
+        };
+        // Its launch's record, inputs (the run's arguments, which the
+        // index's `args_json` must be among) and their mirror; [`seal`]
+        // moves the files into its job directory once the shape has made
+        // one.
+        // A marker in its arguments made its launch Restricted (§3.3).
+        let marked = args
+            .as_ref()
+            .is_some_and(blut::custody::markers::marked)
+            .then_some(blut::custody::ReasonCode::Marker);
+        let verdict = match restricted.or(marked) {
+            Some(code) => blut::custody::Verdict::Restricted(vec![blut::custody::Reason {
+                code,
+                origin: Some(blut::custody::Origin::RecipeArgs),
+                pointer: String::new(),
+            }]),
+            None => blut::custody::Verdict::Open,
+        };
+        let mut inputs = blut::custody::LaunchInputs::default();
+        if let Some(args) = args {
+            inputs.push(blut::custody::Origin::RecipeArgs, args);
+        }
+        let judgement = blut::custody::Judgement {
+            verdict,
             grants: Vec::new(),
             reads: reads.to_vec(),
-            restriction_epoch: 0,
+            leaves: Default::default(),
         };
-        self.db
-            .mirror_custody(&record, &"d".repeat(64), blut::custody::VerdictWord::Open)
-            .unwrap();
+        let staged = self.root.join(STAGING).join(job);
+        std::fs::create_dir_all(&staged).unwrap();
+        blut::custody::record::record_launch(
+            &staged,
+            &blut::custody::record::Launch {
+                job_id: job,
+                tenant: &parsed,
+                base: &Default::default(),
+                inputs: &inputs,
+                judgement: &judgement,
+                restriction_epoch: 0,
+                minted_unix: 1,
+            },
+            &self.db,
+        )
+        .unwrap();
+        // Its inputs, as ingest mirrors them: a job without its directory
+        // here is judged on the mirror alone.
+        self.db.mirror_custody_inputs_of(&staged).unwrap();
+        self.place(job);
     }
 
     /// A job directory with a tenant marker (`None`: none) and a status line.
@@ -226,6 +333,7 @@ impl World {
             format!("{{\"event\":\"start\",\"m\":\"{status}\"}}\n"),
         )
         .unwrap();
+        self.place(job);
     }
 
     /// `job` wrote the artifact `hash` at `idx`, stage `stage`, whose files
@@ -428,6 +536,7 @@ impl World {
             ),
         )
         .unwrap();
+        self.place(job);
     }
 }
 
@@ -663,6 +772,15 @@ fn build_exp(
 /// `model` from `src`. Every artifact's files are known.
 fn build_open(w: &World) {
     let o = open_ids();
+    // The raw input is an open record's bytes, registered before `o1`
+    // loaded it: an edge input no authority knows withholds its reader
+    // (docs/EXPORT_BOUNDARY.md §6.2 item 6, §6.3, D9), and the sweep after
+    // each registry write revokes a job it finds withheld.
+    w.record(
+        "open-raw",
+        &o.raw,
+        serde_json::json!({ "modality": "eeg", "fs": 256 }),
+    );
     for (job, n) in [(&o.o1, "load"), (&o.o2, "train")] {
         w.run(
             job,
@@ -839,6 +957,8 @@ fn consume_downstream(w: &World, ov: &mut Overlay, h: &str) {
 fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
     let o = open_ids();
     let mut ov = Overlay::default();
+    // S8's artifact row as a legacy binary wrote it: job, stage, hash.
+    let mut legacy: Option<(String, String, String)> = None;
     // Ids differ between A and B: another fill, another number.
     let fill = if variant == 0 { 'a' } else { 'b' };
     let n = 100 + variant * 10;
@@ -941,18 +1061,6 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             let c = ov.word(&job(0));
             let h = ov.hash(&hx("c8", fill));
             w.run(&c, clinical, None, &[]);
-            // As a binary from before ingest lowercased hashes wrote it: a
-            // second connection to the index, past the writer that
-            // lowercases (any opener of a SQLite file will do).
-            let stage = ov.word(&format!("upper-stage-{fill}"));
-            let raw = blut::catalog::open_tags(&w.root.join("lineage.db")).unwrap();
-            raw.execute(
-                "INSERT INTO artifacts (job_id, stage_idx, stage_name, content_hash, kind, schema_ver)
-                 VALUES (?1, 0, ?2, ?3, 'ckpt', 1)",
-                (&c, &stage, h.to_ascii_uppercase()),
-            )
-            .unwrap();
-            drop(raw);
             // An upper-case registry hash of a produced file.
             let h2 = ov.hash(&hx("c9", fill));
             let file = ov.hash(&hx("f8", fill));
@@ -963,12 +1071,11 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &file.to_ascii_uppercase(),
                 serde_json::json!({ "restricted": true }),
             );
+            // The legacy binary's own row, written once the world is built
+            // (below).
+            let stage = ov.word(&format!("upper-stage-{fill}"));
+            legacy = Some((c, stage, h.to_ascii_uppercase()));
             ov.word(clinical);
-            if shape == Shape::S8bLegacyMigrated {
-                // `blut lineage reindex` opens the index for writing, which
-                // lowercases what the legacy binary wrote.
-                drop(LineageDb::open_at(w.root.join("lineage.db")).unwrap());
-            }
         }
         Shape::S9AmbiguousPrefix => {
             // Restricted hashes share 3- to 6-character prefixes with open
@@ -1079,13 +1186,20 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         }
         Shape::S17RegistryAbsent => {
             // An open run (the same in both worlds) read a pin; the registry
-            // that judged it is gone, so every export refuses.
+            // that judged it is gone, so every export refuses. A pin's
+            // reads are its manifest's hash and its record
+            // (`Authorities::handle`): the record is what a missing registry
+            // cannot judge (D6).
             let pin = ov.hash(&hx("a1", fill));
+            let record = ov.word(&format!("id-pin-{fill}"));
             w.run(
                 &old_job(900),
                 OPEN_TENANT,
                 None,
-                &[Read::Hash { value: pin.clone() }],
+                &[
+                    Read::Hash { value: pin.clone() },
+                    Read::Record { value: record },
+                ],
             );
         }
         Shape::S18LedgerDisagrees => {
@@ -1195,10 +1309,14 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &ov.word(&format!("args-status-{fill}")),
             );
             std::fs::write(w.jobs().join(&r).join("args.json"), args.to_string()).unwrap();
-            // An open run (the same in both worlds) whose arguments name, in
-            // free text, a clinical record's path and name with spaces, the
+            // A run (the same in both worlds) whose arguments name, in free
+            // text, a clinical record's path and name with spaces, the
             // withheld job inside a Slurm name and a lease, and the withheld
-            // hash with more hex after it: what the backstop replaces.
+            // hash with more hex after it. A record's name or path anywhere
+            // in a leaf is a read of it (docs/EXPORT_BOUNDARY.md §3.3 items
+            // 4, 5), so its launch was Restricted; had the record been
+            // withheld after it, the sweep's name rule would have revoked it
+            // (§9). No export names it or its output.
             let spaced = ov.word(&format!("EEG Exports {fill}"));
             let spaced_sha = ov.word(&hx("f3", fill));
             let spaced_path = w.record(
@@ -1224,9 +1342,10 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 ov.word(&format!("{tail}{fill}"));
             }
             let noted = old_job(NOTED_JOB);
-            w.run(
+            w.run_judged(
                 &noted,
                 OPEN_TENANT,
+                "demo",
                 Some(serde_json::json!({
                     "extra": format!("--data={spaced_text}"),
                     "note": format!("trained on {spaced}."),
@@ -1241,9 +1360,10 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                     "prefix": format!("ckpt 00{}", &h[..12]),
                 })),
                 &[],
+                Some(blut::custody::ReasonCode::RestrictedRecord),
             );
             w.art(&noted, 0, "noted", &noted_hash(), &[]);
-            ov.shown.push(noted_hash());
+            ov.hash(&noted_hash());
         }
         Shape::S22RecordHoldsRestricted => {
             // Registry records judged by the path rule a read is: an open
@@ -1547,6 +1667,26 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         text.push('\n');
         text.push_str(&exp_drawn_from_restricted(champion.as_deref(), &trial_job));
         std::fs::write(&ledger, text).unwrap();
+    }
+    if let Some((job, stage, hash)) = legacy {
+        // As a binary from before ingest lowercased hashes wrote it: a
+        // second connection to the index, past the writer that lowercases
+        // (any opener of a SQLite file will do). It writes last: the sweep
+        // after each registry write above opens the index for writing,
+        // which lowercases it.
+        let raw = blut::catalog::open_tags(&w.root.join("lineage.db")).unwrap();
+        raw.execute(
+            "INSERT INTO artifacts (job_id, stage_idx, stage_name, content_hash, kind, schema_ver)
+             VALUES (?1, 0, ?2, ?3, 'ckpt', 1)",
+            (&job, &stage, &hash),
+        )
+        .unwrap();
+        drop(raw);
+        if shape == Shape::S8bLegacyMigrated {
+            // `blut lineage reindex` opens the index for writing, which
+            // lowercases what the legacy binary wrote.
+            drop(LineageDb::open_at(w.root.join("lineage.db")).unwrap());
+        }
     }
     if shape == Shape::S17RegistryAbsent {
         std::fs::remove_file(w.root.join("conversations.db")).unwrap();
@@ -2336,6 +2476,7 @@ fn run_shape(shape: Shape) -> Vec<String> {
         let w = World::new(&root);
         build_open(&w);
         let mut ov = build_overlay(&w, shape, variant);
+        w.seal();
         // The GUI's workspace holds a plan that reads each restricted
         // record of this world, in an expansion template, under a name
         // drawn from the path the launch is asked about.
@@ -2505,12 +2646,6 @@ fn run_shape(shape: Shape) -> Vec<String> {
         ];
         // The web's experiment and lineage views refuse until their typed
         // forms land (`REFUSING_EXPORTS`), so nothing of them is wanted.
-        // An open run whose arguments are in the index but none of its
-        // custody inputs (it has no custody record) is hidden: its trace
-        // step has no run (§7.2).
-        if shape == Shape::S21PathInsideArgs {
-            wanted.push(("\"run\": null".into(), "CliLineageTrace", noted_hash()));
-        }
         // Every card an export shows verifies: its hashes are taken over
         // what it shows.
         for world in &answers {
@@ -2573,8 +2708,8 @@ fn run_shape(shape: Shape) -> Vec<String> {
         if overlays[0].shown.contains(&down) {
             unwanted.push(("--init", "CliLineageCard", down.as_str()));
         }
-        // The hidden run of S21 (free text that names restricted data) is
-        // named by no lineage view (§7.2).
+        // The run of S21 whose free text names restricted data is named by
+        // no lineage view (§3.3, §9).
         let noted = old_job(NOTED_JOB);
         let noted_at = noted_hash();
         if shape == Shape::S21PathInsideArgs {
@@ -2691,6 +2826,7 @@ fn fixtures_hold_what_they_withhold() {
         let w = World::new(dir.path());
         build_open(&w);
         let ov = build_overlay(&w, shape, 0);
+        w.seal();
         let stores = blut::export::Stores::under(dir.path());
         let boundary = blut::export::ExportBoundary::open(&w.db, &stores).unwrap();
         for hash in &ov.hashes {

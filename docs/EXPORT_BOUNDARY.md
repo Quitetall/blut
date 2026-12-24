@@ -223,7 +223,10 @@ do not apply to it.
      are followed.
    - **Dots.** `./` stays in place. `../` is taken twice: once to the
      canonical parent (what the kernel does), once lexically (what
-     `os.path.normpath` does).
+     `os.path.normpath` does). A `.` or `..` alone names its directory
+     (`.`, `--data=.`, `'..'`), unless it follows a closing mark of the
+     word it ends (`)`, `]`, `}`, `!`, `?` or a closing quote, as in
+     `start).`): then it is trailing punctuation (item 6).
    - **Symlinks.** A symlink is followed to its canonical target. The walk is
      unresolvable if it hits:
      - a loop;
@@ -235,7 +238,8 @@ do not apply to it.
      inside a directory `A` with text left over is an *absent span*
      `(A, rest)`; the rest runs to the end of the word. A relative walk that
      matched nothing is an absent span only when its word goes on past a
-     `/`. A dangling symlink is an absent span at its target.
+     `/`; otherwise its word is a token (item 6). A dangling symlink is an
+     absent span at its target.
    - **Prefixes.** At an absent span, each entry of `A` is an existing read
      when it is a strict prefix of the rest's first name (a path glued to
      more text), or when that name begins it up to a character other than a
@@ -257,7 +261,15 @@ do not apply to it.
    shell-unquoting. Leading `(["'` and trailing `)]"',.;:!?` are stripped from
    each word. Each word is looked up under every base, and an entry that
    exists is an existing read: the relative walks of item 4 begin at every
-   word.
+   word. A word that names nothing under a base still asks the stores
+   about the path it would name there (`Authorities::write_target`): when
+   they hold restricted data at, inside or around it (a record they
+   refuse, a job directory that is not Open) or cannot be read, the leaf
+   is restricted with their reason, as a write target there would be;
+   when they answer only that the path is not open, the word is inert.
+   The stores, not the disk, decide what a relative name reaches: a
+   folder a restricted record was registered in names it after the
+   folder is gone.
 7. **Config files.** An existing read named `.json`, `.yaml`, `.yml` or
    `.toml`, by the name the leaf spells it with (a symlink's name) or else by
    its target's, is parsed in that format. Its leaves are judged as origin
@@ -1066,7 +1078,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `/api/cost` | Rows of admitted jobs in open tenants. A row whose run id is not a job id is dropped. Totals and the forecast are `Agg` |
 | Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text; the answer waits for the CLI's verdict as `POST /api/jobs` does, and a dry run the CLI refuses (exit 77) is 403 too |
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
-| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged |
+| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged. The SHA-256 the route computed of a file it answers with (a `FileVersion`'s `sha256`) is not a leaf, since no store knows a workspace file's digest (D9); it is asked of the stores alone, and refuses the answer when they withhold it for anything but being unknown (a clinical file's bytes copied into the workspace) |
 | notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate marks the breach `admitted` (§5.4), then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
 | notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`, and a line naming a job that is not admitted is held. A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |

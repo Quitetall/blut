@@ -62,6 +62,22 @@ fn stores(root: &std::path::Path) {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("tenant"), tenant).unwrap();
     }
+    // The open jobs' launches wrote their v2 custody records, in the tenant
+    // their run rows name (docs/EXPORT_BOUNDARY.md §6.2); the others are
+    // withheld by their tenants.
+    let lineage = blut::lineage_db::LineageDb::open_at(root.join("lineage.db")).unwrap();
+    for (job, tenant) in [(R1, "default"), (R2, "research/dev")] {
+        lineage
+            .record_run(&blut::lineage_db::RunRow {
+                job_id: job.into(),
+                tenant: tenant.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        lineage
+            .record_open_custody(&root.join("train-jobs").join(job))
+            .unwrap();
+    }
     for (key, value) in [
         ("BLUT_TRAIN_DATA_DIR", root.to_path_buf()),
         ("BLUT_TRAIN_JOBS_DIR", root.join("train-jobs")),

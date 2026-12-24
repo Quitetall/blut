@@ -1026,12 +1026,15 @@ async fn remote_gui_workspace_answers_are_judged() {
     let stores = clinical_stores();
     let ward = stores.join("sources").join("ward.edf");
     let fx = fixture();
-    std::fs::write(
-        fx.workspace.join("ward.json"),
-        format!(
-            "{{\"name\":\"p\",\"nodes\":[{{\"stage\":\"s\",\"args\":{{\"data\":\"{}\"}}}}]}}\n",
-            ward.display()
-        ),
+    // An answer names the workspace's files, which are reads; the owner
+    // declared this workspace an open root, so only what a file names
+    // decides (docs/EXPORT_BOUNDARY.md §5.3, O9).
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
     )
     .unwrap();
     let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
@@ -1050,6 +1053,20 @@ async fn remote_gui_workspace_answers_are_judged() {
     assert_eq!(open.status, StatusCode::OK, "{}", open.text);
     let listed = send(&remote, "GET", "/api/plan/files", None, headers).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    std::fs::write(
+        fx.workspace.join("ward.json"),
+        format!(
+            "{{\"name\":\"p\",\"nodes\":[{{\"stage\":\"s\",\"args\":{{\"data\":\"{}\"}}}}]}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    // A listing names each file, and a named `.json` file is a config the
+    // judge reads (docs/EXPORT_BOUNDARY.md §3.3 item 7): once the workspace
+    // holds one that reads a clinical record, the listing is not Open.
+    let listed = send(&remote, "GET", "/api/plan/files", None, headers).await;
+    assert_eq!(listed.status, StatusCode::FORBIDDEN, "{}", listed.text);
+    assert!(!listed.text.contains("ward"), "{}", listed.text);
     let clinical = send(
         &remote,
         "GET",

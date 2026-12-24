@@ -27,6 +27,9 @@ pub(super) enum FindingKind {
     Reads { reads: Vec<Read>, covers: bool },
     /// An absent span: a write target.
     Absent { ancestor: PathBuf, rest: String },
+    /// A relative word that names nothing: read only where the stores hold
+    /// restricted data (§3.3 item 6).
+    Token { ancestor: PathBuf, rest: String },
     /// Something named that the judge cannot resolve.
     Unresolved(ReasonCode),
 }

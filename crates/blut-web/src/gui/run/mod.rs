@@ -909,7 +909,12 @@ mod tests {
             std::fs::write(job_dir.join("tenant"), tenant).unwrap();
         }
         let stores = blut::export::Stores::under(root);
-        let db = blut::lineage_db::LineageDb::empty().unwrap();
+        // The open job's launch wrote its v2 custody record
+        // (docs/EXPORT_BOUNDARY.md §6.2); the clinical one is withheld by
+        // its tenant.
+        let db = blut::lineage_db::LineageDb::open_at(&stores.lineage).unwrap();
+        db.record_open_custody(&root.join("train-jobs").join(open))
+            .unwrap();
         let boundary = blut::export::ExportBoundary::open(&db, &stores).unwrap();
         let runs = root.join("runs");
         std::fs::create_dir_all(&runs).unwrap();

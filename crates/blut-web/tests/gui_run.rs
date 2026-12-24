@@ -117,6 +117,15 @@ fn stores() -> &'static Path {
             std::fs::create_dir_all(&job_dir).unwrap();
             std::fs::write(job_dir.join("tenant"), tenant).unwrap();
         }
+        // The `default` jobs' launches wrote their v2 custody records
+        // (docs/EXPORT_BOUNDARY.md §6.2); the clinical one is withheld by
+        // its tenant.
+        let lineage = blut::lineage_db::LineageDb::open_at(dir.join("lineage.db")).unwrap();
+        for job in [JOB, "20261222-000000-9"] {
+            lineage
+                .record_open_custody(&dir.join("train-jobs").join(job))
+                .unwrap();
+        }
         let registry = blut::datasets_db::open_at(&dir.join("conversations.db")).unwrap();
         let ward = dir.join("sources").join("ward.edf");
         blut::datasets_db::add(
@@ -1810,6 +1819,13 @@ fn bridge_cancel(root: &Path, port: u16) -> String {
     let job = root.join("data/train-jobs/j1");
     std::fs::create_dir_all(&job).unwrap();
     std::fs::write(job.join("tenant"), "default\n").unwrap();
+    // Its launch wrote its v2 custody record (docs/EXPORT_BOUNDARY.md §6.2).
+    if !job.join("custody.json").exists() {
+        blut::lineage_db::LineageDb::open_at(root.join("data/lineage.db"))
+            .unwrap()
+            .record_open_custody(&job)
+            .unwrap();
+    }
     let cancelled = root.join("cancelled");
     let _ = std::fs::remove_file(&cancelled);
     let (code, answer) = post(port, "/api/jobs/j1/cancel", OPERATOR, &json!({}));

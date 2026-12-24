@@ -71,8 +71,11 @@ impl LineageDb {
 
     /// Write an Open v2 record that reads and is granted nothing into the
     /// job directory `job_dir` (named for its job), in the tenant its run
-    /// row names, and mirror it here: how a fixture stands up a job, with
-    /// its directory, that the allowlist opens (§6.2).
+    /// row names, and mirror it and its empty custody inputs here, as
+    /// ingest mirrors them: how a fixture stands up a job, with its
+    /// directory, that the allowlist opens (§6.2). Without the inputs, the
+    /// sweep could not check a job it finds no directory for (an id not
+    /// shaped as a job id) and would revoke it when a record is withheld.
     #[doc(hidden)]
     pub fn record_open_custody(&self, job_dir: &Path) -> Result<()> {
         let job = job_dir
@@ -103,8 +106,23 @@ impl LineageDb {
                 minted_unix: 0,
             },
             self,
-        )
-        .map(drop)
+        )?;
+        self.mirror_custody_inputs(job, &[], &[])
+    }
+
+    /// Mirror the custody inputs of the job directory `job_dir` (whose
+    /// record this index mirrors), as ingest mirrors them before the
+    /// directory is pruned (§9): how a fixture stands up a job its launch
+    /// judged whose directory is not on this host. Without them the sweep's
+    /// name rule cannot check the job, and revokes it when a record is
+    /// withheld.
+    #[doc(hidden)]
+    pub fn mirror_custody_inputs_of(&self, job_dir: &Path) -> Result<()> {
+        let record = crate::custody::record::read_record(job_dir)?
+            .ok_or_else(|| TrainError::other("the job directory holds no custody record"))?;
+        let texts = crate::custody::sweep::input_strings(job_dir)?;
+        let reads = crate::custody::sweep::runtime_reads(job_dir)?;
+        self.mirror_custody_inputs(&record.job_id, &texts, &reads)
     }
 
     /// Whether the index carries the custody tables: one an older binary

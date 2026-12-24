@@ -210,6 +210,8 @@ impl<'a> Resolver<'a> {
                     withheld.get_or_insert(ReasonCode::Unresolvable);
                     continue;
                 }
+                // A link's target is never a relative word.
+                HitKind::Token { .. } => continue,
             };
             let judged = self.judge_in(fs, &read, budget, visiting)?;
             if !self.linked.contains(&read) {

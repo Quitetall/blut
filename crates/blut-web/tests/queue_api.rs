@@ -76,6 +76,15 @@ impl Sandbox {
             }
             plant_restricted(root);
         }
+        // The open jobs' launches wrote their v2 custody records
+        // (docs/EXPORT_BOUNDARY.md §6.2); the restricted copies have none.
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let lineage = blut::lineage_db::LineageDb::open_at(root.join("data/lineage.db")).unwrap();
+        for job in [JOB_A, JOB_B, JOB_C, JOB_D] {
+            lineage
+                .record_open_custody(&root.join("jobs").join(job))
+                .unwrap();
+        }
         plant_holds(root);
         let vars: Vec<(&'static str, std::ffi::OsString)> = vec![
             ("BLUT_ADMISSION_DIR", root.join("admission").into()),

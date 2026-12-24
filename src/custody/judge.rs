@@ -776,6 +776,7 @@ impl<'a> Judge<'a> {
                         covers: true,
                     },
                     HitKind::Absent { ancestor, rest } => FindingKind::Absent { ancestor, rest },
+                    HitKind::Token { ancestor, rest } => FindingKind::Token { ancestor, rest },
                     HitKind::Unresolvable => FindingKind::Unresolved(ReasonCode::Unresolvable),
                 },
             })
@@ -908,6 +909,23 @@ impl<'a> Judge<'a> {
                         cover.blocked(finding.span, code);
                     }
                     Judged::Unknown(code) => cover.blocked(finding.span, code),
+                }
+            }
+            // A token names nothing here; it is a read only when the stores
+            // hold restricted data at, inside or around the path it would
+            // name (a record registered there, a job directory), as a write
+            // target there would be. Not open names nothing more (§3.3 item
+            // 6).
+            FindingKind::Token { ancestor, rest } => {
+                let read = Read::Write {
+                    value: ancestor,
+                    rest,
+                };
+                if let Judged::Withheld(code) =
+                    self.resolver.judge(&mut self.fs, &read, &self.budget)?
+                {
+                    verdict.codes.push(code);
+                    record(verdict, read);
                 }
             }
             FindingKind::Unresolved(code) => {

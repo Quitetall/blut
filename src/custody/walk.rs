@@ -61,6 +61,11 @@ pub(super) enum HitKind {
     /// Nothing is there: the deepest existing directory, canonical, and the
     /// rest of the word below it.
     Absent { ancestor: PathBuf, rest: String },
+    /// A relative word with no `/` that names nothing below its base: a
+    /// token, read only when the stores hold restricted data at, inside or
+    /// around the path it would name (`ancestor`, canonical, and `rest`
+    /// below it, as for [`Absent`](Self::Absent)).
+    Token { ancestor: PathBuf, rest: String },
     /// A loop, an I/O or permission error, or a magic path.
     Unresolvable,
 }
@@ -279,7 +284,10 @@ impl Fs {
             }
             let word_end = word_end(text, p);
             let rest_end = strip_trailing(text, p, word_end);
-            if p >= rest_end {
+            // `.` or `..` alone names its directory, unless it closes a
+            // longer word (`start).`): then it is trailing punctuation.
+            let dotted = dots(text, p).filter(|_| p < rest_end || !closes_a_word(text, p));
+            if p >= rest_end && dotted.is_none() {
                 let names_dir = match start {
                     Start::Absolute | Start::Home => true,
                     Start::Relative => depth > 0,
@@ -290,7 +298,7 @@ impl Fs {
                 }
                 continue;
             }
-            match dots(text, p) {
+            match dotted {
                 Some(1) => {
                     stack.push((at, p + 1, depth.max(1)));
                     continue;
@@ -339,16 +347,25 @@ impl Fs {
             }
             let rest = &text[p..rest_end];
             let matched = depth > 0;
-            match start {
-                Start::Relative if !matched && !rest.contains('/') => continue,
-                Start::Interior if !matched => continue,
-                Start::Absolute | Start::Home | Start::Relative | Start::Interior => {}
-            }
             let mut written = at.virt.join("/");
             if !written.is_empty() {
                 written.push('/');
             }
             written.push_str(rest);
+            match start {
+                Start::Relative if !matched && !rest.contains('/') => {
+                    out.push(Hit {
+                        span: cover..rest_end,
+                        kind: HitKind::Token {
+                            ancestor: at.real.clone(),
+                            rest: written,
+                        },
+                    });
+                    continue;
+                }
+                Start::Interior if !matched => continue,
+                Start::Absolute | Start::Home | Start::Relative | Start::Interior => {}
+            }
             out.push(Hit {
                 span: cover..rest_end,
                 kind: HitKind::Absent {
@@ -520,6 +537,8 @@ impl Fs {
                     out.push(hit);
                 }
             }
+            // An entry's hit is never a token.
+            HitKind::Token { .. } => {}
         }
     }
 
@@ -880,6 +899,24 @@ fn dots(text: &str, p: usize) -> Option<usize> {
     }
 }
 
+/// Whether the dots at byte `p` follow a closing mark of the word they end:
+/// `)`, `]`, `}`, `!`, `?`, or a quote that closes one opened in the word
+/// (`start).`, `"done".`). They do not after a separator, a `/`, an opening
+/// quote or the word's start (`--data=.`, `x/..`, `'.'`).
+fn closes_a_word(text: &str, p: usize) -> bool {
+    let start = text[..p]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    let word = &text[start..p];
+    match word.chars().next_back() {
+        Some(')' | ']' | '}' | '!' | '?') => true,
+        Some(quote @ ('"' | '\'')) => word.matches(quote).count() % 2 == 0,
+        _ => false,
+    }
+}
+
 /// The end of the word that byte `p` is in: the next white space.
 pub(super) fn word_end(text: &str, p: usize) -> usize {
     text[p..]
@@ -1043,7 +1080,40 @@ mod tests {
             existing(&hits("data.edf", base.clone(), Start::Relative)),
             [root.join("srv/data.edf")]
         );
-        assert!(hits("adamw", base.clone(), Start::Relative).is_empty());
+        // A word that names nothing is a token, which the stores judge.
+        assert_eq!(
+            hits("adamw", base.clone(), Start::Relative)
+                .iter()
+                .map(|h| &h.kind)
+                .collect::<Vec<_>>(),
+            [&HitKind::Token {
+                ancestor: root.join("srv"),
+                rest: "adamw".into()
+            }]
+        );
+        // `.` and `..` alone name the base and its parent.
+        assert_eq!(
+            existing(&hits(".", base.clone(), Start::Relative)),
+            [root.join("srv")]
+        );
+        assert_eq!(
+            existing(&hits("..", base.clone(), Start::Relative)),
+            std::slice::from_ref(&root)
+        );
+        // A walk that begins at the dots closing a longer word reads
+        // nothing; one after a separator or an opening quote reads the base.
+        for (text, at) in [("start).", 6), ("\"done\".", 6), ("why?..", 4)] {
+            let found = Fs::default()
+                .walk(text, base.clone(), at, at, Start::Relative, &mut budget())
+                .unwrap();
+            assert!(found.is_empty(), "{text}: {found:?}");
+        }
+        for (text, at) in [("--data=.", 7), ("'.'", 1), ("(.)", 1)] {
+            let found = Fs::default()
+                .walk(text, base.clone(), at, at, Start::Relative, &mut budget())
+                .unwrap();
+            assert_eq!(existing(&found), [root.join("srv")], "{text}");
+        }
         let found = hits("out/x", base.clone(), Start::Relative);
         assert_eq!(
             found.iter().map(|h| &h.kind).collect::<Vec<_>>(),
