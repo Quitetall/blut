@@ -151,7 +151,9 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
 /// The file a job directory launched before the v2 custody record
 /// recorded every argument its launch gave its stages in. No launch writes
 /// it now (`custody-inputs.json` holds what a launch judged,
-/// docs/EXPORT_BOUNDARY.md §5.2); an older job's is still read.
+/// docs/EXPORT_BOUNDARY.md §5.2), and nothing reads it: a job without a v2
+/// record is withheld (§12). Tests hold every launch to not writing it.
+#[cfg(test)]
 pub(crate) const LAUNCH_ARGS_FILE: &str = "launch-args.json";
 
 /// Write `text` to the marker `name` of the job directory `dir`, atomically.
@@ -305,15 +307,21 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
     if path.exists() {
         return Ok(());
     }
-    let base = crate::lineage_db::bridge::PathBase::here();
+    let absolute = |p: std::path::PathBuf| p.is_absolute().then_some(p);
     let record = LaunchProvenance {
         git_sha,
         blut_build: env!("BLUT_GIT_HASH").to_string(),
         code_identity: Some(crate::framework::code_identity::current().clone()),
         started_unix: jiff::Timestamp::now().as_second(),
         repo: crate::broker::history::launch_repo(),
-        cwd: base.cwd.map(|p| p.to_string_lossy().into_owned()),
-        home: base.home.map(|p| p.to_string_lossy().into_owned()),
+        cwd: std::env::current_dir()
+            .ok()
+            .and_then(absolute)
+            .map(|p| p.to_string_lossy().into_owned()),
+        home: std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .and_then(absolute)
+            .map(|p| p.to_string_lossy().into_owned()),
     };
     let body = serde_json::to_vec_pretty(&record)
         .map_err(|e| TrainError::other(format!("serialize {PROVENANCE_FILE}: {e}")))?;

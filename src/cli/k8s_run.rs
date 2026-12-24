@@ -890,7 +890,9 @@ exit 0
             "no job minted"
         );
 
-        let later = sandbox.root().join("later").join("rec.edf");
+        // Another base name: the restricted record's (`rec.edf`) names it
+        // wherever it appears (docs/EXPORT_BOUNDARY.md §3.3 item 5).
+        let later = sandbox.root().join("later").join("run.edf");
         submit_and_follow(
             settings(),
             "p",

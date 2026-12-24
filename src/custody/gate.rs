@@ -92,8 +92,11 @@ impl StoreJudge {
 
 impl LaunchJudge for StoreJudge {
     fn judge(&self, base: &JudgeBase<'_>, inputs: &LaunchInputs, tenant: &Tenant) -> Judgement {
-        match crate::export::authorities::StoreAuthorities::open(&self.stores) {
-            Ok(authorities) => super::judge::judge_launch(base, inputs, tenant, &authorities),
+        let judged = crate::export::authorities::judge_by_stores(&self.stores, |authorities| {
+            super::judge::judge_launch(base, inputs, tenant, authorities)
+        });
+        match judged {
+            Ok(judgement) => judgement,
             Err(error) => {
                 tracing::warn!("custody: the stores cannot be read: {error}");
                 restricted(ReasonCode::Store)

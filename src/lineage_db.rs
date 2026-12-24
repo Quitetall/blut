@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, TrainError};
 
 pub(crate) mod bridge;
+pub(crate) mod custody;
 mod diff;
 mod graph;
 mod ingest;
@@ -41,7 +42,7 @@ mod partition;
 mod record;
 mod rows;
 
-pub use bridge::{FileDigestRow, ReadKind, RunRead};
+pub use bridge::FileDigestRow;
 pub(crate) use diff::*;
 pub use graph::LocalOnly;
 pub use ingest::*;

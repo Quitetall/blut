@@ -75,13 +75,14 @@ fn fixture() -> (tempfile::TempDir, LineageDb, rusqlite::Connection) {
             ..Default::default()
         })
         .unwrap();
-    lineage.record_run_scan("job", true, &[]).unwrap();
+    lineage.mirror_open_custody("job").unwrap();
+    // One artifact per stage: a job's stage holds one.
     for (idx, stage, c) in [
         (0, "load", 'a'),
-        (0, "load", 'b'),
-        (0, "load", 'u'),
-        (1, "mix", 'm'),
-        (2, "train", 'z'),
+        (1, "load", 'b'),
+        (2, "load", 'u'),
+        (3, "mix", 'm'),
+        (4, "train", 'z'),
     ] {
         lineage
             .record_artifact(&artifact(idx, stage, &h(c)))
@@ -90,10 +91,10 @@ fn fixture() -> (tempfile::TempDir, LineageDb, rusqlite::Connection) {
             .record_artifact_digests(&h(c), &[FileDigestRow::new("data.jsonl", file_of(c))])
             .unwrap();
     }
-    lineage.record_edge(&edge(1, &h('a'), &h('m'))).unwrap();
-    lineage.record_edge(&edge(1, &h('b'), &h('m'))).unwrap();
-    lineage.record_edge(&edge(2, &h('m'), &h('z'))).unwrap();
-    lineage.record_edge(&edge(2, &h('u'), &h('z'))).unwrap();
+    lineage.record_edge(&edge(3, &h('a'), &h('m'))).unwrap();
+    lineage.record_edge(&edge(3, &h('b'), &h('m'))).unwrap();
+    lineage.record_edge(&edge(4, &h('m'), &h('z'))).unwrap();
+    lineage.record_edge(&edge(4, &h('u'), &h('z'))).unwrap();
 
     let datasets = datasets_db::open_at(&td.path().join("datasets.db")).unwrap();
     register(
@@ -148,9 +149,9 @@ fn a_declaration_on_a_derived_dataset_covers_what_is_upstream_of_it() {
     let (td, lineage, datasets) = fixture();
     // An unregistered input to the mixture: undeclared while nothing covers it.
     lineage
-        .record_artifact(&artifact(0, "load", &h('c')))
+        .record_artifact(&artifact(5, "load", &h('c')))
         .unwrap();
-    lineage.record_edge(&edge(1, &h('c'), &h('m'))).unwrap();
+    lineage.record_edge(&edge(3, &h('c'), &h('m'))).unwrap();
     let before = upstream_licences(
         blut::lineage_db::LocalOnly::box_owner(),
         &lineage,

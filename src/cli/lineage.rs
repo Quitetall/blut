@@ -392,10 +392,12 @@ pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
 
 /// Rebuild the lineage index from the job dirs. The DB is a DERIVED index, so
 /// this is always safe (idempotent ingest); use it after deleting `lineage.db`
-/// or to backfill runs that predate the index. Then judge the custody of
-/// every job launched before the marker cutover that records none
-/// ([`crate::export::record_legacy_custody`]). How many runs were indexed and
-/// how many skipped.
+/// or to backfill runs that predate the index. Ingest mirrors each job's v2
+/// custody record; it never judges one: a job whose launch wrote none stays
+/// withheld until `blut export attest` opens it (docs/EXPORT_BOUNDARY.md
+/// §12). Then the stores are migrated the first time and swept every time
+/// ([`crate::custody::sweep::after_reindex`]). How many runs were indexed
+/// and how many skipped.
 pub(super) fn run_lineage_reindex() -> Result<(u32, u32)> {
     // Opening the index for writing migrates one a binary from before ingest
     // lowercased hashes wrote, and adds the export boundary's tables: the
@@ -451,19 +453,22 @@ pub(super) fn run_lineage_reindex() -> Result<(u32, u32)> {
         }
     }
     eprintln!("reindexed {indexed} run(s), skipped {skipped}");
-    // A job launched before the marker cutover records no custody, and the
-    // sidecars keep it on the box until the export boundary judges it.
-    let judged = crate::export::Stores::from_env()
-        .and_then(|stores| crate::export::record_legacy_custody(&stores));
-    match judged {
-        Ok(done) if done.judged > 0 => eprintln!(
-            "judged the custody of {} job(s) launched before the marker cutover ({} restricted)",
-            done.judged, done.restricted
+    // The first reindex migrates the stores; every one sweeps them.
+    match crate::export::Stores::from_env()
+        .and_then(|stores| crate::custody::sweep::after_reindex(&stores))
+    {
+        Ok(swept) if swept.validated => {
+            for job in &swept.revoked {
+                eprintln!("revoked {job}: it no longer passes the export boundary");
+            }
+        }
+        Ok(_) => eprintln!(
+            "warning: the custody stores were not validated; the sidecars hold every job \
+             until `blut export sweep` validates them"
         ),
-        Ok(_) => {}
         Err(error) => eprintln!(
-            "warning: the custody of jobs launched before the marker cutover was not judged \
-             ({error}); notify, track and metrics keep them on this machine"
+            "warning: the custody sweep failed ({error}); the sidecars hold every job until \
+             `blut export sweep` validates the stores"
         ),
     }
     Ok((indexed, skipped))
@@ -475,23 +480,34 @@ mod reindex_tests {
 
     /// `lineage reindex` failed on a fresh install ("No such file or
     /// directory"), and skipped every job launched from a plan file, so a
-    /// deleted index could not be rebuilt for them. Nothing judged a job
-    /// launched before the marker cutover that records no custody, which
-    /// the sidecars read as Internal whatever it read; reindex now does.
+    /// deleted index could not be rebuilt for them. It used to judge a job
+    /// launched before the marker cutover by its arguments and write it a
+    /// custody word, which opened it (X23); it now judges nothing, and the
+    /// export boundary withholds both until the owner attests one.
     #[test]
     fn reindex_handles_no_jobs_and_plan_file_jobs() {
         let _g = crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let td = tempfile::tempdir().unwrap();
-        let prev: Vec<_> = ["LAMU_TRAIN_JOBS_DIR", "LAMU_TRAIN_DATA_DIR"]
-            .into_iter()
-            .map(|k| (k, std::env::var_os(k)))
-            .collect();
+        // Every store in the temp dir: reindex migrates the registries.
+        let prev: Vec<_> = [
+            "LAMU_TRAIN_JOBS_DIR",
+            "LAMU_TRAIN_DATA_DIR",
+            "BLUT_TRAIN_DATA_DIR",
+            "BLUT_MEMORY_DB",
+            "BLUT_REGISTRY_DB",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
         // SAFETY: TEST_ENV_LOCK serializes env mutation; restored below.
         unsafe {
             std::env::set_var("LAMU_TRAIN_JOBS_DIR", td.path().join("jobs"));
             std::env::set_var("LAMU_TRAIN_DATA_DIR", td.path().join("data"));
+            std::env::set_var("BLUT_TRAIN_DATA_DIR", td.path().join("data"));
+            std::env::set_var("BLUT_MEMORY_DB", td.path().join("data/conversations.db"));
+            std::env::set_var("BLUT_REGISTRY_DB", td.path().join("data/registry.db"));
         }
         let fresh = run_lineage_reindex();
         let job = "20261023-000000-000000009";
@@ -506,8 +522,7 @@ mod reindex_tests {
         .unwrap();
         crate::jobs::write_state(job, crate::jobs::JobState::Done).unwrap();
         // A job launched before the marker cutover with no custody marker,
-        // whose arguments carry a restriction marker: the sidecars read it
-        // as Internal, and nothing judged it.
+        // whose arguments carry a restriction marker.
         let marked = "20261023-000000-000000010";
         let marked_dir = crate::paths::job_dir(marked).unwrap();
         std::fs::write(
@@ -520,10 +535,18 @@ mod reindex_tests {
             .unwrap()
             .get_run(job)
             .unwrap();
-        let custody = |dir: &std::path::Path| {
-            std::fs::read_to_string(dir.join(blut_types::trust::CUSTODY_MARKER)).unwrap_or_default()
-        };
+        let custody = |dir: &std::path::Path| dir.join(blut_types::trust::CUSTODY_MARKER).exists();
         let (open_custody, marked_custody) = (custody(&dir), custody(&marked_dir));
+        let validated = crate::export::Stores::from_env()
+            .map(|stores| stores.data.join(crate::custody::CUSTODY_VALIDATED).exists());
+        let withheld = crate::export::Stores::from_env().and_then(|stores| {
+            let db = crate::lineage_db::LineageDb::open()?;
+            let boundary = crate::export::ExportBoundary::open(&db, &stores)?;
+            Ok([
+                boundary.allows(crate::export::Subject::Job(job))?,
+                boundary.allows(crate::export::Subject::Job(marked))?,
+            ])
+        });
         unsafe {
             for (k, v) in prev {
                 match v {
@@ -537,9 +560,14 @@ mod reindex_tests {
         let row = row.expect("a plan-file job is indexed");
         assert_eq!(row.recipe, "spec_from_file");
         assert_eq!(row.outcome.as_deref(), Some("done"));
-        // Reindex judged both legacy jobs: open data still leaves.
-        assert_eq!(open_custody, "internal");
-        assert_eq!(marked_custody, "restricted");
+        // Reindex wrote neither legacy job a custody word, and the boundary
+        // withholds both.
+        assert!(!open_custody && !marked_custody);
+        assert!(
+            validated.unwrap(),
+            "reindex migrated and validated the stores"
+        );
+        assert_eq!(withheld.unwrap(), [false, false]);
     }
 }
 

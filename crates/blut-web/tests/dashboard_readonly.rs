@@ -131,10 +131,20 @@ async fn dashboard_readonly_gate() {
                 ..Default::default()
             })
             .unwrap();
-            // Scanned at ingest, with a known file list.
-            db.record_run_scan(jid, true, &[]).unwrap();
+            // An Open v2 custody record, and a known file list.
+            db.mirror_open_custody(jid).unwrap();
             db.record_artifact_digests(hash, &[]).unwrap();
         }
+        // The live job's Open v2 custody record, in its directory: the
+        // export boundary withholds a job no record vouches for.
+        db.record_run(&blut::lineage_db::RunRow {
+            job_id: job.into(),
+            recipe: "demo".into(),
+            tenant: "shared".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.record_open_custody(&job_dir).unwrap();
     }
 
     let mut app_state = state(&jobs_dir, lineage_path);

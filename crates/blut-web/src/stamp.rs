@@ -353,7 +353,9 @@ pub(crate) async fn mint_workspace(
     let root = gui.workspace.root().to_path_buf();
     let open = tokio::task::spawn_blocking(move || {
         let stores = blut::export::Stores::from_env()?;
-        crate::with_boundary(&stores, |b| crate::launch_is_open(b, &judged, &root))
+        crate::with_boundary(&stores, |b| {
+            crate::launch_is_open(b, blut::custody::Origin::PlanSpec, &judged, &root)
+        })
     })
     .await;
     match open {

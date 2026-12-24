@@ -750,7 +750,7 @@ fn the_boundary_names_a_hash_any_store_holds() {
     let datasets = crate::datasets_db::open_at(&stores.datasets).unwrap();
     datasets
         .execute_batch(&format!(
-            "CREATE TABLE dataset_refs (
+            "CREATE TABLE IF NOT EXISTS dataset_refs (
                 tenant TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
                 dataset_id TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
                 clinical INTEGER NOT NULL, pinned_at INTEGER NOT NULL,

@@ -165,7 +165,10 @@ runs it), `queue trace export` (it writes a trace file, JSON lines of
 `blut.trace/v1`), `schedule daemon`, `cluster join`, `p2p serve`, `p2p
 connect`, `p2p node` and `cloud worker` (they serve until stopped), `p2p peers
 trust`, `p2p peers remove`, `cloud smoke`, `cloud queue`, `completions` and
-`man`.
+`man`. The box owner's `blut export` commands (`export why`, `export audit`,
+`export rejudge`, `export attest`, `export sweep`, `export migrate` and
+`export open-root add`, `rm` and `list`) are local owner acts, and print
+for the owner alone (docs/EXPORT_BOUNDARY.md §11, §12).
 
 ## Setting up and checking an install
 
@@ -391,6 +394,17 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut lineage resolve` | Resolve a `run://RECIPE/RUN` handle to its job id | `<URI>` `--tenant` `--json` |
 | `blut lineage reindex` | Rebuild the lineage index from the job directories | `--json` |
 | `blut lineage freshness` | Check whether a job's output is stale: built by other code or data | `<ID>` `--data-version` `--json` |
+| `blut export` | Explain and manage what the export boundary withholds (local only) |  |
+| `blut export why` | Why a job, hash or dataset record is withheld, with reason codes | `<ID>` |
+| `blut export audit` | List every withheld job, artifact hash and dataset record |  |
+| `blut export rejudge` | Rerun the judge over a job's persisted inputs and record its verdict | `<JOB>` `--all` |
+| `blut export attest` | Open a job on the owner's word, with a note kept in its log | `<JOB>` `--open` `--note` `--before` `--tenant` |
+| `blut export sweep` | Revoke the Open jobs registry changes affect; validate the stores | `--quick` |
+| `blut export migrate` | Install the custody tables and mark every legacy job restricted |  |
+| `blut export open-root` | Manage the folders and URL prefixes a launch may read openly |  |
+| `blut export open-root add` | Declare an open root | `<VALUE>` `--url` `--note` |
+| `blut export open-root rm` | Remove an open root | `<VALUE>` `--url` |
+| `blut export open-root list` | List the open roots, the built-in ones first |  |
 | `blut model` | Name checkpoints and move their aliases, with an audit trail |  |
 | `blut model register` | Register a checkpoint hash under a model name | `<HASH>` `<NAME>` `--tenant` `--source` `--json` |
 | `blut model promote` | Point `model://NAME@ALIAS` at a registered checkpoint | `<HASH>` `<POINTER>` `--tenant` `--change-id` `--gate-cmd` `--gate-timeout` `--json` |

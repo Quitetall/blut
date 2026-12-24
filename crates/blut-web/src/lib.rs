@@ -107,17 +107,25 @@ async fn on_boundary<T: Send + 'static>(
 }
 
 /// The launch judge (docs/EXPORT_BOUNDARY.md §3) as the web asks it:
-/// whether a launch in `default` with the inputs `inputs`, whose relative
-/// paths name files under `base`, is Open. The one place the web judges a
+/// whether a launch in `default` with the inputs `inputs` from `origin`,
+/// run in the folder `base`, is Open. The one place the web judges a
 /// launch (`POST /api/jobs`, the GUI's runs, a remote GUI's workspace
-/// answers); it asks the boundary's launch judge, which
-/// `custody::judge_launch` replaces when it lands.
+/// answers): `custody::judge_launch`, asking the boundary about every read
+/// (`ExportBoundary::judge_launch_from`). A launch the web starts is judged
+/// again by the CLI it runs in, whose verdict is the authority (§4.1).
 pub(crate) fn launch_is_open(
     boundary: &ExportBoundary<'_>,
+    origin: blut::custody::Origin,
     inputs: &serde_json::Value,
     base: &Path,
 ) -> blut::error::Result<bool> {
-    Ok(!boundary.launch_restricted_in_dir(&blut::tenant::Tenant::default(), inputs, base)?)
+    let judged = boundary.judge_launch_from(
+        &blut::tenant::Tenant::default(),
+        origin,
+        inputs.clone(),
+        base,
+    );
+    Ok(matches!(judged.verdict, blut::custody::Verdict::Open))
 }
 
 /// The exit code `recipe run` and `plan run` refuse a launch that is not
@@ -1259,7 +1267,11 @@ pub(crate) async fn run_recipe(
         },
     };
     let judged = serde_json::json!({ "recipe": req.recipe, "args": args });
-    match on_boundary(&state, move |_, b| launch_is_open(b, &judged, &base)).await {
+    match on_boundary(&state, move |_, b| {
+        launch_is_open(b, blut::custody::Origin::RecipeArgs, &judged, &base)
+    })
+    .await
+    {
         Ok(true) => {}
         Ok(false) => return CloudResponse::error(StatusCode::FORBIDDEN, LAUNCH_REFUSED),
         Err(refused) => return refused,

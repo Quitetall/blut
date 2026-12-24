@@ -2596,10 +2596,11 @@ mod tests {
     }
 
     /// The engine's experiment fixture in a data directory laid out as
-    /// `$BLUT_TRAIN_DATA_DIR` lays it out: every trial job indexed and
-    /// scanned in `default`, except `clinical_jobs`, which ran in a clinical
-    /// tenant, and each checkpoint of `clinical_models` produced by a clinical
-    /// run, so the boundary withholds it.
+    /// `$BLUT_TRAIN_DATA_DIR` lays it out: every trial job indexed with an
+    /// Open custody record in `default`, except `clinical_jobs`, which ran
+    /// in a clinical tenant, and every checkpoint produced by an open run,
+    /// except each of `clinical_models`, produced by a clinical run, so the
+    /// boundary withholds it.
     struct ExportFixture {
         dir: tempfile::TempDir,
         src: Sources,
@@ -2644,7 +2645,14 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-                db.record_run_scan(job, true, &[]).unwrap();
+                // An Open v2 custody record: in the job directory when the
+                // job kept one, else in the index alone.
+                let dir = root.join("train-jobs").join(job);
+                if dir.is_dir() {
+                    db.record_open_custody(&dir).unwrap();
+                } else {
+                    db.mirror_open_custody(job).unwrap();
+                }
             };
             for job in FIXTURE_JOBS {
                 let tenant = if clinical_jobs.contains(job) {
@@ -2660,9 +2668,20 @@ mod tests {
                     std::fs::write(dir.join("tenant"), tenant).unwrap();
                 }
             }
-            let producer = "20261130-000000-000000900";
-            run(producer, "clinical/icu");
-            for (i, model) in clinical_models.iter().enumerate() {
+            // Every checkpoint is produced by an indexed run whose file list
+            // is known (the allowlist withholds a hash it cannot trace): the
+            // clinical ones by a clinical run, the rest by an open one.
+            let clinical = "20261130-000000-000000900";
+            let open = "20261130-000000-000000901";
+            run(clinical, "clinical/icu");
+            run(open, "default");
+            // `b1`: the checkpoint of a later revision's trial some tests add.
+            for (i, model) in [FIRST_CHAMPION, CHAMPION, CTRL, "b1"].iter().enumerate() {
+                let producer = if clinical_models.contains(model) {
+                    clinical
+                } else {
+                    open
+                };
                 db.record_artifact(&crate::lineage_db::ArtifactRow {
                     job_id: producer.into(),
                     stage_idx: i as i64,
@@ -2674,6 +2693,7 @@ mod tests {
                     produced_unix: Some(1),
                 })
                 .unwrap();
+                db.record_artifact_digests(&hash(model), &[]).unwrap();
             }
             drop(db);
             let src = Sources::new(
@@ -2696,7 +2716,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-                db.record_run_scan(job, true, &[]).unwrap();
+                db.mirror_open_custody(job).unwrap();
             }
         }
 

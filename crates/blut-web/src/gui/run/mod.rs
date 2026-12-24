@@ -493,7 +493,9 @@ async fn start_authorized(
         )
     })?;
     let root = gui.workspace.root().to_path_buf();
-    if !on_boundary(move |b| crate::launch_is_open(b, &plan, &root)).await? {
+    if !on_boundary(move |b| {
+        crate::launch_is_open(b, blut::custody::Origin::PlanSpec, &plan, &root)
+    }).await? {
         return Err(CloudResponse::error(
             StatusCode::FORBIDDEN,
             crate::LAUNCH_REFUSED,
@@ -715,7 +717,7 @@ fn export_status(
     let Ok(plan) = serde_json::from_slice::<serde_json::Value>(&snapshot) else {
         return Ok(None);
     };
-    if !crate::launch_is_open(boundary, &plan, root)? {
+    if !crate::launch_is_open(boundary, blut::custody::Origin::PlanSpec, &plan, root)? {
         return Ok(None);
     }
     let Some(name) = Name::<LaunchId>::parse(&launch.id) else {

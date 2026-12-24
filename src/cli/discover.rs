@@ -37,7 +37,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Results",
         &[
-            "compare", "results", "dag", "lineage", "model", "artifact", "dataset",
+            "compare", "results", "dag", "lineage", "model", "artifact", "dataset", "export",
         ],
     ),
     (

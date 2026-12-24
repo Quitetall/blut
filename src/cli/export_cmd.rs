@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! `blut export`: the box owner's commands on the export boundary
+//! (docs/EXPORT_BOUNDARY.md §12): why something is withheld, an audit of
+//! everything withheld, the owner's acts that may open a job (attest,
+//! rejudge), the sweep, the migration and the open roots. Every one is
+//! local; none is a web route, and none prints anything an export would
+//! carry.
+
+use super::*;
+
+#[derive(Subcommand, Debug)]
+pub(super) enum ExportCommand {
+    /// Why a job, hash or dataset record is withheld, with reason codes.
+    ///
+    /// Each reason names the JSON pointer into the job's custody.json it
+    /// rests on.
+    Why {
+        /// A job id, a content hash, or a dataset record's id or name.
+        id: String,
+    },
+    /// List every withheld job, artifact hash and dataset record.
+    Audit,
+    /// Rerun the judge over a job's persisted inputs and record its verdict.
+    Rejudge {
+        /// The job (omit with --all).
+        job: Option<String>,
+        /// Every job with a v2 custody record.
+        #[arg(long, conflicts_with = "job")]
+        all: bool,
+    },
+    /// Open a job on the owner's word, with a note kept in its log.
+    ///
+    /// A legacy job, or one withheld only for reasons an owner may loosen.
+    /// With --before, every legacy job minted before a date, listed first
+    /// and written only with --yes.
+    Attest {
+        /// The job (omit with --before).
+        job: Option<String>,
+        /// Required: the attestation opens the job.
+        #[arg(long)]
+        open: bool,
+        /// Why the job may open (kept in its custody log).
+        #[arg(long)]
+        note: String,
+        /// Every legacy job minted before this date (YYYYMMDD).
+        #[arg(long, conflicts_with = "job")]
+        before: Option<String>,
+        /// With --before: only jobs of this tenant.
+        #[arg(long, requires = "before")]
+        tenant: Option<String>,
+    },
+    /// Revoke the Open jobs registry changes affect; validate the stores.
+    Sweep {
+        /// Only the jobs the changes since the last validation affect.
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Install the custody tables and mark every legacy job restricted.
+    ///
+    /// Then validate the stores for the sidecars. Running it again changes
+    /// nothing more.
+    Migrate,
+    /// Manage the folders and URL prefixes a launch may read openly.
+    OpenRoot {
+        #[command(subcommand)]
+        cmd: OpenRootCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum OpenRootCommand {
+    /// Declare an open root.
+    Add {
+        /// An absolute folder, or with --url a URL prefix.
+        value: String,
+        /// The value is a URL prefix.
+        #[arg(long)]
+        url: bool,
+        /// Why it is open.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Remove an open root.
+    Rm {
+        /// The folder or URL prefix, as listed.
+        value: String,
+        /// The value is a URL prefix.
+        #[arg(long)]
+        url: bool,
+    },
+    /// List the open roots, the built-in ones first.
+    List,
+}
+
+/// Who an owner act is by: the login running it.
+fn actor() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "owner".into())
+}
+
+/// A reason code as the records spell it (`restricted-record`).
+fn code_word(code: crate::custody::ReasonCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{code:?}"))
+}
+
+/// The lines `blut export why` prints for `reasons`: one per reason, its
+/// code, its JSON pointer (`-` for the whole) and what failed.
+pub(super) fn why_lines(id: &str, reasons: &[crate::export::Withholding]) -> String {
+    if reasons.is_empty() {
+        return format!("{id}: allowed\n");
+    }
+    let mut text = format!("{id}: withheld\n");
+    for reason in reasons {
+        let pointer = if reason.pointer.is_empty() {
+            "-"
+        } else {
+            reason.pointer.as_str()
+        };
+        text.push_str(&format!(
+            "  {:<18} {:<14} {}\n",
+            code_word(reason.code),
+            pointer,
+            reason.detail
+        ));
+    }
+    text
+}
+
+/// The text `blut export audit` prints.
+pub(super) fn audit_lines(audit: &crate::export::Audit) -> String {
+    let mut text = String::new();
+    for (title, rows) in [
+        ("jobs", &audit.jobs),
+        ("hashes", &audit.hashes),
+        ("records", &audit.records),
+    ] {
+        text.push_str(&format!("withheld {title}: {}\n", rows.len()));
+        for (id, reasons) in rows {
+            let codes: Vec<String> = reasons.iter().map(|r| code_word(r.code)).collect();
+            text.push_str(&format!("  {id}  {}\n", codes.join(",")));
+        }
+    }
+    text
+}
+
+/// The boundary over this host's stores, for a local view: a refusal says
+/// why (the owner's own command), never the bare export refusal.
+fn local_boundary<T>(
+    f: impl FnOnce(&crate::export::ExportBoundary<'_>) -> crate::error::Result<T>,
+) -> Result<T> {
+    let local =
+        |error: crate::error::TrainError| anyhow!("{}", crate::export::refusal_reason(&error));
+    let stores = crate::export::Stores::from_env().map_err(local)?;
+    let lineage = match stores.open_lineage().map_err(local)? {
+        Some(db) => db,
+        None => crate::lineage_db::LineageDb::empty().map_err(local)?,
+    };
+    let boundary = crate::export::ExportBoundary::open(&lineage, &stores).map_err(local)?;
+    f(&boundary).map_err(local)
+}
+
+pub(super) fn run_export_cmd(cmd: ExportCommand, yes: bool) -> Result<()> {
+    let stores = || crate::export::Stores::from_env().map_err(|e| anyhow!("{e}"));
+    match cmd {
+        ExportCommand::Why { id } => {
+            let reasons = local_boundary(|b| b.why(&id))?;
+            print!("{}", why_lines(&id, &reasons));
+        }
+        ExportCommand::Audit => {
+            let audit = local_boundary(|b| b.audit())?;
+            print!("{}", audit_lines(&audit));
+        }
+        ExportCommand::Rejudge { job, all } => {
+            let stores = stores()?;
+            let jobs = match (job, all) {
+                (Some(job), false) => vec![job],
+                (None, true) => {
+                    crate::custody::attest::rejudgeable(&stores).map_err(|e| anyhow!("{e}"))?
+                }
+                _ => return Err(anyhow!("give a job, or --all")),
+            };
+            let by = actor();
+            for job in jobs {
+                let effective = crate::custody::attest::rejudge(
+                    &stores,
+                    &job,
+                    &by,
+                    &mut crate::custody::attest::recorded_judge,
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+                let word = match effective {
+                    crate::custody::VerdictWord::Open => "open",
+                    crate::custody::VerdictWord::Restricted => "restricted",
+                };
+                println!("{job}: {word}");
+            }
+        }
+        ExportCommand::Attest {
+            job,
+            open,
+            note,
+            before,
+            tenant,
+        } => {
+            if !open {
+                return Err(anyhow!("an attestation opens a job: pass --open"));
+            }
+            let stores = stores()?;
+            let by = actor();
+            let jobs = match (job, before) {
+                (Some(job), None) => vec![job],
+                (None, Some(before)) => {
+                    let jobs = crate::custody::attest::attest_candidates(
+                        &stores,
+                        &before,
+                        tenant.as_deref(),
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
+                    if !yes {
+                        for job in &jobs {
+                            println!("would open {job}");
+                        }
+                        println!(
+                            "{} legacy job(s); nothing was written: pass --yes to open them",
+                            jobs.len()
+                        );
+                        return Ok(());
+                    }
+                    jobs
+                }
+                _ => return Err(anyhow!("give a job, or --before DATE")),
+            };
+            for job in jobs {
+                crate::custody::attest::attest(&stores, &job, &note, &by)
+                    .map_err(|e| anyhow!("{e}"))?;
+                println!("{job}: attested open");
+            }
+            let swept = crate::custody::sweep::sweep(&stores, crate::custody::sweep::Mode::Quick)
+                .map_err(|e| anyhow!("{e}"))?;
+            print_swept(&swept);
+        }
+        ExportCommand::Sweep { quick } => {
+            let mode = if quick {
+                crate::custody::sweep::Mode::Quick
+            } else {
+                crate::custody::sweep::Mode::Full
+            };
+            let swept =
+                crate::custody::sweep::sweep(&stores()?, mode).map_err(|e| anyhow!("{e}"))?;
+            print_swept(&swept);
+        }
+        ExportCommand::Migrate => {
+            let migrated =
+                crate::custody::sweep::migrate(&stores()?).map_err(|e| anyhow!("{e}"))?;
+            println!(
+                "custody tables and triggers installed; {} legacy custody word(s) rewritten \
+                 to restricted",
+                migrated.rewritten.len()
+            );
+            print_swept(&migrated.swept);
+        }
+        ExportCommand::OpenRoot { cmd } => run_open_root(&stores()?, cmd)?,
+    }
+    Ok(())
+}
+
+fn print_swept(swept: &crate::custody::sweep::Swept) {
+    for job in &swept.revoked {
+        println!("revoked {job}");
+    }
+    println!(
+        "swept {} job(s){}; {}",
+        swept.checked,
+        if swept.full { " (full)" } else { "" },
+        if swept.validated {
+            "the stores are validated for the sidecars"
+        } else {
+            "the stores are NOT validated: the sidecars hold (run `blut export migrate`)"
+        }
+    );
+}
+
+fn run_open_root(stores: &crate::export::Stores, cmd: OpenRootCommand) -> Result<()> {
+    use crate::custody::roots::{self, RootKind};
+    let kind = |url: bool| if url { RootKind::Url } else { RootKind::Path };
+    match cmd {
+        OpenRootCommand::Add { value, url, note } => {
+            let value = roots::normalize(
+                kind(url),
+                &value,
+                &[stores.jobs.clone(), stores.data.clone()],
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+            let conn = crate::datasets_db::open_at(&stores.datasets).map_err(|e| anyhow!("{e}"))?;
+            roots::add(&conn, kind(url), &value, note.as_deref()).map_err(|e| anyhow!("{e}"))?;
+            crate::custody::sweep::after_write(&conn);
+            println!("open root {value} added");
+        }
+        OpenRootCommand::Rm { value, url } => {
+            let conn = crate::datasets_db::open_at(&stores.datasets).map_err(|e| anyhow!("{e}"))?;
+            let removed = roots::remove(&conn, kind(url), &value).map_err(|e| anyhow!("{e}"))?;
+            if !removed {
+                return Err(anyhow!("no open root {value}"));
+            }
+            crate::custody::sweep::after_write(&conn);
+            println!("open root {value} removed");
+        }
+        OpenRootCommand::List => {
+            let conn = crate::datasets_db::open_read_only_at(&stores.datasets)
+                .map_err(|e| anyhow!("{e}"))?;
+            for root in roots::list(conn.as_ref()).map_err(|e| anyhow!("{e}"))? {
+                let kind = match root.kind {
+                    RootKind::Path => "path",
+                    RootKind::Url => "url",
+                };
+                let origin = if root.builtin { "built-in" } else { "declared" };
+                match root.note {
+                    Some(note) => println!("{kind}\t{origin}\t{}\t{note}", root.value),
+                    None => println!("{kind}\t{origin}\t{}", root.value),
+                }
+            }
+        }
+    }
+    Ok(())
+}

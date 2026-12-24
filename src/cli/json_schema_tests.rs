@@ -1016,6 +1016,24 @@ const CASES: &[Case] = &[
 const NO_JSON: &[(&str, &str)] = &[
     ("tui", "opens the terminal UI"),
     (
+        "export why",
+        "the box owner's diagnosis, in words; never a machine surface",
+    ),
+    (
+        "export audit",
+        "the box owner's diagnosis, in words; never a machine surface",
+    ),
+    ("export rejudge", "an owner act, one line per job"),
+    ("export attest", "an owner act, one line per job"),
+    ("export sweep", "an owner act, its counts in words"),
+    ("export migrate", "an owner act, its counts in words"),
+    ("export open-root add", "an owner act, one line"),
+    ("export open-root rm", "an owner act, one line"),
+    (
+        "export open-root list",
+        "the box owner's list, one root per line",
+    ),
+    (
         "queue view",
         "a view for a terminal; `queue status --json` prints its data",
     ),

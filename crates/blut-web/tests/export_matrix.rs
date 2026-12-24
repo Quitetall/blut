@@ -36,11 +36,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use blut::custody::Read;
 use blut::export::surfaces::{
     CLI_COMMANDS, Class, EGRESS, EXPORT_SURFACES, ExportSurface, PROGRAMS, SIDECAR_ROUTES,
     WEB_ROUTES,
 };
-use blut::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, LineageDb, ReadKind, RunRead, RunRow};
+use blut::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, LineageDb, RunRow};
 use serde::{Deserialize, Serialize};
 
 // ── worlds ──────────────────────────────────────────────────────────
@@ -165,8 +166,9 @@ impl World {
         }
     }
 
-    /// A scanned run of `tenant` that read `reads`, with `args`.
-    fn run(&self, job: &str, tenant: &str, args: Option<serde_json::Value>, reads: &[RunRead]) {
+    /// A run of `tenant` whose Open v2 custody record read `reads`, with
+    /// `args`.
+    fn run(&self, job: &str, tenant: &str, args: Option<serde_json::Value>, reads: &[Read]) {
         self.run_recipe(job, tenant, "demo", args, reads);
     }
 
@@ -177,7 +179,7 @@ impl World {
         tenant: &str,
         recipe: &str,
         args: Option<serde_json::Value>,
-        reads: &[RunRead],
+        reads: &[Read],
     ) {
         self.db
             .record_run(&RunRow {
@@ -191,7 +193,24 @@ impl World {
                 ..Default::default()
             })
             .unwrap();
-        self.db.record_run_scan(job, true, reads).unwrap();
+        let record = blut::custody::CustodyRecordV2 {
+            schema: blut::custody::CUSTODY_SCHEMA_V2.into(),
+            judge: blut::custody::JUDGE_VERSION,
+            resolver: blut::custody::RESOLVER_VERSION,
+            job_id: job.into(),
+            tenant: if tenant.is_empty() { "default" } else { tenant }.into(),
+            minted_unix: 1,
+            verdict: blut::custody::VerdictWord::Open,
+            reasons: Vec::new(),
+            base: Default::default(),
+            inputs_digest: "0".repeat(64),
+            grants: Vec::new(),
+            reads: reads.to_vec(),
+            restriction_epoch: 0,
+        };
+        self.db
+            .mirror_custody(&record, &"d".repeat(64), blut::custody::VerdictWord::Open)
+            .unwrap();
     }
 
     /// A job directory with a tenant marker (`None`: none) and a status line.
@@ -996,9 +1015,14 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             let path = w.record(&name, &file, serde_json::json!({ "clinical": true }));
             ov.path(&path);
             let read = if variant == 0 {
-                RunRead::new(ReadKind::Pin, &file)
+                Read::Hash {
+                    value: file.clone(),
+                }
             } else {
-                RunRead::new(ReadKind::Path, path.display().to_string())
+                Read::Path {
+                    value: path.clone(),
+                    stat: None,
+                }
             };
             w.run(&r, OPEN_TENANT, None, &[read]);
             w.art(&r, 0, &ov.word(&format!("reader-stage-{fill}")), &h, &[]);
@@ -1061,7 +1085,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &old_job(900),
                 OPEN_TENANT,
                 None,
-                &[RunRead::new(ReadKind::Pin, &pin)],
+                &[Read::Hash { value: pin.clone() }],
             );
         }
         Shape::S18LedgerDisagrees => {
@@ -1285,7 +1309,9 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &r,
                 OPEN_TENANT,
                 None,
-                &[RunRead::new(ReadKind::Pin, hx("f6", fill))],
+                &[Read::Hash {
+                    value: hx("f6", fill),
+                }],
             );
             w.art(&r, 0, &ov.word(&format!("pin-stage-{fill}")), &h, &[]);
             w.job_dir(
@@ -1318,7 +1344,10 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &r,
                 OPEN_TENANT,
                 None,
-                &[RunRead::new(ReadKind::Path, twin_path)],
+                &[Read::Path {
+                    value: twin_path.into(),
+                    stat: None,
+                }],
             );
             w.art(&r, 0, &ov.word(&format!("twin-stage-{fill}")), &h, &[]);
             w.job_dir(
@@ -1349,7 +1378,15 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 let r = ov.word(&job(k as u32));
                 let h = ov.hash(&hx(prefix, fill));
                 let read = ov.read(&read);
-                w.run(&r, OPEN_TENANT, None, &[RunRead::new(ReadKind::Path, read)]);
+                w.run(
+                    &r,
+                    OPEN_TENANT,
+                    None,
+                    &[Read::Path {
+                        value: read.into(),
+                        stat: None,
+                    }],
+                );
                 w.art(
                     &r,
                     k as i64,

@@ -1,27 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! The export boundary (ADR 0061, ADR 0096): one fail-closed predicate for
-//! everything that leaves the machine.
+//! The export boundary (ADR 0061, ADR 0096, docs/EXPORT_BOUNDARY.md): one
+//! fail-closed allowlist for everything that leaves the machine.
 //!
 //! Restricted (clinical) data never leaves the box through an export or a
-//! cloud-surfaced view. Every such view asks one question,
-//! [`ExportBoundary::allows`], about each thing it would name, and the
-//! predicate asks every authority every time: the runs that produced the
-//! bytes and their tenants (the lineage index, the job directory's tenant
-//! marker, the run ledger), what those runs were given and read (argument
-//! markers, pinned datasets, models, other runs, paths, edge inputs), the
-//! dataset registry (restricted metadata, a pin into a restricted tenant)
-//! through the hash bridge, and the model registry. An error from any of them
-//! refuses the whole view; nothing is ever partly shown. The rule, the
-//! authorities and the surfaces are documented in `docs/EXPORT_BOUNDARY.md`.
+//! cloud-surfaced view. A job is exportable only when its launch wrote a v2
+//! custody record judging every argument it was given, that record's
+//! effective custody is Open, its tenant is open, and everything behind its
+//! verdict still holds against the stores as they are now
+//! ([`ExportBoundary::allows`], §6). Hashes, dataset records and models are
+//! judged from those jobs and the registries. What no authority knows is
+//! withheld, and a withheld thing and an unknown one answer alike
+//! ([`Found::NotFound`]). An error from any store refuses the whole view;
+//! nothing is ever partly shown.
 //!
 //! Each export view exists once, as a typed builder in [`cloud`]
 //! ([`ExportBoundary::graph`], [`card`](ExportBoundary::card),
 //! [`trace`](ExportBoundary::trace), [`diff`](ExportBoundary::diff),
 //! [`catalog`](ExportBoundary::catalog)), and the CLI, the web sidecar and the
-//! experiment views share it. A view answers [`Found::NotFound`] for what is
-//! unknown and for what is withheld alike, so no answer tells a reader that
-//! restricted data exists.
+//! experiment views share it.
 //!
 //! A boundary is built for one command or one request: it memoizes its
 //! judgements, and a store changed since it was opened is not seen.
@@ -29,6 +26,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::error::{Result, TrainError};
 use crate::lineage_db::LineageDb;
@@ -51,6 +49,7 @@ pub use admit::{Admissible, token};
 pub use cloud::exported_card_hash;
 pub(crate) use judge::minted_before_cutover;
 
+pub(crate) use snapshot::spelled_in;
 use snapshot::{ModelSnapshot, RegistrySnapshot};
 
 /// The one text every export refusal shows. Details go to local tracing
@@ -64,10 +63,33 @@ pub const EXPORT_REFUSED: &str = "export refused";
 /// ([`blut_types::trust::MARKER_CUTOVER`]).
 pub const TENANT_MARKER_CUTOVER: &str = blut_types::trust::MARKER_CUTOVER;
 
+thread_local! {
+    /// The detail of this thread's latest refusal, for a local caller that
+    /// must say why it refused (`blut export why|audit`). Never part of an
+    /// export.
+    static REFUSAL_DETAIL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 /// The refusal of a whole view: [`EXPORT_REFUSED`], with `detail` logged.
 pub(crate) fn refused(detail: impl std::fmt::Display) -> TrainError {
+    let detail = detail.to_string();
     tracing::debug!("export refused: {detail}");
+    // A refusal refused again keeps its first, telling detail.
+    if detail != EXPORT_REFUSED {
+        REFUSAL_DETAIL.with(|slot| *slot.borrow_mut() = Some(detail));
+    }
     TrainError::other(EXPORT_REFUSED)
+}
+
+/// Why `error` refused: the detail its refusal logged when it is one (and
+/// was raised on this thread since [`REFUSAL_DETAIL`] was last cleared),
+/// else its text. For a local view, never an export.
+pub(crate) fn refusal_reason(error: &TrainError) -> String {
+    let detail = REFUSAL_DETAIL.with(|slot| slot.borrow_mut().take());
+    match detail {
+        Some(detail) if error.to_string() == EXPORT_REFUSED => detail,
+        _ => error.to_string(),
+    }
 }
 
 /// Where the stores an export reads live. [`Stores::from_env`] is the one
@@ -86,6 +108,9 @@ pub struct Stores {
     pub jobs: PathBuf,
     /// The run ledger.
     pub run_ledger: PathBuf,
+    /// The data directory, where the sweep writes
+    /// `custody-validated.json` (§5.7).
+    pub data: PathBuf,
 }
 
 impl Stores {
@@ -103,12 +128,14 @@ impl Stores {
                     )?,
                 },
             };
+        let data = crate::paths::data_dir()?;
         Ok(Self {
-            lineage: crate::paths::data_dir()?.join("lineage.db"),
+            lineage: data.join("lineage.db"),
             datasets: crate::datasets_db::registry_location()?,
             models,
             jobs: crate::paths::jobs_dir()?,
             run_ledger: crate::run_ledger::RunLedger::default_path()?,
+            data,
         })
     }
 
@@ -121,6 +148,7 @@ impl Stores {
             models: root.join("registry.db"),
             jobs: root.join("train-jobs"),
             run_ledger: root.join("run-ledger.jsonl"),
+            data: root.to_path_buf(),
         }
     }
 
@@ -160,41 +188,49 @@ pub enum Found<T> {
     NotFound,
 }
 
-/// The judgement of one hash.
+/// The judgement of one hash, as the views read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HashVerdict {
-    /// It may be named in an export.
+    /// It may be named in an export (name-open).
     pub(crate) name_ok: bool,
-    /// Its bytes are restricted data: a run that reads them is tainted.
+    /// It is not content-open: a run that reads it is not Open.
     pub(crate) content_restricted: bool,
 }
 
-impl HashVerdict {
-    pub(crate) const WITHHELD: Self = Self {
-        name_ok: false,
-        content_restricted: true,
-    };
+/// One reason the predicate withholds something, for local diagnosis only
+/// (`blut export why`, `blut export audit`). Never part of an export.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Withholding {
+    /// What kind of reason it is.
+    pub code: crate::custody::ReasonCode,
+    /// A JSON pointer into the job's `custody.json` (`/grants/2`,
+    /// `/reads/0`, `/tenant`), or into the launch input a launch reason
+    /// names; empty when the reason is about the whole.
+    pub pointer: String,
+    /// What failed, in words.
+    pub detail: String,
 }
 
 #[derive(Default)]
 struct Memo {
-    hashes: HashMap<String, HashVerdict>,
-    jobs: HashMap<String, bool>,
-    hashes_in_progress: HashSet<String>,
+    jobs: HashMap<String, Rc<Vec<Withholding>>>,
     jobs_in_progress: HashSet<String>,
-    /// Whether each job is clean apart from its reads of the job
-    /// directories as a whole (`ExportBoundary::job_clean_apart`).
-    jobs_apart: HashMap<String, bool>,
-    jobs_apart_in_progress: HashSet<String>,
+    hashes: HashMap<String, Rc<judge::HashJudgement>>,
+    hashes_in_progress: HashSet<String>,
+    records: HashMap<usize, Rc<judge::RecordJudgement>>,
+    records_in_progress: HashSet<usize>,
+    /// Whether each record's withholding covers what lies inside it: what
+    /// it is, never what it holds, so a holder and a record inside it do
+    /// not wait on each other.
+    covers: HashMap<usize, bool>,
+    covers_in_progress: HashSet<usize>,
+    /// Whether each SHA-256 is restricted by where a record of it lies.
+    tainted: HashMap<String, bool>,
     /// The directories in the job directories, read on first use.
-    job_dirs: Option<Vec<Option<String>>>,
+    job_dirs: Option<Vec<String>>,
     /// The run ledger's tenant of each run, read on first use.
     ledger: Option<HashMap<String, String>>,
-    /// Whether the registry withholds a record no artifact with a known file
-    /// list accounts for (D2), computed on first use.
-    unattributed: Option<bool>,
-    /// Whether each registry record of the snapshot may be named.
-    records: HashMap<usize, bool>,
 }
 
 /// The export boundary over one lineage index: see the module docs.
@@ -214,14 +250,14 @@ pub struct ExportBoundary<'db> {
 impl<'db> ExportBoundary<'db> {
     /// The boundary over `lineage`, reading the other stores at `stores`
     /// read-only. Refused when a store cannot be read, and when the
-    /// registry is missing although an indexed run read a pinned dataset
-    /// (D6): with no registry nothing could judge those bytes.
+    /// registry is missing although a custody record names a registry
+    /// record (D6): with no registry nothing could judge it.
     pub fn open(lineage: &'db LineageDb, stores: &Stores) -> Result<Self> {
         let bridge = lineage.bridge_present().map_err(refused)?;
         let registry = RegistrySnapshot::load(&stores.datasets).map_err(refused)?;
-        if !registry.present && bridge && lineage.any_pin_read().map_err(refused)? {
+        if !registry.present && lineage.custody_names_a_record().map_err(refused)? {
             return Err(refused(format!(
-                "the dataset registry at {} is missing, and an indexed run read a pinned dataset",
+                "the dataset registry at {} is missing, and a custody record names a record",
                 stores.datasets.display()
             )));
         }
@@ -244,12 +280,12 @@ impl<'db> ExportBoundary<'db> {
         self.lineage
     }
 
-    /// THE predicate: whether an export may name `subject`. Asks every
-    /// authority (module docs); an error refuses the view.
+    /// THE predicate (docs/EXPORT_BOUNDARY.md §6): whether an export may
+    /// name `subject`. An error refuses the view.
     pub fn allows(&self, subject: Subject<'_>) -> Result<bool> {
         match subject {
             Subject::Hash(hash) => Ok(self.hash_verdict(hash)?.name_ok),
-            Subject::Job(job) => self.job_clean(job),
+            Subject::Job(job) => self.job_allowed(job),
             Subject::Dataset(record) => self.dataset_allowed(record),
             Subject::Model { tenant, hash } => self.model_allowed(tenant, hash),
             Subject::Experiment { tenant } | Subject::Tenant(tenant) => {
@@ -267,173 +303,89 @@ impl<'db> ExportBoundary<'db> {
             .and_then(|label| crate::tenant::Tenant::parse(&label)))
     }
 
-    /// Whether a launch with `args` in the default tenant (a web launch's)
-    /// would carry restricted data off the launching view
-    /// ([`launch_restricted_in`](Self::launch_restricted_in)).
-    pub fn launch_restricted(&self, args: &serde_json::Value) -> Result<bool> {
-        self.launch_restricted_in(&crate::tenant::Tenant::default(), args)
-    }
-
-    /// Whether a launch in `tenant` with `args`, run in this process's
-    /// folder, would carry restricted data off the launching view: a
-    /// restriction marker in them, or a read they name that is restricted
-    /// data, as the taint rule judges a run's reads: a path (absolute,
-    /// `file://`, `~/`, or relative to the launch folder, whole or inside a
-    /// longer string, spaces and delimiters included, and by the records a
-    /// relative one holds wherever they are), a 64-hex leaf, a job id, and
-    /// what each registry handle (`dataset://`, `model://`, `model-path://`)
-    /// resolves to in `tenant`. Arguments whose reads are unknown (a handle
-    /// that resolves to nothing, more reads than a scan records) are
-    /// restricted.
-    pub fn launch_restricted_in(
-        &self,
-        tenant: &crate::tenant::Tenant,
-        args: &serde_json::Value,
-    ) -> Result<bool> {
-        self.launch_restricted_at(tenant, args, &crate::lineage_db::bridge::PathBase::here())
-    }
-
-    /// [`launch_restricted_in`](Self::launch_restricted_in) for a launch
-    /// that runs in the folder `dir` (a web launch through the GUI's
-    /// launcher runs the CLI in its own folder): a relative path in `args`
-    /// names a path there.
-    pub fn launch_restricted_in_dir(
-        &self,
-        tenant: &crate::tenant::Tenant,
-        args: &serde_json::Value,
-        dir: &Path,
-    ) -> Result<bool> {
-        self.launch_restricted_at(
-            tenant,
-            args,
-            &crate::lineage_db::bridge::PathBase::in_dir(dir),
-        )
-    }
-
-    fn launch_restricted_at(
-        &self,
-        tenant: &crate::tenant::Tenant,
-        args: &serde_json::Value,
-        base: &crate::lineage_db::bridge::PathBase,
-    ) -> Result<bool> {
-        if args_marked(args) {
-            return Ok(true);
+    /// Every reason the boundary withholds `id` (a job id, a hash, or a
+    /// dataset record's id or name), with a JSON pointer into the job's
+    /// `custody.json` where there is one: `blut export why`. Empty when it
+    /// is allowed. For local diagnosis; never an export.
+    pub fn why(&self, id: &str) -> Result<Vec<Withholding>> {
+        let id = id.trim();
+        let hash = judge::normal_hash(id);
+        if crate::lineage_db::bridge::is_hex64(&hash) {
+            let judged = self.hash_judgement(&hash)?;
+            return Ok(judged.content.iter().chain(&judged.name).cloned().collect());
         }
-        let Some(mut reads) = crate::lineage_db::bridge::reads_in_args(args, base) else {
-            return Ok(true);
-        };
-        let tenant = tenant.to_string();
-        for handle in crate::lineage_db::bridge::registry_handles(args) {
-            match self.handle_reads(&tenant, handle) {
-                Some(found) => reads.extend(found),
-                None => return Ok(true),
+        if let Some(index) = self
+            .registry
+            .by_id(id)
+            .or_else(|| self.registry.records_named(id).first().map(|(i, _)| *i))
+        {
+            return Ok(self.record_judgement(index)?.reasons.clone());
+        }
+        Ok(self.job_reasons(id)?.as_ref().clone())
+    }
+
+    /// Everything the allowlist withholds, with its reasons: every job the
+    /// job directories or the index know, every artifact hash the index
+    /// holds, and every dataset record (`blut export audit`). For local
+    /// diagnosis; never an export.
+    pub fn audit(&self) -> Result<Audit> {
+        let mut jobs: Vec<String> = self
+            .lineage
+            .all_runs()
+            .map_err(refused)?
+            .into_iter()
+            .map(|run| run.job_id)
+            .collect();
+        jobs.extend(
+            self.lineage
+                .custody_jobs()
+                .map_err(refused)?
+                .into_iter()
+                .map(|(job, _)| job),
+        );
+        if let Ok(entries) = std::fs::read_dir(&self.jobs_dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    jobs.push(entry.file_name().to_string_lossy().into_owned());
+                }
             }
         }
-        for read in &reads {
-            if self.read_restricted(read, None)? {
-                return Ok(true);
+        jobs.sort();
+        jobs.dedup();
+        let mut audit = Audit::default();
+        for job in jobs {
+            let reasons = self.job_reasons(&job)?;
+            if !reasons.is_empty() {
+                audit.jobs.push((job, reasons.as_ref().clone()));
             }
         }
-        Ok(false)
-    }
-
-    /// The custody of a launch in `tenant` with `args` (and, for a recipe,
-    /// the arguments it was given, `source_args`): Restricted when the tenant
-    /// is restricted or the arguments carry a restriction marker or read
-    /// restricted data ([`launch_restricted`](Self::launch_restricted)).
-    pub fn launch_class(
-        &self,
-        tenant: &crate::tenant::Tenant,
-        args: &serde_json::Value,
-        source_args: Option<&serde_json::Value>,
-    ) -> Result<blut_types::trust::DataClass> {
-        let mut restricted = tenant.is_restricted() || self.launch_restricted_in(tenant, args)?;
-        if let Some(source) = source_args {
-            restricted |= self.launch_restricted_in(tenant, source)?;
+        for hash in self.lineage.artifact_hashes().map_err(refused)? {
+            let reasons = self.why(&hash)?;
+            if !reasons.is_empty() {
+                audit.hashes.push((hash, reasons));
+            }
         }
-        Ok(if restricted {
-            blut_types::trust::DataClass::Restricted
-        } else {
-            blut_types::trust::DataClass::Internal
-        })
-    }
-
-    /// Judge the job `job`, minted before the marker cutover
-    /// ([`blut_types::trust::MARKER_CUTOVER`]), whose directory records no
-    /// custody, and write the verdict to its custody marker: Internal when
-    /// the boundary allows the job ([`Subject::Job`]), else Restricted. The
-    /// sidecars (notify, track, metrics) keep such a job on the box until
-    /// then; its launch recorded nothing they could obey. `None`, writing
-    /// nothing, for any other job, and for one without a directory here.
-    pub fn record_legacy_custody(&self, job: &str) -> Result<Option<blut_types::trust::DataClass>> {
-        use blut_types::trust::{CUSTODY_MARKER, DataClass};
-        if !blut_types::trust::minted_before_marker_cutover(job) {
-            return Ok(None);
+        for index in 0..self.registry.records.len() {
+            let judged = self.record_judgement(index)?;
+            if !judged.reasons.is_empty() {
+                audit.records.push((
+                    self.registry.records[index].record.id.clone(),
+                    judged.reasons.clone(),
+                ));
+            }
         }
-        let Some(dir) = self.job_dir(job) else {
-            return Ok(None);
-        };
-        match std::fs::symlink_metadata(dir.join(CUSTODY_MARKER)) {
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(refused(error)),
-        }
-        let class = if self.allows(Subject::Job(job))? {
-            DataClass::Internal
-        } else {
-            DataClass::Restricted
-        };
-        crate::jobs::record_custody_at(&dir, class).map_err(refused)?;
-        Ok(Some(class))
-    }
-
-    /// Every reason the boundary withholds `id` (a hash or a job id), for
-    /// local diagnosis. Never an export.
-    pub fn why(&self, id: &str) -> Result<Vec<String>> {
-        self.reasons(id)
+        Ok(audit)
     }
 }
 
-/// How many jobs [`record_legacy_custody`] judged.
+/// What `blut export audit` lists: each withheld job, artifact hash and
+/// dataset record (by id), with its reasons.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LegacyCustody {
-    /// Jobs whose custody marker it wrote.
-    pub judged: usize,
-    /// Of those, the ones it recorded Restricted.
-    pub restricted: usize,
-}
-
-/// Judge every job directory under `stores` minted before the marker
-/// cutover that records no custody, as an export of its job, and write the
-/// verdict to its custody marker ([`ExportBoundary::record_legacy_custody`]).
-/// Until then the sidecars keep such a job on the box. `blut lineage
-/// reindex` runs it after indexing.
-pub fn record_legacy_custody(stores: &Stores) -> Result<LegacyCustody> {
-    let lineage = match stores.open_lineage()? {
-        Some(db) => db,
-        None => LineageDb::empty()?,
-    };
-    let boundary = ExportBoundary::open(&lineage, stores)?;
-    let mut done = LegacyCustody::default();
-    let entries = match std::fs::read_dir(&stores.jobs) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(done),
-        Err(error) => return Err(refused(error)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(refused)?;
-        let Some(job) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if let Some(class) = boundary.record_legacy_custody(&job)? {
-            done.judged += 1;
-            if class == blut_types::trust::DataClass::Restricted {
-                done.restricted += 1;
-            }
-        }
-    }
-    Ok(done)
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Audit {
+    pub jobs: Vec<(String, Vec<Withholding>)>,
+    pub hashes: Vec<(String, Vec<Withholding>)>,
+    pub records: Vec<(String, Vec<Withholding>)>,
 }
 
 /// Whether a bare tenant label may leave the box: the rule of
