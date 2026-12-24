@@ -1060,6 +1060,7 @@ fn context(job: &Path, remote: Option<Arc<RemoteExecutor>>) -> ExecCtx {
         &crate::tenant::Tenant::default(),
         crate::custody::LaunchInputs::default(),
         None,
+        &[],
     );
     custody
         .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
@@ -1067,6 +1068,21 @@ fn context(job: &Path, remote: Option<Arc<RemoteExecutor>>) -> ExecCtx {
     let mut ctx = ExecCtx::new(job.to_path_buf()).with_run_custody(custody.run_custody());
     ctx.dag_optimizer = None;
     ctx.remote = remote;
+    ctx
+}
+
+/// `ctx` with its recorded custody tightened: Restricted from now on.
+fn tightened(ctx: ExecCtx) -> ExecCtx {
+    ctx.run_custody
+        .as_ref()
+        .expect("a recorded custody")
+        .tighten(
+            crate::custody::Cause::Node {
+                node: "test".into(),
+            },
+            Vec::new(),
+        )
+        .unwrap();
     ctx
 }
 
@@ -1279,7 +1295,7 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
 
     // An explicit host fails the node, naming the custody; nothing is sent.
     let job = sandbox.job("job-gr144-custody-ssh");
-    let ctx = context(&job, Some(remote(&transport))).with_custody(DataClass::Restricted);
+    let ctx = tightened(context(&job, Some(remote(&transport))));
     let (result, lines) = run(plan(serde_json::Value::Null, ssh(&["gpu"])), ctx).await;
     assert!(result.is_err(), "{lines:?}");
     let error = failure(&lines, 0);
@@ -1288,8 +1304,7 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
 
     // auto keeps it here.
     let job = sandbox.job("job-gr144-custody-auto");
-    let ctx = context(&job, Some(remote(&transport)))
-        .with_custody(DataClass::Restricted)
+    let ctx = tightened(context(&job, Some(remote(&transport))))
         .with_resource_limit(Resource::Cpu, 0)
         .with_deadline(Duration::from_secs(1));
     let (_, lines) = run(plan(serde_json::Value::Null, NodeLaunch::Auto), ctx).await;
@@ -1303,7 +1318,6 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
     let job = sandbox.job("job-gr144-custody-judged");
     let mut ctx = context(&job, Some(remote(&transport)));
     ctx.run_custody = None;
-    ctx.custody = None;
     let (result, lines) = run(plan(serde_json::json!({ "lr": 1 }), ssh(&["gpu"])), ctx).await;
     assert!(result.is_err(), "{lines:?}");
     assert!(
@@ -1320,6 +1334,69 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
     )
     .await;
     assert_eq!(final_note(&result), "a@job-gr144-custody-open.n0");
+}
+
+/// Admits every node, and the first time it is asked tightens the custody
+/// it holds: a job that tightens while a host takes its node (another
+/// node's gate, a spawn).
+#[derive(Debug)]
+struct TightensOnFirstAsk(std::sync::Mutex<Option<Arc<crate::custody::gate::RunCustody>>>);
+
+impl HostAdmission for TightensOnFirstAsk {
+    fn name(&self) -> &str {
+        "tightens"
+    }
+    fn try_admit(&self, _q: &AdmissionQuery, _prior: &[HoldReason]) -> HostVerdict {
+        if let Some(custody) = self.0.lock().unwrap().take() {
+            custody
+                .tighten(
+                    crate::custody::Cause::Node {
+                        node: "elsewhere".into(),
+                    },
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        HostVerdict::Admit(HostLease::new("tightens"))
+    }
+}
+
+/// Launch-review gap: placement captured the job's custody before a host
+/// took the node, and the request was stamped with it, so a job that
+/// tightened while its node was being placed still sent it, as Internal.
+/// The node-start gate runs after placement, just before the node is
+/// sent: a job no longer Open places the node again, which keeps it on
+/// this machine (an explicit host fails it, naming the custody), and the
+/// host got nothing but the probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_tightens_while_its_node_is_placed_sends_nothing() {
+    let sandbox = Sandbox::new();
+    let job = sandbox.job("job-gr144-tightens");
+    let mut ctx = context(&job, None);
+    let custody = ctx.run_custody.clone().expect("a recorded custody");
+    let transport = sandbox.host(Some(Arc::new(TightensOnFirstAsk(std::sync::Mutex::new(
+        Some(custody.clone()),
+    )))));
+    ctx.remote = Some(remote(&transport));
+    let mut plan = compile(vec![(Arc::new(Where), text("a"))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+
+    let (result, lines) = run(plan, ctx).await;
+    assert!(!custody.is_open(), "the host's admission tightened it");
+    assert!(result.is_err(), "{lines:?}");
+    assert!(
+        failure(&lines, 0).contains("launch custody is restricted"),
+        "{lines:?}"
+    );
+    let spawned = transport.spawned();
+    assert!(
+        !spawned.is_empty()
+            && spawned
+                .iter()
+                .all(|(_, argv)| argv.last().map(String::as_str) == Some("--probe")),
+        "only the probe reached the host: {spawned:?}"
+    );
+    assert!(!sandbox.remote_jobs().join("job-gr144-tightens.n0").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

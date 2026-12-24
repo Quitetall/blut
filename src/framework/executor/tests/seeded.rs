@@ -511,7 +511,7 @@ async fn a_bound_seed_keeps_a_node_off_the_peers() {
     use super::lifecycle::{CanonicalAdapterOutcome, MockDispatchPolicy, MockExecutionAdapter};
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let run = |seed: Option<u64>| async move {
-        let (_td, base) = fresh_ctx();
+        let (_td, base) = open_ctx();
         let submits = Arc::new(AtomicU32::new(0));
         let ctx = base.with_execution_adapter(
             Arc::new(MockDispatchPolicy {
@@ -549,7 +549,7 @@ async fn run_dispatchable(
     target: crate::config::launcher::LaunchTarget,
 ) -> (Result<PlanResult, PlanError>, u32) {
     use super::lifecycle::{CanonicalAdapterOutcome, MockDispatchPolicy, MockExecutionAdapter};
-    let (_td, base) = fresh_ctx();
+    let (_td, base) = open_ctx();
     let submits = Arc::new(AtomicU32::new(0));
     let ctx = base.with_launch_target(target).with_execution_adapter(
         Arc::new(MockDispatchPolicy {

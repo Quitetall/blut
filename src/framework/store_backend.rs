@@ -576,8 +576,12 @@ pub mod conformance {
         let artifact = ErasedArtifact::from_typed(&Probe { path, content_hash })
             .map_err(|error| format!("encode the probe: {error}"))?;
         let key = InvocationKey::from_digest(ContentHash::of_bytes(b"blut store conformance"));
-        let handle =
-            |dir: &str| CacheHandle::job_local(root.join(dir)).with_remote_tier(tier.clone());
+        let custody = scratch_custody(&root.join("blut-conformance"))?;
+        let handle = |dir: &str| {
+            CacheHandle::job_local(root.join(dir))
+                .with_remote_tier(tier.clone())
+                .with_custody(custody.clone())
+        };
 
         let content_id = handle("writer")
             .insert(key, &ProbeStage, &artifact, &producer)
@@ -633,6 +637,63 @@ pub mod conformance {
             return Err("the corrupt object was left in the cold local cache".into());
         }
         Ok(())
+    }
+
+    /// The kit's own launch, a job in `job_dir` with no inputs, recorded
+    /// Open as a launch that uses a remote tier is: a cache with no
+    /// recorded custody uses none (docs/EXPORT_BOUNDARY.md §10).
+    fn scratch_custody(
+        job_dir: &std::path::Path,
+    ) -> Result<Arc<crate::custody::gate::RunCustody>, String> {
+        let launch = crate::custody::gate::JudgedLaunch::judge_by(
+            Arc::new(NoInputs),
+            "blut-conformance",
+            job_dir,
+            &crate::tenant::Tenant::default(),
+            crate::custody::LaunchInputs::default(),
+            None,
+            &[],
+        );
+        let index = crate::lineage_db::LineageDb::empty()
+            .map_err(|error| format!("a lineage index in memory: {error}"))?;
+        launch
+            .record_in(&index)
+            .map_err(|error| format!("record the kit's custody: {error}"))?;
+        Ok(launch.run_custody())
+    }
+
+    /// Judges the kit's launch, which has no inputs: Open while it has
+    /// none, as the boundary's judge finds it.
+    #[derive(Debug)]
+    struct NoInputs;
+
+    impl crate::custody::gate::LaunchJudge for NoInputs {
+        fn judge(
+            &self,
+            _: &crate::custody::judge::JudgeBase<'_>,
+            inputs: &crate::custody::LaunchInputs,
+            _: &crate::tenant::Tenant,
+        ) -> crate::custody::Judgement {
+            let verdict = if inputs.values.is_empty() {
+                crate::custody::Verdict::Open
+            } else {
+                crate::custody::Verdict::Restricted(Vec::new())
+            };
+            crate::custody::Judgement {
+                verdict,
+                grants: Vec::new(),
+                reads: Vec::new(),
+                leaves: Default::default(),
+            }
+        }
+
+        fn judged_env(&self) -> crate::error::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn restriction_epoch(&self) -> u64 {
+            0
+        }
     }
 
     /// A file-backed artifact, so the stored payload has a packed file body.

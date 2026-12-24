@@ -11,6 +11,16 @@ use crate::framework::error::StageError;
 use crate::framework::resource::Resource;
 use crate::framework::stage::{Stage, StageContext};
 
+/// A recorded Open custody of a job of its own under `root`: a cache uses
+/// its remote tier only under one (docs/EXPORT_BOUNDARY.md §10).
+fn open_custody(root: &Path) -> Arc<crate::custody::gate::RunCustody> {
+    crate::custody::gate::testing::open_run(
+        crate::custody::gate::testing::RuleJudge::new(),
+        root,
+        &format!("open-{}", uuid::Uuid::new_v4().simple()),
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FileArtifact {
     path: PathBuf,
@@ -361,6 +371,42 @@ fn shared_cache_writes_go_to_global() {
     assert!(object_path(&global, content_id).exists());
 }
 
+/// Launch-review leak: a cache with no custody record (a library caller of
+/// `execute_plan`, which is Restricted for every dispatch) read and wrote
+/// the shared remote tier, which is off this machine. It uses no remote
+/// tier now: an insert writes nothing to it, and a lookup does not read an
+/// entry it holds.
+#[test]
+fn a_cache_with_no_custody_uses_no_remote_tier() {
+    use crate::framework::object_store::{BlockingObjectStore, ObjectKey};
+    let td = tempfile::tempdir().unwrap();
+    let remote = BlockingObjectStore::filesystem(td.path().join("remote"));
+    let key = invocation(b"no-custody");
+    let producer = td.path().join("producer");
+    let (artifact, _) = file_artifact(&producer, b"unrecorded payload");
+    CacheHandle::job_local(td.path().join("unrecorded"))
+        .with_remote(remote.clone())
+        .insert(key, &FileStage, &artifact, &producer)
+        .unwrap();
+    assert!(
+        !remote.contains(ObjectKey::CacheInvocation(key)).unwrap(),
+        "nothing was written through"
+    );
+    // An entry an Open job put there is not read without a custody.
+    CacheHandle::job_local(td.path().join("open"))
+        .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()))
+        .insert(key, &FileStage, &artifact, &producer)
+        .unwrap();
+    assert!(remote.contains(ObjectKey::CacheInvocation(key)).unwrap());
+    let cold = CacheHandle::job_local(td.path().join("cold")).with_remote(remote.clone());
+    assert!(
+        cold.lookup(key, &FileStage, &td.path().join("consumer"))
+            .is_none()
+    );
+    assert!(!cold.probe_presence(key).unwrap_or(true));
+}
+
 #[test]
 fn remote_tier_write_through_and_hit() {
     use crate::framework::object_store::{BlockingObjectStore, ObjectKey};
@@ -371,7 +417,9 @@ fn remote_tier_write_through_and_hit() {
     // Machine A: insert → writes local AND through to the remote store.
     let a_job = td.path().join("a");
     let a_producer = td.path().join("a-producer");
-    let h_a = CacheHandle::job_local(a_job).with_remote(remote.clone());
+    let h_a = CacheHandle::job_local(a_job)
+        .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()));
     let (artifact, _) = file_artifact(&a_producer, b"remote payload");
     let content_id = h_a.insert(key, &FileStage, &artifact, &a_producer).unwrap();
     assert!(
@@ -387,7 +435,9 @@ fn remote_tier_write_through_and_hit() {
     // Machine B: cold local, same remote -> verified B-local materialization.
     let b_job = td.path().join("b");
     let b_consumer = td.path().join("b-consumer");
-    let h_b = CacheHandle::job_local(b_job.clone()).with_remote(remote.clone());
+    let h_b = CacheHandle::job_local(b_job.clone())
+        .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()));
     let hit = h_b
         .lookup(key, &FileStage, &b_consumer)
         .expect("remote tier serves the entry");
@@ -408,6 +458,7 @@ fn remote_hit_writes_through_to_global_when_shared_cache_is_enabled() {
     let (artifact, _) = file_artifact(&producer, b"shared remote payload");
     let content_id = CacheHandle::job_local(td.path().join("seed"))
         .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()))
         .insert(key, &FileStage, &artifact, &producer)
         .unwrap();
 
@@ -415,11 +466,15 @@ fn remote_hit_writes_through_to_global_when_shared_cache_is_enabled() {
     let global = td.path().join("global");
     let handle = CacheHandle::job_local(job.clone())
         .with_global(global.clone())
-        .with_remote(remote);
+        .with_remote(remote)
+        .with_custody(open_custody(td.path()));
     handle
         .lookup(key, &FileStage, &td.path().join("consumer"))
         .expect("remote hit must materialize");
 
+    // The handle's custody is Open: its global entries are in the Open
+    // partition.
+    let global = global.join(CUSTODY_PARTITIONS).join("open");
     assert!(record_path(&global, key).exists());
     assert!(object_path(&global, content_id).exists());
     assert!(!record_path(&job, key).exists());
@@ -436,12 +491,15 @@ fn presence_probe_sees_remote_without_hydrating_job_cache() {
     let (artifact, _) = file_artifact(&producer, b"presence probe payload");
     let content_id = CacheHandle::job_local(td.path().join("seed"))
         .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()))
         .insert(key, &FileStage, &artifact, &producer)
         .unwrap();
 
     let consumer = td.path().join("consumer");
     let job_cache = td.path().join("consumer-cache");
-    let handle = CacheHandle::job_local(job_cache.clone()).with_remote(remote);
+    let handle = CacheHandle::job_local(job_cache.clone())
+        .with_remote(remote)
+        .with_custody(open_custody(td.path()));
     assert!(handle.probe_presence(key).unwrap());
     assert!(
         !record_path(&job_cache, key).exists() && !object_path(&job_cache, content_id).exists(),
@@ -459,7 +517,8 @@ fn presence_probe_treats_shared_tier_as_unknown_without_provider_io() {
     let remote_root = td.path().join("remote-is-a-file");
     std::fs::write(&remote_root, b"not a store root").unwrap();
     let handle = CacheHandle::job_local(td.path().join("consumer"))
-        .with_remote(BlockingObjectStore::filesystem(remote_root.clone()));
+        .with_remote(BlockingObjectStore::filesystem(remote_root.clone()))
+        .with_custody(open_custody(td.path()));
 
     assert!(
         handle.probe_presence(key).unwrap(),
@@ -501,7 +560,9 @@ fn remote_error_degrades_to_a_miss() {
     // A filesystem store over a missing dir returns None, never errors on
     // get; the handle must simply report no hit.
     let remote = BlockingObjectStore::filesystem(PathBuf::from("/no-such-remote-xyz"));
-    let h = CacheHandle::job_local(td.path().join("job")).with_remote(remote);
+    let h = CacheHandle::job_local(td.path().join("job"))
+        .with_remote(remote)
+        .with_custody(open_custody(td.path()));
     assert!(
         h.lookup(
             invocation(b"absent"),
@@ -891,7 +952,9 @@ fn cache_hits_report_their_tier() {
     let key = invocation(b"tiers");
     let producer = td.path().join("producer");
     let (artifact, _) = file_artifact(&producer, b"tiered");
-    let writer = CacheHandle::job_local(td.path().join("writer")).with_remote(remote.clone());
+    let writer = CacheHandle::job_local(td.path().join("writer"))
+        .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()));
     writer
         .insert(key, &FileStage, &artifact, &producer)
         .unwrap();
@@ -902,7 +965,9 @@ fn cache_hits_report_their_tier() {
     assert_eq!(local.tier, CacheTier::Local);
     assert_eq!(local.tier.to_string(), "local");
 
-    let cold = CacheHandle::job_local(td.path().join("cold")).with_remote(remote);
+    let cold = CacheHandle::job_local(td.path().join("cold"))
+        .with_remote(remote)
+        .with_custody(open_custody(td.path()));
     let first = cold
         .lookup(key, &FileStage, &td.path().join("cold-consumer"))
         .unwrap();
@@ -928,7 +993,8 @@ fn cache_remote_tier_wins_over_the_remote_store() {
     let (artifact, _) = file_artifact(&producer, b"tiered");
     let h = CacheHandle::job_local(td.path().join("job"))
         .with_remote(BlockingObjectStore::filesystem(&store_root))
-        .with_remote_tier(Arc::new(BlockingObjectStore::filesystem(&tier_root)));
+        .with_remote_tier(Arc::new(BlockingObjectStore::filesystem(&tier_root)))
+        .with_custody(open_custody(td.path()));
     let content_id = h.insert(key, &FileStage, &artifact, &producer).unwrap();
     assert!(record_path(&tier_root, key).is_file());
     assert!(object_path(&tier_root, content_id).is_file());
@@ -974,12 +1040,15 @@ fn cache_a_corrupt_remote_envelope_is_deleted_from_the_tier() {
     let (artifact, _) = file_artifact(&producer, b"remote envelope payload");
     let content_id = CacheHandle::job_local(td.path().join("writer"))
         .with_remote_tier(tier.clone())
+        .with_custody(open_custody(td.path()))
         .insert(key, &FileStage, &artifact, &producer)
         .unwrap();
     flip_last_byte(&object_path(&remote_root, content_id));
 
     let cold_root = td.path().join("cold");
-    let cold = CacheHandle::job_local(cold_root.clone()).with_remote_tier(tier);
+    let cold = CacheHandle::job_local(cold_root.clone())
+        .with_remote_tier(tier)
+        .with_custody(open_custody(td.path()));
     assert!(
         cold.lookup(key, &FileStage, &td.path().join("consumer"))
             .is_none()
@@ -1000,6 +1069,7 @@ fn cache_a_corrupt_remote_payload_is_deleted_and_not_written_through() {
     let (artifact, _) = file_artifact(&producer, b"remote payload bytes");
     let content_id = CacheHandle::job_local(td.path().join("writer"))
         .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()))
         .insert(key, &FileStage, &artifact, &producer)
         .unwrap();
     // A sound envelope around a changed payload: only the cache's own
@@ -1011,7 +1081,9 @@ fn cache_a_corrupt_remote_payload_is_deleted_and_not_written_through() {
     remote.put(object, &payload).unwrap();
 
     let cold_root = td.path().join("cold");
-    let cold = CacheHandle::job_local(cold_root.clone()).with_remote(remote.clone());
+    let cold = CacheHandle::job_local(cold_root.clone())
+        .with_remote(remote.clone())
+        .with_custody(open_custody(td.path()));
     assert!(
         cold.lookup(key, &FileStage, &td.path().join("consumer"))
             .is_none()
@@ -1035,11 +1107,14 @@ fn cache_a_tier_that_cannot_delete_still_misses_on_corruption() {
     let (artifact, _) = file_artifact(&producer, b"append-only payload");
     let content_id = CacheHandle::job_local(td.path().join("writer"))
         .with_remote_tier(tier.clone())
+        .with_custody(open_custody(td.path()))
         .insert(key, &FileStage, &artifact, &producer)
         .unwrap();
     flip_last_byte(&object_path(&remote_root, content_id));
 
-    let cold = CacheHandle::job_local(td.path().join("cold")).with_remote_tier(tier);
+    let cold = CacheHandle::job_local(td.path().join("cold"))
+        .with_remote_tier(tier)
+        .with_custody(open_custody(td.path()));
     for round in 0..2 {
         assert!(
             cold.lookup(
@@ -1069,6 +1144,7 @@ fn open_job(jobs: &Path, id: &str) -> Arc<crate::custody::gate::RunCustody> {
         &crate::tenant::Tenant::default(),
         crate::custody::LaunchInputs::default(),
         None,
+        &[],
     );
     judged
         .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
@@ -1095,7 +1171,9 @@ fn the_global_cache_is_partitioned_by_custody() {
     let writer = open_job(&jobs, "writer");
     let reader = open_job(&jobs, "reader");
     let tightened = open_job(&jobs, "tightened");
-    tightened.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new());
+    tightened
+        .tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+        .unwrap();
     let producer = td.path().join("producer");
     let (artifact, _) = file_artifact(&producer, b"open bytes");
     let key = invocation(b"partitioned");
@@ -1221,11 +1299,16 @@ fn one_argument_text_in_two_folders_never_shares_an_entry() {
             &crate::tenant::Tenant::default(),
             crate::custody::LaunchInputs::of_plan(&plan),
             Some(&plan),
+            &[],
         );
         judged
             .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
             .unwrap();
-        judged.run_custody().gate_node("1", &args).expect("Open")
+        judged
+            .run_custody()
+            .gate_node("1", &args)
+            .unwrap()
+            .expect("Open")
     };
     let key = invocation(b"same text");
     let (a, b) = (salt("a", b"one"), salt("b", b"two"));
@@ -1268,7 +1351,9 @@ fn a_tightened_job_stops_using_the_remote_tier() {
         .expect("an Open job reads the tier");
     assert_eq!(hit.tier, CacheTier::Remote);
     // Tightened: neither read nor written.
-    reader.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new());
+    reader
+        .tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+        .unwrap();
     assert!(
         handle(&reader, "r2")
             .lookup(key, &FileStage, &td.path().join("consumer2"))

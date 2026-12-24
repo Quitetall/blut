@@ -7,7 +7,6 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::*;
-use blut_types::trust::DataClass;
 
 /// How many times [`AsksToLeave`] ran.
 static ASKED: AtomicU32 = AtomicU32::new(0);
@@ -99,32 +98,29 @@ impl Drop for Stores {
 /// adapter or SSH hosts were installed, and was later judged lazily by the
 /// plan's arguments: `connector_store` put the bytes of a plan off the box
 /// on a judgement nothing recorded. A run with no custody record is
-/// Restricted for every dispatch now (O8), open arguments or not; what a
-/// launcher (or a test) declares is what the stage sees.
+/// Restricted for every dispatch now (O8), open arguments or not, and no
+/// caller can declare a class instead (`ExecCtx::with_custody` is gone: a
+/// declared Internal sent a run off the box with no record behind it). Only
+/// a recorded Open custody leaves.
 #[tokio::test]
 async fn library_execute_plan_without_a_record_is_restricted_for_dispatch() {
     let td = tempfile::tempdir().unwrap();
     let _stores = Stores::under(td.path());
     let ctx = |name: &str| ExecCtx::new(td.path().join(name));
     let marked = serde_json::json!({ "data": { "data_class": "clinical" } });
-    assert!(!may_leave(ctx("marked"), marked.clone()).await);
+    assert!(!may_leave(ctx("marked"), marked).await);
     assert!(!may_leave(ctx("open"), serde_json::json!({ "lr": 1 })).await);
-    // What a launcher gave is what the stage sees.
-    assert!(
-        !may_leave(
-            ctx("given-r").with_custody(DataClass::Restricted),
-            serde_json::json!({})
-        )
-        .await
-    );
-    assert!(may_leave(ctx("given-i").with_custody(DataClass::Internal), marked).await);
-    // A restricted tenant never leaves.
+    // A recorded Open custody leaves; a restricted tenant never does.
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    let recorded = |name: &str| {
+        let run = crate::custody::gate::testing::open_run(judge.clone(), td.path(), name);
+        ctx(name).with_run_custody(run)
+    };
+    assert!(may_leave(recorded("recorded"), serde_json::json!({})).await);
     let clinical = crate::tenant::Tenant::parse("clinical/prod").unwrap();
     assert!(
         !may_leave(
-            ctx("tenant")
-                .with_tenant(clinical)
-                .with_custody(DataClass::Internal),
+            recorded("recorded-clinical").with_tenant(clinical),
             serde_json::json!({})
         )
         .await
@@ -141,11 +137,17 @@ async fn a_cluster_launch_target_refuses_a_restricted_custody() {
     use crate::config::launcher::LaunchTarget;
     let td = tempfile::tempdir().unwrap();
     let _stores = Stores::under(td.path());
+    let judge = crate::custody::gate::testing::RuleJudge::new();
     for target in [LaunchTarget::Slurm, LaunchTarget::Ray] {
         let name = target.as_str();
         let before = ASKED.load(Ordering::SeqCst);
+        let restricted =
+            crate::custody::gate::testing::open_run(judge.clone(), td.path(), &format!("{name}-r"));
+        restricted
+            .tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+            .unwrap();
         let ctx = ExecCtx::new(td.path().join(format!("{name}-r")))
-            .with_custody(DataClass::Restricted)
+            .with_run_custody(restricted)
             .with_launch_target(target);
         let error = execute_plan(asks(serde_json::json!({})), ctx)
             .await
@@ -167,9 +169,11 @@ async fn a_cluster_launch_target_refuses_a_restricted_custody() {
             assert!(execute_plan(asks(args), ctx).await.is_err());
             assert_eq!(ASKED.load(Ordering::SeqCst), before, "a stage ran");
         }
-        // Declared Internal: it runs.
+        // Recorded Open: it runs.
+        let open =
+            crate::custody::gate::testing::open_run(judge.clone(), td.path(), &format!("{name}-o"));
         let ctx = ExecCtx::new(td.path().join(format!("{name}-o")))
-            .with_custody(DataClass::Internal)
+            .with_run_custody(open)
             .with_launch_target(target);
         assert!(may_leave(ctx, serde_json::json!({ "lr": 1 })).await);
     }
@@ -185,38 +189,57 @@ async fn a_restricted_launch_custody_keeps_every_node_off_the_peers() {
     use super::seeded::SeededDispatchable;
     let td = tempfile::tempdir().unwrap();
     let _stores = Stores::under(td.path());
-    let run = |name: &str, custody: Option<DataClass>, args: serde_json::Value| {
-        let mut ctx = ExecCtx::new(td.path().join(name));
-        ctx.custody = custody;
-        async move {
-            let submits = Arc::new(AtomicU32::new(0));
-            let ctx = ctx.with_execution_adapter(
-                Arc::new(MockDispatchPolicy {
-                    dispatchable: "seeded_dispatchable",
-                }),
-                Arc::new(MockExecutionAdapter {
-                    outcome: CanonicalAdapterOutcome::Succeeded(Counter { n: 42 }),
-                    submit_count: submits.clone(),
-                }),
-            );
-            let plan = Plan::<(), LamuTrainerBackend>::new("custody_p2p", args)
-                .start(SeededDispatchable, EmptyArgs)
-                .finish()
-                .into_compiled();
-            let result = ParallelExecutor::execute(plan, ctx).await.unwrap();
-            let out: Counter = result.final_output.unwrap().into_typed().unwrap();
-            (out.n, submits.load(Ordering::SeqCst))
-        }
-    };
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    let run =
+        |name: &str, custody: Option<blut_types::trust::DataClass>, args: serde_json::Value| {
+            let mut ctx = ExecCtx::new(td.path().join(name));
+            if let Some(class) = custody {
+                let run = crate::custody::gate::testing::open_run(judge.clone(), td.path(), name);
+                if class == blut_types::trust::DataClass::Restricted {
+                    run.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+                        .unwrap();
+                }
+                ctx = ctx.with_run_custody(run);
+            }
+            async move {
+                let submits = Arc::new(AtomicU32::new(0));
+                let ctx = ctx.with_execution_adapter(
+                    Arc::new(MockDispatchPolicy {
+                        dispatchable: "seeded_dispatchable",
+                    }),
+                    Arc::new(MockExecutionAdapter {
+                        outcome: CanonicalAdapterOutcome::Succeeded(Counter { n: 42 }),
+                        submit_count: submits.clone(),
+                    }),
+                );
+                let plan = Plan::<(), LamuTrainerBackend>::new("custody_p2p", args)
+                    .start(SeededDispatchable, EmptyArgs)
+                    .finish()
+                    .into_compiled();
+                let result = ParallelExecutor::execute(plan, ctx).await.unwrap();
+                let out: Counter = result.final_output.unwrap().into_typed().unwrap();
+                (out.n, submits.load(Ordering::SeqCst))
+            }
+        };
     let open = serde_json::json!({});
     let marked = serde_json::json!({ "classification": "phi" });
     // The peer takes an open node; a Restricted one runs here (seed 0).
     assert_eq!(
-        run("open", Some(DataClass::Internal), open.clone()).await,
+        run(
+            "open",
+            Some(blut_types::trust::DataClass::Internal),
+            open.clone()
+        )
+        .await,
         (42, 1)
     );
     assert_eq!(
-        run("restricted", Some(DataClass::Restricted), open.clone()).await,
+        run(
+            "restricted",
+            Some(blut_types::trust::DataClass::Restricted),
+            open.clone()
+        )
+        .await,
         (1000, 0)
     );
     // No custody given: no record, so Restricted, open arguments or not.
@@ -235,7 +258,6 @@ async fn a_cloud_launch_with_a_restricted_custody_submits_nothing() {
     let _stores = Stores::under(td.path());
     let submits = Arc::new(AtomicU32::new(0));
     let ctx = ExecCtx::new(td.path().join("cloud"))
-        .with_custody(DataClass::Restricted)
         .with_launch_target(crate::config::launcher::LaunchTarget::Cloud)
         .with_execution_adapter(
             Arc::new(MockDispatchPolicy {
@@ -296,18 +318,7 @@ impl Compatible<LamuTrainerBackend> for ReadsPath {}
 fn open_run(root: &Path, id: &str) -> Arc<crate::custody::gate::RunCustody> {
     let judge = crate::custody::gate::testing::RuleJudge::new();
     judge.restrict("/srv/ward");
-    let judged = crate::custody::gate::JudgedLaunch::judge_by(
-        judge,
-        id,
-        &root.join(id),
-        &crate::tenant::Tenant::default(),
-        crate::custody::LaunchInputs::default(),
-        None,
-    );
-    judged
-        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
-        .unwrap();
-    judged.run_custody()
+    crate::custody::gate::testing::open_run(judge, root, id)
 }
 
 /// The causes the job `id` under `root` was tightened by.
@@ -410,5 +421,175 @@ async fn the_executor_admits_each_spawned_subplan() {
             .len(),
         1,
         "spawn-1 is recorded"
+    );
+}
+
+/// `{ path }` -> Counter: on its first attempt it points the symlink
+/// `link` at `to` and fails; its retry returns 1 when its context lets it
+/// leave the machine.
+struct RetargetsThenRetries {
+    link: std::path::PathBuf,
+    to: std::path::PathBuf,
+}
+#[async_trait]
+impl Stage for RetargetsThenRetries {
+    const NAME: &'static str = "custody_retargets";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[Resource::Cpu];
+    const RETRY: crate::framework::retry::RetryPolicy = crate::framework::retry::RetryPolicy {
+        max_attempts: 2,
+        backoff: crate::framework::retry::Backoff::None,
+        retry_on: crate::framework::retry::RetryOn::AllErrors,
+    };
+    type Input = ();
+    type Output = Counter;
+    type Args = PathArgs;
+    async fn run(
+        &self,
+        ctx: &StageContext,
+        _input: (),
+        _args: &PathArgs,
+    ) -> Result<Counter, StageError> {
+        if ctx.attempt == 1 {
+            std::fs::remove_file(&self.link).unwrap();
+            std::os::unix::fs::symlink(&self.to, &self.link).unwrap();
+            return Err(StageError::Backend(anyhow::anyhow!(
+                "the first attempt fails"
+            )));
+        }
+        Ok(Counter {
+            n: u32::from(ctx.may_leave_box()),
+        })
+    }
+}
+impl Compatible<LamuTrainerBackend> for RetargetsThenRetries {}
+
+/// Files `site/a.edf`, `site/b.edf` and `ward/c.edf` under `root`
+/// (canonical), and the symlink `data.edf` to `site/a.edf`.
+fn retarget_fixture(
+    root: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let root = root.canonicalize().unwrap();
+    for (dir, file, bytes) in [
+        ("site", "a.edf", "site a"),
+        ("site", "b.edf", "site b"),
+        ("ward", "c.edf", "ward c"),
+    ] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join(file), bytes).unwrap();
+    }
+    let link = root.join("data.edf");
+    std::os::unix::fs::symlink(root.join("site/a.edf"), &link).unwrap();
+    (
+        link,
+        root.join("site/b.edf"),
+        root.join("ward/c.edf"),
+        root.join("ward"),
+    )
+}
+
+fn retargets(link: &Path, to: &Path) -> CompiledPlan {
+    Plan::<(), LamuTrainerBackend>::new("custody_retargets", serde_json::json!({}))
+        .start(
+            RetargetsThenRetries {
+                link: link.to_path_buf(),
+                to: to.to_path_buf(),
+            },
+            PathArgs {
+                path: link.display().to_string(),
+            },
+        )
+        .finish()
+        .into_compiled()
+}
+
+/// Launch-review leak: the node-start gate ran once, as the node's task
+/// began: before its cache lookup, its admission, the pause gate, a host's
+/// hold and every retry's wait. A read retargeted meanwhile (here, between
+/// two attempts) started Open. The gate runs again just before each
+/// attempt starts, and the retargeted read tightens the job.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn the_node_gate_runs_again_as_each_attempt_starts() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    let (link, _, ward_file, ward) = retarget_fixture(td.path());
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    judge.restrict(ward.display().to_string());
+    let run = crate::custody::gate::testing::open_run(judge, td.path(), "retargeted");
+    let ctx = ExecCtx::new(td.path().join("retargeted")).with_run_custody(run.clone());
+    let result = tokio::time::timeout(
+        crate::TEST_HANG_GUARD,
+        execute_plan(retargets(&link, &ward_file), ctx),
+    )
+    .await
+    .expect("the run ends")
+    .unwrap();
+    let out: Counter = result.final_output.unwrap().into_typed().unwrap();
+    assert_eq!(out.n, 0, "the retry ran Restricted");
+    assert!(!run.is_open());
+    assert_eq!(
+        tightened(td.path(), "retargeted"),
+        [crate::custody::Cause::Node { node: "0".into() }]
+    );
+}
+
+/// The key a run's node 0 was cached under, by its `cache-proof.json`.
+fn proven_key(job_dir: &Path) -> String {
+    let stages = job_dir.join("stages");
+    let stage = std::fs::read_dir(&stages)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("0-"))
+        })
+        .unwrap();
+    let proof: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(stage.join("cache-proof.json")).unwrap()).unwrap();
+    proof["key"].to_string()
+}
+
+/// Launch-review gap: a node's cache key was salted with the reads its
+/// gate saw as its task began, so an attempt that started on other reads
+/// (a symlink retargeted before the retry) was cached under the key of
+/// reads it never made. The key follows the gate that runs as the attempt
+/// starts: a run whose read moved to `b` keys as one that read `b` from
+/// the start.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn the_cache_key_covers_the_reads_the_attempt_starts_with() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    let (link, b, _, _) = retarget_fixture(td.path());
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    let run_once = |id: &'static str| {
+        let run = crate::custody::gate::testing::open_run(judge.clone(), td.path(), id);
+        let ctx = ExecCtx::new(td.path().join(id)).with_run_custody(run.clone());
+        let plan = retargets(&link, &b);
+        async move {
+            let result = tokio::time::timeout(crate::TEST_HANG_GUARD, execute_plan(plan, ctx))
+                .await
+                .expect("the run ends")
+                .unwrap();
+            let out: Counter = result.final_output.unwrap().into_typed().unwrap();
+            assert_eq!(out.n, 1, "it stays Open");
+            assert!(run.is_open());
+        }
+    };
+    // Moved from `a` to `b` before its retry.
+    run_once("moved").await;
+    // On `b` from the start.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&b, &link).unwrap();
+    run_once("on-b").await;
+    assert_eq!(
+        proven_key(&td.path().join("moved")),
+        proven_key(&td.path().join("on-b"))
     );
 }

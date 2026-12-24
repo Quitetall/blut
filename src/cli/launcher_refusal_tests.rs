@@ -953,6 +953,7 @@ async fn resume_is_the_stricter_verdict_and_a_legacy_job_stays_withheld() {
             &crate::tenant::Tenant::default(),
             crate::custody::LaunchInputs::default(),
             None,
+            &[],
         )
         .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
         .unwrap()

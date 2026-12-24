@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Brian Lam
 //! ADR 0103 bounded async-I/O admission gate.
 
+mod support;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -717,8 +719,8 @@ async fn direct_calls_force_inline_for_missing_snapshot_and_unsupported_launcher
             .with_training_io_selection_budget_bytes(2 * 1024 * MIB)
             .with_launch_target(blut::config::launcher::LaunchTarget::Slurm)
             // A library run without a custody record is Restricted, which
-            // no cluster takes (docs/EXPORT_BOUNDARY.md §4.2): declare one.
-            .with_custody(blut::trust::DataClass::Internal),
+            // no cluster takes (docs/EXPORT_BOUNDARY.md §4.2): record one.
+            .with_run_custody(support::custody::open_custody(&slurm_job)),
     )
     .await
     .expect("unsupported remote retained-memory contract falls back to Inline");
@@ -802,7 +804,7 @@ async fn p2p_never_dispatches_a_locally_selected_bounded_profile() {
             .with_memory_budget(2)
             .with_admitted_workers(3)
             .with_training_io_selection_budget_bytes(2 * 1024 * MIB)
-            .with_custody(blut::trust::DataClass::Internal)
+            .with_run_custody(support::custody::open_custody(&job))
             .with_execution_adapter(
                 Arc::new(ProfileDispatchPolicy),
                 Arc::new(RefuseProfileAdapter {
