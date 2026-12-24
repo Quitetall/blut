@@ -16,6 +16,30 @@ use crate::broker::{Footprint, GIB, ResourceSnapshot};
 use crate::error::{Result, TrainError};
 use crate::tenant::Tenant;
 
+/// Whether the box's free RAM right now (`MemAvailable`) gates a launch.
+///
+/// The owner's decision of 2026-12-19 (docs/HOST_SCHEDULING.md, "admission
+/// does not limit by default"): on the host queue, a class whose
+/// `[queue.admission] ram` is off (the default) is not held or refused for
+/// RAM; the kernel and the class's cgroup limits share memory, as they do
+/// for the wrappers. The launch-wide gates then compare a footprint with the
+/// box itself, never with what other jobs happen to use at that instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveRam {
+    /// The free RAM gates: [`TenantAdmission::executor_budget_gib`] is at
+    /// most `MemAvailable` less the floor, and [`TenantAdmission::reserve`]
+    /// refuses a footprint that would leave less than the floor free. The
+    /// slice-1 contract (ADR 0046), kept without `broker.toml`, and on the
+    /// host queue for a class that gates `ram`.
+    #[default]
+    Gate,
+    /// The free RAM does not gate: the executor's budget is the tenant's
+    /// share of the box (`MemTotal` less the floor), and only a footprint the
+    /// box could never hold is refused. The host queue, for a class whose
+    /// `ram` is not gated.
+    Shared,
+}
+
 /// Prepared tenant admission for one launch path: validated configured share +
 /// one coherent resource snapshot. Recipe, HPO, and resume all use this seam so
 /// policy resolution, semaphore sizing, and reservation cannot drift apart.
@@ -24,13 +48,23 @@ pub struct TenantAdmission {
     tenant: Tenant,
     fraction: f64,
     snapshot: ResourceSnapshot,
+    live: LiveRam,
 }
 
 impl TenantAdmission {
+    /// Probe the box and gate on its free RAM ([`LiveRam::Gate`]).
     pub fn prepare(tenant: Tenant) -> Result<Self> {
+        Self::prepare_from(tenant, LiveRam::Gate, launch_snapshot())
+    }
+
+    /// Admission against `snapshot`, the one reading the launch has already
+    /// taken (a hold on free RAM ends on one), with `live` deciding whether
+    /// its free RAM gates. A second probe here could refuse what the hold
+    /// just admitted.
+    pub fn prepare_from(tenant: Tenant, live: LiveRam, snapshot: ResourceSnapshot) -> Result<Self> {
         let policy = crate::config::tenants::TenantQuotaPolicy::load()?;
         let fraction = policy.fraction_for(&tenant)?;
-        Ok(Self::from_snapshot(tenant, fraction, launch_snapshot()))
+        Ok(Self::from_snapshot(tenant, fraction, snapshot).with_live(live))
     }
 
     fn from_snapshot(tenant: Tenant, fraction: f64, snapshot: ResourceSnapshot) -> Self {
@@ -38,7 +72,18 @@ impl TenantAdmission {
             tenant,
             fraction,
             snapshot,
+            live: LiveRam::Gate,
         }
+    }
+
+    fn with_live(mut self, live: LiveRam) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Whether this launch's free-RAM reading gates it.
+    pub fn live_ram(&self) -> LiveRam {
+        self.live
     }
 
     #[cfg(test)]
@@ -58,10 +103,12 @@ impl TenantAdmission {
     }
 
     /// Executor semaphore capacity for this tenant from the one launch
-    /// snapshot. The bound is the smaller of the tenant's total-RAM slice and
-    /// currently available RAM after the OS floor; this prevents concurrent
-    /// stages/cells selected from the same snapshot from each independently
-    /// consuming the full live-free envelope.
+    /// snapshot. Under [`LiveRam::Gate`] the bound is the smaller of the
+    /// tenant's total-RAM slice and currently available RAM after the OS
+    /// floor; this prevents concurrent stages/cells selected from the same
+    /// snapshot from each independently consuming the full live-free
+    /// envelope. Under [`LiveRam::Shared`] it is the tenant's slice alone:
+    /// the job's own budget, not what the box has free at this instant.
     ///
     /// `None` preserves historical single-tenant behavior when the platform
     /// cannot probe MemTotal. A fractional policy cannot be enforced without
@@ -78,12 +125,15 @@ impl TenantAdmission {
         }
         let tenant_ceiling =
             TenantQuotaTracker::ceiling_gib(&self.snapshot, floor_gib, self.fraction)?;
-        let live_ceiling =
-            if self.snapshot.mem_avail_gb.is_finite() && self.snapshot.mem_avail_gb > 0.0 {
+        let live_ceiling = match self.live {
+            LiveRam::Shared => tenant_ceiling,
+            LiveRam::Gate
+                if self.snapshot.mem_avail_gb.is_finite() && self.snapshot.mem_avail_gb > 0.0 =>
+            {
                 (self.snapshot.mem_avail_gb - floor_gib).max(0.0)
-            } else {
-                0.0
-            };
+            }
+            LiveRam::Gate => 0.0,
+        };
         let ceiling = tenant_ceiling.min(live_ceiling);
         if ceiling < 1.0 {
             return Err(TrainError::other(format!(
@@ -94,14 +144,23 @@ impl TenantAdmission {
         Ok(Some(ceiling.floor() as u32))
     }
 
+    /// Reserve `footprint` for the whole job: the box check, then the
+    /// tenant's in-flight ceiling. Under [`LiveRam::Shared`] the box check is
+    /// against the box as if idle (`MemAvailable` read as `MemTotal`), so it
+    /// refuses only a footprint larger than the box less the floor.
     pub fn reserve(&self, footprint: &Footprint, floor_gib: f64) -> Result<TenantQuotaReservation> {
-        process_tracker().reserve(
-            &self.snapshot,
-            footprint,
-            floor_gib,
-            &self.tenant,
-            self.fraction,
-        )
+        let idle;
+        let snapshot = match self.live {
+            LiveRam::Gate => &self.snapshot,
+            LiveRam::Shared => {
+                idle = ResourceSnapshot {
+                    mem_avail_gb: self.snapshot.mem_total_gb,
+                    ..self.snapshot.clone()
+                };
+                &idle
+            }
+        };
+        process_tracker().reserve(snapshot, footprint, floor_gib, &self.tenant, self.fraction)
     }
 }
 
@@ -150,17 +209,39 @@ pub fn live_headroom_hold(
 /// the time waited and the last hold come back, for the caller to report as
 /// not admitted. A launch that only ever refused here used to fail outright
 /// with exit 1, though it had asked to wait (`blut run --wait`).
+///
+/// [`wait_for_live_headroom_reading`] also returns the reading that cleared
+/// the hold, which a launch admits against.
 pub async fn wait_for_live_headroom(
     need_gib: f64,
     floor_gib: f64,
     wait: Option<std::time::Duration>,
     poll: std::time::Duration,
-    mut probe: impl FnMut() -> ResourceSnapshot,
+    probe: impl FnMut() -> ResourceSnapshot,
 ) -> std::result::Result<(), Box<(std::time::Duration, blut_types::admission::HoldReason)>> {
+    wait_for_live_headroom_reading(need_gib, floor_gib, wait, poll, probe)
+        .await
+        .map(|_reading| ())
+}
+
+/// [`wait_for_live_headroom`], returning the reading that cleared the hold,
+/// for the gates to admit against ([`TenantAdmission::prepare_from`]): a
+/// second probe could refuse what the hold just let through.
+pub async fn wait_for_live_headroom_reading(
+    need_gib: f64,
+    floor_gib: f64,
+    wait: Option<std::time::Duration>,
+    poll: std::time::Duration,
+    mut probe: impl FnMut() -> ResourceSnapshot,
+) -> std::result::Result<
+    ResourceSnapshot,
+    Box<(std::time::Duration, blut_types::admission::HoldReason)>,
+> {
     let started = std::time::Instant::now();
     loop {
-        let Some(hold) = live_headroom_hold(&probe(), need_gib, floor_gib) else {
-            return Ok(());
+        let snapshot = probe();
+        let Some(hold) = live_headroom_hold(&snapshot, need_gib, floor_gib) else {
+            return Ok(snapshot);
         };
         let waited = started.elapsed();
         let left = wait.map(|w| w.saturating_sub(waited));
@@ -326,18 +407,65 @@ pub fn process_tracker() -> &'static TenantQuotaTracker {
 /// fixed snapshot via `from_snapshot_for_test` for the same reason; this
 /// extends that idiom to the tests that go through the CLI entry point and
 /// therefore cannot pass one in.
+///
+/// A test that is about the RAM readings themselves queues them on its own
+/// thread with [`queue_launch_snapshots_for_test`]: each call takes the next,
+/// then the fixed one again.
 pub(crate) fn launch_snapshot() -> ResourceSnapshot {
     #[cfg(test)]
     {
-        ResourceSnapshot {
-            mem_total_gb: 64.0,
-            mem_avail_gb: 32.0,
-            ..Default::default()
-        }
+        QUEUED_LAUNCH_SNAPSHOTS
+            .with(|queued| queued.borrow_mut().pop_front())
+            .unwrap_or(ResourceSnapshot {
+                mem_total_gb: 64.0,
+                mem_avail_gb: 32.0,
+                ..Default::default()
+            })
     }
     #[cfg(not(test))]
     {
         ResourceSnapshot::probe()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static QUEUED_LAUNCH_SNAPSHOTS: std::cell::RefCell<std::collections::VecDeque<ResourceSnapshot>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Queue readings for [`launch_snapshot`] on this thread (a current-thread
+/// `#[tokio::test]` runs its launch there), replacing any left over, and
+/// return a handle that says how many are left and clears them when dropped.
+#[cfg(test)]
+pub(crate) fn queue_launch_snapshots_for_test(
+    readings: impl IntoIterator<Item = ResourceSnapshot>,
+) -> QueuedLaunchSnapshots {
+    QUEUED_LAUNCH_SNAPSHOTS.with(|queued| {
+        let mut queued = queued.borrow_mut();
+        queued.clear();
+        queued.extend(readings);
+    });
+    QueuedLaunchSnapshots(std::marker::PhantomData)
+}
+
+/// The readings [`queue_launch_snapshots_for_test`] queued. Not `Send`: the
+/// queue belongs to the thread that made it.
+#[cfg(test)]
+pub(crate) struct QueuedLaunchSnapshots(std::marker::PhantomData<*const ()>);
+
+#[cfg(test)]
+impl QueuedLaunchSnapshots {
+    /// Readings not yet taken.
+    pub(crate) fn left(&self) -> usize {
+        QUEUED_LAUNCH_SNAPSHOTS.with(|queued| queued.borrow().len())
+    }
+}
+
+#[cfg(test)]
+impl Drop for QueuedLaunchSnapshots {
+    fn drop(&mut self) {
+        QUEUED_LAUNCH_SNAPSHOTS.with(|queued| queued.borrow_mut().clear());
     }
 }
 
@@ -417,13 +545,18 @@ mod tests {
         let poll = std::time::Duration::from_millis(1);
         let mut readings = vec![snap(62.5, 1.4), snap(62.5, 3.0), snap(62.5, 20.0)].into_iter();
         let mut probes = 0;
-        wait_for_live_headroom(8.0, 6.0, None, poll, || {
+        let admitted = wait_for_live_headroom_reading(8.0, 6.0, None, poll, || {
             probes += 1;
             readings.next().expect("probed past the free reading")
         })
         .await
         .expect("admitted once RAM is free");
         assert_eq!(probes, 3);
+        assert_eq!(
+            admitted,
+            snap(62.5, 20.0),
+            "the reading that cleared the hold"
+        );
 
         let (_, hold) =
             *wait_for_live_headroom(8.0, 6.0, Some(std::time::Duration::ZERO), poll, || {
@@ -443,5 +576,67 @@ mod tests {
         .await
         .expect_err("still short when the wait ends");
         assert!(waited >= std::time::Duration::from_millis(20));
+    }
+
+    /// The trace13 bakeoff (2026-12-20), p11 to p13: on the host queue with no
+    /// `[queue.admission]` (ram not gated, the owner's default of 2026-12-19),
+    /// a launch arriving while earlier jobs held the box (MemAvailable 1.5G,
+    /// so "live 0.000 GiB" after the 6G floor) was refused for RAM. Under
+    /// [`LiveRam::Shared`] neither launch-wide gate reads the free RAM: the
+    /// budget is the tenant's share and only a footprint the box can never
+    /// hold is refused.
+    #[test]
+    fn a_shared_launch_is_not_gated_on_free_ram() {
+        let busy = snap(62.5, 1.5);
+        let gated = TenantAdmission::from_snapshot(Tenant::default(), 1.0, busy.clone());
+        let err = gated.executor_budget_gib(6.0).unwrap_err().to_string();
+        assert!(err.contains("live 0.000 GiB"), "{err}");
+
+        let shared = TenantAdmission::from_snapshot(Tenant::default(), 1.0, busy.clone())
+            .with_live(LiveRam::Shared);
+        assert_eq!(shared.live_ram(), LiveRam::Shared);
+        assert_eq!(shared.executor_budget_gib(6.0).unwrap(), Some(56));
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let reservation = shared.reserve(&fp, 6.0).expect("8G fits the box");
+        assert!(gated.reserve(&fp, 6.0).is_err(), "the gate still refuses");
+        drop(reservation);
+
+        // The tenant's share still bounds the budget, and a footprint beyond
+        // the box less the floor is still refused at once.
+        let half = TenantAdmission::from_snapshot(Tenant::default(), 0.5, busy.clone())
+            .with_live(LiveRam::Shared);
+        assert_eq!(half.executor_budget_gib(6.0).unwrap(), Some(28));
+        let too_big = Footprint {
+            ram_bytes: 60 * GIB,
+            vram_mib: 0,
+        };
+        let err = shared.reserve(&too_big, 6.0).unwrap_err().to_string();
+        assert!(err.contains("exceeds box capacity"), "{err}");
+        // A box too small for the 1 GiB quantum is refused either way.
+        let tiny = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(6.5, 6.5))
+            .with_live(LiveRam::Shared);
+        assert!(tiny.executor_budget_gib(6.0).is_err());
+    }
+
+    #[test]
+    fn queued_launch_snapshots_are_taken_in_order_then_the_fixed_one() {
+        let fixed = launch_snapshot();
+        {
+            let queued = queue_launch_snapshots_for_test([snap(62.5, 1.5), snap(62.5, 20.0)]);
+            assert_eq!(queued.left(), 2);
+            assert_eq!(launch_snapshot(), snap(62.5, 1.5));
+            assert_eq!(launch_snapshot(), snap(62.5, 20.0));
+            assert_eq!(queued.left(), 0);
+            assert_eq!(launch_snapshot(), fixed);
+            let _again = queue_launch_snapshots_for_test([snap(1.0, 1.0)]);
+        }
+        assert_eq!(
+            launch_snapshot(),
+            fixed,
+            "dropping the handle clears the queue"
+        );
     }
 }

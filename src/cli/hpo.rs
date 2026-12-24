@@ -308,8 +308,15 @@ pub(super) async fn run_hpo(
             }
         }
     }
-    let tenant_admission = crate::broker::tenant_quota::TenantAdmission::prepare(tenant.clone())
-        .map_err(|e| anyhow!("tenant admission: {e}"))?;
+    // Resolved before admission: on the host queue, whether the box's free
+    // RAM gates the study follows its class (LaunchOptions::live_ram).
+    let launch = super::launch_options::LaunchOptions::default().resolve()?;
+    let tenant_admission = crate::broker::tenant_quota::TenantAdmission::prepare_from(
+        tenant.clone(),
+        launch.live_ram(),
+        crate::broker::tenant_quota::launch_snapshot(),
+    )
+    .map_err(|e| anyhow!("tenant admission: {e}"))?;
 
     // Fan-out: N sampled trials → one merged plan.
     let (plan, trials) = crate::hpo::plan_build::build_hpo_plan(
@@ -385,7 +392,6 @@ pub(super) async fn run_hpo(
     .map_err(|e| anyhow!("{e}"))?;
     let job_id = crate::jobs::new_job_id();
     let job_dir = crate::paths::jobs_dir()?.join(&job_id);
-    let launch = super::launch_options::LaunchOptions::default().resolve()?;
     let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
     ctx = ctx
         .with_tenant(tenant.clone())

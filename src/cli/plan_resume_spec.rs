@@ -80,8 +80,14 @@ pub(super) async fn resume(
     }
     let tenant =
         crate::jobs::read_tenant(job_id).with_context(|| format!("read tenant for {job_id}"))?;
-    let tenant_admission = crate::broker::tenant_quota::TenantAdmission::prepare(tenant.clone())
-        .map_err(|e| anyhow!("tenant admission: {e}"))?;
+    let tenant_admission = super::recipe::launch_tenant_admission(
+        &name,
+        &plan,
+        crate::config::launcher::LaunchTarget::Local,
+        &launch,
+        tenant.clone(),
+    )
+    .await?;
 
     // The executor context `plan run` builds (recipe.rs,
     // prepare_compiled_plan_launch), in the existing job directory.

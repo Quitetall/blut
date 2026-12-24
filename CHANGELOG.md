@@ -423,6 +423,22 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
+- **A launch on the host queue is no longer held or refused for the box's
+  free RAM unless its class gates `ram`.** With no `[queue.admission]` (the
+  default since the owner's decision of 2026-12-19), `blut run`, `plan run`,
+  `recipe run`, `plan resume` and `hpo run` read the box as a whole: the
+  executor's memory budget is the tenant's share of `MemTotal` less the 6 GiB
+  floor, and only a footprint larger than that is refused. Before, a launch
+  that arrived while other jobs held the box failed with exit 1 ("effective
+  RAM ceiling 0.000 GiB ... live 0.000 GiB": jobs p11 to p13 of the recorded
+  trace13 bake-off of 2026-12-20, at 1.5 GiB free) and, after #309, waited
+  for free RAM it had not been told to wait for. A class that gates ram is
+  still held on `free_ram` within `--wait`, and is now admitted against the
+  reading that ended the hold: a second probe used to refuse, with exit 1,
+  what the hold had just let through. Without `broker.toml` nothing changes.
+  New: `broker::tenant_quota::LiveRam`, `TenantAdmission::prepare_from` and
+  `TenantAdmission::live_ram`, and `wait_for_live_headroom_reading`, which
+  returns the reading that ended the hold.
 - **A launch that supersedes others finishes cancelling them before it
   ends.** The cancel ran as a task on the launch's own runtime, so a launch
   whose job ended first (a quick job, or one that failed) took it down: the

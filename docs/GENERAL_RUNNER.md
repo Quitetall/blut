@@ -218,11 +218,19 @@ command's own code); 2 usage or spec error; 75 a node was not admitted within
 `plan run`: 75 when a node is not admitted within `--wait`; otherwise as
 before.
 
-On the host queue, a local launch is also held, before any node, while the
-box's free RAM is below the 6 GiB floor plus the plan's footprint (at least
-1 GiB): the hold is `free_ram`, probed every 5 seconds, for at most `--wait`
-(exit 75 when it ends; each node's own wait starts afterwards). A footprint
-larger than the box less the floor is refused at once.
+On the host queue, the box's free RAM holds a local launch only when its
+class gates `ram` (`[queue.admission]`, off by default:
+[HOST_SCHEDULING.md](HOST_SCHEDULING.md#owner-decision-of-2026-12-19-admission-does-not-limit-by-default)).
+Such a launch is held, before any node, while the box's free RAM is below the
+6 GiB floor plus the plan's footprint (at least 1 GiB): the hold is
+`free_ram`, probed every 5 seconds, for at most `--wait` (exit 75 when it
+ends; each node's own wait starts afterwards), and the launch is then
+admitted against the reading that ended the hold. A class that does not gate
+`ram` is neither held nor refused for what other jobs use at that instant:
+its executor budget is the tenant's share of the box (`MemTotal` less the
+floor). Either way a footprint larger than the box less the floor is refused
+at once. Without `broker.toml` a launch is refused at once when the free RAM
+is short (the slice-1 contract).
 
 Library callers read the code from the error: `blut::cli::run_from` never
 exits the process, and `blut::cli::exit_code_of(&err)` gives the code.
