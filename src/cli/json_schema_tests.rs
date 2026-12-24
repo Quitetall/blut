@@ -12,7 +12,10 @@
 //!   stdout must be exactly one JSON object whose `schema` is
 //!   `blut.<noun>/v<major>` (or, for a stream, JSON lines that each carry
 //!   one);
-//! - a parse error under `--json` is one `blut.error/v1` object too.
+//! - a parse error under `--json` is one `blut.error/v1` object too;
+//! - the pubkey line and fingerprint `blut p2p keys generate`, `show` and
+//!   `rotate` print, in JSON and in text, are what `blut p2p peers rotate`
+//!   takes on another machine.
 //!
 //! A case that cannot succeed in an empty state still runs: its stdout must
 //! be the one `blut.error/v1` object. What such a command prints on success
@@ -1477,6 +1480,177 @@ fn a_parse_error_under_json_is_one_error_object() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// One key as `blut p2p keys generate`, `show` or `rotate` prints it.
+#[cfg(feature = "p2p")]
+#[derive(Debug, PartialEq)]
+struct PrintedKey {
+    peer_id: String,
+    fingerprint: String,
+    pubkey: String,
+}
+
+#[cfg(feature = "p2p")]
+impl PrintedKey {
+    /// From `out`, one JSON object of schema `schema`.
+    fn json(out: &str, schema: &str) -> Self {
+        let value = one_object(out).unwrap_or_else(|e| panic!("{e}:\n{out}"));
+        assert_eq!(value["schema"], schema, "{out}");
+        let field = |name: &str| {
+            value[name]
+                .as_str()
+                .unwrap_or_else(|| panic!("no `{name}` string:\n{out}"))
+                .to_string()
+        };
+        Self {
+            peer_id: field("peer_id"),
+            fingerprint: field("fingerprint"),
+            pubkey: field("pubkey"),
+        }
+    }
+
+    /// From the `peer id`, `fingerprint` and `pubkey` lines of the text `out`.
+    fn text(out: &str) -> Self {
+        Self {
+            peer_id: text_field(out, "peer id"),
+            fingerprint: text_field(out, "fingerprint"),
+            pubkey: text_field(out, "pubkey"),
+        }
+    }
+}
+
+/// The value on the one line of `text` that is `label`, spaces and a value.
+#[cfg(feature = "p2p")]
+fn text_field(text: &str, label: &str) -> String {
+    let values: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(label))
+        .filter(|rest| rest.starts_with("  "))
+        .map(str::trim)
+        .collect();
+    match values.as_slice() {
+        [value] => (*value).to_string(),
+        _ => panic!("{} `{label}` lines, expected 1:\n{text}", values.len()),
+    }
+}
+
+/// The pubkey line and fingerprint `blut p2p keys` prints are the ones
+/// `blut p2p peers rotate` checks on another machine (PARTICIPATION.md
+/// P11). Each of the six outputs that print them (`generate`, `show` and
+/// `rotate`, in JSON and in text) hands one key over by hand, and the peer
+/// id, the fingerprint before blake3 over both halves of the line, is
+/// refused.
+#[cfg(feature = "p2p")]
+#[test]
+fn every_printed_p2p_key_is_accepted_by_hand_on_another_machine() {
+    if std::env::var_os(CHILD_ARGS_ENV).is_some() {
+        return;
+    }
+    const KEY: &str = "blut.peer-key/v1";
+    // `node` holds the key that changes; `peer` trusts it and accepts each
+    // new key by hand.
+    let (node, peer) = (Sandbox::new(), Sandbox::new());
+    let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let blut = |sb: &Sandbox, w: &[&str]| {
+        let (code, out, err) = sb.blut(&words(w));
+        assert_eq!(
+            code,
+            0,
+            "blut {}: exit {code}\n--- stdout ---\n{out}--- stderr ---\n{err}",
+            w.join(" ")
+        );
+        out
+    };
+    let key_file = |name: &str| node.root().join(name).display().to_string();
+    let accept = |old: &str, new: &PrintedKey| {
+        let out = blut(
+            &peer,
+            &[
+                "p2p",
+                "peers",
+                "rotate",
+                old,
+                &new.pubkey,
+                "--fingerprint",
+                &new.fingerprint,
+                "--json",
+            ],
+        );
+        let value = one_object(&out).unwrap_or_else(|e| panic!("{e}:\n{out}"));
+        assert_eq!(value["schema"], "blut.key-rotation-accepted/v1", "{out}");
+        assert_eq!(value["retired"], old, "{out}");
+        assert_eq!(value["peer_id"], new.peer_id.as_str(), "{out}");
+        assert_eq!(value["trust"], "trusted", "{out}");
+        new.peer_id.clone()
+    };
+
+    // One key, printed the same three ways; the peer trusts it.
+    let k1 = key_file("k1.key");
+    let first = PrintedKey::json(
+        &blut(&node, &["p2p", "keys", "generate", "--key", &k1, "--json"]),
+        KEY,
+    );
+    assert_eq!(
+        PrintedKey::json(
+            &blut(&node, &["p2p", "keys", "show", "--key", &k1, "--json"]),
+            KEY
+        ),
+        first
+    );
+    assert_eq!(
+        PrintedKey::text(&blut(&node, &["p2p", "keys", "show", "--key", &k1])),
+        first
+    );
+    blut(&peer, &["p2p", "peers", "trust", &first.pubkey, "trusted"]);
+
+    // `keys rotate --json`. Its peer id is no fingerprint.
+    let out = blut(&node, &["p2p", "keys", "rotate", "--key", &k1, "--json"]);
+    let new = PrintedKey::json(&out, "blut.key-rotation/v1");
+    assert_eq!(
+        one_object(&out).unwrap()["old_peer_id"],
+        first.peer_id.as_str()
+    );
+    let (code, out, err) = peer.blut(&words(&[
+        "p2p",
+        "peers",
+        "rotate",
+        &first.peer_id,
+        &new.pubkey,
+        "--fingerprint",
+        &new.peer_id,
+        "--json",
+    ]));
+    assert_ne!(code, 0, "the peer id was taken as the fingerprint:\n{out}");
+    assert!(out.contains("--fingerprint does not match"), "{out}\n{err}");
+    let mut current = accept(&first.peer_id, &new);
+
+    // `keys rotate` in text.
+    let new = PrintedKey::text(&blut(&node, &["p2p", "keys", "rotate", "--key", &k1]));
+    current = accept(&current, &new);
+
+    // Keys that replace it without a rotation, read from `keys generate`
+    // and then from `keys show`, each in JSON and in text.
+    let k2 = key_file("k2.key");
+    let new = PrintedKey::json(
+        &blut(&node, &["p2p", "keys", "generate", "--key", &k2, "--json"]),
+        KEY,
+    );
+    current = accept(&current, &new);
+    let k3 = key_file("k3.key");
+    let new = PrintedKey::text(&blut(&node, &["p2p", "keys", "generate", "--key", &k3]));
+    current = accept(&current, &new);
+    let k4 = key_file("k4.key");
+    blut(&node, &["p2p", "keys", "generate", "--key", &k4]);
+    let new = PrintedKey::json(
+        &blut(&node, &["p2p", "keys", "show", "--key", &k4, "--json"]),
+        KEY,
+    );
+    current = accept(&current, &new);
+    let k5 = key_file("k5.key");
+    blut(&node, &["p2p", "keys", "generate", "--key", &k5]);
+    let new = PrintedKey::text(&blut(&node, &["p2p", "keys", "show", "--key", &k5]));
+    accept(&current, &new);
 }
 
 /// The check fails on each kind of bad output, so a blind check cannot pass.
