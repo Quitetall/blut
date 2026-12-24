@@ -12,6 +12,7 @@ missing or misspelled row fails here, in the fast tier.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CHECKER = ROOT / "scripts" / "semver_exempt.py"
 EXEMPTIONS = ROOT / "scripts" / "semver_exemptions.tsv"
+# The release scripts/semver_checks.sh compares `blut` against.
+BASELINE = "0.4.0-alpha.1"
 
 
 def failure_log(findings: list[tuple[str, str]]) -> str:
@@ -28,8 +31,8 @@ def failure_log(findings: list[tuple[str, str]]) -> str:
     "Failed in" line) pair, the line as the lint's template prints it."""
     lines = [
         "     Parsing blut v0.4.0-alpha.1 (current)",
-        "     Parsing blut v0.3.0-alpha.1 (baseline)",
-        "    Checking blut v0.3.0-alpha.1 -> v0.4.0-alpha.1 (minor change)",
+        "     Parsing blut v0.4.0-alpha.1 (baseline)",
+        "    Checking blut v0.4.0-alpha.1 -> v0.4.0-alpha.1 (minor change)",
     ]
     lints: dict[str, list[str]] = {}
     for lint, line in findings:
@@ -57,12 +60,12 @@ def failure_log(findings: list[tuple[str, str]]) -> str:
 def check(
     findings: list[tuple[str, str]], exemptions: Path = EXEMPTIONS
 ) -> subprocess.CompletedProcess[str]:
-    """Run the checker for blut at 0.3.0-alpha.1 on a log of `findings`."""
+    """Run the checker for blut at 0.4.0-alpha.1 on a log of `findings`."""
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "semver.log"
         log.write_text(failure_log(findings), encoding="utf-8")
         return subprocess.run(
-            [sys.executable, str(CHECKER), "blut", "0.3.0-alpha.1", str(log), str(exemptions)],
+            [sys.executable, str(CHECKER), "blut", BASELINE, str(log), str(exemptions)],
             capture_output=True,
             text=True,
             timeout=60,
@@ -70,10 +73,9 @@ def check(
 
 
 # The `blut` breaks CHANGELOG.md records under Unreleased that
-# cargo-semver-checks reports against 0.3.0-alpha.1. Breaks of items that did
-# not exist at 0.3.0-alpha.1 (StageEvent::StageAdmitted, StagePlaced) and
-# parameter type changes at the same count (LineageDb::graph_upstream,
-# model_card) are not findings.
+# cargo-semver-checks reports against 0.4.0-alpha.1 and the exemptions
+# record. Parameter type changes at the same count
+# (LineageDb::graph_upstream, model_card) are not findings.
 UNRELEASED_BREAKS = [
     (
         "function_parameter_count_changed",
@@ -191,7 +193,7 @@ class SemverExemptTest(unittest.TestCase):
                 with self.subTest(item=item):
                     tsv = Path(tmp) / "exemptions.tsv"
                     tsv.write_text(
-                        f"blut\t0.3.0-alpha.1\tfunction_parameter_count_changed\t{item}\n",
+                        f"blut\t{BASELINE}\tfunction_parameter_count_changed\t{item}\n",
                         encoding="utf-8",
                     )
                     result = check(finding, tsv)
@@ -203,6 +205,23 @@ class SemverExemptTest(unittest.TestCase):
                 continue
             with self.subTest(line=n):
                 self.assertEqual(len(row.split("\t")), 4, row)
+
+    def test_every_row_is_against_the_baseline_the_gate_compares(self) -> None:
+        # A row against an older release never applies again: it reads as an
+        # exemption and exempts nothing.
+        script = (ROOT / "scripts" / "semver_checks.sh").read_text(encoding="utf-8")
+        targets = re.search(r"^TARGETS=\(\n(.*?)^\)", script, re.M | re.S)
+        self.assertIsNotNone(targets, "no TARGETS in scripts/semver_checks.sh")
+        baselines = dict(
+            re.findall(r'^\s*"([^:"]+):([^:"]+):[^"]*"\s*$', targets.group(1), re.M)
+        )
+        self.assertEqual(baselines.get("blut"), BASELINE)
+        for n, row in enumerate(EXEMPTIONS.read_text(encoding="utf-8").splitlines(), 1):
+            if row.startswith("#") or not row.strip():
+                continue
+            crate, baseline = row.split("\t")[:2]
+            with self.subTest(line=n):
+                self.assertEqual(baseline, baselines.get(crate), row)
 
 
 if __name__ == "__main__":
