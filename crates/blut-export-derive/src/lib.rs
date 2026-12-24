@@ -11,7 +11,9 @@
 //! no class. In a recursive type the bound names `()`, a class, where the
 //! field's type names the type itself (`Vec<Self>` is bound as `Vec<()>`):
 //! the container is checked, and the type's own fields are checked by its
-//! own bounds.
+//! own bounds. Only the type with its own generic arguments is itself:
+//! `Box<Tree<String>>` in `Tree<T>` is another type, bound as it is written,
+//! so `String` must be a class.
 //!
 //! It refuses the serde attributes that route a value through a function
 //! of the type's own instead of the field's `Serialize`: `with`,
@@ -61,8 +63,12 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let mut where_clause = where_clause.cloned().unwrap_or_else(|| parse_quote!(where));
+    let itself = Itself {
+        name,
+        arguments: quote!(#type_generics).to_string(),
+    };
     for ty in emitted {
-        let ty = without_self(ty, name);
+        let ty = itself.replaced(ty);
         where_clause
             .predicates
             .push(parse_quote!(#ty: ::blut_types::cloud::Classified));
@@ -73,47 +79,62 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-/// `ty` with every mention of the type being derived (`name`, or `Self`)
-/// replaced by `()`. Bounding a field `Vec<Self>` by `Vec<Self>:
-/// Classified` asks for the impl being written, a cycle the trait solver
-/// does not close; `Vec<()>: Classified` checks the container alone.
-fn without_self(ty: &Type, name: &Ident) -> Type {
-    let mut ty = ty.clone();
-    replace_self(&mut ty, name);
-    ty
+/// The type being derived: its name and its own generic arguments, as
+/// tokens (`<T>`, or nothing).
+struct Itself<'a> {
+    name: &'a Ident,
+    arguments: String,
 }
 
-fn replace_self(ty: &mut Type, name: &Ident) {
-    match ty {
-        Type::Path(path) if path.qself.is_none() => {
-            let segments = &path.path.segments;
-            let itself =
-                segments.len() == 1 && (segments[0].ident == *name || segments[0].ident == "Self");
-            if itself {
-                *ty = parse_quote!(());
-                return;
-            }
-            for segment in &mut path.path.segments {
-                if let PathArguments::AngleBracketed(args) = &mut segment.arguments {
-                    for arg in &mut args.args {
-                        if let GenericArgument::Type(inner) = arg {
-                            replace_self(inner, name);
+impl Itself<'_> {
+    /// `ty` with every mention of the type being derived (`Self`, or its
+    /// name with its own generic arguments) replaced by `()`. Bounding a
+    /// field `Vec<Self>` by `Vec<Self>: Classified` asks for the impl being
+    /// written, a cycle the trait solver does not close; `Vec<()>:
+    /// Classified` checks the container alone. The name with other
+    /// arguments (`Tree<String>` in `Tree<T>`) is another type: it keeps its
+    /// bound, so its arguments must be classes.
+    fn replaced(&self, ty: &Type) -> Type {
+        let mut ty = ty.clone();
+        self.replace(&mut ty);
+        ty
+    }
+
+    fn replace(&self, ty: &mut Type) {
+        match ty {
+            Type::Path(path) if path.qself.is_none() => {
+                let segments = &path.path.segments;
+                let itself = segments.len() == 1 && {
+                    let (ident, arguments) = (&segments[0].ident, &segments[0].arguments);
+                    ident == "Self"
+                        || (ident == self.name && quote!(#arguments).to_string() == self.arguments)
+                };
+                if itself {
+                    *ty = parse_quote!(());
+                    return;
+                }
+                for segment in &mut path.path.segments {
+                    if let PathArguments::AngleBracketed(args) = &mut segment.arguments {
+                        for arg in &mut args.args {
+                            if let GenericArgument::Type(inner) = arg {
+                                self.replace(inner);
+                            }
                         }
                     }
                 }
             }
-        }
-        Type::Reference(reference) => replace_self(&mut reference.elem, name),
-        Type::Slice(slice) => replace_self(&mut slice.elem, name),
-        Type::Array(array) => replace_self(&mut array.elem, name),
-        Type::Paren(paren) => replace_self(&mut paren.elem, name),
-        Type::Group(group) => replace_self(&mut group.elem, name),
-        Type::Tuple(tuple) => {
-            for elem in &mut tuple.elems {
-                replace_self(elem, name);
+            Type::Reference(reference) => self.replace(&mut reference.elem),
+            Type::Slice(slice) => self.replace(&mut slice.elem),
+            Type::Array(array) => self.replace(&mut array.elem),
+            Type::Paren(paren) => self.replace(&mut paren.elem),
+            Type::Group(group) => self.replace(&mut group.elem),
+            Type::Tuple(tuple) => {
+                for elem in &mut tuple.elems {
+                    self.replace(elem);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 
