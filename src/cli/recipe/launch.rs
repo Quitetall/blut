@@ -489,7 +489,7 @@ pub(in crate::cli) fn judge_launch(
     what: &str,
 ) -> Result<crate::custody::gate::JudgedLaunch> {
     let job_dir = crate::paths::jobs_dir()?.join(job_id);
-    let custody =
+    let mut custody =
         crate::custody::gate::JudgedLaunch::judge(job_id, &job_dir, tenant, inputs, plan, run_env);
     custody.print_verdict();
     custody
@@ -506,6 +506,26 @@ pub(in crate::cli) fn judge_launch(
         .require_placeable(launch_target, what)
         .map_err(|e| anyhow!("{e}"))?;
     Ok(custody)
+}
+
+/// Record the custody of the judged launch `custody` of job `job_id`
+/// ([`JudgedLaunch::record`](crate::custody::gate::JudgedLaunch::record)):
+/// a launch [`judge_launch`] let through only because it was Open is
+/// refused when it is no longer Open once recorded, a `--require-open` one
+/// with exit 77.
+pub(in crate::cli) fn record_custody(
+    custody: &crate::custody::gate::JudgedLaunch,
+    job_id: &str,
+) -> Result<crate::custody::CustodyReceipt> {
+    custody.record().map_err(|error| match error {
+        crate::error::TrainError::NotOpen(refused) => crate::cli::exit::CliExit::coded(
+            crate::cli::exit::ErrorCode::NotOpen,
+            refused,
+            None,
+            None,
+        ),
+        other => anyhow::Error::new(other).context(format!("record the custody of {job_id}")),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

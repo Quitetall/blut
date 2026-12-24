@@ -224,6 +224,83 @@ pub(super) fn restore_corruption(
     }
 }
 
+/// An invocation record as version 1 lays it out: no writer.
+#[derive(Serialize, Deserialize)]
+struct RecordBytesV1 {
+    version: u16,
+    invocation_key: InvocationKey,
+    content_id: ArtifactContentId,
+    kind: String,
+    schema: u32,
+}
+
+/// An invocation record as version 2 lays it out: with its writer.
+#[derive(Serialize, Deserialize)]
+struct RecordBytesV2 {
+    version: u16,
+    invocation_key: InvocationKey,
+    content_id: ArtifactContentId,
+    kind: String,
+    schema: u32,
+    writer: CacheWriter,
+}
+
+/// The bytes of `record`: version 1's layout when it names no writer,
+/// version 2's when it does.
+pub(super) fn encode_record(record: &CacheRecord) -> std::io::Result<Vec<u8>> {
+    let encoded = match &record.writer {
+        None => bincode::serialize(&RecordBytesV1 {
+            version: record.version,
+            invocation_key: record.invocation_key,
+            content_id: record.content_id,
+            kind: record.kind.clone(),
+            schema: record.schema,
+        }),
+        Some(writer) => bincode::serialize(&RecordBytesV2 {
+            version: record.version,
+            invocation_key: record.invocation_key,
+            content_id: record.content_id,
+            kind: record.kind.clone(),
+            schema: record.schema,
+            writer: writer.clone(),
+        }),
+    };
+    encoded.map_err(cache_encode_io)
+}
+
+/// Decode an invocation record of either layout, each exactly (no
+/// trailing byte), within its bound.
+pub(super) fn decode_record(bytes: &[u8]) -> bincode::Result<CacheRecord> {
+    if let Ok(record) = deserialize_capped::<RecordBytesV1>(bytes, MAX_CACHE_RECORD_BYTES) {
+        return Ok(CacheRecord {
+            version: record.version,
+            invocation_key: record.invocation_key,
+            content_id: record.content_id,
+            kind: record.kind,
+            schema: record.schema,
+            writer: None,
+        });
+    }
+    let record = deserialize_capped::<RecordBytesV2>(bytes, MAX_CACHE_RECORD_BYTES)?;
+    Ok(CacheRecord {
+        version: record.version,
+        invocation_key: record.invocation_key,
+        content_id: record.content_id,
+        kind: record.kind,
+        schema: record.schema,
+        writer: Some(record.writer),
+    })
+}
+
+/// Whether `record` is of a version this build reads: 1 without a writer,
+/// 2 with one.
+pub(super) fn known_version(record: &CacheRecord) -> bool {
+    match &record.writer {
+        None => record.version == CACHE_RECORD_VERSION,
+        Some(_) => record.version == CACHE_RECORD_VERSION_WRITER,
+    }
+}
+
 /// Decode an invocation record read under `key`. It must decode and name
 /// `key`; one for another version or output contract is a plain miss.
 pub(super) fn check_record(
@@ -232,7 +309,7 @@ pub(super) fn check_record(
     stage: &dyn StageDyn,
     source: &Path,
 ) -> Verdict<CacheRecord> {
-    let Ok(record) = deserialize_capped::<CacheRecord>(bytes, MAX_CACHE_RECORD_BYTES) else {
+    let Ok(record) = decode_record(bytes) else {
         return Verdict::Corrupt("the invocation record does not decode".into());
     };
     if record.invocation_key != key {
@@ -241,7 +318,7 @@ pub(super) fn check_record(
             record.invocation_key.to_hex()
         ));
     }
-    if record.version != CACHE_RECORD_VERSION
+    if !known_version(&record)
         || record.kind != stage.output_kind()
         || record.schema != stage.output_schema()
     {
@@ -310,11 +387,14 @@ pub(super) fn materialize(
 }
 
 /// One local tier's lookup: the invocation record, then its content object.
+/// An entry whose record names a writer `takes` refuses (or names none,
+/// where it requires one) is a miss, and stays.
 pub(super) fn lookup_local(
     base: &Path,
     key: InvocationKey,
     stage: &dyn StageDyn,
     into_stage_dir: &Path,
+    takes: &dyn Fn(Option<&CacheWriter>) -> bool,
 ) -> Option<CacheHit> {
     let store = BlockingObjectStore::filesystem(base);
     let record_key = ObjectKey::CacheInvocation(key);
@@ -343,6 +423,9 @@ pub(super) fn lookup_local(
             return None;
         }
     };
+    if !takes(record.writer.as_ref()) {
+        return None;
+    }
     let object_key = ObjectKey::Artifact(record.content_id);
     let object_path = store
         .filesystem_path(object_key)

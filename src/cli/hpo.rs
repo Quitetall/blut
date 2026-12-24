@@ -704,9 +704,7 @@ pub(super) async fn run_hpo(
     // to enter the same reservation/lock/execution path as a prepared recipe.
     let materialized_job_dir = crate::paths::job_dir(&job_id)?;
     debug_assert_eq!(materialized_job_dir, job_dir);
-    let receipt = custody
-        .record()
-        .with_context(|| format!("record the custody of {job_id}"))?;
+    let receipt = super::recipe::record_custody(&custody, &job_id)?;
     crate::jobs::write_experiment(&job_id, experiment.as_deref().unwrap_or(&name))
         .with_context(|| format!("persist experiment for {job_id}"))?;
     // What a relative path in the args names (the launch folder): the

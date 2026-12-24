@@ -265,9 +265,7 @@ async fn submit_and_follow(
     // The job directory records the launch's custody before anything else
     // (custody.json, what it judged, the tenant marker: X17), then its
     // provenance (the folder its relative paths name) and state.
-    let receipt = custody
-        .record()
-        .with_context(|| format!("record the custody of {job_id}"))?;
+    let receipt = super::recipe::record_custody(&custody, &job_id)?;
     crate::jobs::write_provenance(&job_id, crate::lineage_db::git_head_sha())
         .with_context(|| format!("persist provenance for {job_id}"))?;
     crate::jobs::write_state(&job_id, JobState::Running)

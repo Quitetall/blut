@@ -513,6 +513,12 @@ any of its records is written, and nothing runs, when either:
 - its launcher runs the whole plan off the box (slurm, ray, k8s, cloud:
   `custody::gate::require_placeable`).
 
+**Refusals at the record.** A launch let through for either reason only
+because it was Open is asked again once it is recorded: one no longer Open
+(revoked there, or by a sweep meanwhile) is refused, a `--require-open` one
+with exit 77, and nothing more of it is written or runs (`k8s` creates
+nothing in the cluster). A launch that asked for neither runs on, Restricted.
+
 A k8s named recipe is compiled locally in judge mode. If that compile fails,
 the launch is Restricted, so it is refused.
 
@@ -520,8 +526,11 @@ the launch is Restricted, so it is refused.
 
 - **Spawn admission.** `executor::spawn::inject_spawn` judges each sub-plan
   (HPO TPE, PBT and surrogate suggestions; map shards) with the record's bases
-  before it injects it. It writes the sub-plan to
-  `custody-inputs.d/spawn-N.json`. Under Open custody, a sub-plan that is not
+  before it injects it, with the environment values its command nodes are
+  handed (their `env_pass` names and the owner's `judged_env` list, from the
+  stage environment as it is now); a `judged_env` list it cannot read
+  tightens the job. It writes the sub-plan to
+  `custody-inputs.d/spawn-N.json`, environment values as digests. Under Open custody, a sub-plan that is not
   Open **tightens** the job: the log gets `Tightened{spawn}`, and the job runs
   on under Restricted custody. From then on it has no off-box dispatch and no
   remote cache, and exports withhold it.
@@ -529,9 +538,13 @@ the launch is Restricted, so it is refused.
   its task begins and again just before each attempt starts: after the cache
   lookup, the pause gate, a host's hold, admission and any retry's wait, any
   of which can last hours. Each time:
-  - when the registry's restriction epoch moved since the job was last
-    judged, everything judged so far is judged again (launch options, the
-    HPO space, marker and environment values included, not only node args);
+  - the registry's restriction epoch is read before the node is judged.
+    When it moved since the job was last judged, everything judged so far
+    is judged again (launch options, the HPO space, marker and environment
+    values included, not only node args). When it moved while the node was
+    judged, it is all judged again, so what was judged commits only at one
+    epoch (a registry that keeps moving leaves the job unjudgeable). Spawn
+    admission and the record (§4.1) settle the same way;
   - every string leaf of the node's args must be judged, by digest;
   - any leaf that was not judged is judged now as a `Delta`, because the DAG
     optimizer and training-I/O admission may rewrite args;
@@ -545,7 +558,10 @@ the launch is Restricted, so it is refused.
   (`Tightened{node}`). A node placed on an SSH host or a peer whose job
   tightened while it waited is placed again, and so stays on this machine;
   the request an SSH host gets carries the custody and record digest as they
-  are just before it is sent.
+  are just before it is sent. Under a launcher that runs the plan off the box
+  (slurm, ray: a stage placed here submits itself to the cluster), a node of
+  a job no longer Open is not run: it fails, as the last check before each
+  attempt starts.
 - **A tightening the log cannot record.** The log is the only durable carrier
   of a tightening: every reader off the process (exports, sidecars, another
   job's cache lookup) sees the job Open without it. When a `Tightened`,
@@ -562,8 +578,14 @@ the launch is Restricted, so it is refused.
 
 - **Resume.** `plan resume` judges the resumed plan with the resuming
   process's bases into `custody-inputs.d/resume-N.json`, and appends
-  `Resumed{verdict}`. The effective custody is the stricter of the two. A job
-  without a v2 record stays withheld (§12).
+  `Resumed{verdict}`. With it, everything the job recorded
+  (`custody-inputs.json` and every runtime addition, §5.2) is judged again,
+  with the resume's bases and with the record's, its environment values by
+  name from the stage environment as it is now; a record whose inputs cannot
+  be read resumes Restricted. The resume's verdict is the stricter of these,
+  the effective custody the stricter of it and the record's, and the resumed
+  run's gates start from all of it (§4.2). A job without a v2 record stays
+  withheld (§12).
 - **Remote nodes.** `node-exec` and SSH workers receive the submitting
   job's record digest and effective custody. They refuse anything that is
   not Open, or that names no record. Each writes `custody.remote.json`, which
@@ -1206,14 +1228,27 @@ work:
   `custody-v2/open/` (after the tenant's `cache/<tenant>/`). Entries written
   before this prefix existed are never read. A job that tightens stops
   reading and writing it, and a cache with no custody record (a library
-  caller of `execute_plan`) never uses it.
+  caller of `execute_plan`) never uses it. Each entry's invocation record
+  names its writer, as an `open` entry's does, and a lookup takes it only
+  on the same terms: an entry of another host is a miss, since only the
+  writer's host can tell whether it is still Open. A hit copied into a local
+  tier keeps the record as the tier holds it, naming its writer.
 - **Global shared cache.** Namespaced
   `<global>/<tenant>/custody-v2/{open,restricted}/` (the default tenant's
   `<tenant>/` is empty, as for every tenant-scoped cache entry: its
   partitions sit at `<global>/custody-v2/`). An Open launch reads and
   writes `open` only.
-  - Every entry records the job that wrote it. A lookup accepts an `open`
-    entry only while its writer is effectively Open.
+  - Every entry's invocation record (version 2) names the job that wrote
+    it: its host, its job id and the SHA-256 of its `custody.json`. A
+    lookup accepts an `open` entry only on the writer's host, while that job
+    is effectively Open with that record; one that names no writer is a
+    miss. An entry anywhere that names a writer is taken on the same terms.
+  - The writer is part of the record, so it is never replaced without it.
+    An insert finds an entry already there: one whose writer is not taken
+    (or that does not decode) is removed first; one whose writer is taken
+    stays (the same content is published already; other content is a
+    conflict). The remote tier is published the same way, where it can
+    delete.
   - A tightened job writes to `restricted` from then on.
 - **Command cache.** Partitioned the same way: a command node's entry is
   a stage-cache entry, in the same tiers.

@@ -283,8 +283,9 @@ fn lookup_downgrades_truncated_valid_entry_to_miss() {
         content_id: ArtifactContentId::from_digest(ContentHash::of_bytes(b"content")),
         kind: FileArtifact::KIND.into(),
         schema: FileArtifact::SCHEMA,
+        writer: None,
     };
-    let good = bincode::serialize(&record).unwrap();
+    let good = encode_record(&record).unwrap();
     assert!(good.len() > 4, "fixture must be long enough to truncate");
     write_atomic(&record_path(td.path(), key), &good[..good.len() / 2]).unwrap();
 
@@ -1184,9 +1185,21 @@ fn the_global_cache_is_partitioned_by_custody() {
     assert!(record_path(&open_root, key).is_file());
     assert!(object_path(&open_root, content).is_file());
     assert!(!record_path(&global, key).exists(), "nothing at the root");
+    let stored = BlockingObjectStore::filesystem(&open_root)
+        .get(ObjectKey::CacheInvocation(key))
+        .unwrap()
+        .unwrap();
+    let named = decode_record(&stored)
+        .unwrap()
+        .writer
+        .expect("an Open entry names its writer");
     assert_eq!(
-        std::fs::read_to_string(open_root.join("v1/cache-writers").join(key.to_hex())).unwrap(),
-        "writer"
+        (named.host, named.job, Some(named.record)),
+        (
+            crate::host_identity::hostname(),
+            "writer".to_string(),
+            writer.record_digest()
+        )
     );
     let consumer = td.path().join("consumer");
     assert!(
@@ -1261,13 +1274,16 @@ fn an_open_launch_never_hits_an_entry_of_a_revoked_writer() {
             .is_none(),
         "the revoked writer's entry is not taken"
     );
-    // An entry with no recorded writer is not taken either.
-    std::fs::remove_file(
-        global
-            .join("custody-v2/open/v1/cache-writers")
-            .join(key.to_hex()),
-    )
-    .unwrap();
+    // An entry that names no writer is not taken either.
+    let open_store = BlockingObjectStore::filesystem(global.join("custody-v2").join("open"));
+    let record_key = ObjectKey::CacheInvocation(key);
+    let mut record = decode_record(&open_store.get(record_key).unwrap().unwrap()).unwrap();
+    record.version = CACHE_RECORD_VERSION;
+    record.writer = None;
+    open_store.remove(record_key).unwrap();
+    open_store
+        .put(record_key, &encode_record(&record).unwrap())
+        .unwrap();
     assert!(
         shared(td.path(), &global, &reader)
             .lookup(key, &FileStage, &consumer)
@@ -1365,4 +1381,160 @@ fn a_tightened_job_stops_using_the_remote_tier() {
         .insert(other, &FileStage, &artifact, &td.path().join("p2"))
         .unwrap();
     assert!(!record_path(&remote_root, other).exists());
+}
+
+/// Append a revocation to the log of job `id` under `jobs`, as the sweep
+/// does when a registry change restricts what it read.
+fn revoke(jobs: &Path, id: &str) {
+    crate::custody::record::append_log(
+        &jobs.join(id),
+        &crate::custody::LogEntry::Revoked {
+            at_unix: 1,
+            epoch: 2,
+            reasons: vec![crate::custody::Reason {
+                code: crate::custody::ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        },
+    )
+    .unwrap();
+}
+
+/// AL-L1: the writer of an Open entry was a file beside its record,
+/// written before the record and replaced by every insert. An Open job that
+/// re-ran a stage whose entry a revoked job had written recorded itself as
+/// the writer, and its record lost to the one already there, so a third
+/// job restored the revoked job's bytes as Open; a second writer of the
+/// same bytes took the entry over the same way. The writer is part of the
+/// entry's invocation record: an insert replaces an entry whose writer is
+/// no longer Open, and never takes over one whose writer is.
+#[test]
+fn a_cache_writer_is_bound_to_its_entry() {
+    let td = tempfile::tempdir().unwrap();
+    let jobs = td.path().join("jobs");
+    let global = td.path().join("global");
+    let insert = |run: &Arc<crate::custody::gate::RunCustody>, key, body: &[u8]| {
+        let producer = td
+            .path()
+            .join(format!("p-{}", uuid::Uuid::new_v4().simple()));
+        let (artifact, _) = file_artifact(&producer, body);
+        shared(td.path(), &global, run).insert(key, &FileStage, &artifact, &producer)
+    };
+    let bytes_of = |run: &Arc<crate::custody::gate::RunCustody>, key| {
+        let into = td
+            .path()
+            .join(format!("c-{}", uuid::Uuid::new_v4().simple()));
+        shared(td.path(), &global, run)
+            .lookup(key, &FileStage, &into)
+            .map(|hit| std::fs::read(restored_file(&hit).path).unwrap())
+    };
+
+    // Other bytes, after the writer was revoked.
+    let key = invocation(b"bound");
+    let revoked = open_job(&jobs, "revoked");
+    insert(&revoked, key, b"what the revoked job read").unwrap();
+    revoke(&jobs, "revoked");
+    let rerun = open_job(&jobs, "rerun");
+    assert_eq!(bytes_of(&rerun, key), None, "the revoked writer's entry");
+    let inserted = insert(&rerun, key, b"what an open job read");
+    let third = open_job(&jobs, "third");
+    let got = bytes_of(&third, key);
+    assert_ne!(
+        got.as_deref(),
+        Some(&b"what the revoked job read"[..]),
+        "a third job never gets the revoked bytes"
+    );
+    inserted.unwrap();
+    assert_eq!(
+        got.as_deref(),
+        Some(&b"what an open job read"[..]),
+        "the open job's entry took the revoked one's place"
+    );
+
+    // The same bytes from a second writer, then the first is revoked.
+    let key = invocation(b"taken over");
+    let first = open_job(&jobs, "first");
+    insert(&first, key, b"the same bytes").unwrap();
+    let second = open_job(&jobs, "second");
+    insert(&second, key, b"the same bytes").unwrap();
+    revoke(&jobs, "first");
+    assert_eq!(
+        bytes_of(&third, key),
+        None,
+        "the entry is still its first writer's"
+    );
+}
+
+/// AL-L4: a remote entry named no writer, so a launch restored the bytes
+/// of a job revoked since it wrote them, and a remote hit copied into the
+/// shared cache recorded the reader as its writer. A remote entry names
+/// its writer, a launch takes it only while that writer is Open, and the
+/// copy keeps the original writer.
+#[test]
+fn a_remote_entry_of_a_revoked_writer_is_never_taken() {
+    let td = tempfile::tempdir().unwrap();
+    let jobs = td.path().join("jobs");
+    let global = td.path().join("global");
+    let tier: Arc<dyn RemoteTier> =
+        Arc::new(BlockingObjectStore::filesystem(td.path().join("remote")));
+    let remote = |run: &Arc<crate::custody::gate::RunCustody>| {
+        CacheHandle::job_local(
+            td.path()
+                .join(format!("l-{}", uuid::Uuid::new_v4().simple())),
+        )
+        .with_remote_tier(tier.clone())
+        .with_custody(run.clone())
+    };
+    let insert = |run: &Arc<crate::custody::gate::RunCustody>, key, body: &[u8]| {
+        let producer = td
+            .path()
+            .join(format!("p-{}", uuid::Uuid::new_v4().simple()));
+        let (artifact, _) = file_artifact(&producer, body);
+        remote(run)
+            .insert(key, &FileStage, &artifact, &producer)
+            .unwrap();
+    };
+    let into = || {
+        td.path()
+            .join(format!("c-{}", uuid::Uuid::new_v4().simple()))
+    };
+
+    let key = invocation(b"remote revoked");
+    let writer = open_job(&jobs, "remote-writer");
+    insert(&writer, key, b"what the writer read");
+    let reader = open_job(&jobs, "remote-reader");
+    let hit = remote(&reader)
+        .lookup(key, &FileStage, &into())
+        .expect("an Open writer's entry");
+    assert_eq!(hit.tier, CacheTier::Remote);
+    revoke(&jobs, "remote-writer");
+    assert!(
+        remote(&reader).lookup(key, &FileStage, &into()).is_none(),
+        "the revoked writer's remote entry is not taken"
+    );
+
+    // Copied into the shared cache, the entry keeps its writer.
+    let key = invocation(b"remote copied");
+    let writer = open_job(&jobs, "copied-writer");
+    insert(&writer, key, b"copied bytes");
+    let copier = open_job(&jobs, "copier");
+    let hit = remote(&copier)
+        .with_global(global.clone())
+        .lookup(key, &FileStage, &into())
+        .expect("an Open writer's entry");
+    assert_eq!(hit.tier, CacheTier::Remote);
+    assert!(
+        shared(td.path(), &global, &copier)
+            .lookup(key, &FileStage, &into())
+            .is_some(),
+        "written through to the shared cache"
+    );
+    revoke(&jobs, "copied-writer");
+    assert!(
+        shared(td.path(), &global, &copier)
+            .lookup(key, &FileStage, &into())
+            .is_none(),
+        "the copy is still the revoked writer's, not the reader's"
+    );
 }

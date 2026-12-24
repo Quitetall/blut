@@ -593,3 +593,79 @@ async fn the_cache_key_covers_the_reads_the_attempt_starts_with() {
         proven_key(&td.path().join("on-b"))
     );
 }
+
+/// How many times [`CountsRuns`] ran.
+static RAN: AtomicU32 = AtomicU32::new(0);
+
+/// `{ path }` -> Counter: counts its runs.
+struct CountsRuns;
+#[async_trait]
+impl Stage for CountsRuns {
+    const NAME: &'static str = "custody_counts_runs";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[Resource::Cpu];
+    type Input = ();
+    type Output = Counter;
+    type Args = PathArgs;
+    async fn run(
+        &self,
+        _ctx: &StageContext,
+        _input: (),
+        _args: &PathArgs,
+    ) -> Result<Counter, StageError> {
+        RAN.fetch_add(1, Ordering::SeqCst);
+        Ok(Counter { n: 1 })
+    }
+}
+impl Compatible<LamuTrainerBackend> for CountsRuns {}
+
+/// AL-L9: under `--launcher slurm` or `ray` every node is submitted to the
+/// cluster, though it is placed "here", and only a node placed on another
+/// host was held back when its job's custody tightened: a node whose own
+/// gate restricted the job was submitted all the same. A launcher that runs
+/// the plan off this machine sends no node of a job that is no longer Open.
+#[tokio::test(flavor = "current_thread")]
+async fn an_off_box_launcher_sends_no_node_of_a_job_that_tightened() {
+    use crate::config::launcher::LaunchTarget;
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    let plan = |path: &str| {
+        Plan::<(), LamuTrainerBackend>::new("custody_off_box", serde_json::json!({}))
+            .start(CountsRuns, PathArgs { path: path.into() })
+            .finish()
+            .into_compiled()
+    };
+    for target in [LaunchTarget::Slurm, LaunchTarget::Ray] {
+        let name = target.as_str();
+        let id = format!("{name}-tightens");
+        let run = open_run(td.path(), &id);
+        let ctx = ExecCtx::new(td.path().join(&id))
+            .with_run_custody(run.clone())
+            .with_launch_target(target);
+        let before = RAN.load(Ordering::SeqCst);
+        let error = execute_plan(plan("/srv/ward/rec.edf"), ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!run.is_open(), "its gate tightened it");
+        assert_eq!(
+            RAN.load(Ordering::SeqCst),
+            before,
+            "{name}: the node was sent"
+        );
+        assert!(
+            error.contains(&format!("--launcher {name} runs it off this machine"))
+                && error.contains("no longer Open"),
+            "{error}"
+        );
+        // An Open node still goes.
+        let id = format!("{name}-open");
+        let run = open_run(td.path(), &id);
+        let ctx = ExecCtx::new(td.path().join(&id))
+            .with_run_custody(run.clone())
+            .with_launch_target(target);
+        execute_plan(plan("/srv/site/rec.edf"), ctx).await.unwrap();
+        assert_eq!(RAN.load(Ordering::SeqCst), before + 1);
+        assert!(run.is_open());
+    }
+}

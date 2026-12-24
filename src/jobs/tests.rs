@@ -1027,11 +1027,17 @@ fn every_path_that_mints_a_job_writes_a_v2_record() {
             "cli/recipe/launch.rs",
             "judge_launch(",
         ),
-        ("cli/hpo.rs", "cli/hpo.rs", "custody\n        .record()"),
+        // `record_custody`: the record, and the refusal of a launch let
+        // through only because it was Open that no longer is.
+        (
+            "cli/hpo.rs",
+            "cli/hpo.rs",
+            "recipe::record_custody(&custody, &job_id)",
+        ),
         (
             "cli/k8s_run.rs",
             "cli/k8s_run.rs",
-            "custody\n        .record()",
+            "recipe::record_custody(&custody, &job_id)",
         ),
         // A trial and a smoke run mint the id, then launch through
         // `prepare_compiled_plan_launch` with it as a preset job id.
@@ -1116,8 +1122,17 @@ fn every_path_that_mints_a_job_writes_a_v2_record() {
             "{entry} no longer reaches {next}"
         );
     }
+    // The custody is recorded by `JudgedLaunch::record`, directly or
+    // through `cli::recipe::record_custody`, which also refuses a launch
+    // let through only because it was Open that no longer is.
+    let recorded_at = |text: &str| {
+        [".record()", "record_custody("]
+            .iter()
+            .filter_map(|call| text.find(call))
+            .min()
+    };
     let persist = body_of(text_of("cli/recipe.rs"), "persist_launch_records");
-    match (persist.find(".record()"), persist.find("start_run(")) {
+    match (recorded_at(persist), persist.find("start_run(")) {
         (Some(record), Some(start))
             if record < persist.find("write_").unwrap_or(usize::MAX) && record < start => {}
         _ => panic!("persist_launch_records does not record the custody first"),
@@ -1127,7 +1142,7 @@ fn every_path_that_mints_a_job_writes_a_v2_record() {
         if rel == "run_record.rs" || !text.contains("run_record::start_run(") {
             continue;
         }
-        let record = text.find(".record()");
+        let record = recorded_at(text);
         let start = text.find("run_record::start_run(");
         assert!(
             matches!((record, start), (Some(r), Some(s)) if r < s),

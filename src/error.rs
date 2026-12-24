@@ -32,6 +32,11 @@ pub enum TrainError {
     #[error("operation cancelled")]
     Cancelled,
 
+    /// A launch let through only because it was Open that is not Open once
+    /// recorded (`--require-open`, docs/EXPORT_BOUNDARY.md §4.1).
+    #[error("{0}")]
+    NotOpen(crate::custody::gate::NotOpen),
+
     #[error("{0}")]
     Other(String),
 }
