@@ -4110,9 +4110,10 @@ fn the_code_scan_blanks_comments_and_literals() {
 }
 
 /// The calls an export file may never make: the local-only lineage readers,
-/// the local view, the raw tenant marker, and JSON without the redaction.
+/// the walkers' capability, the raw tenant marker, and JSON without the
+/// redaction.
 const FORBIDDEN_CALLS: &[&str] = &[
-    "Visibility::All",
+    "LocalOnly",
     ".consumers_of(",
     ".producing_stage(",
     ".inputs_for_output(",

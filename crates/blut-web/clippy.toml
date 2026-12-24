@@ -10,4 +10,5 @@ disallowed-methods = [
     { path = "blut::lineage_db::LineageDb::all_runs", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
     { path = "blut::lineage_db::LineageDb::input_hashes_for_run", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
     { path = "blut::jobs::read_tenant", reason = "one tenant source of several; ask blut::export::ExportBoundary::allows(Subject::Job)" },
+    { path = "blut::lineage_db::LocalOnly::box_owner", reason = "the capability of the unfiltered lineage walkers is a local view's (docs/EXPORT_BOUNDARY.md §11); export views go through blut::export::ExportBoundary" },
 ]
