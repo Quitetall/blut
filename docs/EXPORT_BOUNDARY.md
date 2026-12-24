@@ -1081,21 +1081,19 @@ The routes and commands that export enforce them too:
     found in the token as the launch judge finds registry names (§3.3 item
     5): at word boundaries, so `ward7_eeg`, `WARD7.v2` and `data/ward7` hold
     `ward7`, and `reward7` does not;
-  - a job id;
-  - the prefix of a hash any store holds, admitted or not: the index's
-    artifacts, edge inputs and outputs, file digests, the hashes a run read
-    (its custody record's reads and grants) and configuration fingerprints;
-    the registry's records and pins; the model registry's checkpoints. Bare
-    or after `sha256:`, of any length.
+  - a job id.
 
   That check is a lookup, not parsing. A token that matches becomes
   `withheld`.
 
-  The index's hashes also include the hashes and models a job's runtime
-  additions read, partition input fingerprints and the content ids whose
-  file lists are known. Every table of the index is either searched or
-  listed, by a test, as holding none (`run_reads` is no longer written, and
-  its legacy rows are a run's own argument tokens).
+  No label is id-shaped (§7.1), so a token that could name a hash, a hex
+  run of 12 characters or more (§3.3 item 3), is `withheld` whatever the
+  stores hold, and so is a job id. A shorter hex token names no hash, at
+  launch or here: no store is asked whether a hash begins with it, so it
+  leaves as itself whatever restricted data the stores hold. Its answer
+  would otherwise say whether some withheld hash begins with it, and an
+  operator who can start an Open launch could read prefixes of withheld
+  hashes off a trace, one token at a time (§15).
 - **An object key** leaves as a parameter key (`Name<Ident>`). A key that is
   no parameter key, or that matches what a token is withheld for, is left
   out with its value.
@@ -1180,7 +1178,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | CLI `lineage graph`, web `/api/lineage/graph/{hash}` | Nodes are admitted hashes. An edge is drawn only between two shown nodes. A withheld hop ends the walk, with no placeholder |
 | CLI `lineage card`, web `/api/lineage/card/{hash}`, CLI `exp card` | One builder (§7.5) |
 | CLI `lineage trace` | The chain of admitted artifacts, cut at the first withheld hop. Each run is admitted, and its args go out as `CloudArgs`. No sidecar paths. `matched` counts admitted matches only |
-| Web `/api/lineage/diff/{a}/{b}` | Both runs admitted. Deltas over `CloudArgs`. Input hashes are admitted, or `withheld` |
+| Web `/api/lineage/diff/{a}/{b}` | Both runs admitted. Deltas over `CloudArgs`. Input hashes are the inputs of each run's edges whose input and output are both admitted, as the graph draws an edge; any other is left out, with no placeholder (§1) |
 | CLI `dataset catalog search --cloud` | Admitted records, each with every field of its catalog entry, `clinical: false` included. Consumers and `produced_by` are admitted |
 | Web `/api/models/{name}/{alias}` | `Model{tenant, hash}` for the pointer and for each history entry |
 | Web `/api/exp*` (list, board, runs, curves, scorecard, verdicts) | See the experiment rules below |
@@ -1555,14 +1553,30 @@ These risks remain:
     - trials, cost rows in open tenants and queue entries;
     - pool grants and malformed ledger lines;
     - an extra upstream hop behind a withheld hash.
-  - Every surface must answer A and B byte for byte as it answers Ø.
+  - Every surface must answer A and B byte for byte as it answers Ø, the
+    run diff too (asked of the boundary: no route serves it yet). A fixture
+    run's leaves are classed as the launch judge classes them, so its tokens
+    leave as labels and are compared; one run's tokens and keys are short
+    hex that begins hashes A and B withhold. Only a time of the clock now is
+    hidden before the answers are compared; the restricted jobs' files are
+    dated 2100, so a time drawn from one differs.
   - No store may change.
   - Each launch surface (`WebRun`, `WebPlanRun`, the CLI) is driven with
-    every read kind and form, and with an unknown reference, and each must
-    refuse.
+    every read kind and form, a known restricted job, hash and model, and an
+    unknown reference, and each must refuse with the refusal's own text; an
+    open launch, and one naming a known open job, hash or model, runs. The
+    web's CLI is a stand-in that records each argv and refuses, as the CLI
+    does with `--require-open`, a launch only its own judgement finds
+    restricted: each launch it starts must carry `--require-open`, and that
+    refusal must reach the caller as the web's own.
 - **Source guards.**
   - Route, program and egress scans parse with `syn` and skip only items
-    marked `#[cfg(test)]`.
+    marked `#[cfg(test)]` (a module file declared both with and without it
+    ships). They read the code a macro holds, as expressions, statements or
+    token by token, so `vec![…]`, `dbg!(…)` and `tokio::select! { … }`
+    hide nothing; every socket constructor that dials out
+    (`TcpStream::connect`, `connect_timeout`, `TcpSocket::new_v4`,
+    `new_v6`, `UdpSocket::bind`) is an egress primitive.
   - The web router is the route table, and the stamp middleware is exercised
     by a planted unstamped route.
   - Off-box crates (`reqwest`, `lettre`, `object_store`'s S3 store, `quinn`,
@@ -1573,9 +1587,13 @@ These risks remain:
     sidecar's own) holds each client's constructors to those files, each
     call under an `#[expect]` that fails the build once it no longer fires,
     and `egress_allowlist_matches_cargo_metadata_both_ways` holds that list
-    to `cargo metadata` both ways. `disallowed-types` is not used: the types
-    appear in signatures and test code that open nothing, and the egress
-    scan reads the shipped code.
+    to `cargo metadata` both ways. Clippy resolves such a path through a
+    type's inherent impls only, so a trait impl's constructor
+    (`reqwest::Client::default()`) cannot be named there; the egress scan
+    holds it, as it holds sockets and `Command::new`, which every test opens
+    on loopback. `disallowed-types` is not used: the types appear in
+    signatures and test code that open nothing, and the egress scan reads
+    the shipped code.
   - `Open<K>` may be constructed only in `src/export/token.rs`, and only
     `export::admit`, its parent, reaches its minting function.
   - The typed emission's guard (`the_typed_emission_is_held_to_its_files`,
@@ -1600,6 +1618,12 @@ These risks remain:
   - a cloud builder calling a local walker;
   - the cost filter dropped;
   - the spawn gate or the node-start gate removed;
-  - `--require-open` dropped;
+  - `--require-open` dropped, from `POST /api/jobs` and from the GUI's plan
+    run;
+  - a short hex token withheld because a hash the stores hold begins with
+    it;
+  - a run diff that shows a withheld input, or the input of an edge to a
+    withheld output;
+  - a local walker called inside a macro;
   - a route outside the table;
   - a `partial` flag on a list.

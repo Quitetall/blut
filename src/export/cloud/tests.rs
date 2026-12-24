@@ -130,14 +130,6 @@ impl Judge for Fake {
         let dir = self.jobs.as_ref()?.join(job);
         dir.is_dir().then_some(dir)
     }
-
-    fn names_a_hash(&self, prefix: &str) -> Result<bool> {
-        Ok(self.db.names_hash_prefix(prefix)?
-            || self
-                .records
-                .iter()
-                .any(|r| r.sha256.to_lowercase().starts_with(prefix)))
-    }
 }
 
 pub(crate) fn h(c: char) -> String {
@@ -737,156 +729,54 @@ fn a_token_or_key_holding_a_withheld_records_name_as_a_word_is_withheld() {
     );
 }
 
-/// AL-V5: a token that begins a hash any store holds is `withheld`, however
-/// short it is: here a withheld hash the index knows only as an edge's
-/// input. A token that begins none leaves.
+/// A token's answer never says whether a withheld hash begins with it
+/// (§7.2, §15): a hex token too short to name a hash leaves as itself,
+/// whatever the index holds, here a withheld hash it begins that the index
+/// knows only as an edge's input; one long enough to name a hash is
+/// `withheld` whether or not any store holds one it begins.
 #[test]
-fn a_token_that_begins_a_hash_only_an_edge_input_holds_is_withheld() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut fake, _) = chain();
-    fake.jobs = Some(dir.path().to_path_buf());
-    let held = format!("abcdef0123{}", "4".repeat(54));
-    fake.db
-        .record_edge(&edge(OTHER, 0, &held, &h('7')))
-        .unwrap();
-    fake.withhold(&held);
-    let args = serde_json::json!({"tag": "AbCdEf0123", "free": "fedcba9876"});
-    let leaves = [
-        ("/0/tag".to_string(), LeafClass::Token),
-        ("/0/free".to_string(), LeafClass::Token),
-    ]
-    .into_iter()
-    .collect();
-    launched(
-        dir.path(),
-        &fake.db,
-        JOB,
-        vec![(Origin::RecipeArgs, args)],
-        leaves,
-    );
-    let args::RunArgs::Shown(shown) =
-        args::for_run(&fake, &mint_unjudged(JOB), TENANT, None).unwrap()
-    else {
-        panic!("the arguments are shown");
-    };
-    assert_eq!(
-        to_value(&shown).unwrap(),
-        serde_json::json!({"inputs": [{"origin": "recipe-args", "value": {
-            "tag": "withheld",
+fn a_hex_token_answers_alike_whatever_hash_it_begins() {
+    let shown = |held: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut fake, _) = chain();
+        fake.jobs = Some(dir.path().to_path_buf());
+        if held {
+            let held = format!("abcdef0123{}", "4".repeat(54));
+            fake.db
+                .record_edge(&edge(OTHER, 0, &held, &h('7')))
+                .unwrap();
+            fake.withhold(&held);
+        }
+        let args = serde_json::json!({
+            "tag": "AbCdEf0123",
             "free": "fedcba9876",
-        }}]})
-    );
-}
-
-/// AL-V5: the boundary's hash lookup reads every store: the index (here an
-/// edge's input, and the hashes a run's custody record read or was
-/// granted), the model registry's checkpoints and the dataset registry's
-/// pins, `sha256:` or bare, in any case.
-#[test]
-fn the_boundary_names_a_hash_any_store_holds() {
-    let dir = tempfile::tempdir().unwrap();
-    let stores = crate::export::Stores::under(dir.path());
-    let db = LineageDb::open_at(&stores.lineage).unwrap();
-    db.record_edge(&edge(
-        JOB,
-        0,
-        &format!("sha256:0A1B2C3D4E{}", "5".repeat(54)),
-        &h('7'),
-    ))
-    .unwrap();
-    let models = crate::model_registry::open_at(&stores.models).unwrap();
-    crate::model_registry::register(
-        &models,
-        &format!("feedface12{}", "6".repeat(54)),
-        "m",
-        "default",
-        None,
-        1,
-    )
-    .unwrap();
-    drop(models);
-    let datasets = crate::datasets_db::open_at(&stores.datasets).unwrap();
-    datasets
-        .execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS dataset_refs (
-                tenant TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
-                dataset_id TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
-                clinical INTEGER NOT NULL, pinned_at INTEGER NOT NULL,
-                PRIMARY KEY (tenant, name, version));
-             INSERT INTO dataset_refs VALUES
-                ('clinical/icu', 'ward', 'v1', 'id-ward', 'c0ffee1234{}', 1, 1);",
-            "7".repeat(54)
-        ))
-        .unwrap();
-    drop(datasets);
-    // A hash only a Restricted launch's custody record read, and one only
-    // an Open launch's grant names: the hashes a run read (§7.2).
-    let tenant = crate::tenant::Tenant::parse(TENANT).unwrap();
-    let base = LaunchBase::default();
-    let read_only = format!("dec0de5678{}", "8".repeat(54));
-    let granted = format!("5eed5eed90{}", "9".repeat(54));
-    for (job, verdict, grants, reads) in [
-        (
-            OTHER,
-            Verdict::Restricted(vec![crate::custody::Reason {
-                code: crate::custody::ReasonCode::UnknownHash,
-                origin: None,
-                pointer: "/inputs/0".into(),
-            }]),
-            Vec::new(),
-            vec![Read::Hash {
-                value: read_only.clone(),
-            }],
-        ),
-        (
-            PROSE,
-            Verdict::Open,
-            vec![crate::custody::Grant::Hash {
-                h: granted.clone(),
-                via_job: String::new(),
-            }],
-            Vec::new(),
-        ),
-    ] {
-        let inputs = LaunchInputs {
-            values: vec![(Origin::RecipeArgs, serde_json::json!({}))],
-        };
-        let judgement = Judgement {
-            verdict,
-            grants,
-            reads,
-            leaves: Default::default(),
-        };
-        record_launch(
-            &stores.jobs.join(job),
-            &Launch {
-                job_id: job,
-                tenant: &tenant,
-                base: &base,
-                inputs: &inputs,
-                judgement: &judgement,
-                restriction_epoch: 1,
-                minted_unix: 1_700_000_000,
-            },
-            &db,
-        )
-        .unwrap();
-    }
-    let boundary = ExportBoundary::open(&db, &stores).unwrap();
-    for (prefix, held) in [
-        ("0a1b2c3d4e", true),
-        ("feedface12", true),
-        ("c0ffee1234", true),
-        ("dec0de5678", true),
-        ("5eed5eed90", true),
-        ("9999999999", false),
-    ] {
-        assert_eq!(
-            Judge::names_a_hash(&boundary, prefix).unwrap(),
-            held,
-            "{prefix}"
+            "long": "abcdef012344",
+        });
+        let leaves = ["/0/tag", "/0/free", "/0/long"]
+            .into_iter()
+            .map(|p| (p.to_string(), LeafClass::Token))
+            .collect();
+        launched(
+            dir.path(),
+            &fake.db,
+            JOB,
+            vec![(Origin::RecipeArgs, args)],
+            leaves,
         );
-    }
+        let args::RunArgs::Shown(shown) =
+            args::for_run(&fake, &mint_unjudged(JOB), TENANT, None).unwrap()
+        else {
+            panic!("the arguments are shown");
+        };
+        to_value(&shown).unwrap()
+    };
+    let want = serde_json::json!({"inputs": [{"origin": "recipe-args", "value": {
+        "tag": "AbCdEf0123",
+        "free": "fedcba9876",
+        "long": "withheld",
+    }}]});
+    assert_eq!(shown(false), want);
+    assert_eq!(shown(true), want);
 }
 
 /// AL-V3: a hidden run (the index's arguments are none of its custody
@@ -950,25 +840,43 @@ fn a_hidden_run_is_named_by_no_view() {
     }
 }
 
-/// A diff shows the differences of two admitted runs, the input hashes as
-/// admitted or `withheld`; a withheld run is not found.
+/// A diff shows the differences of two admitted runs. An input is shown as
+/// the graph shows an edge, only when both of its ends are admitted: a
+/// withheld input, and an admitted one whose edge made a withheld output,
+/// are left out with no placeholder, so what is shown counts nothing
+/// withheld (§1, §8). A withheld run is not found.
 #[test]
-fn a_diff_shows_admitted_runs_and_withholds_their_inputs_by_slot() {
+fn a_diff_shows_only_the_inputs_of_edges_it_may_draw() {
     let (mut fake, _dir, _) = argued();
+    let shown = |fake: &Fake| {
+        let Found::Shown(diff) = diff::build(fake, JOB, OTHER).unwrap() else {
+            panic!("both runs are shown");
+        };
+        to_value(&diff).unwrap()
+    };
+    let before = shown(&fake);
+    assert_eq!(
+        before["recipe"],
+        serde_json::json!(["train_joint", "finetune"])
+    );
     fake.db
         .record_edge(&edge(OTHER, 0, &h('9'), &h('8')))
         .unwrap();
+    fake.db
+        .record_edge(&edge(OTHER, 1, &h('a'), &h('6')))
+        .unwrap();
     fake.withhold(&h('9'));
-    let Found::Shown(diff) = diff::build(&fake, JOB, OTHER).unwrap() else {
-        panic!("both runs are shown");
-    };
-    let json = to_value(&diff).unwrap();
-    assert_eq!(
-        json["recipe"],
-        serde_json::json!(["train_joint", "finetune"])
-    );
-    assert_eq!(json["input_hashes"][1], serde_json::json!(["withheld"]));
-    assert!(!json.to_string().contains(&h('9')));
+    fake.withhold(&h('6'));
+    assert_eq!(shown(&fake), before);
+    // An edge whose ends are both admitted is drawn.
+    fake.db
+        .record_edge(&edge(OTHER, 2, &h('a'), &h('5')))
+        .unwrap();
+    let after = shown(&fake);
+    assert_eq!(after["input_hashes"][1], serde_json::json!([h('a')]));
+    for hidden in [h('9'), h('6')] {
+        assert!(!after.to_string().contains(&hidden), "{after}");
+    }
     fake.withhold(OTHER);
     assert_eq!(diff::build(&fake, JOB, OTHER).unwrap(), Found::NotFound);
 }

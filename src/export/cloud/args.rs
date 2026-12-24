@@ -8,9 +8,13 @@
 //! - A token is a label of the run's recorded tokens ([`RunTokens`]),
 //!   unless it now holds a spelling of a record the boundary does not
 //!   allow, as a word and without case (as the launch judge finds registry
-//!   names, [`NameIndex`]), or is a job id or the prefix of a hash any
-//!   store holds ([`Judge::names_a_hash`]): then it is `withheld`. The check
-//!   is a lookup in the stores as they are now.
+//!   names, [`NameIndex`]), or is a job id: then it is `withheld`. The check
+//!   is a lookup in the stores as they are now. A label is never id-shaped,
+//!   so a token that could name a hash (a hex run of 12 or more) is
+//!   `withheld` whatever the stores hold, and a shorter hex token names none
+//!   (the launch judge reads it as inert, §3.3 item 3): no store is asked
+//!   about it, so its answer never says whether a withheld hash begins with
+//!   it (§15).
 //! - Multi-word text is the fixed word `text`.
 //! - A read is the admitted id of what it names, or `withheld`.
 //! - An object member whose key is not a parameter key (`Ident`), or whose
@@ -392,19 +396,15 @@ impl<J: Judge> Builder<'_, J> {
     }
 
     /// Whether `text` now holds, as a word and without case, a spelling of a
-    /// record the boundary does not allow, or is a job id or the prefix of a
-    /// hash any store holds (§7.2).
+    /// record the boundary does not allow, or is a job id (§7.2). Whether a
+    /// hash begins with it is never asked: a token that could name one is
+    /// id-shaped, and no label is.
     fn names_withheld(&self, text: &str) -> Result<bool> {
         if !self.withheld.find(text).is_empty() {
             return Ok(true);
         }
         let db = self.judge.lineage();
-        if db.get_run(text).map_err(refused)?.is_some() || self.judge.job_dir(text).is_some() {
-            return Ok(true);
-        }
-        let lower = text.to_lowercase();
-        let hex = !lower.is_empty() && lower.bytes().all(|b| b.is_ascii_hexdigit());
-        Ok(hex && self.judge.names_a_hash(&lower)?)
+        Ok(db.get_run(text).map_err(refused)?.is_some() || self.judge.job_dir(text).is_some())
     }
 
     /// What `read` names, when the boundary admits it.

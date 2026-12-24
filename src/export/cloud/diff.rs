@@ -6,9 +6,10 @@
 //! Both runs must be admitted, in one tenant, with their rows admitted; any
 //! other pair is `NotFound`, whatever the reason. The fields of
 //! `blut_types::report::RunDiff` that differ, over what is shown: words the
-//! rows recorded, fingerprints, the input hashes (each admitted, or
-//! `withheld`), the arguments as [`CloudArgs`] leaf by leaf, and the
-//! headline metrics.
+//! rows recorded, fingerprints, the input hashes (the inputs of the run's
+//! edges whose input and output are both admitted; any other is left out,
+//! with no placeholder, so the list counts nothing withheld), the arguments
+//! as [`CloudArgs`] leaf by leaf, and the headline metrics.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +17,7 @@ use blut_types::cloud::{Classified, Digest, Grammar, Ident, Measure, Name, id_sh
 use serde::Serialize;
 
 use super::args::{self, Arg, CloudArgs, RunArgs};
-use super::{Judge, Metric, Ran, Recorded, Slot, Term};
+use super::{Judge, Metric, Ran, Recorded, Term};
 use crate::error::Result;
 use crate::export::token::{Hash, Job, Open};
 use crate::export::{Found, refused};
@@ -56,7 +57,7 @@ pub struct Diff {
     /// Their configuration fingerprints, when they differ.
     pub config_fingerprint: Option<Pair<Option<Digest>>>,
     /// Their input hashes, when what is shown of them differs.
-    pub input_hashes: Option<Pair<Vec<Slot<Open<Hash>>>>>,
+    pub input_hashes: Option<Pair<Vec<Open<Hash>>>>,
     /// The argument leaves that differ.
     pub arg_deltas: Vec<ArgDelta>,
     /// Their gate outcomes, when they differ.
@@ -91,7 +92,7 @@ struct Side {
     recipe: Option<Term>,
     fingerprint: Option<Digest>,
     outcome: Option<Term>,
-    inputs: Vec<Slot<Open<Hash>>>,
+    inputs: Vec<Open<Hash>>,
     args: BTreeMap<String, Arg>,
     metrics: BTreeMap<Name<Ident>, Measure<f64>>,
 }
@@ -115,9 +116,20 @@ fn side<J: Judge>(judge: &J, job: &str) -> Result<Option<Side>> {
         RunArgs::None => BTreeMap::new(),
         RunArgs::Hidden => return Ok(None),
     };
-    let mut inputs = Vec::new();
-    for hash in db.input_hashes_for_run(job).map_err(refused)? {
-        inputs.push(Slot::of(judge.admit_hash(&hash)?));
+    // An input is shown as the graph shows an edge: only when both its ends
+    // are (§8). A withheld input, or one whose edge made a withheld output,
+    // is left out: a placeholder would count it, and an input shown only on
+    // such an edge would say the run made something withheld.
+    let mut inputs: Vec<Open<Hash>> = Vec::new();
+    for (input, output) in db.edges_of_run(job).map_err(refused)? {
+        if judge.admit_hash(&output)?.is_none() {
+            continue;
+        }
+        if let Some(input) = judge.admit_hash(&input)?
+            && !inputs.contains(&input)
+        {
+            inputs.push(input);
+        }
     }
     let mut metrics = BTreeMap::new();
     for (name, value) in db.headline_metrics(job).map_err(refused)? {
