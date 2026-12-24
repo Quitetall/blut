@@ -121,8 +121,10 @@ impl ExportBoundary<'_> {
         scope: &JobScope,
     ) -> Result<bool> {
         let open = |answer: Answer| !restricts(&answer);
+        // Schemes match in any case; ASCII folding keeps every offset.
+        let folded = text.to_ascii_lowercase();
         for scheme in HANDLES {
-            for (at, _) in text.match_indices(scheme) {
+            for (at, _) in folded.match_indices(scheme) {
                 let rest = &text[at + scheme.len()..];
                 let Some(found) = self.handle(scheme, rest, tenant)? else {
                     return Ok(true);
@@ -141,28 +143,64 @@ impl ExportBoundary<'_> {
                 }
             }
         }
-        if let Some(at) = text.find("://")
-            && !HANDLES
+        // Every URL in the leaf (AL-G3), not only the first. A `file` URL
+        // names a path on this host (its host empty or `localhost`) or on
+        // another, which is not judged here and restricts.
+        for (at, _) in text.match_indices("://") {
+            if HANDLES
                 .iter()
-                .any(|scheme| text[..at + 3].ends_with(scheme))
-        {
+                .any(|scheme| folded[..at + 3].ends_with(scheme))
+            {
+                continue;
+            }
             let start = text[..at]
                 .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
                 .map_or(0, |i| i + 1);
             let url = text[start..].split_whitespace().next().unwrap_or_default();
-            let opened = match url.strip_prefix("file://") {
-                Some(path) => open(self.path(Path::new(path), scope)?),
-                None => open(self.url(url)?),
+            let scheme = folded[start..at].to_string();
+            let opened = if scheme == "file" {
+                let rest = &url[scheme.len() + 3..];
+                let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) || path.is_empty() {
+                    false
+                } else {
+                    let path = crate::custody::roots::percent_decode(path)
+                        .unwrap_or_else(|| path.to_string());
+                    !self.path_restricted(&path, cwd, scope)?
+                }
+            } else {
+                open(self.url(url)?)
             };
             if !opened {
                 return Ok(true);
             }
         }
-        if !text.contains("://")
-            && (text.starts_with('/') || text.starts_with('~') || text.contains(['/', '\\']))
+        if (text.starts_with('/') || text.starts_with('~') || text.contains(['/', '\\']))
             && self.path_restricted(text, cwd, scope)?
         {
             return Ok(true);
+        }
+        // An absolute path inside the leaf, after a separator (`--data=/x`,
+        // `a:/x`, `"/x"`): judged as the whole leaf would be (AL-G2). A
+        // `//` begins a URL's authority, judged above.
+        for (at, _) in text.match_indices(['/', '~']) {
+            let after = &text[at..];
+            let starts = at > 0
+                && text[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || "=:,;'\"([{<@".contains(c))
+                && (after.starts_with('/') || after.starts_with("~/"))
+                && !after.starts_with("//");
+            if !starts {
+                continue;
+            }
+            let end = after
+                .find(|c: char| c.is_whitespace() || ",;'\")]}>".contains(c))
+                .unwrap_or(after.len());
+            if self.path_restricted(&after[..end], cwd, scope)? {
+                return Ok(true);
+            }
         }
         for run in text
             .split(|c: char| !c.is_ascii_hexdigit())

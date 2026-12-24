@@ -1569,6 +1569,39 @@ fn a_glob_or_dots_into_a_clinical_folder_restricts_a_launch() {
     );
 }
 
+/// AL-G2, AL-G3: a path inside a leaf (`--data=/x`), every URL in a leaf,
+/// and a `file` URL with a host are judged, any scheme case.
+#[cfg(unix)]
+#[test]
+fn every_path_and_url_inside_a_leaf_is_judged_at_launch() {
+    let w = World::new();
+    let (_, link) = linked_ward(&w);
+    let rec = link.join("rec.edf");
+    let b = w.boundary();
+    for leaf in [
+        format!("--data={}", rec.display()),
+        format!("a:{}", rec.display()),
+        format!("--in \"{}\"", rec.display()),
+        format!("https://open.example/a file://{}", rec.display()),
+        format!("file://localhost{}", rec.display()),
+        format!("FILE://{}", rec.display()),
+        "file://otherhost/srv/x.edf".to_string(),
+    ] {
+        assert!(
+            b.launch_restricted(&serde_json::json!({ "argv": leaf }))
+                .unwrap(),
+            "{leaf}"
+        );
+    }
+    for leaf in ["https://open.example/a".to_string(), "--lr=0.1".to_string()] {
+        assert!(
+            !b.launch_restricted(&serde_json::json!({ "argv": leaf }))
+                .unwrap(),
+            "{leaf}"
+        );
+    }
+}
+
 /// AL-G4: bytes that are a clinical record and also unknown (a cache hit
 /// is their only producer) answer with the restriction, which every
 /// reader of the answer treats as one.
