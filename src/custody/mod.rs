@@ -18,9 +18,17 @@
 //! The wire types (the v2 record, its log, `effective`) live in
 //! `blut_types::trust`, so the sidecars read records without the engine.
 
+mod config_files;
+mod forms;
+pub mod judge;
 pub mod markers;
+pub mod names;
 pub mod record;
+mod resolve;
 pub mod schema;
+mod shell;
+mod spans;
+mod walk;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +43,9 @@ pub use blut_types::trust::{
     StoreEpoch, VerdictWord, effective,
 };
 
+pub use judge::{Bounds, JudgeBase, judge_launch};
+pub use names::NameIndex;
+
 use crate::tenant::Tenant;
 
 /// The judge's version. A record judged by an older judge than
@@ -48,8 +59,15 @@ const _: () = assert!(MIN_ACCEPTED_JUDGE <= JUDGE_VERSION);
 pub const RESOLVER_VERSION: u32 = 1;
 
 /// The registry handle schemes, the one table every reader of a handle asks
-/// (§3.3). Matched at any offset, in any case.
-pub const HANDLE_SCHEMES: [&str; 4] = ["dataset://", "model://", "model-path://", "run://"];
+/// (§3.3): the run scheme before 0.4 (`experiment://`), which the engine
+/// still resolves, among them. Matched at any offset, in any case.
+pub const HANDLE_SCHEMES: [&str; 5] = [
+    "dataset://",
+    "model://",
+    "model-path://",
+    crate::experiment_registry::RUN_SCHEME,
+    crate::experiment_registry::LEGACY_RUN_SCHEME,
+];
 
 /// A launch's full argument set: every value a stage may be handed, with
 /// where it came from (§3.1).

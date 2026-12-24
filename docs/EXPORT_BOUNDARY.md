@@ -116,8 +116,11 @@ against:
   - a DAG-file node's `cwd`;
   - a containment `cwd`;
   - an experiment script target's root;
-- each leaf of the same origin that resolves to an existing directory (a
-  `root` beside a `sub`);
+- each leaf of any origin of the launch, a config's included, that resolves
+  to an existing directory (a `root` beside a `sub`, or a `DATA_ROOT` in the
+  environment beside a `sub` in the args, which a stage may join). When a
+  config names a directory no base was, the judge starts over with it as a
+  base, at most four times; past that the launch is Restricted (`bound`);
 - for the leaves of a config file, the folder that file is in.
 
 A leading `~` resolves against the launch's home. The stage environment is
@@ -139,28 +142,49 @@ is a leaf, and every form of a leaf must pass. The forms are:
 - the leaf with `\` read as `/`, when it holds `\`;
 - the leaf shell-unquoted (POSIX quotes and backslashes), when it holds a
   quote or a backslash, and always for the `shell` and `argv` fields of a
-  command node;
+  command node. An unbalanced quote in a shell script makes it unjudgeable;
+  anywhere else the open quote runs to the end of the leaf (what a shell
+  that reads line by line runs before it fails);
 - the leaf with `$NAME` and `${NAME}` expanded from the stage environment. An
-  unset variable expands to empty. Any other `$` form (`$(`, a backquote,
-  `${NAME:-x}`) makes the leaf unjudgeable;
+  unset variable expands to empty (in a shell script it is unjudgeable,
+  below). Any other `$` form (`$(`, a backquote, `${NAME:-x}`) makes the leaf
+  unjudgeable. A URL a form names that an expansion put environment text
+  into is recorded as `sha256:<hex>` of its text, so no environment value
+  reaches the record (§5.2);
 - the leaf with a leading `~` or `~user` expanded.
 
 Forms compose, up to 16 per leaf.
 
+A **shell script** is a command node's `shell` field, and each entry of an
+`argv` that runs a shell: one of whose words names, by its file name, `sh`,
+`bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash`, `yash`, `fish`, `csh`, `tcsh`,
+`busybox`, `ssh`, `su`, `sudo`, `watch` or `flock`; and any `argv` entry that
+holds a command list a program could hand to a shell (a `;`, `&`, `|`, line
+break, backquote or `$(`: `sbatch --wrap 'cd x; cat y'`). Any other `argv`
+entry is exec'd as it is: it is shell-unquoted, and may hold shell operators,
+but the script rules (the unbalanced quote, `cd`, variables and `?` below)
+do not apply to it.
+
 **Spans.** In each form the judge finds every span that names something:
 
-1. **Handles.** A handle is `dataset://`, `model://`, `model-path://` or
-   `run://`, at any offset and in any case. These come from one table,
-   `custody::HANDLE_SCHEMES`.
+1. **Handles.** A handle is `dataset://`, `model://`, `model-path://`,
+   `run://` or `experiment://` (the run scheme before 0.4, which the engine
+   still resolves), at any offset and in any case. These come from one
+   table, `custody::HANDLE_SCHEMES`.
    - The registry's name index decides where the name ends: the longest
      registered name wins.
    - A handle resolves in the launch tenant. `dataset_registry::resolve_uri`
      re-derives restriction from the record's current metadata and never
      trusts a stored clinical bit.
-   - A handle that resolves to nothing is unjudgeable.
-2. **Remote URLs.** Any other `scheme://` is a remote URL. It is open only
-   when an owner-declared open URL prefix is a byte prefix of the text from
-   the scheme on (scheme and host compared without case).
+   - A handle that resolves to nothing is Restricted (`unknown-handle`).
+2. **Remote URLs.** Any other `scheme://` is a remote URL. It ends before
+   white space, a control character, or a character a URL does not hold
+   unencoded or a stage may split on (a quote, a backquote, `<`, `>`, `\`,
+   `^`, a brace, `|`, `,`, `;` or a parenthesis), and in a shell script
+   before `&` too, so it never covers a path glued after it
+   (`https://h/a.csv,/srv/x`). It is open only when an owner-declared open
+   URL prefix is a byte prefix of the text from the scheme on (scheme and
+   host compared without case).
    - `file:` in any spelling (`file:/p`, `file://localhost/p`, `file:///p`)
      is a path, not a URL.
    - `file://` with any other host is unjudgeable.
@@ -169,17 +193,24 @@ Forms compose, up to 16 per leaf.
      at any offset, is a run read.
    - Every 64-character window of a hex run 64 or more characters long is a
      hash read.
-   - A hex run of 12 to 63 characters is a read of each hash it begins that
-     the lineage index, the dataset registry or the model registry knows. When
-     it begins none, it is inert, so a git SHA is inert.
+   - A hex run of 12 to 63 characters is a read of each hash that one of its
+     12-character windows begins and that the lineage index, the dataset
+     registry or the model registry knows. When it begins none, it is inert,
+     so a git SHA is inert.
 4. **Filesystem walks.** The filesystem, not a delimiter grammar, decides
    where a path ends.
    - **Starts.**
-     - Every `/` starts a walk from `/`; repeated slashes collapse.
-     - A `~` at the start of a word walks from that home.
+     - Every `/` starts a walk from `/`; repeated slashes collapse. A `/`
+       inside a name (`out/`, `data/dev/x`) starts a guess, which reads only
+       what lies two names or more below the root and nothing it cannot
+       resolve. A `/` right after a glued short flag (`-d/data`, `-xvf/x`)
+       is not inside a name: its walk is from `/`.
+     - A `~` at the start of a word (after white space, `=`, `:`, `(`, `[`,
+       `{`, `,` or a quote, or right after a glued short flag: `-i~/x`)
+       walks from that home.
      - A relative walk starts from every base: at the start of the leaf,
-       after any character that is not a letter or a digit, and right after a
-       glued short flag (`-i`).
+       after any character that is not a letter, a digit or `.`, and right
+       after a glued short flag (`-i`).
    - **Matching.** At each step the walk matches each entry of the current
      directory that is a prefix of the remaining text and ends where a name
      may end: at the end of the text, at `/`, or before a character outside
@@ -191,17 +222,27 @@ Forms compose, up to 16 per leaf.
    - **Symlinks.** A symlink is followed to its canonical target. The walk is
      unresolvable if it hits:
      - a loop;
-     - a permission error, an I/O error or a stale handle;
+     - a permission error (a directory that may be searched but not listed
+       included), an I/O error or a stale handle;
      - a target under `/proc`, `/dev/fd` or `/dev`.
-   - **Results.** A walk that ends on an entry is an *existing read* of it. A
-     walk that stops inside a directory `A` with text left over is an *absent
-     span* `(A, rest)`; the rest runs to the end of the word.
+   - **Results.** A walk that ends on an entry is an *existing read* of it,
+     and so is an entry the text leaves again by `/..`. A walk that stops
+     inside a directory `A` with text left over is an *absent span*
+     `(A, rest)`; the rest runs to the end of the word. A relative walk that
+     matched nothing is an absent span only when its word goes on past a
+     `/`. A dangling symlink is an absent span at its target.
+   - **Prefixes.** At an absent span, each entry of `A` is an existing read
+     when it is a strict prefix of the rest's first name (a path glued to
+     more text), or when that name begins it up to a character other than a
+     letter or a digit (a path cut short at a delimiter).
    - **Large directories.** A directory of up to 65,536 entries is listed
-     once and cached. Larger directories, and case-insensitive filesystems,
-     are probed with `lstat` on each candidate prefix instead.
+     once and cached; one that answers to a name in another case is matched
+     without case. Larger directories are probed with `lstat` on each
+     candidate prefix instead, and have no prefix reads.
 5. **Registry names.** These are record reads wherever they occur in the
    leaf, matched without case at word boundaries, multi-word names included
-   (`Ward 7 ICU`). One function, `custody::record_spellings`, lists them,
+   (`Ward 7 ICU`), and from the value of a glued short flag
+   (`-iWard 7 ICU`). One function, `custody::record_spellings`, lists them,
    and `Authorities::names_in` must find each:
    - each record's name, and its name before `@`;
    - its id (a UUID, which the hex rule of item 3 does not catch);
@@ -209,12 +250,18 @@ Forms compose, up to 16 per leaf.
    - the base name of its path.
 6. **Tokens.** The leaf is split into words on white space, after
    shell-unquoting. Leading `(["'` and trailing `)]"',.;:!?` are stripped from
-   each word. Each word is looked up with `lstat` under every base, and an
-   entry that exists is an existing read.
-7. **Config files.** An existing read that is a regular file of at most 1 MiB
-   named `.json`, `.yaml`, `.yml` or `.toml` is parsed. Its leaves are judged
-   as origin `Config{path}`, with its own folder added as a base, two levels
-   deep. A config that does not parse is unjudgeable.
+   each word. Each word is looked up under every base, and an entry that
+   exists is an existing read: the relative walks of item 4 begin at every
+   word.
+7. **Config files.** An existing read named `.json`, `.yaml`, `.yml` or
+   `.toml`, by the name the leaf spells it with (a symlink's name) or else by
+   its target's, is parsed in that format. Its leaves are judged as origin
+   `Config{path}`, with its own folder added as a base, two levels deep; a
+   config named at a third level is past the bound (`bound`), and so is one
+   larger than 1 MiB. A config that is not a regular file (a FIFO, a socket,
+   a device), cannot be read or does not parse is unjudgeable; a directory
+   so named is read as a directory. Its reads are the launch's reads; its
+   leaves are not recorded as leaves (§5.2).
 
 **Coverage.** Every `/` and `\` of the form must lie inside one of:
 
@@ -222,20 +269,45 @@ Forms compose, up to 16 per leaf.
 - an open handle or URL span;
 - an open write target (§3.4).
 
-Every word that no span covers must be one of these:
+A span that is not open covers nothing. A `/` or `\` that no open span
+covers makes the leaf Restricted with the reason of a span around it, or
+`unjudgeable` when none is. An existing read must be open wherever it lies;
+a write target that is not open is a reason only through what it leaves
+uncovered, unless it names something withheld (§3.4), since every base has
+its own absent spans for the same text.
 
-- a token, matching `[A-Za-z0-9_][A-Za-z0-9_.+-]*`;
-- a flag (`-x`, `--name`);
+Every word must be one of these, where the bytes a span claims (a path, a
+URL, a handle, an id, a name) count as letters:
+
+- a token: it begins with a letter, a digit, `_`, `.`, `$NAME`, `${NAME}` or
+  `%XX` and goes on with those and `+`, `-`, `/` and `\`, and with a `'`
+  between two letters or digits (`[A-Za-z0-9_][A-Za-z0-9_.+-]*` and more);
+- a flag (`-x`, `--name`), or dashes alone (`-`, `--`, `---`);
 - a flag with a value (`--name=V`, `-xV`, `@V`, `key=V`, `key:V`), whose value
   is judged as a word;
-- a shell operator, in a `shell` field.
+- a list `a,b,c` or a call `name(a,b)` of words (HPO's
+  `loguniform(1e-5,1e-2)`);
+- in a `shell` or `argv` field, a shell operator, or a redirection and its
+  target;
+- any of these with leading `([{"'` and trailing `)]}"',.;:!?` stripped,
+  but for a `?` in a shell script or right after a span (`/srv/open/ic?`),
+  which is a glob.
 
 Anything else makes the leaf unjudgeable. That includes:
 
 - a glob outside a span;
+- a quote inside a word, `+` alone, `%s` and other code (`'a'+'b'`);
 - a control character;
-- `cd`, `pushd`, `popd`, `$PWD` or `$OLDPWD` in a shell script, since each
-  moves the base.
+- `cd`, `pushd`, `popd`, `chdir`, `$PWD`, `$OLDPWD`, `~+` or `~-` in any form
+  of a shell script (`c'd'`, `"c"d` and `\cd` included), since each moves
+  the base;
+- in a shell script, a `$NAME` or `${NAME}` the stage environment does not
+  hold, one the shell sets itself (`$_`, `$REPLY`, `$OPTARG`, `$MAPFILE`,
+  `$BASH_REMATCH` and every `BASH…`, `$PWD`, …), or one the script names
+  other than by reference (`D=…`, `for D in`, `read D`, `export D`,
+  `env D=… sh -c '…$D'`); and every variable of a script that runs code
+  (`eval`, `source`, `.`) or binds a name it computes (`declare $N=…`,
+  `printf -v "$N"`). The script's value is not the environment's.
 
 **Markers.** One classifier, `custody::markers`, is shared with the registry.
 A marker makes the launch Restricted. It runs over every object of every
@@ -251,7 +323,9 @@ origin, each HPO choice shape included. Keys are matched trimmed, in any case. M
   included).
 
 **What is recorded.** Each leaf is recorded by its JSON pointer into
-`custody-inputs.json` (§5.2), with one class:
+`custody-inputs.json` (§5.2), an object key at its member's pointer followed
+by `~key` (no pointer token ends so, since a `~` in one is escaped), with
+one class:
 
 - `token`: a single word that names nothing;
 - `text`: several words that name nothing;
@@ -290,14 +364,24 @@ The negative checks, all of which must hold:
 **An absent span `(A, rest)`** is a write target. It is open when all of these
 hold:
 
-- `A` is in the job's own directory, in an open root, or in an allowed
+- `A` is in the job's own directory (`A/rest` is in it, when the job's
+  directory does not exist yet), in an open root, or in an allowed
   directory record;
-- `rest` has no `..`, glob or control character;
+- `rest` is one or more plain names: separated by `/`, none `.` or `..`,
+  none beginning with `-` or `~`, each made of letters, digits,
+  `_ . + , ^ # ~ -`, `%XX` escapes and `$NAME` or `${NAME}` (whose other
+  forms are judged too). No glob, quote, space, control character, shell
+  operator, `=`, `:` or `@`;
 - no withheld record path (deleted but still registered ones included) and no
   directory of a job that is not Open is named by `A/rest` at a component
   boundary. The registry's path trie decides this.
 
-Otherwise the span is unjudgeable.
+Otherwise the span is not open and covers nothing (§3.3). An answer that
+says only that the target is not open (`unknown-path`, `unresolvable`,
+`unjudgeable`) is no reason by itself. Any other answer is: the trie
+finding a withheld record or a job that is not Open at, inside or around
+`A/rest` (`restricted-record`, `withheld-job`), and a store the judge cannot
+read (`store`), even when another base's open span covers the same text.
 
 The other reads:
 
@@ -480,8 +564,9 @@ which a node-start gate compares a value against. What the judge found in it
 stays as its leaves' classes: paths, records, runs, hashes and models are not
 secrets. A URL one of its leaves names may carry a credential, so it is kept
 as `sha256:<hex>` of its text, in the leaf's class and among the record's
-reads. It never matches an open URL prefix again, so a rejudge keeps the
-stricter verdict for it.
+reads; so is a URL any leaf names through a `$NAME` expansion (§3.3), as the
+judge records it. It never matches an open URL prefix again, so a rejudge
+keeps the stricter verdict for it.
 
 Runtime additions are separate immutable files of the same shape, environment
 values stored as above, under `custody-inputs.d/` (mode 0700), numbered from
