@@ -210,6 +210,11 @@ impl RegistrySnapshot {
         self.records_with_sha(sha256).any(|r| r.bytes_restricted)
     }
 
+    /// The bytes every binding pins, lowercase.
+    pub(super) fn pinned(&self) -> impl Iterator<Item = &str> {
+        self.pins.keys().map(String::as_str)
+    }
+
     /// Whether a binding of the bytes `sha256` is restricted.
     pub(super) fn pin_restricted(&self, sha256: &str) -> bool {
         self.pins
@@ -542,6 +547,15 @@ impl ModelSnapshot {
             }
         }
         Ok(snap)
+    }
+
+    /// Every checkpoint the registry holds or a pointer names, as
+    /// [`super::judge::normal_hash`] keys it.
+    pub(super) fn hashes(&self) -> impl Iterator<Item = &str> {
+        self.tenants
+            .keys()
+            .chain(self.pointers.values())
+            .map(String::as_str)
     }
 
     /// The checkpoint `model://<name>@<alias>` names in `tenant`.

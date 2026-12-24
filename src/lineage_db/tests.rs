@@ -378,7 +378,10 @@ fn an_artifact_is_attributed_to_the_job_that_produced_it() {
         wall_unix: None,
     }])
     .unwrap();
-    let card = db.model_card("modelhash").unwrap().expect("a card");
+    let card = db
+        .model_card(crate::lineage_db::LocalOnly::box_owner(), "modelhash")
+        .unwrap()
+        .expect("a card");
     let rendered = card.render();
     assert!(rendered.contains("producer"), "{rendered}");
     assert!(rendered.contains("val_r"), "{rendered}");
@@ -435,7 +438,9 @@ fn trace_walks_upstream_chain() {
     })
     .unwrap();
 
-    let chain = db.trace("gatehash").unwrap();
+    let chain = db
+        .trace(crate::lineage_db::LocalOnly::box_owner(), "gatehash")
+        .unwrap();
     let hashes: Vec<&str> = chain
         .iter()
         .map(|s| s.artifact.content_hash.as_str())
@@ -493,7 +498,9 @@ fn trace_is_cycle_guarded() {
         output_hash: "b".into(),
     })
     .unwrap();
-    let chain = db.trace("a").unwrap();
+    let chain = db
+        .trace(crate::lineage_db::LocalOnly::box_owner(), "a")
+        .unwrap();
     assert!(chain.len() <= 2, "cycle guard bounds the walk");
 }
 
