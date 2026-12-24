@@ -24,7 +24,6 @@ pub(crate) const DIR_SCAN_BOUND: usize = 65_536;
 /// directory read before the read is `bound`.
 const LINK_DEPTH: u32 = 8;
 
-/// Whether `path` names `.` or `..`: such a path is judged nowhere.
 /// Whether `path` lies in the launching job's own directory. A scope
 /// without an absolute directory (a launch judged before its job exists)
 /// owns nothing.
@@ -32,6 +31,7 @@ fn own_job(path: &Path, scope: &JobScope) -> bool {
     scope.job_dir.is_absolute() && path.starts_with(canonical(&scope.job_dir))
 }
 
+/// Whether `path` names `.` or `..`: such a path is granted nowhere.
 fn has_dots(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
@@ -39,7 +39,17 @@ fn has_dots(path: &Path) -> bool {
 
 impl ExportBoundary<'_> {
     fn path_at_depth(&self, path: &Path, scope: &JobScope, depth: u32) -> Result<Answer> {
-        if !path.is_absolute() || has_dots(path) {
+        if !path.is_absolute() {
+            return Ok(Answer::Withheld(ReasonCode::UnknownPath));
+        }
+        if has_dots(path) {
+            // Granted nowhere, but what it resolves to may be withheld for
+            // a restriction, which the answer must say (AL-G1).
+            if let Ok(real) = std::fs::canonicalize(path)
+                && let Some(reason) = self.path_fails(&real, Some(&scope.job_id))?
+            {
+                return Ok(Answer::Withheld(reason.code));
+            }
             return Ok(Answer::Withheld(ReasonCode::UnknownPath));
         }
         let path = canonical(path);
@@ -199,10 +209,25 @@ impl Authorities for ExportBoundary<'_> {
             && !rest
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '*' | '?' | '['));
-        if !ancestor.is_absolute() || has_dots(ancestor) || !rest_ok {
+        if !ancestor.is_absolute() {
             return Ok(Answer::Withheld(ReasonCode::Unresolvable));
         }
-        let ancestor = canonical(ancestor);
+        // The ancestor as the kernel resolves it, its symlinks and dots
+        // included: a target that cannot be judged still answers with the
+        // restriction it reaches into (AL-G1), and a record registered
+        // through a symlinked folder is found at its real path.
+        let dotted = has_dots(ancestor);
+        let ancestor = std::fs::canonicalize(ancestor).unwrap_or_else(|_| canonical(ancestor));
+        if dotted || !rest_ok {
+            // Granted nowhere; a glob or `..` may reach anything inside the
+            // ancestor.
+            if !has_dots(&ancestor)
+                && let Some(reason) = self.path_fails(&ancestor, Some(&scope.job_id))?
+            {
+                return Ok(Answer::Withheld(reason.code));
+            }
+            return Ok(Answer::Withheld(ReasonCode::Unresolvable));
+        }
         let target = ancestor.join(rest);
         if let Some(reason) = self.path_fails(&target, Some(&scope.job_id))? {
             return Ok(Answer::Withheld(reason.code));
@@ -244,7 +269,9 @@ impl Authorities for ExportBoundary<'_> {
     fn hash(&self, hash: &str) -> Result<Answer> {
         let hash = normal_hash(hash);
         let judged = self.hash_judgement(&hash)?;
-        Ok(match judged.content.first() {
+        // The most severe reason: bytes that are a clinical record and also
+        // unknown are withheld for the restriction (AL-G4).
+        Ok(match super::judge::most_severe(&judged.content) {
             None => Answer::Open(Grant::Hash {
                 via_job: self.via_job(&hash)?,
                 h: hash,

@@ -124,8 +124,6 @@ impl World {
         reads: Vec<Read>,
         args: serde_json::Value,
     ) {
-        self.run_row(job, DEV, None);
-        let tenant = crate::tenant::Tenant::parse(DEV).unwrap();
         let mut inputs = LaunchInputs::default();
         inputs.push(Origin::RecipeArgs, args);
         let judgement = Judgement {
@@ -134,6 +132,14 @@ impl World {
             reads,
             leaves: Default::default(),
         };
+        self.launch_judged(job, DEV, &inputs, judgement);
+    }
+
+    /// A job launched in `tenant` with `inputs`, which its judge found
+    /// `judgement`: its run row and its v2 custody record.
+    fn launch_judged(&self, job: &str, tenant: &str, inputs: &LaunchInputs, judgement: Judgement) {
+        self.run_row(job, tenant, None);
+        let tenant = crate::tenant::Tenant::parse(tenant).unwrap();
         let base = LaunchBase::default();
         record_launch(
             &self.job_dir(job),
@@ -141,12 +147,73 @@ impl World {
                 job_id: job,
                 tenant: &tenant,
                 base: &base,
-                inputs: &inputs,
+                inputs,
                 judgement: &judgement,
                 restriction_epoch: 0,
                 minted_unix: 1,
             },
             &self.db,
+        )
+        .unwrap();
+    }
+
+    /// Index the job directory of `job` as ingest does, then prune it: only
+    /// the index's mirror of its record is left.
+    fn ingest_and_prune(&self, job: &str) {
+        crate::lineage_db::mirror_job_custody(&self.db, &self.job_dir(job));
+        self.prune(job);
+    }
+
+    /// Prune the job directory of `job`.
+    fn prune(&self, job: &str) {
+        std::fs::remove_dir_all(self.job_dir(job)).unwrap();
+    }
+
+    /// The scope a launch of `job` is judged in.
+    fn scope(&self, job: &str) -> crate::custody::JobScope {
+        crate::custody::JobScope {
+            job_id: job.into(),
+            job_dir: self.job_dir(job),
+        }
+    }
+
+    /// A model `hash` registered under `tenant`.
+    fn model(&self, hash: &str, tenant: &str) {
+        crate::model_registry::open_at(&self.stores.models)
+            .unwrap()
+            .execute(
+                "INSERT INTO models (model_hash, name, tenant, created_at) VALUES (?1, 'm', ?2, 1)",
+                rusqlite::params![hash, tenant],
+            )
+            .unwrap();
+    }
+
+    /// A binding of the bytes `sha` into `tenant`, its record `record_id`.
+    fn pin(&self, tenant: &str, sha: &str, record_id: &str, clinical: bool) {
+        self.registry()
+            .execute(
+                "INSERT INTO dataset_refs VALUES (?1, 'n', ?2, ?3, ?4, ?5, 1)",
+                rusqlite::params![tenant, sha, record_id, sha, clinical],
+            )
+            .unwrap();
+    }
+
+    /// The run ledger's `RunStarted` of `job` in `tenant`.
+    fn ledger(&self, job: &str, tenant: &str) {
+        let line = serde_json::json!({
+            "kind": "run_started", "schema": "blut.run-ledger/v1", "run_uid": job,
+            "recipe": "r", "intent": "probe", "started_unix": 1,
+            "tenant": tenant, "identity": { "blut_job_id": job },
+        });
+        std::fs::write(&self.stores.run_ledger, format!("{line}\n")).unwrap();
+    }
+
+    fn add_url_root(&self, prefix: &str) {
+        crate::custody::roots::add(
+            &self.registry(),
+            crate::custody::roots::RootKind::Url,
+            prefix,
+            None,
         )
         .unwrap();
     }
@@ -940,4 +1007,1094 @@ fn a_scope_without_a_job_directory_owns_nothing() {
             .unwrap(),
         Answer::Withheld(ReasonCode::UnknownPath)
     );
+}
+
+// ── review fixes (AL-P*, AL-G*) ──────────────────────────────────────
+
+/// A job that read nothing launched Open, then spawned a sub-plan whose
+/// runtime inputs name `read` at leaf `/0/data`: its `spawn-1.json`.
+fn spawn(w: &World, job: &str, value: serde_json::Value, read: Read) {
+    let mut inputs = LaunchInputs::default();
+    inputs.push(Origin::Spawn { seq: 1 }, value);
+    let mut leaves = std::collections::BTreeMap::new();
+    leaves.insert(
+        "/0/data".to_string(),
+        crate::custody::LeafClass::Reads { reads: vec![read] },
+    );
+    let seq = crate::custody::record::write_runtime_inputs(
+        &w.job_dir(job),
+        crate::custody::record::RuntimeInputs::Spawn,
+        &inputs,
+        &leaves,
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+}
+
+/// The spawn gate's tightening of `job` for its first spawn.
+fn tighten(w: &World, job: &str, code: ReasonCode) {
+    append_log(
+        &w.job_dir(job),
+        &LogEntry::Tightened {
+            at_unix: 2,
+            cause: crate::custody::Cause::Spawn { seq: 1 },
+            reasons: vec![Reason {
+                code,
+                origin: Some(Origin::Spawn { seq: 1 }),
+                pointer: "/0/data".into(),
+            }],
+        },
+    )
+    .unwrap();
+}
+
+/// The reasons of the last `Rejudged` entry in the log of `job`.
+fn last_rejudged(w: &World, job: &str) -> (VerdictWord, Vec<Reason>) {
+    match read_log(&w.job_dir(job)).unwrap().last() {
+        Some(LogEntry::Rejudged {
+            verdict, reasons, ..
+        }) => (*verdict, reasons.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// AL-P1: the records-only judge `blut export rejudge` runs cannot tell
+/// whether a runtime tightening's cause is gone, so it keeps the job
+/// Restricted with the log's reasons, and the job stays withheld.
+#[test]
+fn a_rejudge_by_the_records_only_judge_keeps_a_runtime_tightening() {
+    let w = World::new();
+    let id = job(1);
+    w.open_job(&id);
+    let elsewhere = w.file("scratch/notes.txt", "n");
+    spawn(
+        &w,
+        &id,
+        serde_json::json!({"data": elsewhere}),
+        Read::Path {
+            value: elsewhere.clone(),
+            stat: None,
+        },
+    );
+    tighten(&w, &id, ReasonCode::UnknownPath);
+    assert!(!w.allows_job(&id));
+    let after = crate::custody::attest::rejudge(
+        &w.stores,
+        &id,
+        "owner",
+        &mut crate::custody::attest::recorded_judge,
+    )
+    .unwrap();
+    assert_eq!(after, VerdictWord::Restricted);
+    assert!(!w.allows_job(&id), "{:?}", w.reasons(&id));
+    let (verdict, reasons) = last_rejudged(&w, &id);
+    assert_eq!(verdict, VerdictWord::Restricted);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.code == ReasonCode::UnknownPath && r.pointer == "/log/0/0/data"),
+        "{reasons:?}"
+    );
+    // Rerunning it does not wear the tightening off.
+    crate::custody::attest::rejudge(
+        &w.stores,
+        &id,
+        "owner",
+        &mut crate::custody::attest::recorded_judge,
+    )
+    .unwrap();
+    assert!(!w.allows_job(&id));
+}
+
+/// AL-P1: a rejudge reruns its judge over the runtime additions too, and
+/// revalidates the reads they name: a spawn that read what is clinical now
+/// keeps the job Restricted even when the judge finds it Open, and the
+/// export withholds it for that read. A stray file among the runtime
+/// additions refuses the rejudge, and writes nothing.
+#[test]
+fn a_rejudge_and_an_export_revalidate_the_reads_of_runtime_additions() {
+    let w = World::new();
+    let ward_file = w.file("ward/x.edf", "x");
+    let ward = ward_file.parent().unwrap().to_path_buf();
+    let id = job(1);
+    w.open_job(&id);
+    spawn(
+        &w,
+        &id,
+        serde_json::json!({"data": ward_file}),
+        Read::Path {
+            value: ward_file.clone(),
+            stat: None,
+        },
+    );
+    assert!(w.allows_job(&id), "{:?}", w.reasons(&id));
+    w.record("ward", &h('2'), &ward, 1, Some(r#"{"clinical":true}"#));
+    let pointer = "/runtime/spawn-1/0/data/reads/0";
+    assert!(!w.allows_job(&id));
+    assert!(
+        w.reasons(&id)
+            .iter()
+            .any(|r| r.code == ReasonCode::RestrictedRecord && r.pointer == pointer),
+        "{:?}",
+        w.reasons(&id)
+    );
+    let mut saw_spawn = false;
+    let mut judge = |r: &crate::custody::attest::Rejudging<'_>| {
+        saw_spawn |= r
+            .inputs
+            .values
+            .iter()
+            .any(|(origin, _)| *origin == Origin::Spawn { seq: 1 });
+        open_judge(r)
+    };
+    let after = crate::custody::attest::rejudge(&w.stores, &id, "owner", &mut judge).unwrap();
+    assert!(saw_spawn, "the judge reran over the spawn's inputs");
+    assert_eq!(after, VerdictWord::Restricted);
+    let (_, reasons) = last_rejudged(&w, &id);
+    assert!(reasons.iter().any(|r| r.pointer == pointer), "{reasons:?}");
+
+    let stray = w
+        .job_dir(&id)
+        .join(crate::custody::CUSTODY_INPUTS_DIR)
+        .join("notes.txt");
+    std::fs::write(&stray, "x").unwrap();
+    let log = read_log(&w.job_dir(&id)).unwrap();
+    assert!(crate::custody::attest::rejudge(&w.stores, &id, "owner", &mut open_judge).is_err());
+    assert_eq!(read_log(&w.job_dir(&id)).unwrap(), log, "nothing written");
+    assert!(
+        w.reasons(&id)
+            .iter()
+            .any(|r| r.code == ReasonCode::Store && r.pointer == "/runtime")
+    );
+}
+
+/// AL-P2: a URL read that climbs out of its open prefix (`..`, `%2e%2e`)
+/// is no URL under it, at launch or at export.
+#[test]
+fn a_url_that_climbs_out_of_its_open_prefix_is_withheld() {
+    use crate::custody::{Answer, Authorities};
+    let w = World::new();
+    let prefix = "https://data.example.org/open";
+    w.add_url_root(prefix);
+    for (n, url) in [
+        "https://data.example.org/open/../clinical/rec.edf",
+        "https://data.example.org/open/%2e%2e/clinical/rec.edf",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            w.boundary().url(url).unwrap(),
+            Answer::Withheld(ReasonCode::UnknownRemote),
+            "{url}"
+        );
+        let id = job(n as u32 + 1);
+        w.launch(
+            &id,
+            Verdict::Open,
+            vec![Grant::Url(prefix.into())],
+            vec![Read::Url { value: url.into() }],
+            serde_json::json!({"data": url}),
+        );
+        assert!(!w.allows_job(&id), "{url}");
+    }
+    assert_eq!(
+        w.boundary()
+            .url("https://DATA.example.org/open/rec.edf")
+            .unwrap(),
+        Answer::Open(Grant::Url(prefix.into()))
+    );
+}
+
+/// The regression the env digest made: an Open job handed a URL through
+/// the environment keeps it only as `sha256:<hex>` (§5.2). It stays allowed
+/// while its URL grants hold, from its directory and from the mirror once
+/// pruned, and a full sweep leaves it; a removed prefix withholds it.
+#[test]
+fn an_environment_url_under_a_declared_prefix_stays_allowed() {
+    let w = World::new();
+    let prefix = "https://data.example.org/open";
+    w.add_url_root(prefix);
+    let url = "https://data.example.org/open/rec.edf";
+    let mut inputs = LaunchInputs::default();
+    inputs.push(Origin::RecipeArgs, serde_json::json!({}));
+    inputs.push(
+        Origin::Env {
+            name: "DATA_URL".into(),
+        },
+        serde_json::json!(url),
+    );
+    let mut leaves = std::collections::BTreeMap::new();
+    leaves.insert(
+        "/1".to_string(),
+        crate::custody::LeafClass::Reads {
+            reads: vec![Read::Url { value: url.into() }],
+        },
+    );
+    let (kept, pruned) = (job(1), job(2));
+    for id in [&kept, &pruned] {
+        w.launch_judged(
+            id,
+            DEV,
+            &inputs,
+            Judgement {
+                verdict: Verdict::Open,
+                grants: vec![Grant::Url(prefix.into())],
+                reads: vec![Read::Url { value: url.into() }],
+                leaves: leaves.clone(),
+            },
+        );
+    }
+    let stored =
+        std::fs::read_to_string(w.job_dir(&kept).join(crate::custody::CUSTODY_RECORD)).unwrap();
+    assert!(!stored.contains(url), "the URL is kept as its digest");
+    w.ingest_and_prune(&pruned);
+    for id in [&kept, &pruned] {
+        assert!(w.allows_job(id), "{id}: {:?}", w.reasons(id));
+    }
+    let swept = crate::custody::sweep::sweep(&w.stores, crate::custody::sweep::Mode::Full).unwrap();
+    assert!(swept.revoked.is_empty(), "{swept:?}");
+    crate::custody::roots::remove(&w.registry(), crate::custody::roots::RootKind::Url, prefix)
+        .unwrap();
+    for id in [&kept, &pruned] {
+        assert!(!w.allows_job(id), "{id}");
+    }
+}
+
+/// The regression the hash grant's mirror made: a hash granted through no
+/// job (the bytes of an allowed record) mirrors an empty `job`, which the
+/// mirror rule does not read as a withheld job, so a pruned job stays
+/// allowed and a full sweep leaves it.
+#[test]
+fn a_hash_granted_through_no_job_stays_allowed_once_pruned() {
+    let w = World::new();
+    let corpus_path = w.file("corpus.jsonl", "{}\n");
+    w.record("corpus", &h('c'), &corpus_path, 1, None);
+    let id = job(1);
+    w.launch(
+        &id,
+        Verdict::Open,
+        vec![Grant::Hash {
+            h: h('c'),
+            via_job: String::new(),
+        }],
+        vec![Read::Hash { value: h('c') }],
+        serde_json::json!({"data": h('c')}),
+    );
+    assert!(w.allows_job(&id), "{:?}", w.reasons(&id));
+    w.ingest_and_prune(&id);
+    assert!(w.allows_job(&id), "{:?}", w.reasons(&id));
+    let swept = crate::custody::sweep::sweep(&w.stores, crate::custody::sweep::Mode::Full).unwrap();
+    assert!(swept.revoked.is_empty(), "{swept:?}");
+    assert!(w.allows_job(&id));
+}
+
+/// AL-P4: the name rule reads each string of the inputs as it was given,
+/// not their JSON text: a name after a newline or a tab, a key, or one
+/// spelled with a percent escape is found, as one after `; ` always was.
+#[test]
+fn the_sweep_finds_a_withheld_name_however_the_inputs_spell_it() {
+    use crate::custody::sweep::{Mode, migrate, sweep};
+    let w = World::new();
+    let spelled = [
+        serde_json::json!({"note": "first line\nWardname next"}),
+        serde_json::json!({"note": "first\tWardname"}),
+        serde_json::json!({"note": "first; Wardname"}),
+        serde_json::json!({"Wardname": 1}),
+        serde_json::json!({"url": "https://h/x?q=%57ardname"}),
+    ];
+    let mut named = Vec::new();
+    for (n, args) in spelled.into_iter().enumerate() {
+        let id = job(n as u32 + 1);
+        w.launch(&id, Verdict::Open, vec![], vec![], args);
+        named.push(id);
+    }
+    let unrelated = job(9);
+    w.launch(
+        &unrelated,
+        Verdict::Open,
+        vec![],
+        vec![],
+        serde_json::json!({"note": "nWardnames"}),
+    );
+    assert!(migrate(&w.stores).unwrap().swept.validated);
+    let ward = w.file("ward/x.edf", "x");
+    w.raw_registry_write(
+        "INSERT INTO datasets (id, name, kind, source_path, sha256, n_examples, n_tokens, \
+         created_at, metadata) VALUES ('id-ward', 'wardname', 'edf', ?1, ?2, 1, NULL, 2, \
+         '{\"clinical\":true}')",
+        [ward.to_str().unwrap(), h('e').as_str()],
+    );
+    let mut revoked = sweep(&w.stores, Mode::Quick).unwrap().revoked;
+    revoked.sort();
+    assert_eq!(revoked, named);
+    assert!(w.allows_job(&unrelated));
+}
+
+/// AL-P6: an Open job whose custody inputs cannot be checked for a newly
+/// withheld name is revoked, not skipped: a stray file among its runtime
+/// additions, or a pruned directory whose inputs ingest never mirrored. A
+/// pruned job whose inputs ingest mirrored is checked from the mirror.
+#[test]
+fn the_sweep_revokes_a_job_whose_inputs_it_cannot_check() {
+    use crate::custody::sweep::{Mode, migrate, sweep};
+    let w = World::new();
+    let (stray, unmirrored, mirrored_named, mirrored_clean, readable) =
+        (job(1), job(2), job(3), job(4), job(5));
+    for id in [&stray, &unmirrored, &readable] {
+        w.open_job(id);
+    }
+    w.launch(
+        &mirrored_named,
+        Verdict::Open,
+        vec![],
+        vec![],
+        serde_json::json!({"note": "train on\nWardname"}),
+    );
+    w.launch(
+        &mirrored_clean,
+        Verdict::Open,
+        vec![],
+        vec![],
+        serde_json::json!({"note": "nothing"}),
+    );
+    w.ingest_and_prune(&mirrored_named);
+    w.ingest_and_prune(&mirrored_clean);
+    w.prune(&unmirrored);
+    assert!(migrate(&w.stores).unwrap().swept.validated);
+    for id in [
+        &stray,
+        &unmirrored,
+        &mirrored_named,
+        &mirrored_clean,
+        &readable,
+    ] {
+        assert!(w.allows_job(id), "{id}: {:?}", w.reasons(id));
+    }
+    let inputs_dir = w.job_dir(&stray).join(crate::custody::CUSTODY_INPUTS_DIR);
+    std::fs::create_dir_all(&inputs_dir).unwrap();
+    std::fs::write(inputs_dir.join("spawn-x.json"), "{}").unwrap();
+    let ward = w.file("ward/x.edf", "x");
+    w.raw_registry_write(
+        "INSERT INTO datasets (id, name, kind, source_path, sha256, n_examples, n_tokens, \
+         created_at, metadata) VALUES ('id-ward', 'wardname', 'edf', ?1, ?2, 1, NULL, 2, \
+         '{\"clinical\":true}')",
+        [ward.to_str().unwrap(), h('e').as_str()],
+    );
+    let swept = sweep(&w.stores, Mode::Quick).unwrap();
+    let mut revoked = swept.revoked.clone();
+    revoked.sort();
+    assert_eq!(
+        revoked,
+        [stray, unmirrored, mirrored_named.clone()],
+        "{swept:?}"
+    );
+    assert!(swept.validated);
+    assert!(w.allows_job(&mirrored_clean));
+    assert!(w.allows_job(&readable));
+    assert!(!w.allows_job(&mirrored_named));
+}
+
+/// AL-P5, G8: the quick sweep follows what a change reaches beyond the
+/// rows it names: (a) a record re-judged by a change inside it, which a job
+/// read by handle; (b) an artifact whose file is newly registered clinical
+/// elsewhere, which a job consumed as an edge input; (c) the output of a
+/// job a runtime gate tightened, which another consumed. A binding, which
+/// it cannot map, makes the sweep full.
+#[test]
+fn the_quick_sweep_follows_records_artifacts_and_tightened_jobs() {
+    use crate::custody::sweep::{Mode, migrate, sweep};
+    let w = World::new();
+    // (a)
+    let beside = w.file("site/open.txt", "open");
+    let site = beside.parent().unwrap().to_path_buf();
+    let site_record = w.record("site", &h('1'), &site, 1, None);
+    let by_handle = job(1);
+    w.launch(
+        &by_handle,
+        Verdict::Open,
+        vec![Grant::Record {
+            id: site_record.id.clone(),
+            sha256: h('1'),
+        }],
+        vec![Read::Record {
+            value: site_record.id.clone(),
+        }],
+        serde_json::json!({"data": "dataset://site@v1"}),
+    );
+    // (b)
+    let producer = job(2);
+    w.open_job(&producer);
+    let file_sha = h('f');
+    w.art(&producer, 0, &h('a'), Some(&[&file_sha]));
+    let consumer = job(3);
+    w.open_job(&consumer);
+    w.edge(&consumer, &h('a'), &h('b'));
+    w.art(&consumer, 1, &h('b'), Some(&[]));
+    // (c)
+    let upstream = job(4);
+    w.open_job(&upstream);
+    w.art(&upstream, 0, &h('c'), Some(&[]));
+    let downstream = job(5);
+    w.open_job(&downstream);
+    w.edge(&downstream, &h('c'), &h('d'));
+    w.art(&downstream, 1, &h('d'), Some(&[]));
+    let unrelated = job(6);
+    w.open_job(&unrelated);
+    let first = migrate(&w.stores).unwrap();
+    assert!(first.swept.revoked.is_empty(), "{first:?}");
+    for id in [&by_handle, &consumer, &downstream] {
+        assert!(w.allows_job(id), "{id}: {:?}", w.reasons(id));
+    }
+
+    let ward = w.file("site/ward/x.edf", "x");
+    w.raw_registry_write(
+        "INSERT INTO datasets (id, name, kind, source_path, sha256, n_examples, n_tokens, \
+         created_at, metadata) VALUES ('id-ward', 'ward', 'dir', ?1, ?2, 1, NULL, 2, \
+         '{\"clinical\":true}')",
+        [ward.parent().unwrap().to_str().unwrap(), h('2').as_str()],
+    );
+    let copy = w.file("elsewhere/model.bin", "m");
+    w.raw_registry_write(
+        "INSERT INTO datasets (id, name, kind, source_path, sha256, n_examples, n_tokens, \
+         created_at, metadata) VALUES ('id-copy', 'copy', 'bin', ?1, ?2, 1, NULL, 3, \
+         '{\"clinical\":true}')",
+        [copy.to_str().unwrap(), file_sha.as_str()],
+    );
+    tighten(&w, &upstream, ReasonCode::UnknownPath);
+    let swept = sweep(&w.stores, Mode::Quick).unwrap();
+    assert!(!swept.full && swept.validated, "{swept:?}");
+    let mut revoked = swept.revoked.clone();
+    revoked.sort();
+    assert_eq!(
+        revoked,
+        [
+            by_handle.clone(),
+            consumer.clone(),
+            upstream,
+            downstream.clone()
+        ],
+        "{swept:?}"
+    );
+    for id in [&by_handle, &consumer, &downstream] {
+        assert!(!w.allows_job(id), "{id}");
+    }
+    assert!(w.allows_job(&unrelated));
+
+    w.pin("clinical/icu", &h('9'), "id-x", true);
+    let swept = sweep(&w.stores, Mode::Quick).unwrap();
+    assert!(swept.full && swept.validated, "{swept:?}");
+}
+
+/// AL-P7: a file record registered from a sha its caller computed, then
+/// rewritten before the write, is no record grant for a launch: the stat
+/// cache holds no identity for it, and the live bytes are hashed again.
+#[test]
+fn a_file_rewritten_after_it_was_hashed_is_drifted_at_launch() {
+    use crate::custody::{Answer, Authorities};
+    let w = World::new();
+    let path = w.file("corpus/rec.jsonl", "{\"a\":1}\n");
+    let sha = crate::datasets_db::compute_file_sha256(&path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, "{\"b\":2}\n").unwrap();
+    w.record("rec", &sha, &path, 1, None);
+    assert_eq!(
+        w.boundary().path(&path, &w.scope(&job(1))).unwrap(),
+        Answer::Withheld(ReasonCode::Drifted)
+    );
+    let kept = w.file("corpus/kept.jsonl", "{\"c\":3}\n");
+    let kept_sha = crate::datasets_db::compute_file_sha256(&kept).unwrap();
+    let record = w.record("kept", &kept_sha, &kept, 1, None);
+    assert_eq!(
+        w.boundary().path(&kept, &w.scope(&job(1))).unwrap(),
+        Answer::Open(Grant::Record {
+            id: record.id,
+            sha256: kept_sha,
+        })
+    );
+}
+
+/// A clinical folder `ward7` under `root`, its file `rec.edf`, and a
+/// symlink `link` to it.
+#[cfg(unix)]
+fn linked_ward(w: &World) -> (PathBuf, PathBuf) {
+    let file = w.file("srv/ward7/rec.edf", "eeg");
+    let ward = file.parent().unwrap().to_path_buf();
+    w.file("srv/open/x.txt", "x");
+    w.record("ward7", &h('7'), &ward, 1, Some(r#"{"clinical":true}"#));
+    let link = w.dir.path().join("home/link");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&ward, &link).unwrap();
+    (ward, link)
+}
+
+/// AL-G1: a glob or `..` below a symlink into a clinical folder, or below a
+/// `..` that resolves into one, answers with the restriction it reaches,
+/// so the interim launch custody is Restricted.
+#[cfg(unix)]
+#[test]
+fn a_glob_or_dots_into_a_clinical_folder_restricts_a_launch() {
+    use crate::custody::{Answer, Authorities};
+    let w = World::new();
+    let (ward, link) = linked_ward(&w);
+    let b = w.boundary();
+    let scope = w.scope(&job(1));
+    assert_eq!(
+        b.write_target(&link, "*.edf", &scope).unwrap(),
+        Answer::Withheld(ReasonCode::RestrictedRecord)
+    );
+    let dotted = ward.parent().unwrap().join("open/../ward7");
+    assert_eq!(
+        b.write_target(&dotted, "x*.edf", &scope).unwrap(),
+        Answer::Withheld(ReasonCode::RestrictedRecord)
+    );
+    assert_eq!(
+        b.path(&dotted.join("rec.edf"), &scope).unwrap(),
+        Answer::Withheld(ReasonCode::RestrictedRecord)
+    );
+    for data in [
+        format!("{}/*.edf", link.display()),
+        format!("{}/x*.edf", dotted.display()),
+    ] {
+        assert!(
+            b.launch_restricted(&serde_json::json!({ "data": data }))
+                .unwrap(),
+            "{data}"
+        );
+    }
+    let open = ward.parent().unwrap().join("open");
+    assert!(
+        !b.launch_restricted(&serde_json::json!({ "data": format!("{}/*.txt", open.display()) }))
+            .unwrap()
+    );
+}
+
+/// AL-G4: bytes that are a clinical record and also unknown (a cache hit
+/// is their only producer) answer with the restriction, which every
+/// reader of the answer treats as one.
+#[test]
+fn unknown_bytes_that_are_a_clinical_record_answer_with_the_restriction() {
+    use crate::custody::{Answer, Authorities};
+    let w = World::new();
+    let reuser = job(1);
+    w.open_job(&reuser);
+    let file_sha = h('f');
+    w.art(&reuser, 0, &h('a'), Some(&[&file_sha]));
+    w.db.mark_artifact_reused(&reuser, 0, true).unwrap();
+    let ward = w.file("ward.edf", "w");
+    w.record("ward", &file_sha, &ward, 1, Some(r#"{"clinical":true}"#));
+    let b = w.boundary();
+    assert_eq!(
+        b.hash(&h('a')).unwrap(),
+        Answer::Withheld(ReasonCode::RestrictedRecord)
+    );
+    assert!(
+        b.launch_restricted(&serde_json::json!({ "ckpt": h('a') }))
+            .unwrap()
+    );
+}
+
+/// A record registered through a symlinked folder, before its own folder
+/// exists, is found at its real path: a write below either spelling of it
+/// is withheld, not granted by the open root it lies in.
+#[cfg(unix)]
+#[test]
+fn a_write_into_a_record_registered_through_a_symlink_is_withheld() {
+    use crate::custody::{Answer, Authorities};
+    let w = World::new();
+    let real = w
+        .file("x/real/keep.txt", "k")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let link = w.dir.path().join("x/link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    w.add_root(&real);
+    w.record(
+        "ward7",
+        &h('7'),
+        &link.join("ward7"),
+        1,
+        Some(r#"{"clinical":true}"#),
+    );
+    let b = w.boundary();
+    let scope = w.scope(&job(1));
+    for ancestor in [&link, &real] {
+        assert_eq!(
+            b.write_target(ancestor, "ward7/out.edf", &scope).unwrap(),
+            Answer::Withheld(ReasonCode::RestrictedRecord),
+            "{}",
+            ancestor.display()
+        );
+    }
+    assert_eq!(
+        b.write_target(&real, "other/out.edf", &scope).unwrap(),
+        Answer::Open(Grant::Root(real.clone()))
+    );
+}
+
+// ── the predicate's earlier coverage, ported to v2 records ───────────
+
+/// Two jobs, each of which made its output from the other's: a cycle,
+/// which withholds both and their outputs.
+#[test]
+fn a_cycle_withholds() {
+    let w = World::new();
+    let (one, two) = (job(1), job(2));
+    w.open_job(&one);
+    w.open_job(&two);
+    w.art(&one, 0, &h('a'), Some(&[]));
+    w.art(&two, 0, &h('b'), Some(&[]));
+    w.edge(&one, &h('b'), &h('a'));
+    w.edge(&two, &h('a'), &h('b'));
+    assert!(!w.allows_hash(&h('a')));
+    assert!(!w.allows_hash(&h('b')));
+    assert!(!w.allows_job(&one));
+    assert!(!w.allows_job(&two));
+}
+
+/// A job reads its own outputs (one stage's output is the next stage's
+/// input): that is no cycle. Its own output that the registry restricts
+/// withholds it.
+#[test]
+fn a_job_reading_its_own_outputs_is_allowed() {
+    let w = World::new();
+    let id = job(1);
+    w.open_job(&id);
+    w.art(&id, 0, &h('a'), Some(&[]));
+    w.art(&id, 1, &h('b'), Some(&[&h('f')]));
+    w.art(&id, 2, &h('c'), Some(&[]));
+    w.edge(&id, &h('a'), &h('b'));
+    w.edge(&id, &h('b'), &h('c'));
+    assert!(w.allows_job(&id), "{:?}", w.reasons(&id));
+    assert!(w.allows_hash(&h('c')));
+    let ward = w.file("ward.edf", "w");
+    w.record("ward", &h('f'), &ward, 1, Some(r#"{"clinical":true}"#));
+    assert!(!w.allows_hash(&h('b')));
+}
+
+/// The tenant rule: a label is open only when it parses canonically and
+/// names no restricted project.
+#[test]
+fn the_tenant_rule_is_canonical_and_fail_closed() {
+    for (label, ok) in [
+        ("", true),
+        ("default", true),
+        ("research/dev", true),
+        ("clinical", false),
+        ("Restricted/x", false),
+        ("a/b/c", false),
+        (" research", false),
+        ("research ", false),
+    ] {
+        assert_eq!(tenant_allowed(label), ok, "{label:?}");
+    }
+}
+
+/// J1: the run ledger's `RunStarted` tenant is a third source, which must
+/// agree with the record, the marker and the index.
+#[test]
+fn the_run_ledger_tenant_must_agree() {
+    let w = World::new();
+    let id = job(1);
+    w.open_job(&id);
+    w.art(&id, 0, &h('d'), Some(&[]));
+    assert!(
+        w.allows_job(&id),
+        "no ledger record: the other sources agree"
+    );
+    w.ledger(&id, "clinical/prod");
+    assert!(!w.allows_job(&id), "the run ledger says clinical");
+    assert!(!w.allows_hash(&h('d')));
+    w.ledger(&id, DEV);
+    assert!(w.allows_job(&id), "{:?}", w.reasons(&id));
+}
+
+/// J1: the index tenant and the marker must agree with the record.
+#[test]
+fn a_marker_or_index_tenant_that_disagrees_withholds() {
+    let w = World::new();
+    let by_marker = job(1);
+    w.open_job(&by_marker);
+    std::fs::write(w.job_dir(&by_marker).join("tenant"), "clinical/prod").unwrap();
+    assert!(!w.allows_job(&by_marker));
+    let by_index = job(2);
+    w.open_job(&by_index);
+    rusqlite::Connection::open(&w.stores.lineage)
+        .unwrap()
+        .execute(
+            "UPDATE runs SET tenant = 'clinical/prod' WHERE job_id = ?1",
+            [&by_index],
+        )
+        .unwrap();
+    assert!(!w.allows_job(&by_index));
+}
+
+/// D5: a job minted from the marker cutover on needs its tenant marker; a
+/// job minted before it falls back to the record and the index.
+#[test]
+fn a_job_minted_after_the_cutover_needs_a_marker() {
+    let w = World::new();
+    let (late, early) = (job(1), legacy(1));
+    for id in [&late, &early] {
+        w.open_job(id);
+        std::fs::remove_file(w.job_dir(id).join("tenant")).unwrap();
+    }
+    assert!(!w.allows_job(&late));
+    assert!(
+        w.reasons(&late)
+            .iter()
+            .any(|r| r.code == ReasonCode::Tenant && r.pointer == "/tenant")
+    );
+    assert!(w.allows_job(&early), "{:?}", w.reasons(&early));
+}
+
+/// D6: with no registry, a custody record that names a record refuses the
+/// whole view; one that names none does not.
+#[test]
+fn a_missing_registry_refuses_when_a_record_names_a_record() {
+    let w = World::new();
+    let id = job(1);
+    w.open_job(&id);
+    assert!(ExportBoundary::open(&w.db, &w.stores).is_ok());
+    let pinned = job(2);
+    w.launch(
+        &pinned,
+        Verdict::Open,
+        vec![Grant::Record {
+            id: "id-gone".into(),
+            sha256: h('1'),
+        }],
+        vec![Read::Record {
+            value: "id-gone".into(),
+        }],
+        serde_json::json!({}),
+    );
+    assert!(!w.stores.datasets.exists());
+    let error = ExportBoundary::open(&w.db, &w.stores).err().unwrap();
+    assert_eq!(error.to_string(), EXPORT_REFUSED);
+    w.registry();
+    assert!(ExportBoundary::open(&w.db, &w.stores).is_ok());
+}
+
+/// A registry that is not a database refuses every view.
+#[test]
+fn an_unreadable_registry_refuses() {
+    let w = World::new();
+    std::fs::write(&w.stores.datasets, b"this is not sqlite at all, not at all").unwrap();
+    let error = ExportBoundary::open(&w.db, &w.stores).err().unwrap();
+    assert_eq!(error.to_string(), EXPORT_REFUSED);
+}
+
+/// A model is allowed only in the one open tenant that registered it, and
+/// a model registered under a restricted tenant is withheld by name.
+#[test]
+fn a_model_is_allowed_only_in_its_own_tenant() {
+    let w = World::new();
+    let producer = job(1);
+    w.open_job(&producer);
+    w.art(&producer, 0, &h('b'), Some(&[]));
+    w.model(&h('b'), DEV);
+    let (b_hash, c_hash) = (h('b'), h('c'));
+    let b = w.boundary();
+    let model = |tenant: &str, hash: &str| b.allows(Subject::Model { tenant, hash }).unwrap();
+    assert!(model(DEV, &b_hash));
+    assert!(!model("default", &b_hash));
+    assert!(!model(DEV, &c_hash));
+    drop(b);
+    w.model(&h('c'), "clinical/prod");
+    let producer2 = job(2);
+    w.open_job(&producer2);
+    w.art(&producer2, 0, &h('c'), Some(&[]));
+    assert!(!w.allows_hash(&h('c')), "named under a restricted tenant");
+}
+
+/// D3: a binding of bytes into a restricted tenant withholds their name,
+/// but does not taint a job that read them.
+#[test]
+fn a_second_producer_withholds_by_name_but_does_not_taint() {
+    let w = World::new();
+    let open = job(1);
+    w.open_job(&open);
+    w.art(&open, 0, &h('a'), Some(&[]));
+    let clinical = job(2);
+    w.clinical_job(&clinical);
+    w.art(&clinical, 0, &h('a'), Some(&[]));
+    let verdict = w.boundary().hash_verdict(&h('a')).unwrap();
+    assert!(
+        !verdict.name_ok,
+        "every producer must be allowed to name it"
+    );
+    assert!(
+        !verdict.content_restricted,
+        "an allowed job computed it: content-open"
+    );
+    let reader = job(3);
+    w.open_job(&reader);
+    w.edge(&reader, &h('a'), &h('c'));
+    w.art(&reader, 1, &h('c'), Some(&[]));
+    assert!(w.allows_job(&reader), "{:?}", w.reasons(&reader));
+}
+
+/// D3: a pin of bytes into a restricted tenant withholds them by name
+/// only.
+#[test]
+fn a_pin_into_a_restricted_tenant_withholds_by_name_only() {
+    let w = World::new();
+    let producer = job(1);
+    w.open_job(&producer);
+    w.art(&producer, 0, &h('a'), Some(&[&h('f')]));
+    let file = w.file("pinned.jsonl", "p");
+    w.record("pinned", &h('f'), &file, 1, None);
+    w.pin("clinical/prod", &h('f'), "id-pinned", true);
+    let verdict = w.boundary().hash_verdict(&h('a')).unwrap();
+    assert!(!verdict.name_ok);
+    assert!(!verdict.content_restricted, "a pin does not taint");
+    assert!(w.allows_job(&producer));
+}
+
+/// Each spelling of restricted metadata counts, and metadata that does not
+/// parse withholds.
+#[test]
+fn every_restricted_metadata_spelling_counts() {
+    for (n, metadata) in [
+        r#"{"restricted":true}"#,
+        r#"{"tenant":"clinical/icu"}"#,
+        r#"{"restricted":"yes"}"#,
+        r#"{"clinical":null}"#,
+        "not json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w = World::new();
+        let path = w.file(&format!("r{n}.jsonl"), "r");
+        let record = w.record("rec", &h('5'), &path, 1, Some(metadata));
+        assert!(!w.record_allowed(&record), "{metadata}");
+        assert!(!w.allows_hash(&h('5')), "{metadata}");
+    }
+}
+
+/// A warm boundary answers as a cold one.
+#[test]
+fn a_memoized_boundary_answers_as_a_cold_one() {
+    let w = World::new();
+    let open = job(1);
+    w.open_job(&open);
+    w.art(&open, 0, &h('a'), Some(&[]));
+    let clinical = job(2);
+    w.clinical_job(&clinical);
+    w.art(&clinical, 0, &h('c'), Some(&[]));
+    w.edge(&clinical, &h('a'), &h('c'));
+    let ids = [
+        h('a'),
+        h('b'),
+        h('c'),
+        h('e'),
+        open.clone(),
+        clinical.clone(),
+    ];
+    let warm = w.boundary();
+    let answer = |b: &ExportBoundary<'_>, id: &str| {
+        if id.len() == 64 {
+            b.allows(Subject::Hash(id)).unwrap()
+        } else {
+            b.allows(Subject::Job(id)).unwrap()
+        }
+    };
+    let first: Vec<bool> = ids.iter().map(|i| answer(&warm, i)).collect();
+    let again: Vec<bool> = ids.iter().map(|i| answer(&warm, i)).collect();
+    let cold: Vec<bool> = ids.iter().map(|i| answer(&w.boundary(), i)).collect();
+    assert_eq!(first, again);
+    assert_eq!(first, cold);
+}
+
+/// The open directory `all` holds a clinical folder `ward` and an open
+/// folder `beside`; `ward-v2` is another record of the ward's path.
+struct Nested {
+    w: World,
+    all: PathBuf,
+    ward: PathBuf,
+    beside: PathBuf,
+    records: Vec<(crate::datasets_db::DatasetRecord, bool)>,
+}
+
+fn nested() -> Nested {
+    let w = World::new();
+    let x = w.file("eegall/ward7/x.edf", "eeg");
+    let y = w.file("eegall/open/y.edf", "eeg");
+    let ward = x.parent().unwrap().to_path_buf();
+    let beside = y.parent().unwrap().to_path_buf();
+    let all = ward.parent().unwrap().to_path_buf();
+    let mut records = Vec::new();
+    for (name, path, sha, metadata, allowed) in [
+        (
+            "eegall",
+            all.clone(),
+            '1',
+            Some(r#"{"modality":"eeg"}"#),
+            false,
+        ),
+        (
+            "ward7",
+            ward.clone(),
+            '2',
+            Some(r#"{"clinical":true}"#),
+            false,
+        ),
+        ("x", x.clone(), '3', None, false),
+        ("y", y.clone(), '4', None, true),
+        ("ward7-v2", ward.clone(), '6', None, false),
+    ] {
+        let record = w.record(name, &h(sha), &path, 1, metadata);
+        records.push((record, allowed));
+    }
+    Nested {
+        w,
+        all,
+        ward,
+        beside,
+        records,
+    }
+}
+
+/// A record is judged by the path rule: an open directory that holds a
+/// clinical record, an open record inside a clinical directory and another
+/// record of the clinical directory are withheld, names and bytes, and a
+/// job that read them is withheld; the open record beside them is allowed.
+#[test]
+fn a_record_at_inside_or_around_a_restricted_record_is_withheld() {
+    let n = nested();
+    let b = n.w.boundary();
+    for (record, allowed) in &n.records {
+        assert_eq!(
+            b.allows(Subject::Dataset(record)).unwrap(),
+            *allowed,
+            "{}",
+            record.name
+        );
+    }
+    for (sha, allowed) in [
+        ('1', false),
+        ('2', false),
+        ('3', false),
+        ('4', true),
+        ('6', false),
+    ] {
+        assert_eq!(b.allows(Subject::Hash(&h(sha))).unwrap(), allowed, "{sha}");
+    }
+    drop(b);
+    for (n_job, (path, allowed)) in [
+        (&n.all, false),
+        (&n.ward, false),
+        (&n.ward.join("x.edf"), false),
+        (&n.beside, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = job(n_job as u32 + 1);
+        n.w.launch(
+            &id,
+            Verdict::Open,
+            vec![],
+            vec![Read::Path {
+                value: path.clone(),
+                stat: None,
+            }],
+            serde_json::json!({ "data": path }),
+        );
+        assert_eq!(n.w.allows_job(&id), allowed, "{}", path.display());
+    }
+}
+
+/// Clinical bytes under another name and path are clinical data: a copy
+/// of the clinical directory's bytes, of a file inside it, and of the open
+/// directory that holds it are withheld; an open file inside that last copy
+/// stays allowed, as only bytes that are restricted whole restrict what
+/// lies inside them.
+#[test]
+fn the_bytes_of_a_restricted_record_are_restricted_under_any_path() {
+    let n = nested();
+    let mut records = Vec::new();
+    for (name, rel, sha, allowed) in [
+        ("ward-copy", "copies/ward.edf", '2', false),
+        ("x-copy", "copies/x.edf", '3', false),
+        ("all-copy", "copies/all/held.edf", '1', false),
+        ("z", "copies/all/open/z.edf", '5', true),
+    ] {
+        let path = n.w.file(rel, "eeg");
+        let path = if name == "all-copy" {
+            path.parent().unwrap().to_path_buf()
+        } else {
+            path
+        };
+        let record =
+            n.w.record(name, &h(sha), &path, 1, Some(r#"{"modality":"eeg"}"#));
+        records.push((record, allowed));
+    }
+    let b = n.w.boundary();
+    for (record, allowed) in &records {
+        assert_eq!(
+            b.allows(Subject::Dataset(record)).unwrap(),
+            *allowed,
+            "{}",
+            record.name
+        );
+    }
+}
+
+/// A read at or around the job directories (the folder that holds them,
+/// the data directory) reads every job directory: withheld when one is a
+/// withheld job's, as a read inside it is. A job beside it is not.
+#[test]
+fn a_read_at_or_around_the_job_directories_reads_every_run_in_them() {
+    for around in [false, true] {
+        let w = World::new();
+        let read = if around {
+            w.dir.path().to_path_buf()
+        } else {
+            w.stores.jobs.clone()
+        };
+        let (reader, quiet) = (job(1), job(2));
+        w.launch(
+            &reader,
+            Verdict::Open,
+            vec![],
+            vec![Read::Path {
+                value: read.clone(),
+                stat: None,
+            }],
+            serde_json::json!({ "data": read }),
+        );
+        w.open_job(&quiet);
+        assert!(w.allows_job(&reader), "{:?}", w.reasons(&reader));
+        let clinical = job(3);
+        w.clinical_job(&clinical);
+        assert!(!w.allows_job(&reader), "{}", read.display());
+        assert!(w.allows_job(&quiet));
+    }
+}
+
+/// A restricted record inside a job's artifact directory restricts the
+/// artifact, and withholds a job that consumed it.
+#[test]
+fn a_record_inside_an_artifact_directory_restricts_it() {
+    let w = World::new();
+    let producer = job(1);
+    w.open_job(&producer);
+    w.art(&producer, 5, &h('d'), Some(&[]));
+    let consumer = job(2);
+    w.open_job(&consumer);
+    w.edge(&consumer, &h('d'), &h('b'));
+    w.art(&consumer, 1, &h('b'), Some(&[]));
+    assert!(w.allows_hash(&h('d')));
+    let data = w.file(
+        &format!("train-jobs/{producer}/stages/5-train/icu.edf"),
+        "eeg",
+    );
+    w.record("icu", &h('7'), &data, 1, Some(r#"{"clinical":true}"#));
+    let verdict = w.boundary().hash_verdict(&h('d')).unwrap();
+    assert!(!verdict.name_ok && verdict.content_restricted);
+    assert!(!w.allows_job(&consumer), "J6");
 }

@@ -15,22 +15,17 @@ use rusqlite::{Connection, params};
 
 use crate::error::{Result, TrainError};
 
-/// The built-in open roots: the system's own software, and the folder the
-/// running binary is installed in. Each also as it resolves.
+/// The built-in open roots: the system's own software. The folder a blut
+/// binary runs from is not one: it differs between the CLI and blut-web,
+/// and may be a download folder or `/tmp` holding anything. The owner
+/// declares blut's install prefix with `blut export open-root add`.
 const BUILTIN: [&str; 6] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/nix/store"];
 
-/// [`BUILTIN`] and the running binary's folder, each as written and
-/// canonical.
+/// [`BUILTIN`], each as written and canonical: the same in every process.
 pub(crate) fn builtin_roots() -> &'static [PathBuf] {
     static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     ROOTS.get_or_init(|| {
         let mut roots: Vec<PathBuf> = BUILTIN.iter().map(PathBuf::from).collect();
-        if let Some(dir) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        {
-            roots.push(dir);
-        }
         let resolved: Vec<PathBuf> = roots
             .iter()
             .filter_map(|root| std::fs::canonicalize(root).ok())
@@ -72,29 +67,95 @@ pub struct OpenRoot {
     pub builtin: bool,
 }
 
-/// Whether `url` lies under the declared prefix `prefix`: it is the prefix,
-/// or continues it at a boundary (`/`, `?`, `#`, or the prefix ends in
-/// `/`). Scheme and host compare without case.
-pub(crate) fn url_under(url: &str, prefix: &str) -> bool {
-    let fold = |text: &str| -> String {
-        match text.split_once("://") {
-            Some((scheme, rest)) => {
-                let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-                format!(
-                    "{}://{}{path}",
-                    scheme.to_ascii_lowercase(),
-                    host.to_ascii_lowercase()
-                )
-            }
-            None => text.to_string(),
-        }
-    };
-    let (url, prefix) = (fold(url), fold(prefix));
-    if url == prefix {
-        return true;
+/// A URL taken apart for a prefix match: its scheme and authority,
+/// lowercase, and its path's segments, each percent-decoded. `None` when it
+/// cannot be compared safely: no `scheme://authority`, a user part (`@`),
+/// a backslash, a control character or a space anywhere, a `.` or `..`
+/// segment (raw or percent-encoded), an encoded `/` or `\` in a segment,
+/// an empty segment, or a bad percent escape.
+struct UrlParts {
+    origin: String,
+    segments: Vec<String>,
+}
+
+fn url_parts(text: &str) -> Option<UrlParts> {
+    if text
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
     }
-    url.strip_prefix(&prefix)
-        .is_some_and(|rest| prefix.ends_with('/') || rest.starts_with(['/', '?', '#']))
+    let (scheme, rest) = text.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let mut segments = Vec::new();
+    let body = path.strip_prefix('/').unwrap_or(path);
+    for raw in body.split('/') {
+        let segment = percent_decode(raw)?;
+        if segment == "." || segment == ".." || segment.contains(['/', '\\']) {
+            return None;
+        }
+        segments.push(segment);
+    }
+    // A path that ends in `/` (or is empty) ends in an empty segment.
+    if body.is_empty() || body.ends_with('/') {
+        segments.pop();
+    }
+    if segments.iter().any(String::is_empty) {
+        return None;
+    }
+    Some(UrlParts {
+        origin: format!(
+            "{}://{}",
+            scheme.to_ascii_lowercase(),
+            authority.to_ascii_lowercase()
+        ),
+        segments,
+    })
+}
+
+/// `text` with each `%XX` decoded; `None` for a bad escape or bytes that
+/// are not UTF-8.
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether `url` lies under the declared prefix `prefix`: same scheme and
+/// authority (without case), and the prefix's path segments begin the
+/// URL's, compared decoded. A URL that cannot be compared safely
+/// ([`UrlParts`]: `..` or `%2e%2e` segments, a user part, a backslash) lies
+/// under no prefix. The query and fragment are not compared.
+pub(crate) fn url_under(url: &str, prefix: &str) -> bool {
+    let (Some(url), Some(prefix)) = (url_parts(url), url_parts(prefix)) else {
+        return false;
+    };
+    url.origin == prefix.origin
+        && url.segments.len() >= prefix.segments.len()
+        && url.segments[..prefix.segments.len()] == prefix.segments[..]
 }
 
 /// `value` as an open root of `kind`, or why it cannot be one: a path must
@@ -133,17 +194,11 @@ pub(crate) fn normalize(kind: RootKind, value: &str, protected: &[PathBuf]) -> R
                 .ok_or_else(|| TrainError::other("open root: the path is not UTF-8"))
         }
         RootKind::Url => {
-            let ok = value.split_once("://").is_some_and(|(scheme, rest)| {
-                !scheme.is_empty()
-                    && scheme
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-                    && !rest.is_empty()
-                    && !rest.starts_with('/')
-            }) && !value.chars().any(char::is_control);
-            if !ok {
+            let plain = value.find(['?', '#']).is_none();
+            if !plain || url_parts(value).is_none() {
                 return Err(TrainError::other(format!(
-                    "open root {value}: give a URL with a scheme and a host"
+                    "open root {value}: give a URL with a scheme and a host, and no user part, \
+                     `.` or `..` segment, encoded slash, backslash, query or fragment"
                 )));
             }
             Ok(value.to_string())
@@ -254,6 +309,68 @@ mod tests {
             "https://data.example.org"
         ));
         assert!(url_under("https://h/a/b", "https://h/a/"));
+    }
+
+    /// AL-P2: a URL that climbs out of the prefix, raw or percent-encoded,
+    /// or hides another host behind a user part or a backslash, lies under
+    /// no prefix; a prefix must say plainly what it opens.
+    #[test]
+    fn a_url_that_climbs_out_of_its_prefix_lies_under_none() {
+        let open = "https://data.example.org/open";
+        for url in [
+            "https://data.example.org/open/../clinical/rec.edf",
+            "https://data.example.org/open/%2e%2e/clinical/rec.edf",
+            "https://data.example.org/open/%2E%2e/clinical/rec.edf",
+            "https://data.example.org/open/./x/../../clinical",
+            "https://data.example.org/open/..%2fclinical/rec.edf",
+            "https://data.example.org/open%2f..%2fclinical/rec.edf",
+            "https://data.example.org/open\\..\\clinical/rec.edf",
+            "https://data.example.org@evil.example/open/x",
+            "https://data.example.org/open//x",
+            "https://data.example.org/open/%zz",
+            "https://data.example.org/open/a b",
+        ] {
+            assert!(!url_under(url, open), "{url}");
+        }
+        assert!(url_under("https://data.example.org/open/%61.edf", open));
+        let protected: [PathBuf; 0] = [];
+        for prefix in [
+            "https://data.example.org/open/..",
+            "https://data.example.org/%2e%2e/open",
+            "https://user@data.example.org/open",
+            "https://data.example.org/open?x=1",
+            "https://data.example.org/open#x",
+            "https://data.example.org/open%2fclinical",
+        ] {
+            assert!(
+                normalize(RootKind::Url, prefix, &protected).is_err(),
+                "{prefix}"
+            );
+        }
+    }
+
+    /// AL-P3: the folder a blut binary runs from is no open root, so a file
+    /// beside it (a download folder, `/tmp`) is judged as any other, and
+    /// the CLI and blut-web agree.
+    #[test]
+    fn the_folder_of_the_running_binary_is_no_builtin_root() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let canonical = std::fs::canonicalize(dir).unwrap();
+        assert!(
+            !builtin_roots()
+                .iter()
+                .any(|root| dir.starts_with(root) || canonical.starts_with(root)),
+            "{} lies in a built-in root",
+            dir.display()
+        );
+        let expected: Vec<PathBuf> = BUILTIN.iter().map(PathBuf::from).collect();
+        assert!(builtin_roots().iter().all(|root| {
+            expected.contains(root)
+                || expected
+                    .iter()
+                    .any(|b| std::fs::canonicalize(b).ok().as_ref() == Some(root))
+        }));
     }
 
     #[test]

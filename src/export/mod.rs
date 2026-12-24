@@ -225,6 +225,11 @@ struct Memo {
     hashes_in_progress: HashSet<String>,
     records: HashMap<usize, Rc<judge::RecordJudgement>>,
     records_in_progress: HashSet<usize>,
+    /// Whether each record's withholding covers what lies inside it: what
+    /// it is, never what it holds, so a holder and a record inside it do
+    /// not wait on each other.
+    covers: HashMap<usize, bool>,
+    covers_in_progress: HashSet<usize>,
     /// Whether each SHA-256 is restricted by where a record of it lies.
     tainted: HashMap<String, bool>,
     /// The directories in the job directories, read on first use.

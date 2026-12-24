@@ -70,6 +70,24 @@ pub(super) fn why(
     }
 }
 
+/// The reason to answer with of `reasons`: the first that no owner act
+/// loosens (a restriction), else the first. Bytes that are a clinical
+/// record and also unknown are withheld for the restriction (AL-G4).
+pub(super) fn most_severe(reasons: &[Withholding]) -> Option<&Withholding> {
+    reasons
+        .iter()
+        .find(|reason| !reason.code.loosenable())
+        .or_else(|| reasons.first())
+}
+
+/// Whether `value` is an environment value's URL as the record keeps it:
+/// `sha256:<hex>` of its text (§5.2), which no prefix can match again.
+fn hidden_url(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// A tenant label as the records spell the flat namespace: empty is
 /// `default`.
 fn label(tenant: &str) -> String {
@@ -104,14 +122,14 @@ pub(super) struct HashJudgement {
     pub(super) name: Vec<Withholding>,
 }
 
-/// The judgement of one registry record (§6.4): why it is withheld, and
-/// whether its withholding covers every path inside it. An open directory
-/// withheld only for the restricted records it holds does not: an open
-/// file beside them stays open (X26).
+/// The judgement of one registry record (§6.4): why it is withheld. Whether
+/// its withholding covers every path inside it is
+/// [`ExportBoundary::record_covers`]: an open directory withheld only for
+/// the restricted records it holds does not, so an open file beside them
+/// stays open (X26).
 #[derive(Clone, Debug, Default)]
 pub(super) struct RecordJudgement {
     pub(super) reasons: Vec<Withholding>,
-    pub(super) covers: bool,
 }
 
 impl ExportBoundary<'_> {
@@ -283,6 +301,17 @@ impl ExportBoundary<'_> {
                 }
                 self.tenant_rule(job, Some(&record.tenant), run.as_ref(), &mut out)?;
                 out.extend(self.revalidate(job, &record.grants, &record.reads)?);
+                match crate::custody::sweep::runtime_reads(dir) {
+                    Ok(reads) => out.extend(self.runtime_reads_fail(job, &reads)?),
+                    Err(error) => {
+                        tracing::debug!("runtime custody inputs of {job}: {error}");
+                        out.push(why(
+                            ReasonCode::Store,
+                            "/runtime",
+                            "its runtime custody inputs cannot be read",
+                        ));
+                    }
+                }
                 self.inputs_rule(job, &mut out)?;
             }
             Custody::Mirror(row) => {
@@ -489,7 +518,7 @@ impl ExportBoundary<'_> {
             Grant::Job(other) => self.other_job_fails(job, other)?,
             Grant::Hash { h, via_job } => {
                 let judged = self.hash_judgement(h)?;
-                if let Some(first) = judged.content.first() {
+                if let Some(first) = most_severe(&judged.content) {
                     Some(why(
                         first.code,
                         "",
@@ -523,8 +552,9 @@ impl ExportBoundary<'_> {
                 });
             }
         }
+        let url_granted = grants.iter().any(|grant| matches!(grant, Grant::Url(_)));
         for (i, read) in reads.iter().enumerate() {
-            if let Some(reason) = self.read_fails(job, read)? {
+            if let Some(reason) = self.read_fails(job, read, url_granted)? {
                 out.push(Withholding {
                     pointer: format!("/reads/{i}"),
                     ..reason
@@ -576,13 +606,17 @@ impl ExportBoundary<'_> {
     }
 
     /// §6.2 item 5: why the recorded `read` is no longer clean, if it is not.
-    fn read_fails(&self, job: &str, read: &Read) -> Result<Option<Withholding>> {
+    /// An environment value's URL is kept only as its digest (§5.2): it is
+    /// clean while the record holds a URL grant (`url_granted`), each of
+    /// which is revalidated on its own; the launch found it under one.
+    fn read_fails(&self, job: &str, read: &Read, url_granted: bool) -> Result<Option<Withholding>> {
         Ok(match read {
             Read::Path { value, .. } => self.path_fails(value, Some(job))?,
             Read::Write { value, rest } => self.path_fails(&value.join(rest), Some(job))?,
             Read::Record { value } => self.record_read_fails(value)?,
             Read::Run { value } => self.other_job_fails(job, value)?,
             Read::Hash { value } | Read::Model { value } => self.hash_read_fails(job, value)?,
+            Read::Url { value } if url_granted && hidden_url(value) => None,
             Read::Url { value } => self.url_prefix_of(value).is_none().then(|| {
                 why(
                     ReasonCode::UnknownRemote,
@@ -623,7 +657,7 @@ impl ExportBoundary<'_> {
             return Ok(None);
         }
         let judged = self.hash_judgement(&hash)?;
-        Ok(judged.content.first().map(|first| {
+        Ok(most_severe(&judged.content).map(|first| {
             why(
                 first.code,
                 "",
@@ -830,11 +864,11 @@ impl ExportBoundary<'_> {
                         "its open URL prefix is no longer declared",
                     )
                 }),
+                // A hash grant through no job (its bytes are an allowed
+                // record's or model's) mirrors an empty `job` row.
+                "job" if value.is_empty() => None,
                 "job" => self.other_job_fails(job, value)?,
-                "hash" => self
-                    .hash_judgement(value)?
-                    .content
-                    .first()
+                "hash" => most_severe(&self.hash_judgement(value)?.content)
                     .map(|first| why(first.code, "", first.detail.clone())),
                 other => Some(why(
                     ReasonCode::Store,
@@ -855,6 +889,7 @@ impl ExportBoundary<'_> {
                 ));
             }
         }
+        let url_granted = grants.iter().any(|(kind, _)| kind == "url");
         for (kind, value) in self.lineage.custody_reads_of(job).map_err(refused)? {
             let read = match kind.as_str() {
                 "path" => Read::Path {
@@ -879,11 +914,34 @@ impl ExportBoundary<'_> {
                     continue;
                 }
             };
-            if let Some(reason) = self.read_fails(job, &read)? {
+            if let Some(reason) = self.read_fails(job, &read, url_granted)? {
                 out.push(reason);
             }
         }
+        if let Some(reads) = self.lineage.custody_runtime_reads(job).map_err(refused)? {
+            out.extend(self.runtime_reads_fail(job, &reads)?);
+        }
         Ok(())
+    }
+
+    /// Why the reads of a job's runtime additions (`custody-inputs.d/`,
+    /// §5.2) are no longer clean, each at `/runtime/<file><leaf>`. They
+    /// carry no grants, so an environment URL among them is not clean.
+    pub(crate) fn runtime_reads_fail(
+        &self,
+        job: &str,
+        reads: &[(String, Read)],
+    ) -> Result<Vec<Withholding>> {
+        let mut out = Vec::new();
+        for (at, read) in reads {
+            if let Some(reason) = self.read_fails(job, read, false)? {
+                out.push(Withholding {
+                    pointer: format!("/runtime/{at}"),
+                    ..reason
+                });
+            }
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------------
@@ -1146,7 +1204,6 @@ impl ExportBoundary<'_> {
                     "",
                     "it depends on itself (a cycle)",
                 )],
-                covers: true,
             }));
         }
         let computed = self.compute_record(index);
@@ -1163,109 +1220,82 @@ impl ExportBoundary<'_> {
     }
 
     /// Whether the record `index` is withheld for what it is, not only for
-    /// what it holds: then so is every path inside it.
+    /// what it holds: then so is every path inside it. Memoized apart from
+    /// the whole judgement, and never from what lies inside it, so a holder
+    /// and an open record inside it are judged the same in any order (a
+    /// warm boundary answers as a cold one). A cycle covers.
     pub(super) fn record_covers(&self, index: usize) -> Result<bool> {
-        Ok(self.record_judgement(index)?.covers)
+        if let Some(&covers) = self.memo.borrow().covers.get(&index) {
+            return Ok(covers);
+        }
+        if !self.memo.borrow_mut().covers_in_progress.insert(index) {
+            return Ok(true);
+        }
+        let computed = self.covering_reasons(index);
+        let mut memo = self.memo.borrow_mut();
+        memo.covers_in_progress.remove(&index);
+        let covers = !computed?.is_empty();
+        memo.covers.insert(index, covers);
+        Ok(covers)
     }
 
-    fn compute_record(&self, index: usize) -> Result<RecordJudgement> {
+    /// Why the record `index` is withheld for what it is (§6.4): its
+    /// metadata, its bytes restricted whole, a restricted binding, a
+    /// covering record around it, the withheld job whose directory holds
+    /// it, where its bytes lie, or a withheld artifact holding them. Each
+    /// covers what lies inside it.
+    fn covering_reasons(&self, index: usize) -> Result<Vec<Withholding>> {
         let entry = &self.registry.records[index];
         let sha = entry.record.sha256.to_ascii_lowercase();
-        let mut judged = RecordJudgement::default();
-        let push = |judged: &mut RecordJudgement, covers: bool, reason: Withholding| {
-            judged.covers |= covers;
-            judged.reasons.push(reason);
-        };
+        let mut out = Vec::new();
         if entry.restricted {
-            push(
-                &mut judged,
-                true,
-                why(
-                    ReasonCode::Marker,
-                    "",
-                    "its metadata is restricted, or cannot be read",
-                ),
-            );
+            out.push(why(
+                ReasonCode::Marker,
+                "",
+                "its metadata is restricted, or cannot be read",
+            ));
         } else if entry.whole {
-            push(
-                &mut judged,
-                true,
-                why(
-                    ReasonCode::RestrictedRecord,
-                    "",
-                    "its bytes are restricted data: it lies inside a restricted record, is a \
-                     directory at one, or holds its bytes",
-                ),
-            );
-        } else if entry.bytes_restricted {
-            push(
-                &mut judged,
-                false,
-                why(ReasonCode::RestrictedRecord, "", "it holds restricted data"),
-            );
+            out.push(why(
+                ReasonCode::RestrictedRecord,
+                "",
+                "its bytes are restricted data: it lies inside a restricted record, is a \
+                 directory at one, or holds its bytes",
+            ));
         }
         if self.registry.pin_restricted(&sha) {
-            push(
-                &mut judged,
-                true,
-                why(
-                    ReasonCode::RestrictedRecord,
-                    "",
-                    "a binding of its bytes is restricted",
-                ),
-            );
+            out.push(why(
+                ReasonCode::RestrictedRecord,
+                "",
+                "a binding of its bytes is restricted",
+            ));
         }
-        for path in [&entry.path, &entry.given] {
-            let inside: Vec<usize> = self.registry.records_inside(path).collect();
-            for other in inside {
-                if other != index && !self.record_allowed(other)? {
-                    push(
-                        &mut judged,
-                        false,
-                        why(
-                            ReasonCode::RestrictedRecord,
-                            "",
-                            "a withheld record lies inside it",
-                        ),
-                    );
-                    break;
-                }
-            }
+        'paths: for path in [&entry.path, &entry.given] {
             let around: Vec<usize> = self.registry.records_around(path).collect();
             for other in around {
                 if other != index && self.record_covers(other)? {
-                    push(
-                        &mut judged,
-                        true,
-                        why(
-                            ReasonCode::RestrictedRecord,
-                            "",
-                            "it lies inside a withheld record",
-                        ),
-                    );
-                    break;
+                    out.push(why(
+                        ReasonCode::RestrictedRecord,
+                        "",
+                        "it lies inside a withheld record",
+                    ));
+                    break 'paths;
                 }
             }
         }
-        // Where it lies: in the directory of a job that is not Open, or at
-        // or around the job directories.
         for path in [&entry.path, &entry.given] {
-            if let Some(reason) = self.job_dirs_fail(path, None)? {
-                let covers = self.owning_job(path).is_some();
-                push(&mut judged, covers, reason);
+            if self.owning_job(path).is_some()
+                && let Some(reason) = self.job_dirs_fail(path, None)?
+            {
+                out.push(reason);
                 break;
             }
         }
         if self.location_tainted(&sha)? {
-            push(
-                &mut judged,
-                true,
-                why(
-                    ReasonCode::RestrictedRecord,
-                    "",
-                    "its bytes lie in the directory of a job that is not Open",
-                ),
-            );
+            out.push(why(
+                ReasonCode::RestrictedRecord,
+                "",
+                "its bytes lie in the directory of a job that is not Open",
+            ));
         }
         // Every artifact holding its bytes is name-open, but one first
         // produced after the record was registered: it copied them.
@@ -1277,15 +1307,53 @@ impl ExportBoundary<'_> {
                 continue;
             }
             if !self.hash_verdict(&cid)?.name_ok {
-                push(
-                    &mut judged,
-                    true,
-                    why(
-                        ReasonCode::WithheldJob,
+                out.push(why(
+                    ReasonCode::WithheldJob,
+                    "",
+                    format!("the artifact {cid} holding its bytes is withheld"),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The judgement of the record `index` (§6.4): what it is
+    /// ([`covering_reasons`](Self::covering_reasons)), and what it holds: an
+    /// open directory that holds a withheld record, or lies at or around
+    /// the job directories, is withheld without covering what lies inside.
+    fn compute_record(&self, index: usize) -> Result<RecordJudgement> {
+        let entry = &self.registry.records[index];
+        let mut judged = RecordJudgement {
+            reasons: self.covering_reasons(index)?,
+        };
+        if !entry.restricted && !entry.whole && entry.bytes_restricted {
+            judged.reasons.push(why(
+                ReasonCode::RestrictedRecord,
+                "",
+                "it holds restricted data",
+            ));
+        }
+        'paths: for path in [&entry.path, &entry.given] {
+            let inside: Vec<usize> = self.registry.records_inside(path).collect();
+            for other in inside {
+                if other != index && !self.record_allowed(other)? {
+                    judged.reasons.push(why(
+                        ReasonCode::RestrictedRecord,
                         "",
-                        format!("the artifact {cid} holding its bytes is withheld"),
-                    ),
-                );
+                        "a withheld record lies inside it",
+                    ));
+                    break 'paths;
+                }
+            }
+        }
+        // At or around the job directories: what lies in them is judged by
+        // its own job.
+        for path in [&entry.path, &entry.given] {
+            if self.owning_job(path).is_none()
+                && let Some(reason) = self.job_dirs_fail(path, None)?
+            {
+                judged.reasons.push(reason);
+                break;
             }
         }
         Ok(judged)
@@ -1336,6 +1404,78 @@ impl ExportBoundary<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// The ids of the registry records a change at `path` may re-judge
+    /// (§9): those at, inside or around it, as given and canonical.
+    pub(crate) fn records_near(&self, path: &Path) -> Vec<String> {
+        let mut forms = vec![path.to_path_buf()];
+        let real = canonical(path);
+        if real != path {
+            forms.push(real);
+        }
+        let mut out: Vec<String> = Vec::new();
+        for form in &forms {
+            let indices = self
+                .registry
+                .records_at(form)
+                .iter()
+                .copied()
+                .chain(self.registry.records_inside(form))
+                .chain(self.registry.records_around(form));
+            out.extend(indices.map(|i| self.registry.records[i].record.id.clone()));
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The id, bytes and path of each registry record that holds the bytes
+    /// `sha256` (any case).
+    pub(crate) fn records_holding(&self, sha256: &str) -> Vec<(String, String, PathBuf)> {
+        self.registry
+            .records_with_sha(sha256)
+            .map(|entry| {
+                (
+                    entry.record.id.clone(),
+                    entry.record.sha256.to_ascii_lowercase(),
+                    entry.path.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The bytes and path of the registry record `id`, if it holds one.
+    pub(crate) fn record_by_id(&self, id: &str) -> Option<(String, PathBuf)> {
+        self.registry.by_id(id).map(|index| {
+            let entry = &self.registry.records[index];
+            (entry.record.sha256.to_ascii_lowercase(), entry.path.clone())
+        })
+    }
+
+    /// The job whose directory holds `path`, if one does.
+    pub(crate) fn job_holding(&self, path: &Path) -> Option<String> {
+        self.owning_job(path)
+            .or_else(|| self.owning_job(&canonical(path)))
+    }
+
+    /// The ids of the registry records in the directory of `job`.
+    pub(crate) fn records_in_job(&self, job: &str) -> Vec<String> {
+        let mut out: Vec<String> = [self.jobs_dir.join(job), self.jobs_dir_given.join(job)]
+            .iter()
+            .flat_map(|dir| {
+                self.registry
+                    .records_at(dir)
+                    .iter()
+                    .copied()
+                    .chain(self.registry.records_inside(dir))
+                    .collect::<Vec<_>>()
+            })
+            .map(|i| self.registry.records[i].record.id.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Every spelling of the dataset record `id` when the predicate

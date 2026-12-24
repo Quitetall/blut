@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::record::{append_log, read_inputs, read_log, read_record};
+use super::record::{append_log, read_inputs, read_log, read_record, read_runtime_inputs};
 use super::{
     CustodyRecordV2, Judgement, LaunchBase, LaunchInputs, LogEntry, Read, Reason, ReasonCode,
     Verdict, VerdictWord,
@@ -21,13 +21,16 @@ use crate::lineage_db::LineageDb;
 use crate::tenant::Tenant;
 
 /// What a rejudge reruns the judge over: the inputs and bases the launch
-/// persisted (§5.2).
+/// persisted (§5.2), its runtime additions (`custody-inputs.d/`) after
+/// them, and the log, whose tightenings the judge must find no longer
+/// hold before it may answer Open.
 pub struct Rejudging<'a> {
     pub job_id: &'a str,
     pub tenant: &'a Tenant,
     pub base: &'a LaunchBase,
     pub inputs: &'a LaunchInputs,
     pub record: &'a CustodyRecordV2,
+    pub log: &'a [LogEntry],
 }
 
 /// The job directory of `job` under `stores`, which must exist.
@@ -161,21 +164,73 @@ pub fn attest_candidates(
 
 /// The judge `blut export rejudge` reruns until the launch judge is wired
 /// in: it re-derives nothing from the leaves, so it can vouch only for a
-/// record whose own verdict was Open by an accepted judge. Its grants and
-/// reads are then revalidated by [`rejudge`]. Any other record stays
-/// Restricted with its reasons.
+/// record whose own verdict was Open by an accepted judge, and whose log
+/// holds no tightening since the last `Rejudged{open}`: whether a
+/// tightening's cause still holds is what it cannot tell (AL-P1). Its
+/// grants and reads are then revalidated by [`rejudge`]. Any other record
+/// stays Restricted with its reasons and the log's, each log reason at
+/// `/log/<entry><pointer>`.
 pub fn recorded_judge(rejudging: &Rejudging<'_>) -> Result<Judgement> {
     let record = rejudging.record;
-    let verdict = if record.judge < blut_types::trust::MIN_ACCEPTED_JUDGE {
-        Verdict::Restricted(vec![Reason {
+    let mut reasons = record.reasons.clone();
+    if record.judge < blut_types::trust::MIN_ACCEPTED_JUDGE {
+        reasons.push(Reason {
             code: ReasonCode::Unjudgeable,
             origin: None,
             pointer: "/judge".into(),
-        }])
-    } else if record.reasons.is_empty() {
+        });
+    }
+    let log = rejudging.log;
+    let since = log
+        .iter()
+        .rposition(|entry| {
+            matches!(
+                entry,
+                LogEntry::Rejudged {
+                    verdict: VerdictWord::Open,
+                    ..
+                }
+            )
+        })
+        .map_or(0, |at| at + 1);
+    for (at, entry) in log.iter().enumerate().skip(since) {
+        let held = match entry {
+            LogEntry::Tightened { reasons, .. }
+            | LogEntry::Revoked { reasons, .. }
+            | LogEntry::Resumed {
+                verdict: VerdictWord::Restricted,
+                reasons,
+                ..
+            }
+            | LogEntry::Rejudged {
+                verdict: VerdictWord::Restricted,
+                reasons,
+                ..
+            } => reasons,
+            LogEntry::Resumed { .. } | LogEntry::Rejudged { .. } | LogEntry::Attested { .. } => {
+                continue;
+            }
+        };
+        for reason in held {
+            reasons.push(Reason {
+                code: reason.code,
+                origin: reason.origin.clone(),
+                pointer: format!("/log/{at}{}", reason.pointer),
+            });
+        }
+        if held.is_empty() {
+            // A tightening that gives no reasons may be anything.
+            reasons.push(Reason {
+                code: ReasonCode::WithheldJob,
+                origin: None,
+                pointer: format!("/log/{at}"),
+            });
+        }
+    }
+    let verdict = if reasons.is_empty() {
         Verdict::Open
     } else {
-        Verdict::Restricted(record.reasons.clone())
+        Verdict::Restricted(reasons)
     };
     Ok(Judgement {
         verdict,
@@ -186,12 +241,14 @@ pub fn recorded_judge(rejudging: &Rejudging<'_>) -> Result<Judgement> {
 }
 
 /// `blut export rejudge <job>` (§5.3): rerun `judge` over the inputs and
-/// bases the launch persisted, and append `Rejudged` with its verdict. An
-/// Open verdict stands only when every grant and read it rests on holds
-/// against the stores now, and every path read keeps the stat identity
-/// recorded at launch; otherwise the entry is Restricted with why. The
-/// job's effective custody after it, which `effective` never loosens past a
-/// reason of a kind no owner act loosens.
+/// bases the launch persisted, its runtime additions after them, and
+/// append `Rejudged` with its verdict. An Open verdict stands only when
+/// every grant and read it rests on holds against the stores now, every
+/// read a runtime addition names does too, and every path read keeps the
+/// stat identity recorded; otherwise the entry is Restricted with why. A
+/// runtime addition that cannot be read refuses, and nothing is written.
+/// The job's effective custody after it, which `effective` never loosens
+/// past a reason of a kind no owner act loosens.
 pub fn rejudge(
     stores: &Stores,
     job: &str,
@@ -206,8 +263,15 @@ pub fn rejudge(
         )));
     };
     let stored = read_inputs(&dir, &record)?;
+    let runtime = read_runtime_inputs(&dir)?;
+    let runtime_reads = super::sweep::runtime_reads(&dir)?;
+    let log = read_log(&dir)?;
     let mut inputs = LaunchInputs::default();
-    for entry in stored.inputs {
+    for entry in stored
+        .inputs
+        .into_iter()
+        .chain(runtime.into_iter().flat_map(|(_, _, file)| file.inputs))
+    {
         inputs.push(entry.origin, entry.value);
     }
     let tenant = Tenant::parse(&record.tenant)
@@ -218,13 +282,22 @@ pub fn rejudge(
         base: &record.base,
         inputs: &inputs,
         record: &record,
+        log: &log,
     })?;
     let index = lineage(stores)?;
     let (verdict, reasons) = match judgement.verdict {
         Verdict::Restricted(reasons) => (VerdictWord::Restricted, reasons),
         Verdict::Open => {
             let mut reasons = Vec::new();
-            for (i, read) in record.reads.iter().enumerate() {
+            let recorded = record
+                .reads
+                .iter()
+                .enumerate()
+                .map(|(i, read)| (format!("/reads/{i}"), read));
+            let added = runtime_reads
+                .iter()
+                .map(|(at, read)| (format!("/runtime/{at}"), read));
+            for (pointer, read) in recorded.chain(added) {
                 if let Read::Path {
                     value,
                     stat: Some(then),
@@ -237,7 +310,7 @@ pub fn rejudge(
                         reasons.push(Reason {
                             code: ReasonCode::Drifted,
                             origin: None,
-                            pointer: format!("/reads/{i}"),
+                            pointer,
                         });
                     }
                 }
@@ -251,7 +324,11 @@ pub fn rejudge(
                 }
             };
             let boundary = ExportBoundary::open(lineage, stores)?;
-            for failed in boundary.revalidate(job, &judgement.grants, &judgement.reads)? {
+            let failed = boundary
+                .revalidate(job, &judgement.grants, &judgement.reads)?
+                .into_iter()
+                .chain(boundary.runtime_reads_fail(job, &runtime_reads)?);
+            for failed in failed {
                 reasons.push(Reason {
                     code: failed.code,
                     origin: None,

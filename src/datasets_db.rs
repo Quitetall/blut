@@ -22,7 +22,9 @@
 //! `--force` flags. Warning preserves the lineage record while
 //! flagging the duplicate.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -64,14 +66,35 @@ pub struct DatasetRecord {
     pub metadata: Option<String>,
 }
 
+/// The files this process hashed, by canonical path: the stat identity
+/// each had both before and after its bytes were read, with their SHA-256.
+/// The stat cache records an identity only from here (AL-P7): an identity
+/// taken after the hash could belong to bytes written since.
+type Hashed = HashMap<PathBuf, (crate::custody::StatIdentity, String)>;
+
+/// How many hashed files [`hashed`] remembers; past that it starts again.
+const HASHED_BOUND: usize = 4096;
+
+fn hashed() -> &'static Mutex<Hashed> {
+    static HASHED: OnceLock<Mutex<Hashed>> = OnceLock::new();
+    HASHED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Compute sha256 of the file at `path`. Streams in 64 KiB blocks
-/// so a 4 GiB JSONL doesn't balloon RSS.
+/// so a 4 GiB JSONL doesn't balloon RSS. A regular file whose stat
+/// identity is the same before and after the read is remembered with its
+/// hash, for the stat cache ([`add`]).
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).map_err(|e| TrainError::Io {
         path: path.to_path_buf(),
         source: e,
     })?;
+    let before = f
+        .metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| stat_identity(&meta));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -84,7 +107,18 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let sha = format!("{:x}", hasher.finalize());
+    let after = f.metadata().ok().map(|meta| stat_identity(&meta));
+    if let Some(identity) = before.filter(|before| Some(*before) == after)
+        && let Ok(real) = std::fs::canonicalize(path)
+        && let Ok(mut memo) = hashed().lock()
+    {
+        if memo.len() >= HASHED_BOUND {
+            memo.clear();
+        }
+        memo.insert(real, (identity, sha.clone()));
+    }
+    Ok(sha)
 }
 
 /// Count newline-terminated examples in a JSONL file. One line =
@@ -514,8 +548,12 @@ pub(crate) fn stat_identity(meta: &std::fs::Metadata) -> crate::custody::StatIde
 
 /// Record the stat identity of a file record's bytes as registered, so a
 /// launch that reads it need not hash it again while it is unchanged
-/// (§3.4). A directory record, a path that is gone, or a database opened
-/// without the custody tables records none.
+/// (§3.4). Only an identity this process saw while it hashed those very
+/// bytes ([`compute_file_sha256`]), and that the file still has, is
+/// recorded: a file rewritten after its caller hashed it, or bytes hashed
+/// elsewhere, record none, and a launch hashes the file again. A directory
+/// record, a path that is gone, or a database opened without the custody
+/// tables records none either.
 fn record_stat(conn: &Connection, rec: &DatasetRecord) -> Result<()> {
     let cache: bool = conn
         .query_row(
@@ -534,6 +572,15 @@ fn record_stat(conn: &Connection, rec: &DatasetRecord) -> Result<()> {
         return Ok(());
     }
     let stat = stat_identity(&meta);
+    let seen = std::fs::canonicalize(&rec.source_path)
+        .ok()
+        .and_then(|real| hashed().lock().ok()?.get(&real).cloned());
+    let Some((identity, sha)) = seen else {
+        return Ok(());
+    };
+    if identity != stat || !sha.eq_ignore_ascii_case(&rec.sha256) {
+        return Ok(());
+    }
     let int = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
     conn.execute(
         "INSERT OR REPLACE INTO dataset_stat (sha256, dev, ino, size, mtime_ns)
@@ -778,5 +825,46 @@ mod tests {
         let listed = list(&conn).unwrap();
         let names: Vec<&str> = listed.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["b", "a", "c"]);
+    }
+
+    /// AL-P7: the stat cache records the identity of the very bytes a sha
+    /// was computed over. A caller that hashed a file, which was rewritten
+    /// before `add` ran, leaves no stat under the old sha, so a launch reads
+    /// the file again and finds it drifted; bytes hashed elsewhere (a sha
+    /// the caller gives) leave none either. A file hashed and registered
+    /// unchanged is cached.
+    #[test]
+    fn the_stat_cache_records_only_the_identity_the_hash_was_taken_over() {
+        let td = tempfile::tempdir().unwrap();
+        let conn = open_at(&td.path().join("test.db")).unwrap();
+        let cached = |sha: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM dataset_stat WHERE sha256 = ?1",
+                params![sha],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Hashed, then rewritten with other bytes of the same size.
+        let f = td.path().join("rewritten.jsonl");
+        std::fs::write(&f, "{\"a\":1}\n").unwrap();
+        let mut r = record_from_jsonl("rewritten", &f, "jsonl", None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&f, "{\"b\":2}\n").unwrap();
+        add(&conn, &r).unwrap();
+        assert_eq!(cached(&r.sha256), 0, "the stat of other bytes");
+        // Hashed elsewhere: a sha this process never computed over it.
+        let g = td.path().join("given.jsonl");
+        make_jsonl(&g, 1);
+        r = record_from_jsonl("given", &g, "jsonl", None).unwrap();
+        r.sha256 = "e".repeat(64);
+        add(&conn, &r).unwrap();
+        assert_eq!(cached(&r.sha256), 0, "bytes hashed elsewhere");
+        // Hashed and registered unchanged.
+        let k = td.path().join("kept.jsonl");
+        make_jsonl(&k, 3);
+        let kept = record_from_jsonl("kept", &k, "jsonl", None).unwrap();
+        add(&conn, &kept).unwrap();
+        assert_eq!(cached(&kept.sha256), 1);
     }
 }

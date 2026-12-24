@@ -659,9 +659,34 @@ fn at_or_inside(set: &BTreeSet<PathBuf>, path: &Path) -> bool {
         .is_some_and(|first| first.starts_with(path))
 }
 
-/// `path` canonical when it exists, else as given.
+/// `path` canonical: resolved when it exists; when it does not, its
+/// deepest existing ancestor resolved, with the rest as given, so a record
+/// registered through a symlinked folder before its own folder exists is
+/// found at its real path. A relative path, or a rest that names `.` or
+/// `..`, stays as given.
 pub(super) fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    for ancestor in path.ancestors().skip(1) {
+        let Ok(real) = std::fs::canonicalize(ancestor) else {
+            continue;
+        };
+        return match path.strip_prefix(ancestor) {
+            Ok(rest)
+                if rest
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))) =>
+            {
+                real.join(rest)
+            }
+            _ => path.to_path_buf(),
+        };
+    }
+    path.to_path_buf()
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {

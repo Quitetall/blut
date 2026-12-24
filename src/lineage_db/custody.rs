@@ -7,7 +7,11 @@
 //!
 //! The mirror tables are written by `crate::custody::schema::mirror` alone;
 //! this file only reads them, apart from [`LineageDb::set_custody_effective`],
-//! which the sweep uses to revoke a job whose directory is gone.
+//! which the sweep uses to revoke a job whose directory is gone. It also
+//! keeps `custody_inputs`: the strings of each job's custody inputs and the
+//! reads of its runtime additions, which ingest mirrors so the sweep's name
+//! rule and the predicate still read them once the directory is pruned
+//! (§9).
 
 use super::*;
 
@@ -391,4 +395,130 @@ impl LineageDb {
             })
             .map_err(|e| TrainError::other(format!("first produced: {e}")))
     }
+
+    /// Mirror the custody inputs of `job_id` (module docs): `texts`, every
+    /// string its launch and runtime inputs hold, and `reads`, the reads
+    /// its runtime additions name, each at its `<file><leaf>/reads/<i>`.
+    /// Mirroring again replaces them.
+    pub(crate) fn mirror_custody_inputs(
+        &self,
+        job_id: &str,
+        texts: &[String],
+        reads: &[(String, crate::custody::Read)],
+    ) -> Result<()> {
+        let fail =
+            |e: rusqlite::Error| TrainError::other(format!("mirror inputs of {job_id}: {e}"));
+        self.conn.execute_batch(CUSTODY_INPUTS).map_err(fail)?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO custody_inputs (job_id, texts, reads) VALUES (?1, ?2, ?3)",
+                params![
+                    job_id,
+                    serde_json::to_string(texts)?,
+                    serde_json::to_string(reads)?
+                ],
+            )
+            .map(drop)
+            .map_err(fail)
+    }
+
+    /// The mirrored custody inputs of `job_id`: its strings and its runtime
+    /// reads; `None` when none were mirrored.
+    fn custody_inputs(&self, job_id: &str) -> Result<Option<MirroredInputs>> {
+        let fail = |e: rusqlite::Error| TrainError::other(format!("inputs of {job_id}: {e}"));
+        let present: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                 AND name = 'custody_inputs')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(fail)?;
+        if !present {
+            return Ok(None);
+        }
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT texts, reads FROM custody_inputs WHERE job_id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(fail)?;
+        row.map(|(texts, reads)| Ok((serde_json::from_str(&texts)?, serde_json::from_str(&reads)?)))
+            .transpose()
+    }
+
+    /// The strings of `job_id`'s custody inputs, as ingest mirrored them;
+    /// `None` when it mirrored none.
+    pub(crate) fn custody_input_texts(&self, job_id: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.custody_inputs(job_id)?.map(|(texts, _)| texts))
+    }
+
+    /// The reads of `job_id`'s runtime additions, as ingest mirrored them;
+    /// `None` when it mirrored none.
+    pub(crate) fn custody_runtime_reads(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<Vec<(String, crate::custody::Read)>>> {
+        Ok(self.custody_inputs(job_id)?.map(|(_, reads)| reads))
+    }
+
+    /// The jobs whose effective custody the mirror holds Open and whose
+    /// lineage edges read `hash` (§6.2 item 6). Sorted.
+    pub(crate) fn open_jobs_consuming(&self, hash: &str) -> Result<Vec<String>> {
+        if !self.custody_tables_present()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT e.job_id FROM lineage_edges e
+                 JOIN custody_records c ON c.job_id = e.job_id
+                 WHERE e.input_hash = ?1 AND c.effective = 'open' ORDER BY 1",
+            )
+            .map_err(|e| TrainError::other(format!("jobs consuming {hash}: {e}")))?;
+        let rows = stmt
+            .query_map(params![hash.to_ascii_lowercase()], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| TrainError::other(format!("jobs consuming {hash}: {e}")))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| TrainError::other(format!("jobs consuming {hash}: {e}")))
+    }
+
+    /// The hashes `job_id` produced: its artifacts and the outputs of its
+    /// lineage edges. Sorted, distinct.
+    pub(crate) fn outputs_of(&self, job_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT lower(content_hash) FROM artifacts WHERE job_id = ?1
+                 UNION
+                 SELECT lower(output_hash) FROM lineage_edges WHERE job_id = ?1
+                 ORDER BY 1",
+            )
+            .map_err(|e| TrainError::other(format!("outputs of {job_id}: {e}")))?;
+        let rows = stmt
+            .query_map(params![job_id], |r| r.get::<_, String>(0))
+            .map_err(|e| TrainError::other(format!("outputs of {job_id}: {e}")))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| TrainError::other(format!("outputs of {job_id}: {e}")))
+    }
 }
+
+/// A job's mirrored custody inputs: its strings, and its runtime reads at
+/// their pointers.
+type MirroredInputs = (Vec<String>, Vec<(String, crate::custody::Read)>);
+
+/// The custody inputs mirror (module docs). Created by its writer; a
+/// reader finds none until then.
+const CUSTODY_INPUTS: &str = "
+CREATE TABLE IF NOT EXISTS custody_inputs (
+    job_id TEXT PRIMARY KEY,
+    texts  TEXT NOT NULL,
+    reads  TEXT NOT NULL
+);
+";

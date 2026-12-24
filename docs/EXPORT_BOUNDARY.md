@@ -269,9 +269,15 @@ The grants:
   live file must hold the record's bytes: either its stat identity (device,
   inode, size, mtime) matches the registry's stat cache, or its SHA-256 is
   recomputed and matches. Otherwise the read is unjudgeable (`drifted`).
+  The cache holds an identity only when blut saw the file keep it while it
+  hashed the bytes registered: a file rewritten after it was hashed, or
+  bytes hashed elsewhere, are hashed again at the read.
 - **Open-root grant.** `P` is at or inside an owner-declared open root,
   compared canonically. The built-in open roots are `/usr`, `/bin`, `/sbin`,
-  `/lib`, `/lib64`, `/nix/store` and blut's install prefix.
+  `/lib`, `/lib64` and `/nix/store`. The folder a blut binary runs from is
+  not one: it differs between the CLI and blut-web, and may be a download
+  folder or `/tmp`. The owner declares blut's install prefix with
+  `blut export open-root add`.
 - **Job grant.** `P` is in the job's own directory (`self`), or in the
   directory of a job whose effective custody is Open.
 
@@ -307,7 +313,7 @@ The other reads:
 | Hash | The hash is content-open (§6.3) |
 | Record or pin | The record is allowed (§6.4). A record whose bytes are restricted, or that holds restricted bytes, is Restricted |
 | Model | Registered only under open tenants, and its bytes are content-open |
-| URL | A declared prefix covers it |
+| URL | A declared prefix covers it: the same scheme and host (any case), and the prefix's path segments, compared decoded, begin the URL's. A URL with a `.` or `..` segment (raw or percent-encoded), an encoded slash, an empty segment, a user part or a backslash lies under no prefix, and no prefix may hold one, a query or a fragment |
 
 ### 3.5 The verdict
 
@@ -480,8 +486,10 @@ which a node-start gate compares a value against. What the judge found in it
 stays as its leaves' classes: paths, records, runs, hashes and models are not
 secrets. A URL one of its leaves names may carry a credential, so it is kept
 as `sha256:<hex>` of its text, in the leaf's class and among the record's
-reads. It never matches an open URL prefix again, so a rejudge keeps the
-stricter verdict for it.
+reads. No prefix can match it again: at export, and in a rejudge's
+revalidation, it is clean while the record holds a URL grant, each of which
+must still be declared (§6.2). A runtime addition carries no grants, so an
+environment URL in one is not clean.
 
 Runtime additions are separate immutable files of the same shape, environment
 values stored as above, under `custody-inputs.d/` (mode 0700), numbered from
@@ -520,7 +528,7 @@ Only an owner act may loosen it, and only in these cases:
 - `Attested` may open a job that has no v2 record (legacy). It may also open
   a v2 record whose reasons are all `unknown-*`, `unjudgeable` or `bound`.
 - `Rejudged{open}` reruns the current judge over the persisted inputs and
-  bases. It may loosen:
+  bases, every runtime addition after them included. It may loosen:
   - reasons of those kinds;
   - `Tightened` and `Revoked` entries whose cause no longer holds, provided
     every read involved still has the stat identity recorded at launch.
@@ -532,7 +540,11 @@ that gives no reasons (what it could not name may be any of those). So a
 record and the log hold so far is given and of a loosenable kind, and an
 `Attested` never undoes a tightening. Whether a cause still holds, and whether
 every read keeps its stat identity, is checked by `blut export rejudge` before
-it writes the entry.
+it writes the entry: every read the record and the runtime additions name is
+revalidated (§6.2), and a runtime addition that cannot be read refuses the
+rejudge. Until the launch judge is wired in, it runs a records-only judge that
+re-derives nothing: it cannot tell a cause is gone, so it keeps the reasons of
+every tightening since the last `Rejudged{open}`.
 
 **The judge floor.** `MIN_ACCEPTED_JUDGE` lives in `blut_types::trust`, so the
 sidecars hold to it as the engine does, and `effective` applies it. A v2
@@ -576,7 +588,11 @@ The index gains these tables:
 - `custody_records(job_id, schema, judge, verdict, effective, tenant,
   record_digest, inputs_digest, epoch)`;
 - `custody_reads(job_id, kind, value)`, indexed for prefix queries;
-- `custody_grants(job_id, kind, value)`.
+- `custody_grants(job_id, kind, value)`;
+- `custody_inputs(job_id, texts, reads)`: every string of the job's custody
+  inputs and runtime additions, and the reads its runtime additions name.
+  Ingest writes it from the job directory, so the sweep's name rule (§9) and
+  the predicate still read them once the directory is pruned.
 
 One writer fills them, `custody::schema::mirror`, one transaction per record.
 `record_launch` calls it before the run starts, so a running job is in them
@@ -648,11 +664,15 @@ row names a record or a pin (D6). Otherwise the registry counts as empty.
    - `root`, `url`: still declared.
    - `job{j2}`: `allows(Job j2)` holds.
    - `hash{h, via_job}`: `h` is still content-open, and `allows(Job via_job)`
-     holds.
+     holds when it names a job (bytes of an allowed record or model are
+     granted through none).
    - `self`: nothing more to check.
 5. **The recorded reads stay clean.** No record the predicate refuses lies
    at, inside or around any recorded path read. No job directory that is not
-   Open lies at or inside one. This is one merge walk over sorted paths.
+   Open lies at or inside one. This is one merge walk over sorted paths. The
+   reads the runtime additions name (`custody-inputs.d/`, or the index's
+   `custody_inputs` once the directory is pruned) are held to the same; a
+   runtime addition that cannot be read withholds the job.
 6. **Inputs (J6).** Every edge input the run recorded is content-open (§6.3),
    or is one of its own outputs.
 
@@ -715,6 +735,14 @@ The registry part of these judgements works as follows:
 - no restricted record lies inside or around it (`restricted_near`);
 - it is not in the directory of a job that is not Open;
 - every content id holding its bytes is name-open.
+
+A record withheld for what it is (its metadata, its bytes or a binding of
+them, a withheld record around it, its job, where its bytes lie, an artifact
+holding them) withholds every path inside it too. One withheld only for what
+it holds (a withheld record inside it, restricted bytes inside it, lying
+around the job directories) does not: an open file beside the restricted
+record stays open. Whether a record covers its inside never depends on what
+lies inside it, so the answer is the same in any order of asking.
 
 ### 6.5 Model, experiment and tenant
 
@@ -956,11 +984,23 @@ Each run of the sweep:
 2. Finds the Open jobs those changes affect:
    - by path, with a prefix query on `custody_reads`;
    - by record id, SHA-256 or job, through `custody_grants`;
-   - by name: new or renamed record names are matched in the custody inputs
-     of Open jobs;
-   - through job grants, the jobs that depend on those.
-3. Re-judges those jobs' recorded reads, and appends `Revoked` to each one
-   that is no longer Open.
+   - through the records a change re-judges: those at, inside or around a
+     changed path, and those of changed bytes (and their paths);
+   - through the artifacts whose files are changed bytes, and the jobs that
+     read or consume them (their lineage edges);
+   - through the outputs of the job whose directory holds a changed path;
+   - by name: the names of the records a change re-judged, now withheld, are
+     matched in the custody inputs of Open jobs, each string as given (and
+     percent-decoded). Inputs that cannot be read, or a pruned job whose
+     inputs ingest never mirrored, cannot be checked: the job is revoked;
+   - through every job revoked, and every job the mirror holds Open whose
+     log a runtime gate tightened: the jobs granted or reading it, its
+     outputs, and the records in its directory.
+
+   A change it cannot map to jobs (a binding in `dataset_refs`, a table it
+   does not know) makes the sweep full.
+3. Re-judges those jobs, and appends `Revoked` to each one that is no longer
+   Open; a tightened job is restricted in the mirror.
 4. Writes `custody-validated.json` last.
 
 A crash part-way leaves the validation stale, so the sidecars hold. Exports

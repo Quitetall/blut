@@ -134,10 +134,14 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
 }
 
 /// Mirror the custody record of the job in `job_dir` into `db`, with its
-/// effective custody from its log. A job with no v2 record (a legacy job)
-/// has nothing to mirror. A record that cannot be read or trusted, or that
-/// the index already holds with another digest, is not mirrored and is
+/// effective custody from its log, and the strings and runtime reads of
+/// its custody inputs, which the sweep's name rule and the predicate read
+/// once the directory is pruned (§9). A job with no v2 record (a legacy
+/// job) has nothing to mirror. A record that cannot be read or trusted, or
+/// that the index already holds with another digest, is not mirrored and is
 /// logged: the predicate withholds that job whatever the index holds.
+/// Inputs that cannot be read are not mirrored either; once the directory
+/// is pruned, a sweep that must check them withholds the job.
 pub(crate) fn mirror_job_custody(db: &LineageDb, job_dir: &Path) {
     let mirrored = (|| -> Result<()> {
         let Some(record) = crate::custody::record::read_record(job_dir)? else {
@@ -150,7 +154,10 @@ pub(crate) fn mirror_job_custody(db: &LineageDb, job_dir: &Path) {
             Ok(log) => crate::custody::effective(Some(&record), &log),
             Err(_) => crate::custody::VerdictWord::Restricted,
         };
-        db.mirror_custody(&record, &digest, effective)
+        db.mirror_custody(&record, &digest, effective)?;
+        let texts = crate::custody::sweep::input_strings(job_dir)?;
+        let reads = crate::custody::sweep::runtime_reads(job_dir)?;
+        db.mirror_custody_inputs(&record.job_id, &texts, &reads)
     })();
     if let Err(error) = mirrored {
         tracing::warn!(
