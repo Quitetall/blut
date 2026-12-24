@@ -1463,6 +1463,96 @@ fn a_card_shows_only_the_verdicts_an_export_of_the_experiment_shows() {
     assert!(!printed.contains("promote"), "{printed}");
 }
 
+/// AL-V2: the card keeps the records an export of the experiment shows,
+/// not every record of an id it shows. A second verdict record under the
+/// id of a shown one, computed from the scorecard of a checkpoint the
+/// export boundary withholds (seed 8's), is not on the card: neither its
+/// decision nor a second copy of the id.
+#[test]
+fn a_card_keeps_no_withheld_record_under_the_id_of_a_shown_one() {
+    let sb = Sandbox::new();
+    sb.append(declared(PromotionPolicy::Approve, SUITE));
+    let (a, b, c) = (h('a'), h('b'), h('c'));
+    let a_card = bootstrap_base(&sb, &a);
+    arm(&sb, "conv", false, None);
+    let b_card = trained(&sb, "conv", 7, 0, &b);
+    let c_card = trained(&sb, "conv", 8, 1, &c);
+    lineage_artifact(&sb, "job-conv-s7", &b);
+    lineage_artifact(&sb, "job-conv-s8", &c);
+    indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+    // A clinical job produced seed 8's checkpoint too.
+    let db = LineageDb::open_at(sb.root().join("data").join("lineage.db")).unwrap();
+    db.record_run(&RunRow {
+        job_id: "job-ward".to_string(),
+        recipe: "train".into(),
+        tenant: "clinical/icu".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    db.record_artifact(&ArtifactRow {
+        job_id: "job-ward".to_string(),
+        stage_idx: 0,
+        stage_name: "train".into(),
+        content_hash: c.clone(),
+        kind: "test.checkpoint".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(11),
+    })
+    .unwrap();
+    db.mirror_open_custody("job-ward").unwrap();
+    drop(db);
+    let shown = verdict(
+        &sb,
+        "conv",
+        (&a, &a_card),
+        &b_card,
+        Decision::Reported,
+        VerdictAction::None,
+    );
+    let v = ExpVerdict::new(
+        EXP,
+        T,
+        "conv",
+        fp("conv"),
+        StatsLevel::Checkpoint,
+        &a,
+        Decision::Promote,
+    )
+    .with_suite_hash(SUITE.to_string())
+    .with_policy_hash(POLICY.to_string())
+    .with_champion_scorecards(vec![a_card.clone()])
+    .with_challenger_scorecards(vec![b_card.clone(), c_card.clone()]);
+    sb.append(VerdictRecorded::new(
+        7,
+        &shown.verdict_id,
+        v,
+        VerdictAction::None,
+        "driver",
+    ));
+
+    let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+    assert!(card.verify());
+    let section = card.experiment.clone().unwrap();
+    let verdicts: Vec<(String, String)> = section
+        .verdicts
+        .iter()
+        .map(|v| {
+            (
+                v.verdict_id.as_str().to_string(),
+                v.decision.as_str().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [(hex(&shown.verdict_id), "reported".to_string())],
+        "{verdicts:?}"
+    );
+    let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().as_str();
+    assert!(!printed.contains("promote"), "{printed}");
+}
+
 /// When the index has no card for a checkpoint, its card falls back to the
 /// checkpoint's origin job from the model registry. Nothing checked that
 /// job's run was in the experiment's tenant, so a clinical run's recipe,

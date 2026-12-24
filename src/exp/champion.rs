@@ -1152,13 +1152,12 @@ pub fn card(
     let declared = find_exported(&boundary, &read, tenant, exp)?;
     let mut f = Folded::of(&read, declared);
     // The card shows only what an export of the experiment shows
-    // (exp::view): a scorecard or verdict it leaves out, for whatever part
-    // the boundary withholds, is not the card's either.
+    // (exp::view): a scorecard or verdict record it leaves out, for
+    // whatever part the boundary withholds, is not the card's either, under
+    // whatever id.
     let shown = super::view::shown(&read, declared, &boundary)?;
-    f.scorecards
-        .retain(|s| shown.cards.contains(s.scorecard_id.as_str()));
-    f.verdicts
-        .retain(|(_, v)| shown.verdicts.contains(v.verdict_id.as_str()));
+    f.scorecards.retain(|s| shown.card(s));
+    f.verdicts.retain(|&(pos, _)| shown.verdict(pos));
     let (t, model) = (declared.tenant.as_str(), declared.model.as_str());
     let points_at_nothing = || not_found(format!("model://{model}@{alias} points at nothing"));
     let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(points_at_nothing)?;
