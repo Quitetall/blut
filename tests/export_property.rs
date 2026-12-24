@@ -604,45 +604,57 @@ fn adversarial_strings_stay_withheld_in_every_cloud_view() {
 /// can launch could read withheld hashes off a trace a prefix at a time.
 #[test]
 fn a_short_hex_token_answers_alike_whatever_restricted_data_it_begins() {
-    let (w, _) = world();
-    let state = std::cell::RefCell::new(Some(w));
+    // Each case registers a record, and each registration sweeps every run
+    // the world holds (docs/EXPORT_BOUNDARY.md §5.5): worlds of ten cases
+    // keep the sweeps short (at 200 runs a world, 10,000 cases took 867 s).
+    const TOKEN_RUNS_PER_WORLD: u32 = 20;
+    // A world and its registry, opened once a world.
+    let with_registry = |w: World| {
+        let registry = blut::datasets_db::open_at(&w.stores.datasets).unwrap();
+        (w, registry)
+    };
+    let state = std::cell::RefCell::new(Some(with_registry(world().0)));
     let built = std::cell::Cell::new(0);
     let labels = std::cell::Cell::new(0u32);
     runner()
         .run(&"[0-9a-fA-F]{1,11}", |token| {
             let mut state = state.borrow_mut();
-            let next = state.as_ref().unwrap().next.get();
-            if next - built.get() >= RUNS_PER_WORLD {
-                *state = Some(rebuilt(state.take().unwrap()).0);
+            let next = state.as_ref().unwrap().0.next.get();
+            if next - built.get() >= TOKEN_RUNS_PER_WORLD {
+                let (w, registry) = state.take().unwrap();
+                drop(registry);
+                *state = Some(with_registry(rebuilt(w).0));
                 built.set(next);
             }
-            let w = state.as_ref().unwrap();
+            let (w, registry) = state.as_ref().unwrap();
             let mut args = serde_json::json!({ "mode": token, "lr": 1 });
             args.as_object_mut()
                 .unwrap()
                 .insert(token.clone(), serde_json::json!(2));
             let (job, hash) = run(w, &args, "train");
-            let asked = || {
-                let boundary = ExportBoundary::open(&w.db, &w.stores).unwrap();
-                views(&boundary, &hash, (&job, &job))
-            };
-            let before = asked();
+            let before = views(
+                &ExportBoundary::open(&w.db, &w.stores).unwrap(),
+                &hash,
+                (&job, &job),
+            );
             // Restricted data whose ids begin with the token.
             let n = w.next.get();
             w.next.set(n + 1);
             let lower = token.to_ascii_lowercase();
             let fill = |c: char| format!("{lower}{}", c.to_string().repeat(64 - lower.len()));
+            // A run of the restricted tenant, which no custody record makes
+            // open: its output is withheld.
             let restricted = format!("20270103-000000-{n:09}");
-            launch(
-                w,
-                &restricted,
-                CLINICAL_TENANT,
-                &serde_json::json!({ "ward": 7 }),
-            );
+            w.db.record_run(&RunRow {
+                job_id: restricted.clone(),
+                recipe: "demo".into(),
+                tenant: CLINICAL_TENANT.into(),
+                ..Default::default()
+            })
+            .unwrap();
             artifact(w, &restricted, "ward", &fill('e'));
-            let registry = blut::datasets_db::open_at(&w.stores.datasets).unwrap();
             blut::datasets_db::add(
-                &registry,
+                registry,
                 &blut::datasets_db::DatasetRecord {
                     id: format!("id-night-{n}"),
                     name: format!("night-{n}"),
@@ -656,9 +668,16 @@ fn a_short_hex_token_answers_alike_whatever_restricted_data_it_begins() {
                 },
             )
             .unwrap();
-            drop(registry);
-            let after = asked();
+            let boundary = ExportBoundary::open(&w.db, &w.stores).unwrap();
+            let after = views(&boundary, &hash, (&job, &job));
             prop_assert_eq!(&before, &after, "for {:?}", token);
+            // Not vacuous: the data added is withheld.
+            for hash in [fill('e'), fill('f')] {
+                prop_assert!(
+                    !boundary.allows(blut::export::Subject::Hash(&hash)).unwrap(),
+                    "{hash} is not withheld"
+                );
+            }
             // Not vacuous: the token leaves as itself, unless it is
             // id-shaped (eight digits or more).
             let trace = before[1].1.as_deref().expect("the open run's trace");
