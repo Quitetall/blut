@@ -4,161 +4,37 @@
 # break still fails the gate. Record why in CHANGELOG.md.
 #
 # crate	baseline	lint	item (as cargo-semver-checks prints it, before " in ")
-
-# 0.3.0-alpha.2 (the general runner, #146)
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHandle.remote_tier
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHit.tier
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field GraphNode.held_by
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field GraphNode.host
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field PlanGraphNode.label
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field PlanGraphNode.needs
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field SpecNode.cache
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field SpecNode.launch
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field SpecNode.needs
-blut	0.3.0-alpha.1	derive_trait_impl_removed	type CapSpec no longer derives Copy,
-blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum JobState
-blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum NodeStatus
-blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum PlanError
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field tier of variant StageEvent::StageSkipped
-blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct CapSpec
-blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct HostedEvent
-
-# FND-0.4 (the experiments foundation, EX-FND)
-blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum Record
-blut	0.3.0-alpha.1	enum_missing	enum blut::hpo::Direction
-blut	0.3.0-alpha.1	enum_missing	enum blut::hpo::pareto::Direction
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field arm of variant Record::RunStarted
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field attempt of variant Record::RunStarted
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field code_identity of variant Record::RunStarted
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field datasets of variant Record::RunStarted
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field host of variant Record::RunStarted
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field parent_run_uid of variant Record::RunStarted
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field track of variant Record::RunStarted
-blut	0.3.0-alpha.1	enum_struct_variant_field_added	field trial of variant Record::RunStarted
-blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct LedgerRead
-blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct ResolvedHandles
-blut-types	0.3.0-alpha.1	constructible_struct_adds_field	field CardContent.experiment
-blut-types	0.3.0-alpha.1	constructible_struct_adds_field	field ModelCard.pointers
-
-# EX-stats
-
-# EX-overlay
-
-# EX-spec
-
-# EX-track-wire
-
-# EX-runrec
-
-# EX-alias-core
-
-# EX-view
-
-# EX-launch
-
-# EX-notify
-blut-notify	0.3.0-alpha.1	constructible_struct_adds_field	field NotifyRule.also
-blut-notify	0.3.0-alpha.1	enum_marked_non_exhaustive	enum NotifySource
-
-# EX-budget
-
-# EX-stop
-
-# EX-score
-
-# EX-arms
-
-# EX-track-store
-
-# EX-model-cli
-
-# EX-champion-ops
-
-# EX-trial
-
-# EX-tui
-
-# EX-web
-
-# EX-sdk-track
-
-# EX-driver
-
-# EX-sweep
-
-# EX-sinks-core
-
-# EX-submit
-
-# EX-sinks-py
-
-# EX-sdk-exp
-
-# CF-manifest
-
-# SA-snapshot
-
-# SA-node
-
-# SA-script
-
-# SA-score
-
-# SA-diagnose
-
-# SA-preflight
-
-# CF-catalog
-
-# CF-examples
-
-# REL
-
-# SCH-FND (the scheduling foundation)
-
-# NS-ids (stage and recipe names never resolve to the wrong cookbook, #174)
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field Ingredient.cookbook
-
-# PT-JOIN (cluster join/status over the mesh; queue class on the wire, PARTICIPATION.md P9)
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field ExecutionRequest.queue_class
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field TaskManifest.queue_class
-blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertRequest
-blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:Advert
-
-# PATHS (default stores at XDG blut locations, #301): `blut_home()` and the
-# stranded-store warning gave way to `store_default`/`store_path` and
-# `migration_plan`/`migrate`.
-blut	0.3.0-alpha.1	function_missing	function blut::paths::blut_home
-blut	0.3.0-alpha.1	function_missing	function blut::paths::stranded_stores
-blut	0.3.0-alpha.1	function_missing	function blut::paths::warn_stranded_stores
-blut	0.3.0-alpha.1	struct_missing	struct blut::paths::StrandedStore
+#
+# The baseline is each crate's newest release (scripts/semver_checks.sh). When
+# it moves, the rows of breaks that release shipped no longer apply and are
+# removed; git keeps them. Every row below is a break since 0.4.0-alpha.1.
 
 # EXPORT-GAPS (four fail-open paths past the lineage export boundary): the
 # catalog projection judges the lineage it shows (CHANGELOG, Breaking). This
 # lint's item ends in a comma: its template is "... instead of N, in FILE:LINE".
-blut	0.3.0-alpha.1	function_parameter_count_changed	blut::catalog::build_index now takes 3 parameters instead of 2,
-blut	0.3.0-alpha.1	function_parameter_count_changed	blut::catalog::project now takes 3 parameters instead of 2,
+blut	0.4.0-alpha.1	function_parameter_count_changed	blut::catalog::build_index now takes 3 parameters instead of 2,
+blut	0.4.0-alpha.1	function_parameter_count_changed	blut::catalog::project now takes 3 parameters instead of 2,
 
 # GUI-DESIGN (the 0.5 GUI, docs/GUI.md): `rbac::Action` gains `PlanEdit`, the
 # editor's workspace writes, audited as `plan_edit`.
-blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
+blut	0.4.0-alpha.1	enum_variant_added	variant Action:PlanEdit
 
 # GPU-WEB (blut-web's Computer page, docs/GUI.md): `rbac::Action` gains
 # `HostPresence`, a change of who has the GPU, audited as `host_presence`.
-blut	0.3.0-alpha.1	enum_variant_added	variant Action:HostPresence
+blut	0.4.0-alpha.1	enum_variant_added	variant Action:HostPresence
 
 # ADVERT-GOSSIP (gossip of adverts, PARTICIPATION.md P9): members push signed
 # adverts in a new frame.
-blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertGossip
+blut	0.4.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertGossip
 
 # EXPORT-BOUNDARY (one fail-closed export predicate, ExportBoundary): lineage
 # trace and run diff take the boundary; sidecars record file digests
 # (CHANGELOG, Breaking). The method lint's item ends in a comma, like the
 # function lint's above; its counts include `self`.
-blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::trace now takes 3 parameters instead of 2,
-blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff now takes 4 parameters instead of 3,
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field ArtifactMetadata.files
-blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHit.files
+blut	0.4.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::trace now takes 3 parameters instead of 2,
+blut	0.4.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff now takes 4 parameters instead of 3,
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field ArtifactMetadata.files
+blut	0.4.0-alpha.1	constructible_struct_adds_field	field CacheHit.files
 
 # EXPORT-BOUNDARY behaviour breaks (CHANGELOG, Breaking): no lint reports a
 # changed behaviour, so these have no row; tools/test_semver_exempt.py holds
