@@ -676,9 +676,12 @@ record and the log hold so far is given and of a loosenable kind, and an
 every read keeps its stat identity, is checked by `blut export rejudge` before
 it writes the entry: every read the record and the runtime additions name is
 revalidated (§6.2), and a runtime addition that cannot be read refuses the
-rejudge. Until the launch judge is wired in, it runs a records-only judge that
-re-derives nothing: it cannot tell a cause is gone, so it keeps the reasons of
-every tightening since the last `Rejudged{open}`.
+rejudge. The command does not rerun the launch judge yet (the record keeps an
+environment value only as its digest, so a leaf that expanded one cannot be
+re-derived): it runs a records-only judge that re-derives nothing. That judge
+cannot tell a cause is gone, so it keeps the record's reasons and those of
+every tightening since the last `Rejudged{open}`, and holds a record below the
+judge floor Restricted: it never loosens.
 
 **The judge floor.** `MIN_ACCEPTED_JUDGE` lives in `blut_types::trust`, so the
 sidecars hold to it as the engine does, and `effective` applies it. A v2
@@ -734,6 +737,10 @@ The index gains these tables:
   inputs and runtime additions, and the reads its runtime additions name.
   Ingest writes it from the job directory, so the sweep's name rule (§9) and
   the predicate still read them once the directory is pruned.
+- `custody_pending(job_id)`: each job the mirror stopped holding Open (a
+  sweep's revocation, a rejudge, an ingest of a log a runtime gate
+  tightened), written in the same transaction as its `effective`, until a
+  sweep has re-judged what rests on it (§9).
 
 One writer fills them, `custody::schema::mirror`, one transaction per record.
 `record_launch` calls it before the run starts, so a running job is in them
@@ -813,7 +820,14 @@ row names a record or a pin (D6). Otherwise the registry counts as empty.
    Open lies at or inside one. This is one merge walk over sorted paths. The
    reads the runtime additions name (`custody-inputs.d/`, or the index's
    `custody_inputs` once the directory is pruned) are held to the same; a
-   runtime addition that cannot be read withholds the job.
+   runtime addition that cannot be read withholds the job. A runtime
+   addition records no grants, so each path it read must also be covered now
+   by a grant the launch judge would find (§3.4): the job's own directory or
+   an Open job's, an allowed record at it or an allowed directory record
+   around it, or an open root (a file record's bytes are not hashed again,
+   as a launch's record grant's are not). A path read at runtime through an
+   open root the owner has since removed withholds the job, as a launch's
+   root grant does.
 6. **Inputs (J6).** Every edge input the run recorded is content-open (§6.3),
    or is one of its own outputs.
 
@@ -977,11 +991,18 @@ The routes and commands that export enforce them too:
   - a job id;
   - the prefix of a hash any store holds, admitted or not: the index's
     artifacts, edge inputs and outputs, file digests, the hashes a run read
-    and configuration fingerprints; the registry's records and pins; the
-    model registry's checkpoints. Bare or after `sha256:`, of any length.
+    (its custody record's reads and grants) and configuration fingerprints;
+    the registry's records and pins; the model registry's checkpoints. Bare
+    or after `sha256:`, of any length.
 
   That check is a lookup, not parsing. A token that matches becomes
   `withheld`.
+
+  The index's hashes also include the hashes and models a job's runtime
+  additions read, partition input fingerprints and the content ids whose
+  file lists are known. Every table of the index is either searched or
+  listed, by a test, as holding none (`run_reads` is no longer written, and
+  its legacy rows are a run's own argument tokens).
 - **An object key** leaves as a parameter key (`Name<Ident>`). A key that is
   no parameter key, or that matches what a token is withheld for, is left
   out with its value.
@@ -1164,27 +1185,41 @@ Each run of the sweep:
 2. Finds the Open jobs those changes affect:
    - by path, with a prefix query on `custody_reads`;
    - by record id, SHA-256 or job, through `custody_grants`;
+   - by the reads their runtime additions name, which `custody_reads` does
+     not hold: read from each job directory's `custody-inputs.d/`, or from
+     the index's `custody_inputs` once it is pruned. A job whose runtime
+     additions cannot be read is re-judged, and so revoked (§6.2). A changed
+     URL prefix reaches every job that read a URL at runtime, since no
+     grant names one;
    - through the records a change re-judges: those at, inside or around a
      changed path, and those of changed bytes (and their paths);
    - through the artifacts whose files are changed bytes, and the jobs that
      read or consume them (their lineage edges);
    - through the outputs of the job whose directory holds a changed path;
    - by name: the names of the records a change re-judged, now withheld, are
-     matched in the custody inputs of Open jobs, each string as given (and
-     percent-decoded). Inputs that cannot be read, or a pruned job whose
-     inputs ingest never mirrored, cannot be checked: the job is revoked;
-   - through every job revoked, and every job the mirror holds Open whose
-     log a runtime gate tightened: the jobs granted or reading it, its
-     outputs, and the records in its directory.
+     matched in the custody inputs of Open jobs, each string as given and
+     percent-decoded, again until no escape is left (at most four times). A
+     `%` that begins no escape stays as written and bytes that are not UTF-8
+     become U+FFFD, so a bad escape hides no name elsewhere in the string.
+     Inputs that cannot be read, or a pruned job whose inputs ingest never
+     mirrored, cannot be checked: the job is revoked;
+   - through every job revoked, every job the mirror holds Open whose log a
+     runtime gate tightened, and every job `custody_pending` holds: the jobs
+     granted or reading it (at launch or at runtime), its outputs, and the
+     records in its directory.
 
    A change it cannot map to jobs (a binding in `dataset_refs`, a table it
    does not know) makes the sweep full.
 3. Re-judges those jobs, and appends `Revoked` to each one that is no longer
-   Open; a tightened job is restricted in the mirror.
+   Open; a tightened job is restricted in the mirror. Then it clears from
+   `custody_pending` every job it made Restricted or found pending, now that
+   what rests on each has been re-judged.
 4. Writes `custody-validated.json` last.
 
-A crash part-way leaves the validation stale, so the sidecars hold. Exports
-were never stale: they revalidate on every request (§6.2).
+A crash part-way leaves the validation stale, so the sidecars hold, and
+leaves every job it made Restricted pending, so the next sweep reaches its
+dependents even though the mirror no longer holds it Open. Exports were
+never stale: they revalidate on every request (§6.2).
 
 ## 10. Dispatch and the stage cache
 

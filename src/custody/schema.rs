@@ -27,6 +27,8 @@ use crate::error::{Result, TrainError};
 /// - `custody_grants.kind` is `record` (the id) and `sha256` (its bytes)
 ///   for a record grant, `root`, `url`, `job`, `hash` and `job` (its
 ///   `via_job`) for a hash grant, and `self`.
+/// - `custody_pending` holds each job the mirror stopped holding Open until
+///   a sweep has re-judged what rests on it (§9).
 pub const LINEAGE: &str = "
 CREATE TABLE IF NOT EXISTS custody_records (
     job_id        TEXT PRIMARY KEY,
@@ -53,6 +55,9 @@ CREATE TABLE IF NOT EXISTS custody_grants (
     PRIMARY KEY (job_id, kind, value)
 );
 CREATE INDEX IF NOT EXISTS idx_custody_grants_value ON custody_grants(kind, value);
+CREATE TABLE IF NOT EXISTS custody_pending (
+    job_id TEXT PRIMARY KEY
+);
 ";
 
 /// Mirror a job's custody record into the lineage index (§5.6): its row in
@@ -61,7 +66,9 @@ CREATE INDEX IF NOT EXISTS idx_custody_grants_value ON custody_grants(kind, valu
 /// [`super::record::record_launch`] calls it before the run starts, so the
 /// sweep's prefix queries see a running job (§9); ingest and reindex call
 /// it again from the job directory. The index keeps one record per job: a
-/// row with another record digest is refused.
+/// row with another record digest is refused. A job it stops holding Open
+/// (an ingest of a log a runtime gate tightened) is left pending, in the
+/// same transaction, for the sweep to reach what rests on it.
 pub fn mirror(
     conn: &Connection,
     record: &CustodyRecordV2,
@@ -101,6 +108,7 @@ pub fn mirror(
             record.job_id
         )));
     }
+    leave_pending(&tx, &record.job_id, effective)?;
     tx.execute(
         "INSERT OR REPLACE INTO custody_records (job_id, schema, judge, verdict, effective, \
          tenant, record_digest, inputs_digest, epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -161,6 +169,23 @@ pub fn mirror(
         }
     }
     tx.commit().map_err(fail)
+}
+
+/// Before `job`'s effective custody in the mirror is set to `effective`,
+/// within the caller's transaction: when the mirror holds it Open and it
+/// is set Restricted, leave it in `custody_pending`, which only a sweep
+/// that has re-judged what rests on it clears (§9).
+pub(crate) fn leave_pending(conn: &Connection, job: &str, effective: VerdictWord) -> Result<()> {
+    if effective == VerdictWord::Open {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO custody_pending (job_id)
+         SELECT job_id FROM custody_records WHERE job_id = ?1 AND effective = 'open'",
+        params![job],
+    )
+    .map(drop)
+    .map_err(|e| TrainError::other(format!("leave {job} pending: {e}")))
 }
 
 /// The epoch and change tables every registry store carries.

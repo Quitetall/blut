@@ -294,7 +294,11 @@ impl LineageDb {
     }
 
     /// Set the mirror's effective custody of `job_id` (the sweep revokes a
-    /// job so, and a job whose directory is gone only so).
+    /// job so, and a job whose directory is gone only so). A job set
+    /// Restricted that the mirror held Open is left pending in the same
+    /// transaction, until a sweep has re-judged what rests on it
+    /// ([`custody_pending`](Self::custody_pending)): a crash before the
+    /// sweep reaches its dependents leaves them for the next one.
     pub(crate) fn set_custody_effective(
         &self,
         job_id: &str,
@@ -304,13 +308,68 @@ impl LineageDb {
             crate::custody::VerdictWord::Open => "open",
             crate::custody::VerdictWord::Restricted => "restricted",
         };
-        self.conn
-            .execute(
-                "UPDATE custody_records SET effective = ?2 WHERE job_id = ?1",
-                params![job_id, text],
+        let fail = |e: rusqlite::Error| TrainError::other(format!("set custody of {job_id}: {e}"));
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(fail)?;
+        crate::custody::schema::leave_pending(&tx, job_id, effective)?;
+        tx.execute(
+            "UPDATE custody_records SET effective = ?2 WHERE job_id = ?1",
+            params![job_id, text],
+        )
+        .map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
+    /// The jobs left pending (§9): each one the mirror stopped holding
+    /// Open whose dependents no sweep has re-judged since. Sorted. None
+    /// in an index without the table.
+    pub(crate) fn custody_pending(&self) -> Result<Vec<String>> {
+        let fail = |e: rusqlite::Error| TrainError::other(format!("pending custody: {e}"));
+        let present: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                 AND name = 'custody_pending')",
+                [],
+                |r| r.get(0),
             )
-            .map(|_| ())
-            .map_err(|e| TrainError::other(format!("set custody of {job_id}: {e}")))
+            .map_err(fail)?;
+        if !present {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT job_id FROM custody_pending ORDER BY 1")
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(fail)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(fail)
+    }
+
+    /// Clear the jobs in `jobs` from the pending set: a sweep has re-judged
+    /// what rests on each.
+    pub(crate) fn settle_custody_pending(&self, jobs: &[String]) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let fail = |e: rusqlite::Error| TrainError::other(format!("settle pending custody: {e}"));
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(fail)?;
+        for job in jobs {
+            tx.execute(
+                "DELETE FROM custody_pending WHERE job_id = ?1",
+                params![job],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
     }
 
     /// The jobs that computed `hash` (docs/EXPORT_BOUNDARY.md §6.3): an

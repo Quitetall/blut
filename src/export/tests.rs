@@ -1116,6 +1116,8 @@ fn a_rejudge_and_an_export_revalidate_the_reads_of_runtime_additions() {
     let w = World::new();
     let ward_file = w.file("ward/x.edf", "x");
     let ward = ward_file.parent().unwrap().to_path_buf();
+    // The spawn's gate found its read open: it lies in an open root.
+    w.add_root(&ward);
     let id = job(1);
     w.open_job(&id);
     spawn(
@@ -1514,6 +1516,234 @@ fn a_file_rewritten_after_it_was_hashed_is_drifted_at_launch() {
     );
 }
 
+/// AL-P8: the sweep finds an Open job by the reads its runtime additions
+/// name, not only by its launch's: a path read at runtime inside a folder
+/// registered clinical since (from the job directory, and from the index
+/// once it is pruned), a path read through an open root removed since, a
+/// run read at runtime whose job a runtime gate tightened since, and a hash
+/// read at runtime whose bytes were registered clinical since. No input of
+/// theirs spells a withheld record, so the name rule cannot find them.
+#[test]
+fn the_sweep_revokes_a_job_by_what_its_runtime_additions_read() {
+    use crate::custody::sweep::{Mode, migrate, sweep};
+    let w = World::new();
+    let rec = w.file("site/sub/x.edf", "x");
+    let sub = rec.parent().unwrap().to_path_buf();
+    w.add_root(sub.parent().unwrap());
+    let public = w.file("pub/y.csv", "y");
+    w.add_root(public.parent().unwrap());
+    let corpus = w.file("corpus.jsonl", "{}\n");
+    w.record("corpus", &h('b'), &corpus, 1, None);
+    let (by_path, pruned, by_root, by_run, by_hash, upstream, unrelated) =
+        (job(1), job(2), job(3), job(4), job(5), job(6), job(7));
+    for id in [
+        &by_path, &pruned, &by_root, &by_run, &by_hash, &upstream, &unrelated,
+    ] {
+        w.open_job(id);
+    }
+    for id in [&by_path, &pruned] {
+        let read = Read::Path {
+            value: rec.clone(),
+            stat: None,
+        };
+        spawn(&w, id, serde_json::json!({"data": "x.edf"}), read);
+    }
+    let read = Read::Path {
+        value: public.clone(),
+        stat: None,
+    };
+    spawn(&w, &by_root, serde_json::json!({"data": "y.csv"}), read);
+    let read = Read::Run {
+        value: upstream.clone(),
+    };
+    spawn(&w, &by_run, serde_json::json!({"data": "last"}), read);
+    let read = Read::Hash { value: h('b') };
+    spawn(&w, &by_hash, serde_json::json!({"data": "ckpt"}), read);
+    w.ingest_and_prune(&pruned);
+    let first = migrate(&w.stores).unwrap();
+    assert!(first.swept.revoked.is_empty(), "{first:?}");
+    for id in [&by_path, &pruned, &by_root, &by_run, &by_hash, &unrelated] {
+        assert!(w.allows_job(id), "{id}: {:?}", w.reasons(id));
+    }
+
+    w.raw_registry_write(
+        "INSERT INTO datasets (id, name, kind, source_path, sha256, n_examples, n_tokens, \
+         created_at, metadata) VALUES ('id-ward', 'wardsite', 'dir', ?1, ?2, 1, NULL, 2, \
+         '{\"clinical\":true}')",
+        [sub.to_str().unwrap(), h('2').as_str()],
+    );
+    w.raw_registry_write(
+        "DELETE FROM open_roots WHERE kind = 'path' AND value = ?1",
+        [public.parent().unwrap().to_str().unwrap()],
+    );
+    let copy = w.file("elsewhere/copy.bin", "c");
+    w.raw_registry_write(
+        "INSERT INTO datasets (id, name, kind, source_path, sha256, n_examples, n_tokens, \
+         created_at, metadata) VALUES ('id-copy', 'copy', 'bin', ?1, ?2, 1, NULL, 3, \
+         '{\"clinical\":true}')",
+        [copy.to_str().unwrap(), h('b').as_str()],
+    );
+    tighten(&w, &upstream, ReasonCode::UnknownPath);
+    let swept = sweep(&w.stores, Mode::Quick).unwrap();
+    assert!(!swept.full && swept.validated, "{swept:?}");
+    let mut revoked = swept.revoked.clone();
+    revoked.sort();
+    assert_eq!(
+        revoked,
+        [
+            by_path.clone(),
+            pruned.clone(),
+            by_root.clone(),
+            by_run.clone(),
+            by_hash.clone(),
+            upstream
+        ],
+        "{swept:?}"
+    );
+    for id in [&by_path, &by_root, &by_run, &by_hash] {
+        assert!(
+            read_log(&w.job_dir(id))
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(entry, LogEntry::Revoked { .. })),
+            "{id}"
+        );
+    }
+    assert!(w.allows_job(&unrelated));
+}
+
+/// AL-P9: a job made Restricted reaches what rests on it even when the
+/// sweep that revoked it stopped before it got there. The index holds the
+/// job pending until its dependents are re-judged, so the next sweep finds
+/// them: after a revocation a crash cut short, a rejudge that found the job
+/// Restricted, and an ingest that mirrored a runtime gate's tightening, the
+/// three ways a job leaves Open in the mirror without a sweep seeing it.
+#[test]
+fn a_job_made_restricted_reaches_its_dependents_at_the_next_sweep() {
+    use crate::custody::sweep::{Mode, migrate, sweep};
+    let w = World::new();
+    let (crashed, rejudged, ingested) = (job(1), job(2), job(3));
+    let mut dependents = Vec::new();
+    for (n, root) in [&crashed, &rejudged, &ingested].into_iter().enumerate() {
+        w.open_job(root);
+        let output = char::from(b'a' + n as u8).to_string().repeat(64);
+        w.art(root, 0, &output, Some(&[]));
+        let by_grant = job(10 + n as u32);
+        w.launch(
+            &by_grant,
+            Verdict::Open,
+            vec![Grant::Job(root.clone())],
+            vec![Read::Run {
+                value: root.clone(),
+            }],
+            serde_json::json!({"resume": root}),
+        );
+        let consumer = job(20 + n as u32);
+        w.open_job(&consumer);
+        w.edge(&consumer, &output, &h('f'));
+        dependents.push(by_grant);
+        dependents.push(consumer);
+    }
+    let unrelated = job(30);
+    w.open_job(&unrelated);
+    let first = migrate(&w.stores).unwrap();
+    assert!(first.swept.revoked.is_empty(), "{first:?}");
+    for id in dependents.iter().chain([&crashed, &rejudged, &ingested]) {
+        assert!(w.allows_job(id), "{id}: {:?}", w.reasons(id));
+    }
+
+    // A sweep revoked `crashed` and stopped before its dependents.
+    append_log(
+        &w.job_dir(&crashed),
+        &LogEntry::Revoked {
+            at_unix: 2,
+            epoch: 1,
+            reasons: vec![Reason {
+                code: ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: "/inputs".into(),
+            }],
+        },
+    )
+    .unwrap();
+    w.db.set_custody_effective(&crashed, VerdictWord::Restricted)
+        .unwrap();
+    // The owner's rejudge found `rejudged` Restricted.
+    let mut judge = |_: &crate::custody::attest::Rejudging<'_>| {
+        Ok(Judgement {
+            verdict: restricted(ReasonCode::UnknownPath),
+            grants: Vec::new(),
+            reads: Vec::new(),
+            leaves: Default::default(),
+        })
+    };
+    let after = crate::custody::attest::rejudge(&w.stores, &rejudged, "owner", &mut judge);
+    assert_eq!(after.unwrap(), VerdictWord::Restricted);
+    // A runtime gate tightened `ingested`, and ingest mirrored its log.
+    tighten(&w, &ingested, ReasonCode::UnknownPath);
+    crate::lineage_db::mirror_job_custody(&w.db, &w.job_dir(&ingested));
+
+    let swept = sweep(&w.stores, Mode::Quick).unwrap();
+    assert!(swept.validated, "{swept:?}");
+    let mut revoked = swept.revoked.clone();
+    revoked.sort();
+    let mut expected = dependents.clone();
+    expected.sort();
+    assert_eq!(revoked, expected, "{swept:?}");
+    for id in &dependents {
+        assert!(!w.allows_job(id), "{id}");
+    }
+    assert!(w.allows_job(&unrelated));
+    let again = sweep(&w.stores, Mode::Quick).unwrap();
+    assert!(
+        again.revoked.is_empty(),
+        "nothing is left pending: {again:?}"
+    );
+}
+
+/// AL-P10: the name rule decodes every percent escape it can and keeps one
+/// it cannot as written, so a bad escape elsewhere in a string no longer
+/// hides a withheld name in it, nor does an escape of an escape.
+#[test]
+fn the_name_rule_reads_through_a_bad_percent_escape() {
+    use crate::custody::sweep::{Mode, migrate, sweep};
+    let w = World::new();
+    let spelled = [
+        serde_json::json!({"note": "on %57ardname%ZZ"}),
+        serde_json::json!({"note": "100% on %57ardname"}),
+        serde_json::json!({"note": "on %2557ardname"}),
+        serde_json::json!({"url": "https://h/x?q=%57ardname&r=%"}),
+        serde_json::json!({"%57ardname%": 1}),
+        serde_json::json!({"note": "on %57%61rdname\u{0}%FF"}),
+    ];
+    let mut named = Vec::new();
+    for (n, args) in spelled.into_iter().enumerate() {
+        let id = job(n as u32 + 1);
+        w.launch(&id, Verdict::Open, vec![], vec![], args);
+        named.push(id);
+    }
+    let unrelated = job(9);
+    w.launch(
+        &unrelated,
+        Verdict::Open,
+        vec![],
+        vec![],
+        serde_json::json!({"note": "on %57ardnames%ZZ"}),
+    );
+    assert!(migrate(&w.stores).unwrap().swept.validated);
+    let ward = w.file("ward/x.edf", "x");
+    w.raw_registry_write(
+        "INSERT INTO datasets (id, name, kind, source_path, sha256, n_examples, n_tokens, \
+         created_at, metadata) VALUES ('id-ward', 'wardname', 'edf', ?1, ?2, 1, NULL, 2, \
+         '{\"clinical\":true}')",
+        [ward.to_str().unwrap(), h('e').as_str()],
+    );
+    let mut revoked = sweep(&w.stores, Mode::Quick).unwrap().revoked;
+    revoked.sort();
+    assert_eq!(revoked, named);
+    assert!(w.allows_job(&unrelated));
+}
+
 /// A clinical folder `ward7` under `root`, its file `rec.edf`, and a
 /// symlink `link` to it.
 #[cfg(unix)]
@@ -1634,6 +1864,111 @@ fn every_path_and_url_inside_a_leaf_is_judged_at_launch() {
         );
     }
     for leaf in ["https://open.example/a".to_string(), "--lr=0.1".to_string()] {
+        assert!(
+            !launch_restricted(&w, &b, serde_json::json!({ "argv": leaf })),
+            "{leaf}"
+        );
+    }
+}
+
+/// AL-G5..G9 and the STRUCTURAL rule: the launch judge that replaced
+/// `launch_legacy` extracts no "plausible" path from free text. Every `/`
+/// must lie inside an open span and every word must fit the word grammar
+/// (§3.3), so none of the ways the interim gate cut a path short makes a
+/// launch Open: a `//` path in a flag value (G5), a path cut at `:`, `=`,
+/// `|`, `&` or `<` (G6), a path only its full remainder names (G7), a
+/// `file:` URL cut at `?`, `#`, a quote or `;` (G8), a relative path inside
+/// a leaf (G9), and text with a separator, a `~`, a scheme or a name that
+/// exists under the working directory that names nothing open (STRUCTURAL).
+/// The open controls stay Open.
+#[cfg(unix)]
+#[test]
+fn the_launch_judge_leaves_no_path_a_delimiter_cut_short() {
+    let w = World::new();
+    let (ward, link) = linked_ward(&w);
+    let rec = ward.join("rec.edf");
+    let spaced = w.file("srv/EEG Exports/Patient 001/rec.edf", "eeg");
+    let exports = spaced.parent().unwrap().parent().unwrap().to_path_buf();
+    w.record(
+        "exports",
+        &h('8'),
+        &exports,
+        1,
+        Some(r#"{"clinical":true}"#),
+    );
+    let open = ward.parent().unwrap().join("open");
+    w.add_root(&open);
+    w.add_url_root("https://open.example/");
+    let b = w.boundary();
+    let (r, s, l) = (rec.display(), spaced.display(), link.display());
+    let rel = rec
+        .strip_prefix(w.dir.path().canonicalize().unwrap())
+        .unwrap();
+    let rel = rel.display();
+    let cases = [
+        // G5: a `//` path inside a flag value.
+        format!("--data=/{r}"),
+        format!("x=//{r}"),
+        format!("-i//{r}"),
+        // G6: cut at a delimiter a word may hold.
+        format!("-v {r}:/data"),
+        format!("-v {}:/data", ward.display()),
+        format!("{}=x", ward.display()),
+        format!("{r}|cat"),
+        format!("{r}&x"),
+        format!("x<{r}"),
+        format!("{r}>out"),
+        // G7: only the full remainder, past a space, names it.
+        format!("--data={s}"),
+        format!("--data={}/Patient 001", exports.display()),
+        format!("--in {}", exports.display()),
+        format!("trained on {s} last week"),
+        // G8: a `file:` URL cut at `?`, `#`, a quote or `;`.
+        format!("file://{r}?x=1"),
+        format!("file://{r}#frag"),
+        format!("'file://{r}'"),
+        format!("\"file://{r}\""),
+        format!("file://{r};x"),
+        format!("file://localhost{r}?x"),
+        format!("file:{r}#x"),
+        format!("file://{}", s.to_string().replace(' ', "%20")),
+        // G9: a relative path inside a leaf, from the working directory.
+        format!("--x={rel}"),
+        format!("--x=./{rel}"),
+        format!("a,{rel}"),
+        format!("k:{rel}"),
+        "--x=srv/ward7".to_string(),
+        "srv".to_string(),
+        // STRUCTURAL: a separator, a `~`, a scheme or an existing name that
+        // nothing open covers.
+        format!("--data={l}/rec.edf"),
+        "nowhere/../srv/ward7/rec.edf".to_string(),
+        "~/x".to_string(),
+        "s3://bucket/key".to_string(),
+        "https://other.example/x".to_string(),
+        format!("{}/*.edf", open.display()),
+    ];
+    let mut failures = Vec::new();
+    for leaf in &cases {
+        for args in [
+            serde_json::json!({ "argv": leaf }),
+            serde_json::json!({ "data": [leaf] }),
+        ] {
+            if !launch_restricted(&w, &b, args.clone()) {
+                failures.push(args.to_string());
+            }
+        }
+    }
+    assert!(failures.is_empty(), "judged Open: {failures:#?}");
+    let controls = [
+        "--lr=0.1".to_string(),
+        "loguniform(1e-5,1e-2)".to_string(),
+        format!("--data={}", open.join("x.txt").display()),
+        format!("-i{}", open.join("x.txt").display()),
+        "https://open.example/a".to_string(),
+        "train the model".to_string(),
+    ];
+    for leaf in &controls {
         assert!(
             !launch_restricted(&w, &b, serde_json::json!({ "argv": leaf })),
             "{leaf}"
