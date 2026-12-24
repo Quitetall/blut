@@ -558,11 +558,33 @@ fn without_elapsed(value: &mut Value) {
     }
 }
 
+/// `text`, a queue's text frame, without the elapsed time that ends a row
+/// (`12s`, `3m04s`, `2h05m`, `23d02h`), which reads the clock.
+fn text_without_elapsed(text: &str) -> String {
+    let elapsed = |token: &str| {
+        let digits = token.trim_start_matches(|c: char| c.is_ascii_digit());
+        digits.len() < token.len()
+            && ["s", "m", "h", "d"].iter().any(|unit| {
+                digits.strip_prefix(unit).is_some_and(|rest| {
+                    rest.is_empty() || rest.chars().all(|c| c.is_ascii_alphanumeric())
+                })
+            })
+    };
+    text.lines()
+        .map(|line| match line.rsplit_once(' ') {
+            Some((row, last)) if elapsed(last) => row.trim_end().to_string(),
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// G11: the queue answers world A (a restricted job running ahead,
 /// holding a pool slot and a lease, and a restricted job that finished,
 /// one more past run of a shown workload) as it answers the open-only
 /// world Ø: no estimate, count or reading draws on what is withheld. The
-/// clock's own `elapsed_ms` aside, the two answers are the same bytes.
+/// clock's own `elapsed_ms` aside, the two answers are the same bytes, as
+/// JSON and as the text frame.
 #[tokio::test]
 async fn the_queue_answers_as_if_the_withheld_jobs_were_not_there() {
     let answer = |restricted: bool| async move {
@@ -576,7 +598,7 @@ async fn the_queue_answers_as_if_the_withheld_jobs_were_not_there() {
         without_elapsed(&mut served);
         (served, body, text)
     };
-    let (empty, _, _) = answer(false).await;
+    let (empty, _, empty_text) = answer(false).await;
     let (a, body, text) = answer(true).await;
     assert_never(&body);
     assert_never(&text);
@@ -586,4 +608,10 @@ async fn the_queue_answers_as_if_the_withheld_jobs_were_not_there() {
         serde_json::to_string(&empty).unwrap(),
         "world A differs from world Ø"
     );
+    assert_eq!(
+        text_without_elapsed(&text),
+        text_without_elapsed(&empty_text),
+        "world A's text frame differs from world Ø's"
+    );
+    assert!(empty_text.contains("JOB"), "{empty_text}");
 }
