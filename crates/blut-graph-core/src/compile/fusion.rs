@@ -10,31 +10,38 @@ use super::contracts::{
 };
 use super::error::CompileError;
 use super::lower::{PhysicalLowering, spend};
+use super::registry::KernelRegistry;
 use crate::model::{
     CompiledNode, Edge, Graph, KernelDescriptor, NodeDescriptor, NodeId, NodeTypeRef,
-    OutputBinding, StateContract, StateScope, StepId,
+    OutputBinding, StateContract, StateScope, StepId, Target,
 };
 
 /// The compile-wide budget of semantic regions, and what has been spent of it.
 pub(super) struct RegionBudget<'a> {
     pub(super) spent: &'a mut usize,
+    /// Candidates charged so far in the compile.
+    pub(super) candidates: &'a mut usize,
     pub(super) max_regions: usize,
 }
 
 /// Enumerate every partition of `order` into single-node regions and
 /// registered fused regions, and hand each candidate to `visit` as soon as it
-/// is built. `alternatives[position]` lists the fused kernels that may start
-/// a region at `position` ([`fused_alternatives`]).
+/// is built. `context.alternatives[position]` lists the fused kernels that may
+/// start a region at `position` ([`fused_alternatives`]).
 ///
 /// The enumeration is a depth-first backtracking walk over one path of fused
 /// choices, so memory is linear in the graph, not in the number of candidates.
-/// Before a candidate is built its region count is charged to `budget`; more
-/// than `max_candidates` candidates, or a region total above the budget, fails
-/// with `SearchLimitExceeded`. At each position the unfused continuation is
-/// tried first and the fused alternatives after it, in their sorted order.
+/// Before a candidate is built, its regions are charged to `budget`, and, for
+/// every candidate after the compile's first, what lowering it walks besides
+/// them ([`PhysicalLowering::walked`]). The first walks the graph once, as
+/// checking its edges does, bounded by the node limit and the ports of the
+/// registry's node types; a compile that lowers one candidate, with no
+/// search, is charged its regions alone, at most one per node. More than
+/// `max_candidates` candidates, or a total above the budget, fails with
+/// `SearchLimitExceeded`. At each position the unfused continuation is tried
+/// first and the fused alternatives after it, in their sorted order.
 pub(super) fn for_each_semantic_region_candidate(
     context: &PhysicalLowering<'_>,
-    alternatives: &[Vec<&KernelDescriptor>],
     max_candidates: usize,
     budget: RegionBudget<'_>,
     mut visit: impl FnMut(Vec<CompiledNode>) -> Result<(), CompileError>,
@@ -53,6 +60,7 @@ pub(super) fn for_each_semantic_region_candidate(
     let order = context.order;
     let descriptors = context.descriptors;
     let kernels = context.kernels;
+    let alternatives = context.alternatives;
     let instances: BTreeMap<_, _> = graph.nodes.iter().map(|node| (node.id, node)).collect();
 
     let mut emitted = 0usize;
@@ -77,9 +85,16 @@ pub(super) fn for_each_semantic_region_candidate(
                 .iter()
                 .map(|(_, kernel)| kernel.implements.len() - 1)
                 .sum::<usize>();
+            let walked = if *budget.candidates == 0 {
+                0
+            } else {
+                context.walked
+            };
+            *budget.candidates += 1;
             *budget.spent = budget
                 .spent
                 .checked_add(order.len() - fused_away)
+                .and_then(|spent| spent.checked_add(walked))
                 .ok_or(CompileError::SearchLimitExceeded)?;
             if *budget.spent > budget.max_regions {
                 return Err(CompileError::SearchLimitExceeded);
@@ -181,43 +196,66 @@ impl<'a> FusionIndex<'a> {
     }
 }
 
+/// What [`fused_alternatives`] judges: a graph, its nodes' order and
+/// descriptors, and the registry and target it is compiled for.
+pub(super) struct FusionScope<'a, 'g> {
+    pub(super) graph: &'g Graph,
+    pub(super) order: &'g [NodeId],
+    pub(super) descriptors: &'g BTreeMap<NodeId, &'a NodeDescriptor>,
+    pub(super) registry: &'a KernelRegistry,
+    pub(super) target: Target,
+}
+
 /// For each position of `order`, the registered fused kernels that may start
-/// a region there, in the order the search tries them. None when `fuse` is
-/// off.
+/// a region there, in the order the search tries them.
+///
+/// They depend on the graph and the registry, not on a kernel assignment, so
+/// a compile finds them once, before its search. Each position examines only
+/// the fused kernels for the target whose first implemented node type is its
+/// node's, found through an index of the registry's fused kernels built here:
+/// examining every registered kernel at every position made the registry's
+/// size, unrelated kernels included, a factor of the compile's time.
 pub(super) fn fused_alternatives<'a>(
-    context: &PhysicalLowering<'a>,
-    fuse: bool,
+    scope: &FusionScope<'a, '_>,
     work: &mut usize,
 ) -> Vec<Vec<&'a KernelDescriptor>> {
-    if !fuse {
-        return alloc::vec![Vec::new(); context.order.len()];
+    let mut starting: BTreeMap<(&str, u32), Vec<&'a KernelDescriptor>> = BTreeMap::new();
+    for kernel in scope.registry.kernels.values() {
+        if kernel.target == scope.target && kernel.implements.len() >= 2 {
+            let first = &kernel.implements[0];
+            starting
+                .entry((first.type_name.as_str(), first.version))
+                .or_default()
+                .push(kernel);
+        }
     }
-    let index = FusionIndex::new(context.graph, work);
-    (0..context.order.len())
-        .map(|position| fused_alternatives_at(context, &index, position, work))
+    let index = FusionIndex::new(scope.graph, work);
+    (0..scope.order.len())
+        .map(|position| fused_alternatives_at(scope, &index, &starting, position, work))
         .collect()
 }
 
 /// The registered fused kernels that may start a region at `position`, in the
-/// order the search tries them.
+/// order the search tries them. `starting` holds the fused kernels for the
+/// target by their first implemented node type.
 fn fused_alternatives_at<'a>(
-    context: &PhysicalLowering<'a>,
+    scope: &FusionScope<'a, '_>,
     index: &FusionIndex<'_>,
+    starting: &BTreeMap<(&str, u32), Vec<&'a KernelDescriptor>>,
     position: usize,
     work: &mut usize,
 ) -> Vec<&'a KernelDescriptor> {
-    let order = context.order;
-    let descriptors = context.descriptors;
+    let order = scope.order;
+    let descriptors = scope.descriptors;
     let instances = &index.instances;
-    let mut alternatives: Vec<_> = context
-        .registry
-        .kernels
-        .values()
-        .filter(|kernel| {
-            kernel.target == context.target
-                && kernel.implements.len() >= 2
-                && position + kernel.implements.len() <= order.len()
-        })
+    let first = instances[&order[position]];
+    let Some(kernels) = starting.get(&(first.descriptor.as_str(), first.descriptor_version)) else {
+        return Vec::new();
+    };
+    let mut alternatives: Vec<_> = kernels
+        .iter()
+        .copied()
+        .filter(|kernel| position + kernel.implements.len() <= order.len())
         .filter(|kernel| {
             let ids = &order[position..position + kernel.implements.len()];
             kernel
@@ -415,25 +453,31 @@ mod tests {
                 })
                 .compile(&graph)
         };
-        // 8 partitions, 36 regions between them.
+        // 8 partitions, 36 regions between them. Each partition after the
+        // first is also charged what lowering it walks: the nodes' 9 ports (a
+        // source's output, a process's input and output) and the 3 edges.
+        let walked = 9 + 3;
+        let charged = 36 + 7 * walked;
         assert_eq!(
-            compile(&registry, 35),
+            compile(&registry, charged - 1),
             Err(CompileError::SearchLimitExceeded)
         );
-        let plan = compile(&registry, 36).unwrap();
+        let plan = compile(&registry, charged).unwrap();
         assert_eq!(plan.nodes.len(), 3);
 
         // A second process kernel makes 2^3 kernel assignments, each searching
-        // the same 8 partitions. The budget does not reset between them.
+        // the same 8 partitions. The budget does not reset between them, and
+        // only the compile's first partition is not charged its walk.
         let mut second_process = registry.kernels[&KernelId(3)].clone();
         second_process.id = KernelId(300);
         second_process.implementation_id = ImplementationId([30; 32]);
         registry.register_kernel(second_process).unwrap();
+        let charged = 8 * 36 + (8 * 8 - 1) * walked;
         assert_eq!(
-            compile(&registry, 8 * 36 - 1),
+            compile(&registry, charged - 1),
             Err(CompileError::SearchLimitExceeded)
         );
-        assert!(compile(&registry, 8 * 36).is_ok());
+        assert!(compile(&registry, charged).is_ok());
     }
 
     #[test]

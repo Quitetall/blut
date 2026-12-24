@@ -12,6 +12,7 @@ mod fusion;
 mod identity;
 mod lower;
 mod passes;
+mod ports;
 mod registry;
 mod subgraph;
 #[cfg(test)]
