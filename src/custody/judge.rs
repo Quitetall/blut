@@ -18,9 +18,11 @@
 //! 4. every read is judged (`super::resolve`), every `/` and `\` must lie in
 //!    an open span, and every word must be a token, a flag, a flag with a
 //!    value, a list or call of words, or (in a command's `shell` or `argv`)
-//!    a shell operator (`super::spans::grammar_holds`); a shell script that
-//!    moves its base or may bind a variable it reads is unjudgeable
-//!    (`super::shell`);
+//!    a shell operator (`super::spans::grammar_holds`); a shell script, in
+//!    each form and an `argv` that runs a shell as a whole, must parse into
+//!    the narrow script grammar (`super::shell::script`), and each variable
+//!    it reads must be one the stage environment holds that the shell does
+//!    not set and that no leaf of the launch spells but as a reference;
 //! 5. a config file a read names is parsed and judged as its own origin
 //!    (`super::config_files`).
 //!
@@ -194,6 +196,14 @@ struct Judge<'a> {
     configs_seen: HashSet<(PathBuf, Format)>,
     /// Directories the leaves of configs name that no base was.
     config_dirs: Vec<At>,
+    /// Every name the inputs' leaves spell outside a `$NAME` reference.
+    input_names: HashSet<String>,
+    /// The names of this round: the inputs', and the configs' judged.
+    spelled: HashSet<String>,
+    /// Each variable a script reads, with where it reads it.
+    script_reads: Vec<(String, Origin, String)>,
+    /// The variables each script text reads; `None` outside the grammar.
+    scripts: HashMap<String, Option<Vec<String>>>,
 }
 
 impl<'a> Judge<'a> {
@@ -225,6 +235,10 @@ impl<'a> Judge<'a> {
             configs: VecDeque::new(),
             configs_seen: HashSet::new(),
             config_dirs: Vec::new(),
+            input_names: HashSet::new(),
+            spelled: HashSet::new(),
+            script_reads: Vec::new(),
+            scripts: HashMap::new(),
         }
     }
 
@@ -247,6 +261,7 @@ impl<'a> Judge<'a> {
         let mut origins = Vec::with_capacity(inputs.values.len());
         for (index, (origin, value)) in inputs.values.iter().enumerate() {
             let leaves = self.collect(value)?;
+            self.input_names.extend(spelled_names(&leaves));
             origins.push((index, origin, value, leaves));
         }
         let counted = (self.leaf_count, self.string_bytes);
@@ -273,6 +288,7 @@ impl<'a> Judge<'a> {
                 self.judge_origin(Some(*index), origin, value, leaves, Vec::new(), 0)?;
             }
             self.judge_configs()?;
+            self.judge_script_reads();
             if self.config_dirs.is_empty() {
                 return Ok(());
             }
@@ -293,6 +309,8 @@ impl<'a> Judge<'a> {
         self.configs.clear();
         self.configs_seen.clear();
         self.config_dirs.clear();
+        self.spelled = self.input_names.clone();
+        self.script_reads.clear();
     }
 
     fn finish(mut self, halted: bool) -> Judgement {
@@ -428,6 +446,21 @@ impl<'a> Judge<'a> {
             }
         }
         let set = self.base_set(bases);
+        // An argv that runs a shell is read whole too, so a name bound in
+        // one entry and read in another is seen (`env D=… sh -c '…$D'`).
+        for (pointer, entries) in shell_argvs(value) {
+            let text = shell::argv_script(entries);
+            let judged = self.script(&text, origin, &pointer);
+            if !judged {
+                self.reason(ReasonCode::Unjudgeable, Some(origin), &pointer);
+            }
+        }
+        // A command that runs a script may not set a variable the shell
+        // reads itself (`IFS`, `BASH_ENV`, ...) through its `env` or
+        // `env_pass`.
+        for pointer in shell_env(value) {
+            self.reason(ReasonCode::Unjudgeable, Some(origin), &pointer);
+        }
         for leaf in leaves {
             let class = self.judge_leaf(origin, leaf, set, level)?;
             if let Some(index) = index {
@@ -528,14 +561,15 @@ impl<'a> Judge<'a> {
             Err(FormError::Bound) => codes.push(ReasonCode::Bound),
         }
         let forms = self.forms_of(leaf);
-        // A script that moves its base, or may bind a variable it reads, in
-        // any reading a shell may give it (`c'd'`, `D=…; cat $D`).
-        if leaf.field == Field::Script
-            && forms.iter().any(|form| {
-                shell::moves_base(&form.text) || shell::binds_what_it_reads(&form.text, self.env)
-            })
-        {
-            codes.push(ReasonCode::Unjudgeable);
+        // A script must parse into the script grammar in every reading a
+        // shell may give it (`c'd'`, `$D` filled in), and read only
+        // variables the stage environment gives it.
+        if leaf.field == Field::Script {
+            for form in &forms {
+                if !self.script(&form.text, origin, &leaf.pointer) {
+                    codes.push(ReasonCode::Unjudgeable);
+                }
+            }
         }
         let mut reads: Vec<Read> = Vec::new();
         for form in &forms {
@@ -609,6 +643,7 @@ impl<'a> Judge<'a> {
                         path: pending.path.display().to_string(),
                     };
                     let leaves = self.collect(&value)?;
+                    self.spelled.extend(spelled_names(&leaves));
                     let folder = pending.path.parent().and_then(At::locate);
                     self.judge_origin(
                         None,
@@ -622,6 +657,49 @@ impl<'a> Judge<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the script `text` (a form of a leaf at `pointer`, or an argv
+    /// read whole) parses into the script grammar and reads only variables
+    /// the stage environment holds that the shell does not set itself. Each
+    /// variable it reads is kept, to be judged against what the launch
+    /// spells once every leaf is known ([`Self::judge_script_reads`]).
+    fn script(&mut self, text: &str, origin: &Origin, pointer: &str) -> bool {
+        let reads = self
+            .scripts
+            .entry(text.to_string())
+            .or_insert_with(|| shell::script(text).map(|script| script.reads))
+            .clone();
+        let Some(reads) = reads else {
+            return false;
+        };
+        let mut judged = true;
+        for name in reads {
+            if !self.env.contains_key(&name) || shell::sets_itself(&name) {
+                judged = false;
+            } else {
+                self.script_reads
+                    .push((name, origin.clone(), pointer.to_string()));
+            }
+        }
+        judged
+    }
+
+    /// A variable a script reads that the launch spells anywhere but as a
+    /// reference may be bound there, so the script's value is not the
+    /// environment's: an assignment (`D=…`), a binder's word (`for D in`,
+    /// `env D=…`), a key of a node's `env` (§3.3). Only an `env_pass`
+    /// entry may name it ([`spelled_names`]).
+    fn judge_script_reads(&mut self) {
+        let unjudgeable: Vec<(Origin, String)> = self
+            .script_reads
+            .iter()
+            .filter(|(name, _, _)| self.spelled.contains(name))
+            .map(|(_, origin, pointer)| (origin.clone(), pointer.clone()))
+            .collect();
+        for (origin, pointer) in unjudgeable {
+            self.reason(ReasonCode::Unjudgeable, Some(&origin), &pointer);
+        }
     }
 
     /// Every walk hit of `form`: from each `/`, each `file:` URL and each
@@ -947,6 +1025,109 @@ fn kept(read: Read, from_env: bool) -> Read {
         },
         other => other,
     }
+}
+
+/// Every name `leaves` spell outside a `$NAME` reference, but for the
+/// entries of an `env_pass` list: an `env_pass` entry passes the stage
+/// environment's value, which is the one the judge reads (§3.3).
+fn spelled_names(leaves: &[Leaf<'_>]) -> HashSet<String> {
+    leaves
+        .iter()
+        .filter(|leaf| !passes_env(&leaf.pointer))
+        .flat_map(|leaf| shell::names_outside_references(leaf.text))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `pointer` is an entry of an `env_pass` list.
+fn passes_env(pointer: &str) -> bool {
+    let mut tokens = pointer.rsplit('/');
+    let entry = tokens.next().unwrap_or_default();
+    !entry.is_empty()
+        && entry.bytes().all(|b| b.is_ascii_digit())
+        && tokens.next() == Some("env_pass")
+}
+
+/// The pointer of each `env` key and `env_pass` entry of `value` that
+/// names a variable the shell reads itself ([`shell::assignable`]), in an
+/// object that runs a script (a `shell`, or an `argv` that runs a shell or
+/// holds a command list).
+fn shell_env(value: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![(value, String::new())];
+    while let Some((value, pointer)) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                let scripted = object.contains_key("shell")
+                    || object.get("argv").is_some_and(|argv| {
+                        argv_runs_shell(argv)
+                            || argv.as_array().is_some_and(|entries| {
+                                entries
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .any(shell::holds_commands)
+                            })
+                    });
+                if scripted {
+                    if let Some(Value::Object(env)) = object.get("env") {
+                        for name in env.keys().filter(|name| !shell::assignable(name)) {
+                            found.push(format!("{pointer}/env/{}", escape(name)));
+                        }
+                    }
+                    if let Some(Value::Array(passed)) = object.get("env_pass") {
+                        for (i, name) in passed.iter().enumerate() {
+                            if name.as_str().is_some_and(|name| !shell::assignable(name)) {
+                                found.push(format!("{pointer}/env_pass/{i}"));
+                            }
+                        }
+                    }
+                }
+                for (key, member) in object {
+                    pending.push((member, format!("{pointer}/{}", escape(key))));
+                }
+            }
+            Value::Array(values) => {
+                for (i, member) in values.iter().enumerate() {
+                    pending.push((member, format!("{pointer}/{i}")));
+                }
+            }
+            Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    found
+}
+
+/// Every `argv` of `value` that runs a shell: its pointer and its string
+/// entries.
+fn shell_argvs(value: &Value) -> Vec<(String, Vec<&str>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![(value, String::new())];
+    while let Some((value, pointer)) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                for (key, member) in object {
+                    let member_pointer = format!("{pointer}/{}", escape(key));
+                    if key == "argv"
+                        && argv_runs_shell(member)
+                        && let Value::Array(entries) = member
+                    {
+                        found.push((
+                            member_pointer.clone(),
+                            entries.iter().filter_map(Value::as_str).collect(),
+                        ));
+                    }
+                    pending.push((member, member_pointer));
+                }
+            }
+            Value::Array(values) => {
+                for (i, member) in values.iter().enumerate() {
+                    pending.push((member, format!("{pointer}/{i}")));
+                }
+            }
+            Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    found
 }
 
 /// Whether a command's `argv` (`member`) runs a shell, so its entries are

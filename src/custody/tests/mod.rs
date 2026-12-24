@@ -14,6 +14,7 @@
 mod acceptance;
 mod fake;
 mod findings;
+mod fix_resolver;
 mod properties;
 mod review;
 mod world;

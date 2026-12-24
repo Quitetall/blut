@@ -284,6 +284,31 @@ impl Fs {
             }
             let word_end = word_end(text, p);
             let rest_end = strip_trailing(text, p, word_end);
+            // A word that ends in `?` is a glob to a stage that globs it:
+            // each entry it matches, of the base or of the directory a path
+            // reached (`open/ic?`), is read (§3.3 item 6).
+            if start != Start::Interior
+                && at.virt.is_empty()
+                && let Some((stem, n, end)) = trailing_glob(text, p, word_end)
+            {
+                let matched = match self.glob(&at.real, stem, n) {
+                    // `.?` matches `..`, which no listing holds.
+                    Ok(_) if stem == "." && n == 1 => Err(()),
+                    other => other,
+                };
+                match matched {
+                    Ok(names) => {
+                        for name in names {
+                            budget.spend()?;
+                            out.push(self.entry_hit(&at.real.join(&name), cover..end));
+                        }
+                    }
+                    Err(()) => out.push(Hit {
+                        span: cover..end,
+                        kind: HitKind::Unresolvable,
+                    }),
+                }
+            }
             // `.` or `..` alone names its directory, unless it closes a
             // longer word (`start).`): then it is trailing punctuation.
             let dotted = dots(text, p).filter(|_| p < rest_end || !closes_a_word(text, p));
@@ -463,6 +488,32 @@ impl Fs {
                     .collect()
             }
         }
+    }
+
+    /// The entries of `dir` that `stem` followed by `n` `?` matches as a
+    /// glob, hidden ones included, in any case where the directory matches
+    /// without case. An error when `dir` cannot be listed in full.
+    fn glob(&mut self, dir: &Path, stem: &str, n: usize) -> Result<Vec<String>, ()> {
+        let listing = self
+            .listings
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| list(dir));
+        let Listing::Listed { names, folded, .. } = listing else {
+            return Err(());
+        };
+        let length = stem.chars().count() + n;
+        let lower = stem.to_lowercase();
+        Ok(names
+            .iter()
+            .filter(|name| {
+                name.chars().count() == length
+                    && match folded {
+                        None => name.starts_with(stem),
+                        Some(_) => name.to_lowercase().starts_with(&lower),
+                    }
+            })
+            .cloned()
+            .collect())
     }
 
     /// Step into the entry `step.name` of `step.at`, matched up to byte
@@ -930,6 +981,16 @@ pub(super) const TRAILING: &[char] = &[')', ']', '}', '"', '\'', ',', '.', ';', 
 /// The end of `text[p..end]` with trailing punctuation stripped.
 pub(super) fn strip_trailing(text: &str, p: usize, end: usize) -> usize {
     p + text[p..end].trim_end_matches(TRAILING).len()
+}
+
+/// The glob the word `text[p..end]` ends in, when, with its trailing
+/// punctuation but `?` stripped, it ends in `?` and holds no `/`: its stem,
+/// how many `?` follow it, and where they end.
+fn trailing_glob(text: &str, p: usize, end: usize) -> Option<(&str, usize, usize)> {
+    let word = text[p..end].trim_end_matches(|c| c != '?' && TRAILING.contains(&c));
+    let stem = word.trim_end_matches('?');
+    let n = word.len() - stem.len();
+    (n > 0 && !stem.contains('/')).then_some((stem, n, p + word.len()))
 }
 
 #[cfg(test)]
