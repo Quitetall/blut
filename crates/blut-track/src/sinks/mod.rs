@@ -842,15 +842,35 @@ pub(crate) mod fixture {
         /// on recipe args whose `optimizer`, `lr` and `subject` leaves are
         /// tokens and whose `note` is text.
         pub fn v2_job(&self, job: &str, tenant: &str, verdict: VerdictWord) -> PathBuf {
+            self.v2_job_with(
+                job,
+                tenant,
+                verdict,
+                serde_json::json!({"optimizer": "adamw", "lr": 0.001, "note": "patient Alice",
+                                   "subject": "ward7-alice-20261224"}),
+                serde_json::json!({"/0/lr": {"class": "token"}, "/0/note": {"class": "text"},
+                                   "/0/optimizer": {"class": "token"},
+                                   "/0/subject": {"class": "token"}}),
+            )
+        }
+
+        /// The job `job` of `tenant` with a v2 record of `verdict`, judged
+        /// on the recipe args `args` whose leaves the judge classed as
+        /// `leaves`.
+        pub fn v2_job_with(
+            &self,
+            job: &str,
+            tenant: &str,
+            verdict: VerdictWord,
+            args: serde_json::Value,
+            leaves: serde_json::Value,
+        ) -> PathBuf {
             let dir = self.job(job);
             std::fs::create_dir_all(&dir).unwrap();
             let inputs = serde_json::json!({
                 "schema": CUSTODY_INPUTS_SCHEMA_V2, "job_id": job,
-                "inputs": [{"origin": {"source": "recipe-args"},
-                            "value": {"optimizer": "adamw", "lr": 0.001, "note": "patient Alice",
-                                      "subject": "ward7-alice-20261224"}}],
-                "leaves": {"/0/lr": {"class": "token"}, "/0/note": {"class": "text"},
-                           "/0/optimizer": {"class": "token"}, "/0/subject": {"class": "token"}},
+                "inputs": [{"origin": {"source": "recipe-args"}, "value": args}],
+                "leaves": leaves,
             });
             let inputs = serde_json::to_vec(&inputs).unwrap();
             std::fs::write(dir.join(CUSTODY_INPUTS), &inputs).unwrap();
@@ -1066,6 +1086,45 @@ mod tests {
         .unwrap();
         let out = open_custody(&w, &[]).export_batch(&job, &batch);
         assert!(!out.params.iter().any(|(k, _)| k == "optimizer"));
+    }
+
+    /// AL-S1: a string the judge recorded as one of the job's tokens still
+    /// leaves only as a label, which an id-shaped word never is: an MRN
+    /// (`"00012345"`, `"12345678"`) logged as text stays, whatever the
+    /// judge classed it. A short token, a real JSON number and a real JSON
+    /// boolean leave.
+    #[test]
+    fn a_recorded_token_that_is_an_identifier_stays() {
+        use blut_types::trust::VerdictWord;
+        use serde_json::json;
+        let w = fixture::World::new();
+        w.v2_job_with(
+            fixture::JOB,
+            "research/dev",
+            VerdictWord::Open,
+            json!({"mrn": "00012345", "id": "12345678", "hex": "a1b2c3d4e5f6", "opt": "sgd"}),
+            json!({"/0/mrn": {"class": "token"}, "/0/id": {"class": "token"},
+                   "/0/hex": {"class": "token"}, "/0/opt": {"class": "token"}}),
+        );
+        let custody = open_custody(&w, &[]);
+        let job = custody.job().expect("admitted");
+        let param = |k: &str, v: serde_json::Value| (k.to_string(), ParamValue::of(&v));
+        let pending = Pending {
+            params: vec![
+                param("mrn", json!("00012345")),
+                param("id", json!("12345678")),
+                param("hex", json!("a1b2c3d4e5f6")),
+                param("opt", json!("sgd")),
+                param("lr", json!(0.5)),
+                param("on", json!(true)),
+            ],
+            ..Pending::default()
+        };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            custody.export_batch(&job, &pending).params,
+            vec![pair("opt", "sgd"), pair("lr", "0.5"), pair("on", "true")]
+        );
     }
 
     /// Tags: the job, its tenant, its recipe as a label of the routes'

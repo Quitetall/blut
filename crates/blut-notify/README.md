@@ -160,7 +160,13 @@ A champion move leaves only with such a verdict behind it, between
 checkpoints that verdict scored, so a rollback, a re-pin or a move outside
 `blut exp` is held. An arm disposition that cites a verdict needs that
 verdict too. The daemon reads the whole ledger to find what a line rests
-on. No experiment name, model, checkpoint, hash or reason leaves.
+on, and vouches only for lines it reads: a line that is not a kind this
+build knows at schema `blut.exp-ledger/v1` (a newer shape or schema, a
+later kind, a torn line) holds every verdict of the experiment it names, or
+of every experiment when it names none, until the line is fixed or the
+daemon upgraded. A seed whose outcome says a job ran needs a recorded job of
+its trial, and a verdict missing from the ledger the daemon read is held.
+No experiment name, model, checkpoint, hash or reason leaves.
 
 The tenant is the line's own `tenant`. A `clinical`/`restricted` tenant, or a
 line whose tenant is missing or does not parse, is restricted data: it reaches

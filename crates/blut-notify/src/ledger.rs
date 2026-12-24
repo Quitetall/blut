@@ -6,12 +6,15 @@
 //! Rules match a ledger line as raw JSON, so a kind this build does not know
 //! still routes. A local sink gets a summary, built from the typed record
 //! when the line parses as one. An off-box sink gets a [`LedgerNotice`]
-//! only, of a line that parses as a kind this build knows.
+//! only, of a line this build reads: a kind it knows, at the schema it
+//! knows ([`EXP_LEDGER_SCHEMA`]).
 
 use std::collections::{BTreeSet, HashMap};
 
 use blut_types::cloud::{Classified, Ident, Name, Word};
-use blut_types::experiment::{ExpRecord, ExpVerdict, ScoredSubject};
+use blut_types::experiment::{
+    EXP_LEDGER_SCHEMA, ExpRecord, ExpVerdict, ScoredSubject, TrialOutcome, VerdictRecorded,
+};
 use blut_types::tenant::Tenant;
 use blut_types::trust::{DataClass, SidecarJob, custody_allows_off_box};
 use serde::Deserialize as _;
@@ -70,9 +73,21 @@ pub struct LedgerNotice {
     job: Option<SidecarJob>,
 }
 
+/// Whether the ledger line `value` is at the schema this build reads,
+/// [`EXP_LEDGER_SCHEMA`]. A line of another, one a later BLUT wrote, may
+/// hold fields this build would drop, so it is not read as a record.
+fn known_schema(value: &Value) -> bool {
+    value.get("schema").and_then(Value::as_str) == Some(EXP_LEDGER_SCHEMA)
+}
+
 /// What the lines of an experiment ledger that rest on a verdict stand on,
 /// read from the whole ledger: each recording of each scorecard, the jobs
-/// each trial started, and each verdict, by tenant, experiment and id.
+/// each trial started, each verdict, by tenant, experiment and id, and the
+/// lines it could not read.
+///
+/// It vouches only for what it read: a verdict of an experiment with a line
+/// it could not read is backed by nothing, since that line may be the job of
+/// a trial behind it. The default backing read nothing, and backs nothing.
 #[derive(Debug, Default)]
 pub struct Backing {
     /// Each recording of a scorecard. `None` for a subject this build does
@@ -82,6 +97,45 @@ pub struct Backing {
     trials: HashMap<Key, Vec<String>>,
     /// Each verdict recorded under an id.
     verdicts: HashMap<Key, Vec<ExpVerdict>>,
+    /// The lines it could not read.
+    unread: Unread,
+}
+
+/// The lines of a ledger a [`Backing`] could not read, by what they name.
+#[derive(Debug, Default)]
+enum Unread {
+    /// It read every line.
+    Nothing,
+    /// Lines that name these experiments.
+    Experiments(BTreeSet<String>),
+    /// A line that names no experiment as text, or the ledger itself.
+    #[default]
+    Everything,
+}
+
+impl Unread {
+    /// One more line it could not read, naming `experiment`.
+    fn add(&mut self, experiment: Option<&str>) {
+        *self = match (std::mem::take(self), experiment) {
+            (Self::Everything, _) | (_, None) => Self::Everything,
+            (Self::Nothing, Some(experiment)) => {
+                Self::Experiments(BTreeSet::from([experiment.to_string()]))
+            }
+            (Self::Experiments(mut experiments), Some(experiment)) => {
+                experiments.insert(experiment.to_string());
+                Self::Experiments(experiments)
+            }
+        };
+    }
+
+    /// Whether a line it could not read may belong to `experiment`.
+    fn covers(&self, experiment: &str) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Experiments(experiments) => experiments.contains(experiment),
+            Self::Everything => true,
+        }
+    }
 }
 
 /// A tenant as written, an experiment, and an id in it.
@@ -105,12 +159,37 @@ impl Backing {
             .unwrap_or_default()
     }
 
-    /// The backing of the ledger text `text`, one record per line. A line
-    /// that is no record this build knows backs nothing.
+    /// The backing of the ledger text `text`, one record per whole line.
+    ///
+    /// A line this build does not read (not a JSON object of a kind it
+    /// knows at [`EXP_LEDGER_SCHEMA`], or one with a duplicate field) backs
+    /// nothing and holds every verdict
+    /// of the experiment it names, or of every experiment when it names
+    /// none as text. A blank line holds nothing, and nor does the text
+    /// after the last newline: a line still being written comes after every
+    /// line judged against this backing.
     pub fn of_ledger(text: &str) -> Self {
-        let mut backing = Self::default();
-        for line in text.lines() {
-            let Ok(record) = serde_json::from_str::<ExpRecord>(line) else {
+        let mut backing = Self {
+            unread: Unread::Nothing,
+            ..Self::default()
+        };
+        for line in text.split_inclusive('\n') {
+            let Some(line) = line.strip_suffix('\n') else {
+                continue;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            // The record is parsed from the text, which refuses a duplicate
+            // field that a `Value` would keep only the last of.
+            let value = serde_json::from_str::<Value>(line).ok();
+            let record = value
+                .as_ref()
+                .filter(|value| known_schema(value))
+                .and_then(|_| serde_json::from_str::<ExpRecord>(line).ok());
+            let Some(record) = record else {
+                let named = value.as_ref().and_then(|value| value.get("experiment"));
+                backing.unread.add(named.and_then(Value::as_str));
                 continue;
             };
             let Some(experiment) = record.experiment() else {
@@ -170,9 +249,11 @@ impl Backing {
     /// The checkpoints `verdict`, of experiment `experiment` of `tenant`,
     /// was computed from, when every job behind it is one `job_of` admits:
     /// a recording of each scorecard it names whose jobs are all admitted,
-    /// every job of every trial of its seeds, and its champion among the
-    /// checkpoints its champion's scorecards scored (their evaluation jobs
-    /// read the champion). `None` holds it.
+    /// every job of every trial of its seeds (at least one for a seed whose
+    /// outcome says a job ran), and its champion among the checkpoints its
+    /// champion's scorecards scored (their evaluation jobs read the
+    /// champion). `None` holds it, and so does a line of the experiment the
+    /// backing could not read.
     fn verdict(
         &self,
         tenant: &str,
@@ -180,6 +261,9 @@ impl Backing {
         verdict: &ExpVerdict,
         job_of: &mut dyn FnMut(&str) -> Option<SidecarJob>,
     ) -> Option<BTreeSet<String>> {
+        if self.unread.covers(experiment) {
+            return None;
+        }
         let key = |id: &str| (tenant.to_string(), experiment.to_string(), id.to_string());
         let mut card = |id: &String| -> Option<String> {
             self.scorecards
@@ -209,11 +293,40 @@ impl Backing {
         }
         for seed in &verdict.seeds {
             let trial = blut_types::experiment::trial_id(experiment, &verdict.arm, seed.seed);
-            for job in self.trials.get(&key(&trial)).into_iter().flatten() {
+            let jobs = self.trials.get(&key(&trial)).map_or(&[][..], Vec::as_slice);
+            if jobs.is_empty() && ran_a_job(seed.outcome) {
+                return None;
+            }
+            for job in jobs {
                 job_of(job)?;
             }
         }
         Some(models)
+    }
+
+    /// The checkpoints the verdict `record` was computed from, when the
+    /// backing holds it ([`Self::verdict_by_id`]). A backing read from a
+    /// ledger without the line (another file, a copy cut short) does not
+    /// know what it rests on.
+    fn verdict_recorded(
+        &self,
+        record: &VerdictRecorded,
+        job_of: &mut dyn FnMut(&str) -> Option<SidecarJob>,
+    ) -> Option<BTreeSet<String>> {
+        let key = (
+            record.tenant.clone(),
+            record.experiment.clone(),
+            record.verdict_id.clone(),
+        );
+        if !self.verdicts.get(&key)?.contains(&record.verdict) {
+            return None;
+        }
+        self.verdict_by_id(
+            &record.tenant,
+            &record.experiment,
+            &record.verdict_id,
+            job_of,
+        )
     }
 
     /// The checkpoints the verdicts recorded as `id` were computed from,
@@ -235,8 +348,8 @@ impl Backing {
 }
 
 /// The notice of the ledger line `value`, when it may leave: its tenant is
-/// canonical and open, the line is not marked restricted, it parses as a
-/// kind this build knows, and `admit` admits every job it names or rests
+/// canonical and open, the line is not marked restricted, it is a kind this
+/// build knows at [`EXP_LEDGER_SCHEMA`], and `admit` admits every job it names or rests
 /// on, in its tenant: a trial's job, a scorecard's evaluation job and
 /// trained run, a tracker link's run, a preflight's jobs, and every job
 /// behind a verdict, a champion move or an arm disposition that rests on a
@@ -249,6 +362,9 @@ pub fn ledger_notice(
 ) -> Option<LedgerNotice> {
     let (tenant, class) = ledger_custody(value);
     if class == DataClass::Restricted {
+        return None;
+    }
+    if !known_schema(value) {
         return None;
     }
     let record = ExpRecord::deserialize(value).ok()?;
@@ -292,7 +408,7 @@ pub fn ledger_notice(
             (blut_types::word!("scorecard_recorded"), arm, None)
         }
         ExpRecord::VerdictRecorded(r) => {
-            backing.verdict(written, experiment, &r.verdict, &mut job_of)?;
+            backing.verdict_recorded(r, &mut job_of)?;
             (
                 blut_types::word!("verdict_recorded"),
                 Some(&r.verdict.arm),
@@ -347,6 +463,14 @@ pub fn ledger_notice(
         arm: arm.and_then(|arm| Name::parse(arm)),
         job,
     })
+}
+
+/// Whether a seed that ended as `outcome` ran a job: every outcome but not
+/// admitted and refused, which never started one. The engine records a seed
+/// it found no job of as failed (`exp::verdict`), so such a verdict is held
+/// too: the backing cannot tell that seed from one whose job line it lost.
+fn ran_a_job(outcome: TrialOutcome) -> bool {
+    !matches!(outcome, TrialOutcome::NotAdmitted | TrialOutcome::Refused)
 }
 
 /// A one-line summary of a ledger line.
@@ -691,14 +815,16 @@ mod tests {
             );
         }
         // A line marked restricted, a restricted tenant, a kind this build
-        // does not know: held.
+        // does not know, a schema it does not know: held.
         let mut marked = started(JOB);
         marked["data_class"] = "restricted".into();
         let mut clinical = started(JOB);
         clinical["tenant"] = "clinical/prod".into();
         let future = serde_json::json!({"kind": "from_the_future", "tenant": "research/dev",
                                          "experiment": "lr-sweep", "hash": hash});
-        for line in [marked, clinical, future] {
+        let mut newer = started(JOB);
+        newer["schema"] = "blut.exp-ledger/v2".into();
+        for line in [marked, clinical, future, newer] {
             assert_eq!(
                 emitted(ledger_notice(&line, &mut admit, &backing)),
                 None,
@@ -807,6 +933,34 @@ mod tests {
             .with_from(Some(ChampionRef::new("m-0")))
             .with_verdict_id(verdict_id.map(str::to_string))
         };
+        // Each held verdict is in the ledger under its own id, so it is held
+        // for what it rests on and not for being absent.
+        let held = [
+            (
+                "eval job",
+                verdict("x-eval", &["c-champion"], &["c-held-eval"], &[1]),
+            ),
+            (
+                "trained run",
+                verdict("x-run", &["c-champion"], &["c-held-run"], &[1]),
+            ),
+            (
+                "trial",
+                verdict("x-trial", &["c-champion"], &["c-trial"], &[1, 3]),
+            ),
+            (
+                "unknown card",
+                verdict("x-card", &["c-champion"], &["c-nowhere"], &[1]),
+            ),
+            (
+                "no champion card",
+                verdict("x-champion", &[], &["c-trial"], &[1]),
+            ),
+            (
+                "champion card of another checkpoint",
+                verdict("x-other", &["c-trial"], &["c-trial"], &[1]),
+            ),
+        ];
         let ledger = [
             trial(1, JOB),
             trial(2, other_seed),
@@ -818,7 +972,10 @@ mod tests {
             line(verdict("v-1", &["c-champion"], &["c-trial"], &[1, 2]).into()),
             line(verdict("v-held", &["c-champion"], &["c-held-eval"], &[1]).into()),
         ]
-        .join("\n");
+        .into_iter()
+        .chain(held.iter().map(|(_, record)| line(record.clone().into())))
+        .map(|line| line + "\n")
+        .collect::<String>();
         let backing = Backing::of_ledger(&ledger);
         let mut notice = |record: ExpRecord| {
             let value = serde_json::to_value(record).unwrap();
@@ -858,29 +1015,7 @@ mod tests {
         // Held: a scorecard whose eval job or trained run is withheld, a
         // trial of one of its seeds that ran a withheld job, a scorecard the
         // ledger does not hold, a champion with no scorecard of it.
-        for (case, record) in [
-            (
-                "eval job",
-                verdict("x", &["c-champion"], &["c-held-eval"], &[1]),
-            ),
-            (
-                "trained run",
-                verdict("x", &["c-champion"], &["c-held-run"], &[1]),
-            ),
-            (
-                "trial",
-                verdict("x", &["c-champion"], &["c-trial"], &[1, 3]),
-            ),
-            (
-                "unknown card",
-                verdict("x", &["c-champion"], &["c-nowhere"], &[1]),
-            ),
-            ("no champion card", verdict("x", &[], &["c-trial"], &[1])),
-            (
-                "champion card of another checkpoint",
-                verdict("x", &["c-trial"], &["c-trial"], &[1]),
-            ),
-        ] {
+        for (case, record) in held {
             assert_eq!(notice(record.into()), None, "{case}");
         }
         // A move with no verdict, an unknown verdict, a held verdict, or to
@@ -907,6 +1042,348 @@ mod tests {
         )))
         .unwrap();
         assert!(ledger_notice(&value, &mut admit, &elsewhere).is_none());
+    }
+
+    /// The ledger of AL-S3's tests: experiment `lr-sweep` of `research/dev`,
+    /// whose arm `warmup` ran seed 1 as the Open job [`crate::fixture::JOB`],
+    /// with an admitted scorecard of the champion and of seed 1's
+    /// checkpoint. Seed 2's trial is what each test varies.
+    struct Ledger {
+        w: crate::fixture::World,
+        lines: Vec<String>,
+    }
+
+    /// An Open job of the tenant, another seed's.
+    const OTHER_SEED: &str = "20261224-120000-000000006";
+    /// A Restricted job of the tenant.
+    const WITHHELD: &str = "20261224-120000-000000002";
+
+    impl Ledger {
+        fn new() -> Self {
+            use crate::fixture::{JOB, World};
+            use blut_types::experiment::{
+                ScoreProvenance, Scorecard, ScorecardRecorded, ScoredSubject, trial_id,
+            };
+            use blut_types::trust::VerdictWord;
+            let (eval, champion_eval) = ("20261224-120000-000000004", "20261224-120000-000000005");
+            let w = World::new();
+            for job in [JOB, eval, champion_eval, OTHER_SEED] {
+                w.v2_job(job, "research/dev", VerdictWord::Open);
+            }
+            w.v2_job(WITHHELD, "research/dev", VerdictWord::Restricted);
+            let card = |id: &str, subject: ScoredSubject, eval_job: &str| {
+                serde_json::to_string(&ExpRecord::from(ScorecardRecorded::new(
+                    2,
+                    id,
+                    Scorecard::new(
+                        "lr-sweep",
+                        "research/dev",
+                        subject,
+                        "suite",
+                        Default::default(),
+                        ScoreProvenance::new(eval_job, Vec::new()),
+                    ),
+                )))
+                .unwrap()
+            };
+            let lines = vec![
+                Self::started(1, JOB).to_string(),
+                card(
+                    "c-champion",
+                    ScoredSubject::Champion {
+                        model_id: "m-0".into(),
+                        config_fingerprint: String::new(),
+                    },
+                    champion_eval,
+                ),
+                card(
+                    "c-trial",
+                    ScoredSubject::Trial {
+                        arm: "warmup".into(),
+                        trial_id: trial_id("lr-sweep", "warmup", 1),
+                        seed: 1,
+                        seed_index: 0,
+                        run_uid: JOB.into(),
+                        model_id: "m-9".into(),
+                        config_fingerprint: "fp-1".into(),
+                    },
+                    eval,
+                ),
+            ];
+            Self { w, lines }
+        }
+
+        /// The `trial_started` line of seed `seed`'s trial, run as `job`.
+        fn started(seed: u64, job: &str) -> Value {
+            use blut_types::experiment::{TrialRole, TrialStarted, trial_id};
+            serde_json::to_value(ExpRecord::from(TrialStarted::new(
+                "research/dev",
+                "lr-sweep",
+                1,
+                trial_id("lr-sweep", "warmup", seed),
+                TrialRole::Train,
+                1,
+                job,
+            )))
+            .unwrap()
+        }
+
+        /// The verdict `id` on seeds 1 and 2, seed 2 ended as `seed_2`.
+        fn verdict(id: &str, seed_2: blut_types::experiment::TrialOutcome) -> ExpRecord {
+            use blut_types::experiment::{SeedRow, TrialOutcome};
+            Self::verdict_on(
+                id,
+                vec![
+                    SeedRow::new(1, 0, TrialOutcome::Completed),
+                    SeedRow::new(2, 1, seed_2),
+                ],
+            )
+        }
+
+        /// The verdict `id` on `seeds`.
+        fn verdict_on(id: &str, seeds: Vec<blut_types::experiment::SeedRow>) -> ExpRecord {
+            let verdict = ExpVerdict::new(
+                "lr-sweep",
+                "research/dev",
+                "warmup",
+                "fp-1",
+                StatsLevel::Checkpoint,
+                "m-0",
+                Decision::Promote,
+            )
+            .with_champion_scorecards(vec!["c-champion".into()])
+            .with_challenger_scorecards(vec!["c-trial".into()])
+            .with_seeds(seeds);
+            VerdictRecorded::new(3, id, verdict, VerdictAction::Auto, "auto").into()
+        }
+
+        /// The ledger's text: its lines, then `extra`, then `record`, each a
+        /// whole line, then `tail`.
+        fn text(&self, extra: &[String], record: Option<&ExpRecord>, tail: &str) -> String {
+            let record = record.map(|record| serde_json::to_string(record).unwrap());
+            let mut text = String::new();
+            for line in self.lines.iter().chain(extra).chain(&record) {
+                text.push_str(line);
+                text.push('\n');
+            }
+            text.push_str(tail);
+            text
+        }
+
+        /// What leaves of `record` with `backing` behind it.
+        fn notice(&self, record: &ExpRecord, backing: &Backing) -> Option<String> {
+            let mut custodian = crate::custody::Custodian::new(Some(self.w.data()));
+            let jobs = self.w.jobs();
+            let value = serde_json::to_value(record).unwrap();
+            ledger_notice(&value, &mut |id| custodian.admit(&jobs, id), backing)
+                .map(|notice| blut_types::cloud::gatekeeper::to_string(&notice).unwrap())
+        }
+
+        /// What leaves of `record`, in a ledger of `extra` and `record`.
+        fn judged(&self, extra: &[String], record: &ExpRecord) -> Option<String> {
+            self.notice(
+                record,
+                &Backing::of_ledger(&self.text(extra, Some(record), "")),
+            )
+        }
+    }
+
+    const VERDICT_LEAVES: &str =
+        r#"{"tenant":"research/dev","kind":"verdict_recorded","arm":"warmup"}"#;
+
+    /// AL-S3: a line the backing cannot read as a record this build knows
+    /// may be the job of a trial behind a verdict, so it holds every verdict
+    /// of its experiment, and every verdict when it names no experiment as
+    /// text: a job line with a duplicate field, in a newer shape (a field
+    /// renamed), of another schema (whose extra fields this build drops), a
+    /// kind from a later BLUT, a torn line and a line that is no JSON
+    /// object. A move and a disposition resting on such a verdict are held
+    /// with it. A line of another experiment and a blank line hold nothing.
+    #[test]
+    fn a_line_the_backing_cannot_read_holds_the_verdicts_of_its_experiment() {
+        use blut_types::experiment::{
+            ArmDisposition, ArmState, EXP_LEDGER_SCHEMA, TrialOutcome, trial_id,
+        };
+        let l = Ledger::new();
+        let v = Ledger::verdict("v-1", TrialOutcome::Completed);
+        let backed = Ledger::started(2, OTHER_SEED).to_string();
+        let moved = ExpRecord::from(
+            ChampionChanged::new(
+                "research/dev",
+                "lr-sweep",
+                4,
+                "eeg-net",
+                ChangeCause::Promote,
+                ChampionRef::new("m-9").with_arm(Some("warmup".into())),
+                41,
+            )
+            .with_from(Some(ChampionRef::new("m-0")))
+            .with_verdict_id(Some("v-1".into())),
+        );
+        let disposed = ExpRecord::from(
+            ArmDisposition::new(
+                "research/dev",
+                "lr-sweep",
+                5,
+                "warmup",
+                ArmState::Rejected,
+                "a verdict",
+                "me",
+            )
+            .with_reference("v-1".to_string()),
+        );
+        // Backed: the verdict, its move and a disposition on it leave.
+        let clean = Backing::of_ledger(&l.text(std::slice::from_ref(&backed), Some(&v), ""));
+        assert_eq!(l.notice(&v, &clean).as_deref(), Some(VERDICT_LEAVES));
+        assert!(l.notice(&moved, &clean).is_some());
+        assert!(l.notice(&disposed, &clean).is_some());
+
+        let mut renamed = Ledger::started(2, WITHHELD);
+        let job = renamed.as_object_mut().unwrap().remove("job_id").unwrap();
+        renamed["job"] = job;
+        let mut newer = Ledger::started(2, OTHER_SEED);
+        newer["schema"] = "blut.exp-ledger/v2".into();
+        newer["resumed_job_id"] = WITHHELD.into();
+        let later = serde_json::json!({
+            "kind": "trial_resumed", "schema": EXP_LEDGER_SCHEMA, "tenant": "research/dev",
+            "experiment": "lr-sweep", "at_unix": 1,
+            "trial_id": trial_id("lr-sweep", "warmup", 2), "job_id": WITHHELD,
+        });
+        let torn = format!(
+            r#"{{"kind":"trial_started","tenant":"research/dev","experiment":"lr-sweep","job_id":"{WITHHELD}""#
+        );
+        let nameless = serde_json::json!({"kind": "trial_started", "job_id": WITHHELD});
+        let mut odd_name = Ledger::started(2, WITHHELD);
+        odd_name["experiment"] = serde_json::json!(["lr-sweep"]);
+        odd_name["job"] = odd_name["job_id"].take();
+        let not_object = serde_json::json!([WITHHELD]);
+        // The withheld job first, an admitted one last: a `Value` keeps the
+        // last, and a reader that takes the first runs the withheld one.
+        let twice = Ledger::started(2, OTHER_SEED).to_string().replacen(
+            '{',
+            &format!(r#"{{"job_id":"{WITHHELD}","#),
+            1,
+        );
+        for (case, line) in [
+            ("a duplicate field", twice),
+            ("a renamed field", renamed.to_string()),
+            ("another schema", newer.to_string()),
+            ("a later kind", later.to_string()),
+            ("a torn line", torn),
+            ("no experiment", nameless.to_string()),
+            ("an experiment that is not text", odd_name.to_string()),
+            ("not an object", not_object.to_string()),
+        ] {
+            let extra = [backed.clone(), line];
+            assert_eq!(l.judged(&extra, &v), None, "{case}");
+            let backing = Backing::of_ledger(&l.text(&extra, Some(&v), ""));
+            assert_eq!(l.notice(&moved, &backing), None, "{case}: move");
+            assert_eq!(l.notice(&disposed, &backing), None, "{case}: disposition");
+        }
+
+        // Another experiment's line and a blank line hold nothing here.
+        let mut elsewhere = renamed;
+        elsewhere["experiment"] = "other-sweep".into();
+        let extra = [backed, elsewhere.to_string(), String::new()];
+        assert_eq!(l.judged(&extra, &v).as_deref(), Some(VERDICT_LEAVES));
+    }
+
+    /// AL-S3: the text after the ledger's last newline is a line still being
+    /// written, after every line judged against the backing; it holds
+    /// nothing until it is whole.
+    #[test]
+    fn a_line_still_being_written_holds_nothing() {
+        use blut_types::experiment::TrialOutcome;
+        let l = Ledger::new();
+        let v = Ledger::verdict("v-1", TrialOutcome::Completed);
+        let backed = [Ledger::started(2, OTHER_SEED).to_string()];
+        let partial = r#"{"kind":"trial_started","tenant":"research/dev","experiment":"lr-sweep""#;
+        let writing = Backing::of_ledger(&l.text(&backed, Some(&v), partial));
+        assert_eq!(l.notice(&v, &writing).as_deref(), Some(VERDICT_LEAVES));
+        let whole = Backing::of_ledger(&l.text(&backed, Some(&v), &format!("{partial}\n")));
+        assert_eq!(l.notice(&v, &whole), None);
+    }
+
+    /// AL-S3: a seed whose outcome says a job ran needs a job the ledger
+    /// records for its trial: with none, the verdict is held. A seed that
+    /// was not admitted or was refused ran none.
+    #[test]
+    fn a_seed_that_ran_needs_a_recorded_job() {
+        use blut_types::experiment::TrialOutcome;
+        let l = Ledger::new();
+        for outcome in [
+            TrialOutcome::Completed,
+            TrialOutcome::Failed,
+            TrialOutcome::Diverged,
+            TrialOutcome::Cancelled,
+            TrialOutcome::Lost,
+        ] {
+            let v = Ledger::verdict("v-1", outcome);
+            assert_eq!(l.judged(&[], &v), None, "{outcome:?}");
+        }
+        for outcome in [TrialOutcome::NotAdmitted, TrialOutcome::Refused] {
+            let v = Ledger::verdict("v-1", outcome);
+            assert_eq!(
+                l.judged(&[], &v).as_deref(),
+                Some(VERDICT_LEAVES),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// AL-S3: a verdict leaves only on a backing read from a ledger that
+    /// holds it. A ledger that does not read, the default backing, and a
+    /// ledger without the verdict's line (another file, a copy cut short)
+    /// back nothing, not even a verdict that rests on no scorecard or seed.
+    #[test]
+    fn a_verdict_the_backing_does_not_hold_is_held() {
+        use blut_types::experiment::TrialOutcome;
+        let l = Ledger::new();
+        let backed = [Ledger::started(2, OTHER_SEED).to_string()];
+        let bare = ExpRecord::from(VerdictRecorded::new(
+            3,
+            "v-bare",
+            ExpVerdict::new(
+                "lr-sweep",
+                "research/dev",
+                "warmup",
+                "fp-1",
+                StatsLevel::Checkpoint,
+                "",
+                Decision::Promote,
+            ),
+            VerdictAction::None,
+            "auto",
+        ));
+        let missing = l.w.td.path().join("no-such-ledger.jsonl");
+        for v in [Ledger::verdict("v-1", TrialOutcome::Completed), bare] {
+            assert_eq!(l.judged(&backed, &v).as_deref(), Some(VERDICT_LEAVES));
+            for (case, backing) in [
+                ("a ledger that does not read", Backing::read(&missing)),
+                ("the default", Backing::default()),
+                (
+                    "a ledger without the verdict",
+                    Backing::of_ledger(&l.text(&backed, None, "")),
+                ),
+            ] {
+                assert_eq!(l.notice(&v, &backing), None, "{case}");
+            }
+        }
+    }
+
+    /// AL-S3: another verdict recorded under a verdict's id backs only
+    /// itself. The ledger holds `v-1` on seed 1 alone, backed; the line
+    /// judged is `v-1` on seeds 1 and 2, whose seed 2 ran a withheld job.
+    #[test]
+    fn another_verdict_under_its_id_backs_only_itself() {
+        use blut_types::experiment::{SeedRow, TrialOutcome};
+        let l = Ledger::new();
+        let alone = Ledger::verdict_on("v-1", vec![SeedRow::new(1, 0, TrialOutcome::Completed)]);
+        assert_eq!(l.judged(&[], &alone).as_deref(), Some(VERDICT_LEAVES));
+        let withheld = [Ledger::started(2, WITHHELD).to_string()];
+        let backing = Backing::of_ledger(&l.text(&withheld, Some(&alone), ""));
+        let v = Ledger::verdict("v-1", TrialOutcome::Completed);
+        assert_eq!(l.notice(&v, &backing), None, "another verdict under its id");
     }
 
     #[test]
