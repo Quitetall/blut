@@ -973,12 +973,16 @@ The routes and commands that export enforce them too:
 - **Numbers and booleans** become `Measure`s.
 - **A token** (O11) leaves as `Label<RunVocab>`, unless it now matches, without
   case, one of these, checked against the stores as they are now:
-  - the name, id, source id or base name of a record that is not allowed;
+  - the name, id, source id or base name of a record that is not allowed,
+    found in the token as the launch judge finds registry names (§3.3 item
+    5): at word boundaries, so `ward7_eeg`, `WARD7.v2` and `data/ward7` hold
+    `ward7`, and `reward7` does not;
   - a job id;
   - the prefix of a hash any store holds, admitted or not: the index's
     artifacts, edge inputs and outputs, file digests, the hashes a run read
-    and configuration fingerprints; the registry's records and pins; the
-    model registry's checkpoints. Bare or after `sha256:`, of any length.
+    (its custody record's reads and grants) and configuration fingerprints;
+    the registry's records and pins; the model registry's checkpoints. Bare
+    or after `sha256:`, of any length.
 
   That check is a lookup, not parsing. A token that matches becomes
   `withheld`.
@@ -1097,12 +1101,16 @@ whose types are in `blut_types::cloud::experiment`:
 - A verdict is shown only when its champion and every scorecard it was
   computed from are admitted. A scorecard id the ledger holds no record of
   (a kind a newer writer added, a line cut short) is not admitted. Its label
-  is rebuilt from typed fields. `exp card` shows only the verdicts and
-  scorecards the experiment's export shows.
+  is rebuilt from typed fields. `exp card` shows only the verdict and
+  scorecard records the experiment's export shows: a record, not an id, so
+  another record under the id of one shown is not shown with it.
 - A champion change is shown only when the checkpoint it moved to is
   admitted. Nothing is drawn from a change that is not shown: the champion,
   an arm's `promoted` state, the curves' champion arm and a verdict's
-  staleness come from the changes shown.
+  staleness come from the changes shown. A change shown from a checkpoint
+  that is not admitted reads as the change from the champion of the change
+  shown before it, as it reads when the change not shown was never
+  recorded.
 - Arm hypotheses and reasons are never shown.
 - A refusal is a kind plus fixed text (`{kind, text}`), with no amount, code
   or reason.

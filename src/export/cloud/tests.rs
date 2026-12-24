@@ -680,6 +680,63 @@ fn a_key_naming_a_withheld_record_is_left_out_as_its_value_is_withheld() {
     assert!(!text.to_lowercase().contains("ward7"), "{text}");
 }
 
+/// AL-V4: a token or a key that holds a withheld record's spelling as a
+/// word (at word boundaries, without case: as the launch judge and the sweep
+/// find registry names, docs/EXPORT_BOUNDARY.md §3.3 item 5) is withheld as
+/// one that is the spelling whole: `ward7_eeg`, `WARD7.v2`, the key
+/// `data/ward7`. A word that only holds the letters (`reward7`) leaves.
+#[test]
+fn a_token_or_key_holding_a_withheld_records_name_as_a_word_is_withheld() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut fake, _) = chain();
+    fake.jobs = Some(dir.path().to_path_buf());
+    fake.db.record_run(&run(OTHER)).unwrap();
+    fake.records = vec![record(
+        "ward7@v1",
+        &h('d'),
+        serde_json::json!({"clinical": true}),
+    )];
+    fake.withhold("ward7@v1");
+    let args = serde_json::json!({
+        "data/ward7": 1, "ward7_lr": {"lr": 0.5}, "keep": {"lr": 0.5},
+        "x": "ward7_eeg", "y": "WARD7.v2", "z": "reward7",
+    });
+    let leaves = ["/0/x", "/0/y", "/0/z"]
+        .into_iter()
+        .map(|p| (p.to_string(), LeafClass::Token))
+        .collect();
+    launched(
+        dir.path(),
+        &fake.db,
+        JOB,
+        vec![(Origin::RecipeArgs, args)],
+        leaves,
+    );
+    let args::RunArgs::Shown(shown) =
+        args::for_run(&fake, &mint_unjudged(JOB), TENANT, None).unwrap()
+    else {
+        panic!("the arguments are shown");
+    };
+    assert_eq!(
+        to_value(&shown).unwrap(),
+        serde_json::json!({"inputs": [{"origin": "recipe-args", "value": {
+            "keep": {"lr": 0.5},
+            "x": "withheld",
+            "y": "withheld",
+            "z": "reward7",
+        }}]})
+    );
+    let Found::Shown(diff) = diff::build(&fake, JOB, OTHER).unwrap() else {
+        panic!("both runs are shown");
+    };
+    let text = to_value(&diff).unwrap().to_string();
+    assert!(text.contains("0/keep/lr"), "the diff has paths: {text}");
+    assert!(
+        !text.to_lowercase().replace("reward7", "").contains("ward7"),
+        "{text}"
+    );
+}
+
 /// AL-V5: a token that begins a hash any store holds is `withheld`, however
 /// short it is: here a withheld hash the index knows only as an edge's
 /// input. A token that begins none leaves.
@@ -722,8 +779,9 @@ fn a_token_that_begins_a_hash_only_an_edge_input_holds_is_withheld() {
 }
 
 /// AL-V5: the boundary's hash lookup reads every store: the index (here an
-/// edge's input), the model registry's checkpoints and the dataset
-/// registry's pins, `sha256:` or bare, in any case.
+/// edge's input, and the hashes a run's custody record read or was
+/// granted), the model registry's checkpoints and the dataset registry's
+/// pins, `sha256:` or bare, in any case.
 #[test]
 fn the_boundary_names_a_hash_any_store_holds() {
     let dir = tempfile::tempdir().unwrap();
@@ -761,11 +819,66 @@ fn the_boundary_names_a_hash_any_store_holds() {
         ))
         .unwrap();
     drop(datasets);
+    // A hash only a Restricted launch's custody record read, and one only
+    // an Open launch's grant names: the hashes a run read (§7.2).
+    let tenant = crate::tenant::Tenant::parse(TENANT).unwrap();
+    let base = LaunchBase::default();
+    let read_only = format!("dec0de5678{}", "8".repeat(54));
+    let granted = format!("5eed5eed90{}", "9".repeat(54));
+    for (job, verdict, grants, reads) in [
+        (
+            OTHER,
+            Verdict::Restricted(vec![crate::custody::Reason {
+                code: crate::custody::ReasonCode::UnknownHash,
+                origin: None,
+                pointer: "/inputs/0".into(),
+            }]),
+            Vec::new(),
+            vec![Read::Hash {
+                value: read_only.clone(),
+            }],
+        ),
+        (
+            PROSE,
+            Verdict::Open,
+            vec![crate::custody::Grant::Hash {
+                h: granted.clone(),
+                via_job: String::new(),
+            }],
+            Vec::new(),
+        ),
+    ] {
+        let inputs = LaunchInputs {
+            values: vec![(Origin::RecipeArgs, serde_json::json!({}))],
+        };
+        let judgement = Judgement {
+            verdict,
+            grants,
+            reads,
+            leaves: Default::default(),
+        };
+        record_launch(
+            &stores.jobs.join(job),
+            &Launch {
+                job_id: job,
+                tenant: &tenant,
+                base: &base,
+                inputs: &inputs,
+                judgement: &judgement,
+                restriction_epoch: 1,
+                minted_unix: 1_700_000_000,
+            },
+            &db,
+        )
+        .unwrap();
+    }
     let boundary = ExportBoundary::open(&db, &stores).unwrap();
     for (prefix, held) in [
         ("0a1b2c3d4e", true),
         ("feedface12", true),
         ("c0ffee1234", true),
+        ("dec0de5678", true),
+        ("5eed5eed90", true),
         ("9999999999", false),
     ] {
         assert_eq!(

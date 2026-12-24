@@ -980,7 +980,9 @@ fn fold_judged<'a>(
 ///   it): its sentence is drawn from them;
 /// - a move of the champion to a checkpoint the boundary withholds: the
 ///   champion, an arm's promotion, the curves' champion arm and a verdict's
-///   staleness are drawn from the moves shown;
+///   staleness are drawn from the moves shown, and a move shown from that
+///   checkpoint reads as the move from the champion shown before it
+///   ([`typed_change`]);
 /// - a preflight any of whose jobs the boundary withholds, and a refusal
 ///   for a failed preflight that may be drawn from it: the refusal names the
 ///   codes of the newest preflight of the trial's config on a suite and a
@@ -1158,34 +1160,40 @@ fn withhold<'a>(f: &mut Fold<'a>, boundary: &ExportBoundary<'_>) -> Result<()> {
 
 /// What an export of an experiment shows ([`withhold`]) of the scorecards
 /// and verdicts a model card (`exp card`) draws from: the card shows no
+/// other. It names records of one ledger read, not ids: the ledger may hold
+/// two records under one id, and the export may show one and leave out the
 /// other.
-pub(crate) struct Shown {
-    /// Scorecard ids.
-    pub(crate) cards: BTreeSet<String>,
-    /// Verdict ids.
-    pub(crate) verdicts: BTreeSet<String>,
+pub(crate) struct Shown<'a> {
+    /// The scorecard records.
+    cards: Vec<&'a ScorecardRecorded>,
+    /// The verdict records, by their place in the ledger.
+    verdicts: BTreeSet<usize>,
+}
+
+impl Shown<'_> {
+    /// Whether the export shows `card`, a record of the same read.
+    pub(crate) fn card(&self, card: &ScorecardRecorded) -> bool {
+        self.cards.iter().any(|shown| std::ptr::eq(*shown, card))
+    }
+
+    /// Whether the export shows the verdict at place `pos` of the ledger.
+    pub(crate) fn verdict(&self, pos: usize) -> bool {
+        self.verdicts.contains(&pos)
+    }
 }
 
 /// [`Shown`] of `declared`, as `boundary` judges it.
-pub(crate) fn shown(
-    read: &ExpLedgerRead,
-    declared: &ExperimentDeclared,
+pub(crate) fn shown<'a>(
+    read: &'a ExpLedgerRead,
+    declared: &'a ExperimentDeclared,
     boundary: &ExportBoundary<'_>,
-) -> Result<Shown> {
+) -> Result<Shown<'a>> {
     let mut ledger = fold_experiments(read, &[declared]);
     let f = &mut ledger.folds[0];
     withhold(f, boundary)?;
     Ok(Shown {
-        cards: f
-            .scorecards
-            .iter()
-            .map(|r| r.scorecard_id.clone())
-            .collect(),
-        verdicts: f
-            .verdicts
-            .iter()
-            .map(|(_, v)| v.verdict_id.clone())
-            .collect(),
+        cards: std::mem::take(&mut f.scorecards),
+        verdicts: f.verdicts.iter().map(|&(pos, _)| pos).collect(),
     })
 }
 
@@ -2522,8 +2530,10 @@ fn typed_verdicts(
         }
     }
     let mut champion_changes = Vec::new();
+    let mut before = None;
     for &(_, c) in &f.moves {
-        champion_changes.extend(typed_change(facts, f, c)?);
+        champion_changes.extend(typed_change(facts, f, c, before)?);
+        before = Some(c);
     }
     Ok(Some(cloud::VerdictHistory {
         experiment: shown!(facts.experiment(&f.declared.experiment)),
@@ -2533,16 +2543,25 @@ fn typed_verdicts(
 }
 
 /// A move of the champion, typed: `None` when the boundary does not admit
-/// the checkpoint it moved to.
+/// the checkpoint it moved to. It moved from the checkpoint it names when
+/// the boundary admits that; else from the checkpoint of the move shown
+/// before it (`before`), as it reads when the move the boundary withholds
+/// was never recorded: a `from` left out after an earlier move would say
+/// that one was withheld.
 fn typed_change(
     facts: &Typer<'_, '_>,
     f: &Fold<'_>,
     c: &ChampionChanged,
+    before: Option<&ChampionChanged>,
 ) -> Result<Option<cloud::ChampionChangeRow<OpenIds>>> {
     let to = shown!(facts.model(&c.to.model_id)?);
     let about = [Subject::Hash(c.to.model_id.as_str())];
     let from = match &c.from {
-        Some(from) => facts.model(&from.model_id)?,
+        Some(from) => match (facts.model(&from.model_id)?, before) {
+            (Some(open), _) => Some(open),
+            (None, Some(before)) => facts.model(&before.to.model_id)?,
+            (None, None) => None,
+        },
         None => None,
     };
     let verdict_id = match c.verdict_id.as_deref() {
@@ -3141,6 +3160,52 @@ mod tests {
         assert_eq!(diff["champion_model"], hash(FIRST_CHAMPION), "{diff}");
         assert_eq!(diff["champion_scorecard"], hash("e0"), "{diff}");
         assert_eq!(diff["comparable"], true, "{diff}");
+        let text = every_view(&withheld);
+        assert!(!text.contains(&hash(CHAMPION)), "{text}");
+        assert_eq!(text, every_view(&never));
+    }
+
+    /// AL-V1: a move shown whose `from` is a checkpoint the boundary
+    /// withholds (conv's a0, then the champion moved on to b0) reads as the
+    /// move from the champion shown before it (c0), as it reads when the
+    /// move to a0 was never recorded. A `from` left empty after earlier
+    /// moves would say that a move between them was withheld.
+    #[test]
+    fn a_move_from_a_withheld_checkpoint_reads_as_the_move_from_the_champion_before_it() {
+        let moved_on = |from: &str| {
+            format!(
+                concat!(
+                    "{{\"kind\":\"champion_changed\",\"schema\":\"blut.exp-ledger/v1\",",
+                    "\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122400,",
+                    "\"model\":\"digits\",\"alias\":\"champion\",\"cause\":\"external\",",
+                    "\"from\":{{\"model_id\":\"{from}\"}},\"to\":{{\"model_id\":\"{to}\"}},",
+                    "\"policy\":\"approve\",\"registry_seq\":3}}\n"
+                ),
+                from = id(from),
+                to = id(CTRL),
+            )
+        };
+        let withheld =
+            ExportFixture::with_ledger(&[], &[CHAMPION], |ledger| ledger + &moved_on(CHAMPION));
+        let never = ExportFixture::with_ledger(&[], &[], |ledger| {
+            let a0 = hash(CHAMPION);
+            let d1 = format!("\"verdict_id\":\"{}\"", id("d1"));
+            let kept: String = ledger
+                .lines()
+                .filter(|l| !l.contains(&a0) && !l.contains(&d1))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            kept + &moved_on(FIRST_CHAMPION)
+        });
+        // The local view shows the move from a0.
+        let local = verdicts(&withheld.src, "digits", &opts()).unwrap().unwrap();
+        let newest = local.champion_changes.last().unwrap();
+        assert_eq!(newest.from.as_deref(), Some(id(CHAMPION).as_str()));
+        let history = verdicts_of(&withheld);
+        let changes = history["champion_changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2, "{history}");
+        assert_eq!(changes[1]["from"], hash(FIRST_CHAMPION), "{history}");
+        assert_eq!(changes[1]["to"], hash(CTRL), "{history}");
         let text = every_view(&withheld);
         assert!(!text.contains(&hash(CHAMPION)), "{text}");
         assert_eq!(text, every_view(&never));

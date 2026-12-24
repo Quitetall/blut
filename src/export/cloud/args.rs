@@ -6,10 +6,11 @@
 //!
 //! - A number or a boolean is a [`Measure`].
 //! - A token is a label of the run's recorded tokens ([`RunTokens`]),
-//!   unless it now matches, without case, a spelling of a record the
-//!   boundary does not allow, a job id or the prefix of a hash any store
-//!   holds ([`Judge::names_a_hash`]): then it is `withheld`. The check is a
-//!   lookup in the stores as they are now.
+//!   unless it now holds a spelling of a record the boundary does not
+//!   allow, as a word and without case (as the launch judge finds registry
+//!   names, [`NameIndex`]), or is a job id or the prefix of a hash any
+//!   store holds ([`Judge::names_a_hash`]): then it is `withheld`. The check
+//!   is a lookup in the stores as they are now.
 //! - Multi-word text is the fixed word `text`.
 //! - A read is the admitted id of what it names, or `withheld`.
 //! - An object member whose key is not a parameter key (`Ident`), or whose
@@ -30,7 +31,7 @@ use serde::Serialize;
 use super::vocab::RunTokens;
 use super::{Judge, Slot};
 use crate::custody::record::{InputEntry, InputsFile, read_inputs, read_record};
-use crate::custody::{LeafClass, Origin, Read};
+use crate::custody::{LeafClass, NameIndex, Origin, Read};
 use crate::error::Result;
 use crate::export::admit::Admissible;
 use crate::export::token::{self, Open};
@@ -242,20 +243,24 @@ fn leaf_text(inputs: &[InputEntry], pointer: &str) -> Option<String> {
     entry.value.pointer(inner)?.as_str().map(str::to_string)
 }
 
-/// Every spelling, lowercased, of a registry record the boundary does not
-/// allow (§7.2).
-fn withheld_spellings<J: Judge>(judge: &J) -> Result<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
+/// Every spelling of a registry record the boundary does not allow (§7.2),
+/// to be found in a text as the launch judge and the sweep find registry
+/// names (§3.3 item 5): without case and at word boundaries, so a token or a
+/// key that holds one as a word (`ward7_eeg`, `data/ward7`) names it. Each
+/// spelling is also indexed lowercased, for a letter whose lower case the
+/// index does not fold (the Kelvin sign's is `k`).
+fn withheld_spellings<J: Judge>(judge: &J) -> Result<NameIndex> {
+    let mut spellings = Vec::new();
     for record in judge.records() {
         if judge.admit_record(&record)?.is_none() {
-            out.extend(
-                crate::custody::record_spellings(&record)
-                    .into_iter()
-                    .map(|spelling| spelling.to_lowercase()),
-            );
+            for spelling in crate::custody::record_spellings(&record) {
+                let lower = spelling.to_lowercase();
+                spellings.push((record.id.clone(), lower));
+                spellings.push((record.id.clone(), spelling));
+            }
         }
     }
-    Ok(out)
+    Ok(NameIndex::new(spellings))
 }
 
 /// The word of an origin's kind.
@@ -286,7 +291,7 @@ struct Builder<'a, J> {
     tenant: &'a str,
     tokens: RunTokens,
     leaves: &'a BTreeMap<String, LeafClass>,
-    withheld: BTreeSet<String>,
+    withheld: NameIndex,
 }
 
 impl<J: Judge> Builder<'_, J> {
@@ -386,18 +391,18 @@ impl<J: Judge> Builder<'_, J> {
         Ok(self.tokens.label(text))
     }
 
-    /// Whether `text` now matches, without case, a spelling of a record the
-    /// boundary does not allow, a job id, or the prefix of a hash any store
-    /// holds (§7.2).
+    /// Whether `text` now holds, as a word and without case, a spelling of a
+    /// record the boundary does not allow, or is a job id or the prefix of a
+    /// hash any store holds (§7.2).
     fn names_withheld(&self, text: &str) -> Result<bool> {
-        let lower = text.to_lowercase();
-        if self.withheld.contains(&lower) {
+        if !self.withheld.find(text).is_empty() {
             return Ok(true);
         }
         let db = self.judge.lineage();
         if db.get_run(text).map_err(refused)?.is_some() || self.judge.job_dir(text).is_some() {
             return Ok(true);
         }
+        let lower = text.to_lowercase();
         let hex = !lower.is_empty() && lower.bytes().all(|b| b.is_ascii_hexdigit());
         Ok(hex && self.judge.names_a_hash(&lower)?)
     }
