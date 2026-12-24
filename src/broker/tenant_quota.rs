@@ -137,6 +137,7 @@ pub fn live_headroom_hold(
         .with_current(snapshot.mem_avail_gb)
         .with_limit(">=", want)
         .with_unit("G")
+        .with_numbers(blut_types::admission::HoldNumbers::Sensor)
         .with_reason(format!(
             "{:.1}G free; the launch needs {:.1}G above the {floor_gib:.0}G floor",
             snapshot.mem_avail_gb,
@@ -385,6 +386,9 @@ mod tests {
         let hold = live_headroom_hold(&busy, 8.0, 6.0).expect("held while 1.4G free");
         assert_eq!(hold.rule, "free_ram");
         assert_eq!(hold.limit, Some(14.0));
+        // AL-W1: the box's free RAM against the launch's own need and the
+        // floor: both numbers are the host's own.
+        assert_eq!(hold.numbers, blut_types::admission::HoldNumbers::Sensor);
         // The gates themselves refuse the same snapshot.
         let admission = TenantAdmission::from_snapshot(Tenant::default(), 1.0, busy);
         assert!(admission.executor_budget_gib(6.0).is_err());

@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blut_types::admission::{HoldKind, HoldReason, QueueClass, ResourceNeeds};
+use blut_types::admission::{HoldKind, HoldNumbers, HoldReason, QueueClass, ResourceNeeds};
 use blut_types::sched::{
     PRESENCE_SOURCE_LIVE, PRESENCE_SOURCE_OVERRIDE, PRESENCE_SOURCE_SEAM, PresenceState,
     PresenceView, ReleaseMode,
@@ -834,6 +834,8 @@ fn cap_holds(
             .with_current(in_use as f64)
             .with_limit("<=", cap as f64)
             .with_unit("")
+            // The cap is the profile's; the reading sums the leases.
+            .with_numbers(HoldNumbers::Cap)
             .with_reason(format!("needs {}; {scope}", fmt_amount(mine as f64))),
     );
 }
@@ -902,6 +904,11 @@ pub(crate) fn envelope_holds(
                 .with_current(reading)
                 .with_limit("<=", hold.above)
                 .with_unit(unit)
+                .with_numbers(if hold.metric.is_host_sensor() {
+                    HoldNumbers::Sensor
+                } else {
+                    HoldNumbers::Unstated
+                })
                 .with_reason(format!(
                     "the owner is present and a desktop GPU application uses {}{unit} ({})",
                     fmt_amount(reading),
@@ -1572,6 +1579,8 @@ mod tests {
         assert_eq!(rules(&held), ["presence.gpu"]);
         assert_eq!(held[0].kind, HoldKind::Presence);
         assert_eq!((held[0].current, held[0].limit), (Some(1.0), Some(2.0)));
+        // AL-W1: the cap is the host's own, the lease sum is not.
+        assert_eq!(held[0].numbers, HoldNumbers::Cap);
         // The batch sub-cap: 0 + 2 > 1, though 1 + 1 fits the group cap...
         let held = envelope_holds(
             dir.path(),
@@ -1647,6 +1656,8 @@ mod tests {
             held[0].reason.as_deref().unwrap().contains("4096MiB"),
             "{held:?}"
         );
+        // AL-W1: a GPU's memory in use is a probe of the host.
+        assert_eq!(held[0].numbers, HoldNumbers::Sensor);
         // CPU work is not held by it.
         assert!(
             envelope_holds(

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
 use crate::config::broker::BrokerConfig;
-use blut_types::admission::{HoldKind, HoldReason, QueueClass};
+use blut_types::admission::{HoldKind, HoldNumbers, HoldReason, QueueClass};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -285,10 +285,19 @@ fn check(rule: &Rule, readings: &dyn Readings, target: &RuleTarget) -> RuleCheck
         out.note = join_notes([Some(miss), limit_note]);
         return out;
     }
+    // The numbers are the host's own only when the reading and every
+    // credit in the limit probe the whole host (AL-W1).
+    let numbers =
+        if rule.metric.is_host_sensor() && rule.credits.iter().all(|c| c.metric.is_host_sensor()) {
+            HoldNumbers::Sensor
+        } else {
+            HoldNumbers::Unstated
+        };
     let hold = |current: Option<f64>, why: Option<String>| {
         let mut hold = HoldReason::new(rule.name.clone(), HoldKind::Ambient)
             .with_resource(rule.metric.key())
-            .with_unit(unit);
+            .with_unit(unit)
+            .with_numbers(numbers);
         hold.cmp = rule.cmp.as_str().to_string();
         hold.current = current;
         hold.limit = limit_value;

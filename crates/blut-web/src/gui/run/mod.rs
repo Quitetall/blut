@@ -485,13 +485,23 @@ async fn start_authorized(
     }
     // The launch custody, before anything is copied or started: the whole
     // PlanSpec, judged with the workspace as the base its relative paths
-    // name files under.
-    let plan: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
-        CloudResponse::error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            blut_types::template!("the plan is not JSON"),
-        )
-    })?;
+    // name files under. A plan with a key twice in one object has no one
+    // reading to judge, and is refused (AL-W3).
+    let plan = match crate::stamp::json_document(&bytes) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            return Err(CloudResponse::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                blut_types::template!("the plan is not JSON"),
+            ));
+        }
+        Err(crate::stamp::DuplicateKey) => {
+            return Err(CloudResponse::error(
+                StatusCode::FORBIDDEN,
+                crate::LAUNCH_REFUSED,
+            ));
+        }
+    };
     let root = gui.workspace.root().to_path_buf();
     if !on_boundary(move |b| {
         crate::launch_is_open(b, blut::custody::Origin::PlanSpec, &plan, &root)
@@ -716,7 +726,7 @@ fn export_status(
     else {
         return Ok(None);
     };
-    let Ok(plan) = serde_json::from_slice::<serde_json::Value>(&snapshot) else {
+    let Ok(Some(plan)) = crate::stamp::json_document(&snapshot) else {
         return Ok(None);
     };
     if !crate::launch_is_open(boundary, blut::custody::Origin::PlanSpec, &plan, root)? {

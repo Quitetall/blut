@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use blut_types::admission::{
-    HoldKind, HoldReason, NodeLaunch, NodeResources, QueueClass, ResourceNeeds,
+    HoldKind, HoldNumbers, HoldReason, NodeLaunch, NodeResources, QueueClass, ResourceNeeds,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -485,10 +485,12 @@ async fn ask(
 }
 
 /// A remote host's hold as this host reports it: the remote rule, reading and
-/// limit, as a [`HoldKind::Host`] hold on `name`.
+/// limit, as a [`HoldKind::Host`] hold on `name`. Its numbers are the remote
+/// host's, never this one's, whatever it states (AL-W2).
 fn as_host_hold(mut reason: HoldReason, name: &str) -> HoldReason {
     reason.kind = HoldKind::Host;
     reason.host = Some(name.to_string());
+    reason.numbers = HoldNumbers::Unstated;
     reason
 }
 
@@ -989,5 +991,29 @@ fn remote_stage_error(error: RemoteExecError) -> StageError {
         RemoteExecError::Cancelled { .. } => StageError::Cancelled,
         RemoteExecError::Remote { .. } => StageError::Backend(anyhow::anyhow!("{error}")),
         other => other.into_execution_failure().into_stage_error(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AL-W2: a remote host's hold keeps its rule, reading and limit for
+    /// the local views, but states none of its numbers as this host's.
+    #[test]
+    fn a_remote_hold_states_no_number_as_this_hosts() {
+        let remote = HoldReason::new("free_ram", HoldKind::Ambient)
+            .with_resource("ram")
+            .with_current(3.5)
+            .with_limit(">=", 9.0)
+            .with_numbers(HoldNumbers::Sensor);
+        let relabelled = as_host_hold(remote, "builder-1");
+        assert_eq!(relabelled.kind, HoldKind::Host);
+        assert_eq!(relabelled.host.as_deref(), Some("builder-1"));
+        assert_eq!(
+            (relabelled.current, relabelled.limit),
+            (Some(3.5), Some(9.0))
+        );
+        assert_eq!(relabelled.numbers, HoldNumbers::Unstated);
     }
 }

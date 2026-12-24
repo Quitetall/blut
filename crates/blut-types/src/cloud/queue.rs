@@ -11,15 +11,17 @@
 //!   holds the name, its state, its typed holds, its own numbers (elapsed,
 //!   needs, observed use) and its rank among the waiting nodes shown.
 //! - A hold leaves as `{kind, resource, current, cmp, limit, unit}`, never
-//!   its rule or reason text. Its reading leaves only when it is this
-//!   host's own (an ambient rule's: load, memory, a metric), and its limit
-//!   only when that is this host's (an ambient rule's, or the cap of a
-//!   capacity or presence hold): a capacity or presence reading sums every
-//!   live lease, a fair share, a pool's use or a queue's length counts
-//!   other jobs, and a `host` hold is another host's hold relabelled, of a
-//!   kind and numbers this one cannot tell (AL-W1, AL-W2). A dependency
-//!   hold names the job it waits for only as an admitted id; otherwise it
-//!   reads [`Template::EARLIER_JOB`].
+//!   its rule or reason text. A number leaves only when the hold's maker
+//!   stated it is this host's own ([`HoldNumbers`], AL-W1): its reading
+//!   for a probe of the whole host (free memory, load), its limit for such
+//!   a rule's and for a capacity or presence cap. A reading that sums live
+//!   leases, a fair share, a count of processes or of queued work, one
+//!   process's use and a command's output count other jobs, and a hold
+//!   that states nothing (an older writer's) shows neither number. A hold
+//!   another host took (a `host` hold, relabelled, or a p2p worker's, which
+//!   keeps its kind) shows neither, whatever it states (AL-W2). A
+//!   dependency hold names the job it waits for only as an admitted id;
+//!   otherwise it reads [`Template::EARLIER_JOB`].
 //! - A pool leaves as its configured name, its capacity (a host fact) and
 //!   `used`, the slots granted to the nodes of the jobs shown (O6).
 //!
@@ -39,7 +41,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use super::classes::{Admitted, AdmittedJob, Agg, Label, Measure, Template, Vocabulary, Word};
-use crate::admission::{HoldKind, HoldReason};
+use crate::admission::{HoldKind, HoldNumbers, HoldReason};
 use crate::queue::{JobQueueState, NodeQueueState, QueueJob, QueueNode};
 
 /// The schema word of [`QueueCloud`].
@@ -298,19 +300,19 @@ impl<J: AdmittedJob> CloudHold<J> {
     pub fn of<R: HoldRow>(row: &Admitted<R>, resources: &Resources, after: Option<J>) -> Self {
         let hold = row.row().hold();
         let dependency = hold.kind == HoldKind::Dependency;
-        // A reading leaves only when it is this host's own: an ambient
-        // rule's (its load, its memory, a metric). A capacity or presence
-        // cap reads the sum of every live lease, a fair share, a pool's use
-        // or a queue's length counts other jobs, and a `host` hold is
-        // another host's hold relabelled: each would count what is
-        // withheld.
-        let reading = hold.kind == HoldKind::Ambient;
-        // A limit leaves when it is this host's own: an ambient rule's, or
-        // the cap of its configuration a capacity or presence hold reads.
-        let own_limit = matches!(
-            hold.kind,
-            HoldKind::Ambient | HoldKind::Capacity | HoldKind::Presence
-        );
+        // A number leaves only when the hold's maker stated it is this
+        // host's own (AL-W1): a reading that sums leases, a share, a count
+        // of other work, one process's use or a command's output would
+        // count what is withheld, and its maker states no such reading. A
+        // hold another host took (a `host` hold, or a worker's that keeps
+        // its kind) is never this host's, whatever it states (AL-W2).
+        let numbers = if hold.kind == HoldKind::Host || hold.host.is_some() {
+            HoldNumbers::Unstated
+        } else {
+            hold.numbers
+        };
+        let reading = numbers == HoldNumbers::Sensor;
+        let own_limit = matches!(numbers, HoldNumbers::Sensor | HoldNumbers::Cap);
         let limit_shown = hold.limit.filter(|_| own_limit);
         Self {
             kind: hold_kind_word(hold.kind),
@@ -490,7 +492,7 @@ fn unit_word(unit: &str) -> Option<Word> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admission::{HoldReason, QueueClass, ResourceNeeds};
+    use crate::admission::{HoldNumbers, HoldReason, QueueClass, ResourceNeeds};
     use crate::cloud::gatekeeper;
     use crate::queue::{Estimate, QueueNode};
     use crate::trust::SidecarJob;
@@ -542,7 +544,8 @@ mod tests {
             .with_resource("ram")
             .with_current(75.0)
             .with_limit("<", 50.0)
-            .with_unit("%");
+            .with_unit("%")
+            .with_numbers(HoldNumbers::Cap);
         let hold: CloudHold<SidecarJob> = CloudHold::of(&admitted(Hold(ram)), &resources, None);
         assert_eq!(
             gatekeeper::to_string(&hold).unwrap(),
@@ -579,9 +582,9 @@ mod tests {
     /// AL-W1, AL-W2: a reading that sums leases (a capacity or presence
     /// cap: every live job's, withheld ones included) never leaves, nor
     /// does a remote host's hold relabelled `host`, whose kind and numbers
-    /// are another layer's (a fair share). Only this host's own ambient
-    /// reading leaves with its limit; a capacity or presence cap leaves its
-    /// limit, a fact of this host's configuration.
+    /// are another layer's (a fair share). This host's own sensor reading
+    /// leaves with its limit; a capacity or presence cap leaves its limit,
+    /// a fact of this host's configuration.
     #[test]
     fn lease_sums_and_relabelled_holds_leave_no_reading() {
         let resources = Resources::default();
@@ -595,7 +598,8 @@ mod tests {
             .with_current(2.0)
             .with_limit("<=", 2.0)
             .with_unit("")
-            .with_reason("needs 1");
+            .with_reason("needs 1")
+            .with_numbers(HoldNumbers::Cap);
         assert_eq!(
             typed(gpu),
             r#"{"kind":"capacity","resource":"gpu","cmp":"<=","limit":2.0}"#
@@ -605,7 +609,8 @@ mod tests {
             .with_current(3.0)
             .with_limit("<=", 4.0)
             .with_unit("")
-            .with_reason("needs 2; present (live): the desk profile caps batch");
+            .with_reason("needs 2; present (live): the desk profile caps batch")
+            .with_numbers(HoldNumbers::Cap);
         assert_eq!(
             typed(presence),
             r#"{"kind":"presence","resource":"gpu","cmp":"<=","limit":4.0}"#
@@ -615,7 +620,8 @@ mod tests {
             .with_current(75.0)
             .with_limit("<", 50.0)
             .with_unit("%")
-            .with_reason("project clinical holds its cap of gpu in class batch");
+            .with_reason("project clinical holds its cap of gpu in class batch")
+            .with_numbers(HoldNumbers::Sensor);
         remote.host = Some("node-b".into());
         assert_eq!(
             typed(remote),
@@ -625,10 +631,78 @@ mod tests {
             .with_resource("ram")
             .with_current(3.5)
             .with_limit(">=", 9.0)
-            .with_unit("G");
+            .with_unit("G")
+            .with_numbers(HoldNumbers::Sensor);
         assert_eq!(
             typed(ram),
             r#"{"kind":"ambient","resource":"ram","current":3.5,"cmp":">=","limit":9.0,"unit":"G"}"#
+        );
+    }
+
+    /// AL-W1, AL-W2 (structural): a number leaves only when the hold's
+    /// maker stated it is this host's own ([`HoldNumbers`]); the kind is no
+    /// guide. An ambient hold that states nothing (an older writer's, a
+    /// rule over one process's GPU memory or a process count, a command's
+    /// output) shows neither number; a cap shows its limit and never its
+    /// lease sum; a presence hold over a desktop sensor shows both; and a
+    /// hold another host took (a p2p worker's, which keeps its kind) shows
+    /// neither, whatever it states.
+    #[test]
+    fn a_hold_shows_only_the_numbers_its_maker_stated() {
+        let resources = Resources::default();
+        let typed = |hold: HoldReason| {
+            let hold: CloudHold<SidecarJob> =
+                CloudHold::of(&admitted(Hold(hold)), &resources, None);
+            gatekeeper::to_string(&hold).unwrap()
+        };
+        let largest = HoldReason::new("gpu_trainer_resident", HoldKind::Ambient)
+            .with_resource("gpu_largest_proc_mib")
+            .with_current(9800.0)
+            .with_limit("<=", 6144.0)
+            .with_unit("MiB");
+        assert_eq!(typed(largest), r#"{"kind":"ambient","unit":"MiB"}"#);
+        let count = HoldReason::new("no-python", HoldKind::Ambient)
+            .with_resource("process_count:python")
+            .with_current(3.0)
+            .with_limit("<=", 0.0);
+        assert_eq!(typed(count), r#"{"kind":"ambient"}"#);
+        let lease_sum = HoldReason::new("capacity.cpu", HoldKind::Capacity)
+            .with_resource("cpu")
+            .with_current(7.0)
+            .with_limit("<=", 8.0)
+            .with_numbers(HoldNumbers::Cap);
+        assert_eq!(
+            typed(lease_sum),
+            r#"{"kind":"capacity","resource":"cpu","cmp":"<=","limit":8.0}"#
+        );
+        let unstated_cap = HoldReason::new("executor", HoldKind::Capacity)
+            .with_resource("gpu")
+            .with_current(0.0)
+            .with_limit(">=", 1.0);
+        assert_eq!(
+            typed(unstated_cap),
+            r#"{"kind":"capacity","resource":"gpu"}"#
+        );
+        let desktop = HoldReason::new("presence.gpu", HoldKind::Presence)
+            .with_resource("gpu")
+            .with_current(2048.0)
+            .with_limit("<=", 1024.0)
+            .with_unit("MiB")
+            .with_numbers(HoldNumbers::Sensor);
+        assert_eq!(
+            typed(desktop),
+            r#"{"kind":"presence","resource":"gpu","current":2048.0,"cmp":"<=","limit":1024.0,"unit":"MiB"}"#
+        );
+        let worker = HoldReason::new("free_ram", HoldKind::Ambient)
+            .with_resource("ram")
+            .with_current(3.5)
+            .with_limit(">=", 9.0)
+            .with_unit("G")
+            .with_host("worker-2")
+            .with_numbers(HoldNumbers::Sensor);
+        assert_eq!(
+            typed(worker),
+            r#"{"kind":"ambient","resource":"ram","unit":"G"}"#
         );
     }
 

@@ -349,7 +349,9 @@ pub(crate) async fn mint_workspace(
     let Ok(bytes) = axum::body::to_bytes(body, MAX_WORKSPACE_ANSWER).await else {
         return workspace_refused();
     };
-    let mut judged = workspace_judged(&asked, &sent, &bytes);
+    let Ok(mut judged) = workspace_judged(&asked, &sent, &bytes) else {
+        return workspace_refused();
+    };
     let mut digests = Vec::new();
     take_file_digests(&mut judged, &mut digests);
     let root = gui.workspace.root().to_path_buf();
@@ -388,13 +390,19 @@ fn workspace_refused() -> Response {
 /// converted workflow) as that document's own leaves ([`parsed_leaves`]):
 /// the launch judge classifies leaves (docs/EXPORT_BOUNDARY.md §3.3), and a
 /// whole document in one leaf is a run of words that are not tokens. The
-/// route's own path names no file and is not judged.
-fn workspace_judged(asked: &axum::http::Uri, sent: &[u8], answer: &[u8]) -> serde_json::Value {
+/// route's own path names no file and is not judged. A document anywhere
+/// in them with a key twice in one object is [`DuplicateKey`], which
+/// refuses the answer (AL-W3).
+fn workspace_judged(
+    asked: &axum::http::Uri,
+    sent: &[u8],
+    answer: &[u8],
+) -> Result<serde_json::Value, DuplicateKey> {
     let query = match axum::extract::Query::<Vec<(String, String)>>::try_from_uri(asked) {
         Ok(axum::extract::Query(pairs)) => {
             let mut query = serde_json::Map::new();
             for (key, value) in pairs {
-                let value = parsed_leaves(serde_json::Value::String(value), 0);
+                let value = parsed_leaves(serde_json::Value::String(value), 0)?;
                 match query.get_mut(&key) {
                     Some(serde_json::Value::Array(values)) => values.push(value),
                     Some(first) => *first = serde_json::Value::Array(vec![first.take(), value]),
@@ -410,10 +418,10 @@ fn workspace_judged(asked: &axum::http::Uri, sent: &[u8], answer: &[u8]) -> serd
     let mut judged = serde_json::Map::new();
     judged.insert("query".into(), query);
     if !sent.is_empty() {
-        judged.insert("body".into(), leaves(sent));
+        judged.insert("body".into(), leaves(sent)?);
     }
-    judged.insert("answer".into(), leaves(answer));
-    serde_json::Value::Object(judged)
+    judged.insert("answer".into(), leaves(answer)?);
+    Ok(serde_json::Value::Object(judged))
 }
 
 /// Take out of `judged` the digest of each workspace file a remote answer
@@ -470,10 +478,12 @@ fn digest_unrestricted(
 
 /// `bytes` as JSON leaves ([`parsed_leaves`]), or as one text leaf when
 /// they are not JSON.
-fn leaves(bytes: &[u8]) -> serde_json::Value {
-    match serde_json::from_slice(bytes) {
-        Ok(value) => parsed_leaves(value, 0),
-        Err(_) => serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned()),
+fn leaves(bytes: &[u8]) -> Result<serde_json::Value, DuplicateKey> {
+    match json_document(bytes)? {
+        Some(value) => parsed_leaves(value, 0),
+        None => Ok(serde_json::Value::String(
+            String::from_utf8_lossy(bytes).into_owned(),
+        )),
     }
 }
 
@@ -482,13 +492,16 @@ const MAX_NESTED_DOCUMENTS: usize = 8;
 
 /// `value`, with every string that holds a JSON object or array replaced by
 /// that document, opened the same way, `depth` documents deep so far.
-fn parsed_leaves(value: serde_json::Value, depth: usize) -> serde_json::Value {
+fn parsed_leaves(
+    value: serde_json::Value,
+    depth: usize,
+) -> Result<serde_json::Value, DuplicateKey> {
     use serde_json::Value;
-    match value {
+    Ok(match value {
         Value::String(text) if depth < MAX_NESTED_DOCUMENTS => {
             let lead = text.trim_start();
             if (lead.starts_with('{') || lead.starts_with('['))
-                && let Ok(document) = serde_json::from_str::<Value>(&text)
+                && let Some(document) = json_document(text.as_bytes())?
             {
                 return parsed_leaves(document, depth + 1);
             }
@@ -498,15 +511,107 @@ fn parsed_leaves(value: serde_json::Value, depth: usize) -> serde_json::Value {
             items
                 .into_iter()
                 .map(|item| parsed_leaves(item, depth))
-                .collect(),
+                .collect::<Result<_, _>>()?,
         ),
         Value::Object(members) => Value::Object(
             members
                 .into_iter()
-                .map(|(key, member)| (key, parsed_leaves(member, depth)))
-                .collect(),
+                .map(|(key, member)| Ok((key, parsed_leaves(member, depth)?)))
+                .collect::<Result<_, _>>()?,
         ),
         other => other,
+    })
+}
+
+/// A JSON document with a key twice in one object (AL-W3). serde_json keeps
+/// the last value and drops the first, while a reader of the same bytes may
+/// keep the first, and an answer sends them all: such a document has no one
+/// reading for the judge, so it is never judged Open.
+#[derive(Debug)]
+pub(crate) struct DuplicateKey;
+
+/// `bytes` as a JSON document, or `None` when they are not JSON. A key twice
+/// in one object, spelled alike or not (`"path"`, `"p\u0061th"`), is
+/// [`DuplicateKey`]. Every document a judge in this crate reads is read
+/// here.
+pub(crate) fn json_document(bytes: &[u8]) -> Result<Option<serde_json::Value>, DuplicateKey> {
+    use serde::de::DeserializeSeed as _;
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Ok(None);
+    };
+    // The same bytes, walked again: the walk fails on the first object
+    // that holds a key twice. Anything else that stops it refuses too.
+    let mut walk = serde_json::Deserializer::from_slice(bytes);
+    match UniqueKeys.deserialize(&mut walk).and_then(|()| walk.end()) {
+        Ok(()) => Ok(Some(value)),
+        Err(_) => Err(DuplicateKey),
+    }
+}
+
+/// A walk of a JSON document that fails on an object with a key twice.
+struct UniqueKeys;
+
+impl<'de> serde::de::DeserializeSeed<'de> for UniqueKeys {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _: i128) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _: u128) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(UniqueKeys)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(serde::de::Error::custom("a key twice in one object"));
+            }
+            map.next_value_seed(UniqueKeys)?;
+        }
+        Ok(())
     }
 }
 
@@ -563,7 +668,7 @@ mod tests {
             "sha256": "ab".repeat(32),
         });
         assert_eq!(
-            workspace_judged(&uri, b"", answer.to_string().as_bytes()),
+            workspace_judged(&uri, b"", answer.to_string().as_bytes()).unwrap(),
             json!({
                 "query": {"path": "plans/wf.json"},
                 "answer": {"path": "plans/wf.json", "text": prompt, "sha256": "ab".repeat(32)},
@@ -576,7 +681,7 @@ mod tests {
         let sent = json!({"path": "wf.json", "text": prompt.to_string()}).to_string();
         let imported = json!({"spec": {"nodes": [{"args": {"prompt": prompt}}]}, "text": "[1, {\"a\": \"b c\"}]"});
         assert_eq!(
-            workspace_judged(&uri, sent.as_bytes(), imported.to_string().as_bytes()),
+            workspace_judged(&uri, sent.as_bytes(), imported.to_string().as_bytes()).unwrap(),
             json!({
                 "query": {},
                 "body": {"path": "wf.json", "text": prompt},
@@ -587,8 +692,38 @@ mod tests {
         // An answer that is not JSON is one text leaf; text that only
         // looks like JSON stays text.
         assert_eq!(
-            workspace_judged(&uri, b"", b"{not json"),
+            workspace_judged(&uri, b"", b"{not json").unwrap(),
             json!({"query": {}, "answer": "{not json"})
+        );
+    }
+
+    /// AL-W3: a JSON document with a key twice in one object has no one
+    /// reading: the judge's parser keeps the last value, and the bytes the
+    /// answer sends (or a reader of the file) hold the first too. Every
+    /// such document is refused, wherever it is: the answer, a text the
+    /// answer holds, the body, a query value, and however the key is
+    /// spelled. A key in two objects is no duplicate.
+    #[test]
+    fn a_document_with_a_key_twice_is_refused() {
+        let uri: axum::http::Uri = "/api/plan/file?path=plans%2Fwf.json".parse().unwrap();
+        let twice = r#"{"path":"/data/clinical/x","path":"/open"}"#;
+        assert!(workspace_judged(&uri, b"", twice.as_bytes()).is_err());
+        let nested = json!({"path": "plans/wf.json", "text": twice}).to_string();
+        assert!(workspace_judged(&uri, b"", nested.as_bytes()).is_err());
+        let deeper = json!({"text": json!({"nodes": [{"args": {"text": twice}}]}).to_string()});
+        assert!(workspace_judged(&uri, b"", deeper.to_string().as_bytes()).is_err());
+        let spelled = r#"{"args":[{"path":"/data/clinical/x","p\u0061th":"/open"}]}"#;
+        assert!(workspace_judged(&uri, b"", spelled.as_bytes()).is_err());
+        assert!(workspace_judged(&uri, twice.as_bytes(), b"{}").is_err());
+        let query: axum::http::Uri = "/api/plan/check?text=%7B%22a%22%3A1%2C%22a%22%3A2%7D"
+            .parse()
+            .unwrap();
+        assert!(workspace_judged(&query, b"", b"{}").is_err());
+
+        let apart = r#"{"a":{"path":"/open"},"b":{"path":"/open"},"c":[{"k":1},{"k":2}]}"#;
+        assert_eq!(
+            workspace_judged(&uri, b"", apart.as_bytes()).unwrap(),
+            json!({"query": {"path": "plans/wf.json"}, "answer": serde_json::from_str::<serde_json::Value>(apart).unwrap()})
         );
     }
 }
