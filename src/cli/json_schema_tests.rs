@@ -1518,6 +1518,20 @@ impl PrintedKey {
             pubkey: text_field(out, "pubkey"),
         }
     }
+
+    /// Its whole peer id (64 hex: blake3 over the Ed25519 half of the
+    /// pubkey line), which was the key fingerprint before it covered both
+    /// halves. `peer_id` is its first 16 hex.
+    fn whole_peer_id(&self) -> String {
+        let mut ed = [0u8; 32];
+        faster_hex::hex_decode(&self.pubkey.as_bytes()[..64], &mut ed)
+            .unwrap_or_else(|e| panic!("pubkey line {}: {e}", self.pubkey));
+        let verifying = ed25519_dalek::VerifyingKey::from_bytes(&ed)
+            .unwrap_or_else(|e| panic!("pubkey line {}: {e}", self.pubkey));
+        let id = crate::p2p::peer::PeerId::from_pubkey(&verifying);
+        assert_eq!(id.short(), self.peer_id, "{self:?}");
+        faster_hex::hex_string(&id.0)
+    }
 }
 
 /// The value on the one line of `text` that is `label`, spaces and a value.
@@ -1538,9 +1552,10 @@ fn text_field(text: &str, label: &str) -> String {
 /// The pubkey line and fingerprint `blut p2p keys` prints are the ones
 /// `blut p2p peers rotate` checks on another machine (PARTICIPATION.md
 /// P11). Each of the six outputs that print them (`generate`, `show` and
-/// `rotate`, in JSON and in text) hands one key over by hand, and the peer
-/// id, the fingerprint before blake3 over both halves of the line, is
-/// refused.
+/// `rotate`, in JSON and in text) hands one key over by hand. Each `rotate`
+/// prints the key `show` then reads from the key file. The whole peer id
+/// (the fingerprint before blake3 over both halves of the line) and the
+/// short one `keys` prints are refused as the fingerprint.
 #[cfg(feature = "p2p")]
 #[test]
 fn every_printed_p2p_key_is_accepted_by_hand_on_another_machine() {
@@ -1584,6 +1599,13 @@ fn every_printed_p2p_key_is_accepted_by_hand_on_another_machine() {
         assert_eq!(value["trust"], "trusted", "{out}");
         new.peer_id.clone()
     };
+    // The key in a key file, as `keys show --json` reads it.
+    let shown = |key: &str| {
+        PrintedKey::json(
+            &blut(&node, &["p2p", "keys", "show", "--key", key, "--json"]),
+            KEY,
+        )
+    };
 
     // One key, printed the same three ways; the peer trusts it.
     let k1 = key_file("k1.key");
@@ -1591,42 +1613,44 @@ fn every_printed_p2p_key_is_accepted_by_hand_on_another_machine() {
         &blut(&node, &["p2p", "keys", "generate", "--key", &k1, "--json"]),
         KEY,
     );
-    assert_eq!(
-        PrintedKey::json(
-            &blut(&node, &["p2p", "keys", "show", "--key", &k1, "--json"]),
-            KEY
-        ),
-        first
-    );
+    assert_eq!(shown(&k1), first);
     assert_eq!(
         PrintedKey::text(&blut(&node, &["p2p", "keys", "show", "--key", &k1])),
         first
     );
     blut(&peer, &["p2p", "peers", "trust", &first.pubkey, "trusted"]);
 
-    // `keys rotate --json`. Its peer id is no fingerprint.
+    // `keys rotate --json`. Neither form of its peer id is a fingerprint.
     let out = blut(&node, &["p2p", "keys", "rotate", "--key", &k1, "--json"]);
     let new = PrintedKey::json(&out, "blut.key-rotation/v1");
+    assert_eq!(shown(&k1), new, "keys rotate printed another key:\n{out}");
     assert_eq!(
         one_object(&out).unwrap()["old_peer_id"],
         first.peer_id.as_str()
     );
-    let (code, out, err) = peer.blut(&words(&[
-        "p2p",
-        "peers",
-        "rotate",
-        &first.peer_id,
-        &new.pubkey,
-        "--fingerprint",
-        &new.peer_id,
-        "--json",
-    ]));
-    assert_ne!(code, 0, "the peer id was taken as the fingerprint:\n{out}");
-    assert!(out.contains("--fingerprint does not match"), "{out}\n{err}");
+    for id in [new.whole_peer_id(), new.peer_id.clone()] {
+        let (code, out, err) = peer.blut(&words(&[
+            "p2p",
+            "peers",
+            "rotate",
+            &first.peer_id,
+            &new.pubkey,
+            "--fingerprint",
+            &id,
+            "--json",
+        ]));
+        assert_ne!(
+            code, 0,
+            "the peer id {id} was taken as the fingerprint:\n{out}"
+        );
+        assert!(out.contains("--fingerprint does not match"), "{out}\n{err}");
+    }
     let mut current = accept(&first.peer_id, &new);
 
     // `keys rotate` in text.
-    let new = PrintedKey::text(&blut(&node, &["p2p", "keys", "rotate", "--key", &k1]));
+    let out = blut(&node, &["p2p", "keys", "rotate", "--key", &k1]);
+    let new = PrintedKey::text(&out);
+    assert_eq!(shown(&k1), new, "keys rotate printed another key:\n{out}");
     current = accept(&current, &new);
 
     // Keys that replace it without a rotation, read from `keys generate`
@@ -1642,10 +1666,7 @@ fn every_printed_p2p_key_is_accepted_by_hand_on_another_machine() {
     current = accept(&current, &new);
     let k4 = key_file("k4.key");
     blut(&node, &["p2p", "keys", "generate", "--key", &k4]);
-    let new = PrintedKey::json(
-        &blut(&node, &["p2p", "keys", "show", "--key", &k4, "--json"]),
-        KEY,
-    );
+    let new = shown(&k4);
     current = accept(&current, &new);
     let k5 = key_file("k5.key");
     blut(&node, &["p2p", "keys", "generate", "--key", &k5]);

@@ -558,8 +558,10 @@ release has had.
   `cli::json_schema_tests::every_printed_p2p_key_is_accepted_by_hand_on_another_machine`
   runs the commands for two scratch machines: one trusts the other's key,
   then accepts a new key by hand with the pubkey line and fingerprint read
-  from each of the six outputs in turn, and refuses the peer id as a
-  fingerprint.
+  from each of the six outputs in turn. Each `keys rotate` must print the
+  key `keys show` then reads from the key file, and the new key's whole
+  peer id (the fingerprint before) and its 16-hex short form are each
+  refused as the fingerprint.
 - **`blut-graph-core` 0.4.0 charges a search candidate for what lowering it
   walks, and checks a plan's contract labels by bisection.**
   `max_region_states` charged a candidate one per semantic region, but
