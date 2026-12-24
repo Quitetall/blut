@@ -51,7 +51,8 @@ const BROKER: &str = "[queue]\nlegacy_gpu_lock = false\n\
 /// scheduled checkpoint every `$3` steps. `$4` says how it behaves:
 ///
 /// - `drain`: after each scheduled checkpoint it exits 75 when
-///   `BLUT_DRAIN_FILE` exists; on SIGTERM it checkpoints and exits 75;
+///   `BLUT_DRAIN_FILE` exists, keeping a copy of it in `$2.drain`; on
+///   SIGTERM it checkpoints and exits 75;
 /// - `ignore`: it ignores SIGTERM and the drain file.
 ///
 /// It writes its checkpoint status (`BLUT_CHECKPOINT_STATUS`) at the start
@@ -112,6 +113,7 @@ while [ "$step" -lt "$total" ]; do
   if [ $((step % every)) = 0 ] && [ "$step" -lt "$total" ]; then
     checkpoint scheduled
     if [ "$mode" = drain ] && [ -n "$BLUT_DRAIN_FILE" ] && [ -f "$BLUT_DRAIN_FILE" ]; then
+      cp "$BLUT_DRAIN_FILE" "$log.drain"
       echo "drained step=$step" >> "$log"
       exit 75
     fi
@@ -361,10 +363,19 @@ fn next_checkpoint_drains_at_the_next_checkpoint_and_loses_nothing() {
     assert_eq!(preempt["release"], "next-checkpoint", "{preempt}");
     assert_eq!(preempt["source"], "default", "{preempt}");
     assert_eq!(preempt["fallback"], Value::Null, "{preempt}");
+    // The drain file lives only while the node runs. The run's own presence
+    // ticker may ask before this test's tick does, and the node may stop at
+    // its checkpoint, and its attempt remove the file, before the file is
+    // looked for: the trainer keeps a copy of the one it stopped on.
+    let kept = PathBuf::from(format!("{}.drain", log.display()));
+    let mut seen = None;
     wait_for("the drain file", Duration::from_secs(10), || {
-        drain_file.exists()
+        seen = std::fs::read(&drain_file)
+            .or_else(|_| std::fs::read(&kept))
+            .ok();
+        seen.is_some()
     });
-    let drain: Value = serde_json::from_slice(&std::fs::read(&drain_file).unwrap()).unwrap();
+    let drain: Value = serde_json::from_slice(&seen.unwrap()).unwrap();
     assert_eq!(drain["schema"], "blut.drain-request/v1", "{drain}");
     assert_eq!(drain["profile"], "present", "{drain}");
 

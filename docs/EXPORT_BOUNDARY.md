@@ -1206,9 +1206,18 @@ work:
 - **Command cache.** Partitioned the same way: a command node's entry is
   a stage-cache entry, in the same tiers.
 - **Cache keys.** The cache key of an Open launch's node also covers a digest
-  of the node's resolved reads: canonical paths with their stat identity, and
-  record ids. One argument text resolved in two folders therefore never
-  shares an entry. The digest is the one the gate found just before the
+  of where its reads resolved:
+  - the launch's working directory, the GUI workspace and each node's own
+    working directory, by canonical path. One argument text resolved in two
+    folders therefore never shares an entry;
+  - every other read: a path by its canonical path (a write target as the
+    path it names), and a record id, hash, run, model or URL as it is.
+
+  A read inside those folders or the job's own directory is left out, and a
+  path counts without its stat identity: the text that named it is in the key
+  already, and the files a node writes (its outputs, a log it appends to)
+  would otherwise change the digest of its next run, which would never meet
+  its own entry again. The digest is the one the gate found just before the
   attempt that produced the entry started (§4.2).
 
 ## 11. Local views

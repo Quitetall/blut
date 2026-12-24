@@ -56,3 +56,54 @@ pub fn open_custody(job_dir: &Path) -> Arc<RunCustody> {
         .expect("the custody is recorded");
     launch.run_custody()
 }
+
+/// The checkout this test binary was built from, which the tests run in.
+/// A launch from it is given its project label (`github.com/...`, or
+/// `local:` and its path), which the judge resolves under it as text a
+/// stage is handed (docs/EXPORT_BOUNDARY.md §3.1, `LaunchOptions`).
+pub fn checkout() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Declare each of `dirs` an open root in the dataset registry of the
+/// stores this process names, as the owner does with `blut export
+/// open-root add` (docs/EXPORT_BOUNDARY.md §3.4, O3): a test whose launch
+/// must be Open declares the folders it reads and writes, and the checkout
+/// it is launched from ([`checkout`]), so a launch that reads nothing else
+/// is Open because the stores say so. Panics unless the registry lies
+/// under `sandbox`, so a test never writes this host's stores, and when a
+/// root would hold the job or data directories, which an owner cannot
+/// declare open either.
+pub fn declare_open_roots(sandbox: &Path, dirs: &[&Path]) {
+    let stores = blut::export::Stores::from_env().expect("the stores");
+    let sandbox = std::fs::canonicalize(sandbox).expect("the sandbox exists");
+    let folder = stores.datasets.parent().expect("the registry's folder");
+    std::fs::create_dir_all(folder).unwrap();
+    let folder = std::fs::canonicalize(folder).unwrap();
+    assert!(
+        folder.starts_with(&sandbox),
+        "the registry {} is not in the sandbox {}",
+        stores.datasets.display(),
+        sandbox.display()
+    );
+    let conn = blut::datasets_db::open_at(&stores.datasets).expect("the registry");
+    for dir in dirs {
+        let dir = std::fs::canonicalize(dir).expect("an open root exists");
+        for held in [&stores.jobs, &stores.data] {
+            let held = std::fs::canonicalize(held).unwrap_or_else(|_| held.clone());
+            assert!(
+                !held.starts_with(&dir),
+                "{} holds {}",
+                dir.display(),
+                held.display()
+            );
+        }
+        blut::custody::roots::add(
+            &conn,
+            blut::custody::roots::RootKind::Path,
+            dir.to_str().expect("a UTF-8 path"),
+            Some("test fixture"),
+        )
+        .expect("the open root is declared");
+    }
+}

@@ -1087,7 +1087,11 @@ impl RunCustody {
                     state.judged.extend(inputs.leaf_digests());
                     state.inputs.values.extend(inputs.values);
                 }
-                Ok(Some(reads_digest(&judgement.reads)))
+                Ok(Some(reads_digest(
+                    &judgement.reads,
+                    &self.base,
+                    &self.scope.job_dir,
+                )))
             }
             Verdict::Restricted(reasons) => {
                 self.tighten(cause(), reasons)?;
@@ -1134,20 +1138,65 @@ fn next_seq(job_dir: &Path, kind: RuntimeInputs) -> u32 {
         .map_or(1, |max| max.saturating_add(1))
 }
 
-/// The digest of a node's resolved reads (§10): each canonical path with
-/// its stat identity and each record id, in a canonical order.
-fn reads_digest(reads: &[Read]) -> [u8; 32] {
-    let mut each: Vec<Vec<u8>> = reads
-        .iter()
-        .map(|read| serde_json::to_vec(read).unwrap_or_default())
+/// The digest of where a node's reads resolved (§10), against the launch's
+/// `base` and the job's own directory `job_dir`:
+///
+/// - the launch's working directory, the GUI workspace and each node's own
+///   working directory count by their canonical path, so one argument text
+///   resolved in two folders never shares an entry;
+/// - a read inside one of them, or inside the job's own directory, does not
+///   count: the text that named it is in the key, and the files a node writes
+///   there (its outputs, a log it appends to) would otherwise change the
+///   salt of its next run, which would never meet its own entry again;
+/// - any other path counts by its canonical path, a write target as the path
+///   it names, without its stat identity, so a symlink retargeted outside
+///   those folders keys as what it reads now; every other read (record,
+///   hash, run, model, URL) counts as it is.
+fn reads_digest(reads: &[Read], base: &LaunchBase, job_dir: &Path) -> [u8; 32] {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut folders: Vec<PathBuf> = std::iter::once(base.cwd.as_path())
+        .chain(base.workspace.as_deref())
+        .chain(base.node_cwds.iter().map(PathBuf::as_path))
+        .map(canonical)
         .collect();
+    folders.sort();
+    folders.dedup();
+    let job_dir = canonical(job_dir);
+    let inside = |path: &Path| {
+        path.starts_with(&job_dir) || folders.iter().any(|folder| path.starts_with(folder))
+    };
+    let mut each: Vec<Vec<u8>> = Vec::new();
+    for folder in &folders {
+        let mut item = b"folder\0".to_vec();
+        item.extend_from_slice(folder.as_os_str().as_encoded_bytes());
+        each.push(item);
+    }
+    for read in reads {
+        let counted = match read {
+            Read::Path { value, .. } => Read::Path {
+                value: value.clone(),
+                stat: None,
+            },
+            Read::Write { value, rest } => Read::Path {
+                value: value.join(rest),
+                stat: None,
+            },
+            other => other.clone(),
+        };
+        if let Read::Path { value, .. } = &counted
+            && inside(value)
+        {
+            continue;
+        }
+        each.push(serde_json::to_vec(&counted).unwrap_or_default());
+    }
     each.sort();
     each.dedup();
     let mut digest = Sha256::new();
-    digest.update(b"blut.custody.reads.v1\0");
-    for read in each {
-        digest.update((read.len() as u64).to_le_bytes());
-        digest.update(&read);
+    digest.update(b"blut.custody.reads.v2\0");
+    for item in each {
+        digest.update((item.len() as u64).to_le_bytes());
+        digest.update(&item);
     }
     digest.finalize().into()
 }
