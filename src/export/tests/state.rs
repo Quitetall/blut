@@ -36,8 +36,13 @@ fn a_prune_mirrors_the_custody_its_directory_held() {
     );
 
     for id in [&tightened, &open] {
-        let now_restricted =
-            crate::custody::record::mirror_before_prune(&w.boundary(), &w.job_dir(id)).unwrap();
+        let now_restricted = crate::custody::record::custody_before_prune(
+            &w.stores,
+            &w.boundary(),
+            &w.job_dir(id),
+            crate::custody::record::PruneStart::Whole,
+        )
+        .unwrap();
         assert_eq!(now_restricted, id == &tightened, "{id}");
         w.prune(id);
     }
@@ -406,4 +411,269 @@ async fn status_lines_of_a_job_that_is_not_open_say_so() {
         };
         assert_eq!(classes, expected, "{id}");
     }
+}
+
+// ----------------------------------------------------------------------
+// Security review of d12c9e7e
+// ----------------------------------------------------------------------
+
+/// Review finding 1: the predicate places a read inside a job's directory
+/// under any spelling of the jobs root and under any folder named
+/// `train-jobs` followed by the job id, but the sweep reached only the
+/// spellings it lists. A job that read the tightened job's directory under
+/// an unlisted `train-jobs` folder, at launch or at runtime, was withheld
+/// by the predicate and admitted by the sidecars.
+#[test]
+fn a_tightening_reaches_a_job_that_read_its_directory_under_an_unlisted_root() {
+    let w = World::new();
+    drop(crate::datasets_db::open_at(&w.stores.datasets).unwrap());
+    drop(crate::model_registry::open_at(&w.stores.models).unwrap());
+    let (a, by_launch, at_runtime, unrelated) = (job(1), job(2), job(3), job(4));
+    w.open_job(&a);
+    w.open_job(&unrelated);
+    // A copy of A's directory under an open root no spelling of the jobs
+    // root names.
+    let elsewhere = w.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    w.add_root(&elsewhere);
+    let copy = elsewhere
+        .join("train-jobs")
+        .join(&a)
+        .join("stages/0-train/out.bin");
+    w.launch(
+        &by_launch,
+        Verdict::Open,
+        vec![],
+        vec![Read::Path {
+            value: copy.clone(),
+            stat: None,
+        }],
+        serde_json::json!({ "data": copy }),
+    );
+    w.open_job(&at_runtime);
+    let read = Read::Path {
+        value: copy.clone(),
+        stat: None,
+    };
+    spawn(
+        &w,
+        &at_runtime,
+        serde_json::json!({"data": "out.bin"}),
+        read,
+    );
+    migrate(&w.stores).unwrap();
+    for id in [&by_launch, &at_runtime] {
+        assert!(w.allows_job(id), "{id}: {:?}", w.reasons(id));
+        assert!(sidecar_admits(&w, id), "{id}");
+    }
+
+    tighten(&w, &a, ReasonCode::UnknownPath);
+    crate::custody::sweep::after_tightening(&w.stores, &a);
+    assert!(validation_is_fresh(&w.stores), "the sweep validated again");
+    for id in [&by_launch, &at_runtime] {
+        assert!(!w.allows_job(id), "{id}");
+        assert!(!sidecar_admits(&w, id), "{id} read inside A's directory");
+        assert!(revoked(&w, id), "{id}");
+    }
+    assert!(sidecar_admits(&w, &unrelated));
+}
+
+/// Review finding 2: the bytes of a file of open artifacts were judged by
+/// those artifacts alone, never by a registry record or model of the same
+/// bytes. A file record inside a directory whose binding is restricted is
+/// withheld, not as restricted data whole, so only that record said so,
+/// and its bytes passed as a file of an open artifact. A restricted model
+/// or binding of the bytes withholds them by name, as before.
+#[test]
+fn a_file_digest_of_open_artifacts_is_judged_by_its_records_and_models_too() {
+    let w = World::new();
+    let open = job(1);
+    w.open_job(&open);
+    w.art(&open, 0, &h('a'), Some(&[&h('2')]));
+    w.art(&open, 1, &h('b'), Some(&[&h('3')]));
+    w.art(&open, 2, &h('c'), Some(&[&h('5')]));
+    w.art(&open, 3, &h('e'), Some(&[&h('6')]));
+    let held = w.file("site/f.edf", "f");
+    let site = w.record("site", &h('d'), held.parent().unwrap(), 1, None);
+    w.pin("clinical/icu", &h('d'), &site.id, true);
+    let inside = w.record("f", &h('2'), &held, 2, None);
+    w.model(&h('3'), "clinical/prod");
+    let open_record = w.record("g", &h('5'), &w.file("open/g.edf", "g"), 3, None);
+    let boundary = w.boundary();
+    assert!(!boundary.allows(Subject::Dataset(&inside)).unwrap());
+    assert!(boundary.allows(Subject::Dataset(&open_record)).unwrap());
+    for artifact in [h('a'), h('b'), h('c'), h('e')] {
+        assert!(
+            boundary.allows(Subject::Hash(&artifact)).unwrap(),
+            "{artifact}: {:?}",
+            boundary.why(&artifact)
+        );
+    }
+    let allows = |hash: &str| boundary.allows(Subject::Hash(hash)).unwrap();
+    assert!(
+        !allows(&h('2')),
+        "its only record is withheld: {:?}",
+        boundary.why(&h('2'))
+    );
+    assert!(
+        codes(&boundary.why(&h('2')).unwrap()).contains(&ReasonCode::RestrictedRecord),
+        "{:?}",
+        boundary.why(&h('2'))
+    );
+    assert!(!allows(&h('3')), "a model under a restricted tenant");
+    assert!(allows(&h('5')), "{:?}", boundary.why(&h('5')));
+    assert!(allows(&h('6')), "{:?}", boundary.why(&h('6')));
+}
+
+/// Review finding 3: without a usable digest bridge (an index only an
+/// older binary wrote), no file digest of any artifact was known, so the
+/// bytes of a withheld artifact's file were "known to no store" and a
+/// remote GUI served them. An index that holds artifacts but cannot say
+/// what their files hold knows every hash, as far as anyone can tell.
+#[test]
+fn without_a_digest_bridge_an_index_of_artifacts_knows_every_digest() {
+    let w = World::new();
+    let clinical = job(1);
+    w.clinical_job(&clinical);
+    let boundary = w.boundary();
+    assert!(!boundary.knows_hash(&h('9')).unwrap(), "no artifact yet");
+    drop(boundary);
+    w.art(&clinical, 0, &h('a'), Some(&[&h('1')]));
+    let boundary = w.boundary();
+    assert!(boundary.knows_hash(&h('1')).unwrap());
+    assert!(
+        !boundary.knows_hash(&h('9')).unwrap(),
+        "the bridge says no file holds it"
+    );
+    drop(boundary);
+
+    rusqlite::Connection::open(&w.stores.lineage)
+        .unwrap()
+        .execute_batch("DROP TABLE artifact_digests_known")
+        .unwrap();
+    let boundary = w.boundary();
+    for digest in [h('1'), h('9')] {
+        assert!(boundary.knows_hash(&digest).unwrap(), "{digest}");
+        assert!(
+            !boundary.allows(Subject::Hash(&digest)).unwrap(),
+            "{digest}"
+        );
+    }
+}
+
+/// Review finding 4: a prune that resumes a removal read the custody files
+/// left in the part-removed directory and mirrored them, overwriting the
+/// fuller mirror the first run wrote with less. A resumed removal keeps
+/// the mirror its first run wrote; one no run mirrored first (an older
+/// binary's) leaves the mirror restricted.
+#[test]
+fn a_resumed_prune_keeps_the_mirror_its_first_run_wrote() {
+    use crate::custody::record::{PruneStart, custody_before_prune};
+    let w = World::new();
+    drop(crate::datasets_db::open_at(&w.stores.datasets).unwrap());
+    drop(crate::model_registry::open_at(&w.stores.models).unwrap());
+    let rec = w.file("site/sub/x.edf", "x");
+    w.add_root(rec.parent().unwrap().parent().unwrap());
+    let (mirrored_first, older) = (job(1), job(2));
+    for id in [&mirrored_first, &older] {
+        w.open_job(id);
+        let read = Read::Path {
+            value: rec.clone(),
+            stat: None,
+        };
+        spawn(&w, id, serde_json::json!({"data": "x.edf"}), read);
+    }
+    let reads = |id: &str| w.db.custody_runtime_reads(id).unwrap().map(|r| r.len());
+    let part_remove = |id: &str| {
+        std::fs::remove_dir_all(w.job_dir(id).join(crate::custody::CUSTODY_INPUTS_DIR)).unwrap();
+    };
+
+    // This binary: the first run mirrors the whole directory, then stops
+    // part-way through removing it.
+    let first = custody_before_prune(
+        &w.stores,
+        &w.boundary(),
+        &w.job_dir(&mirrored_first),
+        PruneStart::Whole,
+    )
+    .unwrap();
+    assert!(!first);
+    assert_eq!(reads(&mirrored_first), Some(1));
+    part_remove(&mirrored_first);
+    let resumed = custody_before_prune(
+        &w.stores,
+        &w.boundary(),
+        &w.job_dir(&mirrored_first),
+        PruneStart::Resumed { mirrored: true },
+    )
+    .unwrap();
+    assert!(!resumed);
+    assert_eq!(reads(&mirrored_first), Some(1), "the fuller mirror stands");
+    assert_eq!(mirrored(&w, &mirrored_first), VerdictWord::Open);
+    w.prune(&mirrored_first);
+    assert!(
+        w.allows_job(&mirrored_first),
+        "{:?}",
+        w.reasons(&mirrored_first)
+    );
+
+    // An older binary's removal, which mirrored nothing first: the mirror
+    // an ingest wrote cannot be known to hold the whole.
+    crate::lineage_db::mirror_job_custody(&w.db, &w.job_dir(&older));
+    migrate(&w.stores).unwrap();
+    assert!(validation_is_fresh(&w.stores));
+    part_remove(&older);
+    let tightened = custody_before_prune(
+        &w.stores,
+        &w.boundary(),
+        &w.job_dir(&older),
+        PruneStart::Resumed { mirrored: false },
+    )
+    .unwrap();
+    assert!(tightened, "the mirror held it Open");
+    assert_eq!(mirrored(&w, &older), VerdictWord::Restricted);
+    assert!(!validation_is_fresh(&w.stores));
+    w.prune(&older);
+    assert!(!w.allows_job(&older));
+}
+
+/// Review finding 5: a prune that tightened a mirror said so in memory
+/// only, and ran the sweep at its end: a prune that stopped in between
+/// left the validation fresh, and the sidecars admitting what rests on the
+/// job, until something else swept. The validation is made stale before
+/// the mirror changes, and a prune owes a sweep while the index holds a
+/// job pending.
+#[test]
+fn a_prune_that_tightens_a_mirror_makes_the_validation_stale_first() {
+    use crate::custody::record::{PruneStart, custody_before_prune};
+    let w = World::new();
+    drop(crate::datasets_db::open_at(&w.stores.datasets).unwrap());
+    drop(crate::model_registry::open_at(&w.stores.models).unwrap());
+    let (tightened, other) = (job(1), job(2));
+    w.open_job(&tightened);
+    w.open_job(&other);
+    migrate(&w.stores).unwrap();
+    assert!(validation_is_fresh(&w.stores));
+    assert!(sidecar_admits(&w, &other));
+    assert!(!crate::job_retention::sweep_owed(&w.stores, false));
+
+    tighten(&w, &tightened, ReasonCode::UnknownPath);
+    // The prune mirrors the tightening, then stops before its sweep.
+    let now_restricted = custody_before_prune(
+        &w.stores,
+        &w.boundary(),
+        &w.job_dir(&tightened),
+        PruneStart::Whole,
+    )
+    .unwrap();
+    assert!(now_restricted);
+    assert!(!validation_is_fresh(&w.stores), "every sidecar holds");
+    assert!(!sidecar_admits(&w, &other));
+    assert!(
+        crate::job_retention::sweep_owed(&w.stores, false),
+        "the next prune owes the sweep this one never ran"
+    );
+    sweep(&w.stores, Mode::Quick).unwrap();
+    assert!(!crate::job_retention::sweep_owed(&w.stores, false));
+    assert!(sidecar_admits(&w, &other));
 }

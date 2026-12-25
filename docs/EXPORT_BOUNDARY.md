@@ -932,14 +932,24 @@ stale Open over the revocation. Only the owner's act opens it
 themselves).
 
 `blut queue prune-jobs` mirrors each job's custody before it removes the
-directory (`custody::record::mirror_before_prune`, G13): the record, the
+directory (`custody::record::custody_before_prune`, G13): the record, the
 custody inputs, and an `effective` that is Open only when the predicate
 allows the job then, with its directory. Anything the predicate withholds it
 for, the mirror holds restricted from then on (and pending, when it held it
 Open). A directory without a record, or with one the index holds another of,
 leaves the mirror restricted. A mirror it cannot write keeps the directory
-(`unchecked`, `custody: …`), and when it stopped holding a job Open, the
-prune makes the validation stale and runs a quick sweep (§9).
+(`unchecked`, `custody: …`). Before the mirror stops holding a job Open, the
+prune makes the validation stale, so a prune that stops before its sweep
+leaves every sidecar holding; it runs a quick sweep at its end, and also
+whenever the index holds a job pending (§9).
+
+The removal deletes the custody record first, so a directory part-removed
+is withheld (the index mirrors a record the directory no longer holds) until
+it is gone. Its marker says the run mirrored the custody first; a run that
+resumes the removal never reads the part-removed directory again and keeps
+that mirror. A marker that does not say so (an older binary's) leaves the
+mirror restricted, mirroring a record left in the directory restricted when
+the index has none.
 
 - A read's `kind` is its kind (`path`, `write`, `record`, `run`, `hash`,
   `model`, `url`). A write target's value is its ancestor joined with the
@@ -1075,10 +1085,14 @@ A hash that no authority knows is neither (D9 reversed).
 more artifacts (`artifact_digests`), and no producer's content id, is
 judged by those artifacts: it is content-open only when every content id
 holding it is name-open, and withheld with any one that is not. The bytes of
-a withheld job's output, copied anywhere, are withheld with it.
+a withheld job's output, copied anywhere, are withheld with it. A registry
+record or model of the same bytes is judged as well: when one exists, the
+bytes are content-open only when one of them is open too.
 `ExportBoundary::knows_hash` tells a hash some store knows (an artifact, an
 edge, such a file, a record's or a binding's bytes, a model) from one none
-does: a remote GUI's workspace answer is served with a file digest only when
+does. An index that holds artifacts without a usable digest bridge (one only
+an older binary wrote) cannot say which bytes their files hold, so it knows
+every hash. A remote GUI's workspace answer is served with a file digest only when
 the boundary allows it or no store knows it (a file made in the workspace),
 and only the digest of the route's own `FileVersion` (`/answer/version`) is
 asked that way; an object of its shape anywhere else is judged as written.
@@ -1487,8 +1501,10 @@ Each run of the sweep:
      runtime gate tightened, and every job `custody_pending` holds: the jobs
      granted or reading it (at launch or at runtime), the jobs that read a
      path at, inside or around its directory under any spelling of the jobs
-     root (at launch or at runtime, AL-P12: a runtime read records no grant
-     naming the job), its outputs, and the records in its directory;
+     root, and inside it wherever the predicate places a read (any folder
+     named `train-jobs` followed by its id, given or canonical), at launch
+     or at runtime (AL-P12: a runtime read records no grant naming the
+     job), its outputs, and the records in its directory;
    - every Open job the last validation did not cover (launched since);
    - by environment: a name added to `judged_env` reaches every Open job
      whose stage environment (`base.env_names`) held it. A job directory

@@ -440,36 +440,74 @@ pub(crate) fn lines_restricted(job_dir: &Path) -> bool {
     !matches!(effective_in(job_dir), Ok(super::VerdictWord::Open))
 }
 
-/// Before the job directory `dir` is pruned (G13): mirror its custody into
-/// `boundary`'s index as the directory holds it, for once the directory is
-/// gone the mirror is the only custody authority left (§5.6, §6.2). The
-/// record, with its effective custody, and the custody inputs (strings and
-/// runtime reads) are mirrored. The effective custody is Open only when
-/// the predicate allows the job now, with its directory, and its inputs
-/// read; anything it withholds the job for, the mirror holds restricted
-/// from then on. It never loosens: the predicate withholds a job whose
-/// mirror is not Open. A record that cannot be read, a directory without
-/// one, or a record the index holds another of, leaves the mirror
-/// restricted. True when the mirror held the job Open and holds it
-/// restricted now (what rests on it is pending, §9). An error when the
-/// index cannot be written or the predicate cannot judge: the directory
-/// must then be kept.
-pub(crate) fn mirror_before_prune(
+/// How a prune meets a job directory (G13): whole, or part-removed by an
+/// earlier run, whose marker says whether that run mirrored the custody
+/// before it began removing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PruneStart {
+    Whole,
+    Resumed { mirrored: bool },
+}
+
+/// Before the job directory `dir` is pruned (G13): leave `boundary`'s index
+/// mirroring the custody the directory holds, for once the directory is
+/// gone the mirror is the only custody authority left (§5.6, §6.2).
+///
+/// A whole directory is mirrored ([`mirror_before_prune`]). A part-removed
+/// one is never read again: what is left of its custody files may say less
+/// than the whole did, and mirroring it would shrink the mirror. The mirror
+/// a run wrote before it began removing stands; a removal no run mirrored
+/// first (an older binary's) leaves the mirror restricted.
+///
+/// Before the mirror stops holding the job Open, the validation is made
+/// stale ([`super::sweep::mark_stale`]): the signal that what rests on the
+/// job needs a sweep is on disk before the mirror changes, so a prune that
+/// stops between the two leaves every sidecar holding. True when the mirror
+/// held the job Open and holds it restricted now. An error when the index
+/// cannot be written or the predicate cannot judge: the directory must
+/// then be kept.
+pub(crate) fn custody_before_prune(
+    stores: &crate::export::Stores,
     boundary: &crate::export::ExportBoundary<'_>,
     dir: &Path,
+    start: PruneStart,
 ) -> Result<bool> {
-    use super::VerdictWord;
-    let index = boundary.lineage();
     let Some(job) = dir.file_name().and_then(|name| name.to_str()) else {
         return Err(TrainError::other(format!(
             "custody: {} is not a job directory",
             dir.display()
         )));
     };
+    match start {
+        PruneStart::Whole => mirror_before_prune(stores, boundary, dir, job),
+        PruneStart::Resumed { mirrored: true } => Ok(false),
+        PruneStart::Resumed { mirrored: false } => hold_restricted(stores, boundary, dir, job),
+    }
+}
+
+/// Mirror the whole job directory `dir`: the record, with its effective
+/// custody, and the custody inputs (strings and runtime reads). The
+/// effective custody is Open only when the predicate allows the job now,
+/// with its directory, and its inputs read; anything it withholds the job
+/// for, the mirror holds restricted from then on. It never loosens: the
+/// predicate withholds a job whose mirror is not Open. A record that cannot
+/// be read, a directory without one, or a record the index holds another
+/// of, leaves the mirror restricted.
+fn mirror_before_prune(
+    stores: &crate::export::Stores,
+    boundary: &crate::export::ExportBoundary<'_>,
+    dir: &Path,
+    job: &str,
+) -> Result<bool> {
+    use super::VerdictWord;
+    let index = boundary.lineage();
     let was_open = index
         .custody_row(job)?
         .is_some_and(|row| row.effective == VerdictWord::Open);
     let restrict = || -> Result<bool> {
+        if was_open {
+            super::sweep::mark_stale(stores)?;
+        }
         index.set_custody_effective(job, VerdictWord::Restricted)?;
         Ok(was_open)
     };
@@ -491,6 +529,9 @@ pub(crate) fn mirror_before_prune(
     } else {
         VerdictWord::Restricted
     };
+    if was_open && effective == VerdictWord::Restricted {
+        super::sweep::mark_stale(stores)?;
+    }
     if index.mirror_custody(&record, &digest, effective).is_err() {
         // The index mirrors another record for this job.
         return restrict();
@@ -499,6 +540,36 @@ pub(crate) fn mirror_before_prune(
         index.mirror_custody_inputs(job, &texts, &reads)?;
     }
     Ok(was_open && effective == VerdictWord::Restricted)
+}
+
+/// A removal no run mirrored first: the mirror is held restricted, as is
+/// the job. A record left in the directory, when the index mirrors none,
+/// is mirrored restricted, with no inputs: what the job read is not known.
+fn hold_restricted(
+    stores: &crate::export::Stores,
+    boundary: &crate::export::ExportBoundary<'_>,
+    dir: &Path,
+    job: &str,
+) -> Result<bool> {
+    use super::VerdictWord;
+    let index = boundary.lineage();
+    let row = index.custody_row(job)?;
+    let was_open = row
+        .as_ref()
+        .is_some_and(|row| row.effective == VerdictWord::Open);
+    if was_open {
+        super::sweep::mark_stale(stores)?;
+    }
+    if row.is_none()
+        && let Ok(Some(record)) = read_record(dir)
+        && record.job_id == job
+        && let Ok(bytes) = std::fs::read(dir.join(CUSTODY_RECORD))
+    {
+        // A mismatch leaves the index's own record, restricted below.
+        let _ = index.mirror_custody(&record, &sha256_hex(&bytes), VerdictWord::Restricted);
+    }
+    index.set_custody_effective(job, VerdictWord::Restricted)?;
+    Ok(was_open)
 }
 
 fn parse_inputs(path: &Path, bytes: &[u8]) -> Result<InputsFile> {

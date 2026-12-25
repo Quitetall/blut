@@ -1245,14 +1245,15 @@ impl ExportBoundary<'_> {
         Ok(out)
     }
 
-    /// AL-W4: why the bytes `sha256`, the file digest a scan recorded of
-    /// one or more artifacts ([`holders`](Self::holders)), may not be
-    /// shown: the file of a withheld artifact (a withheld job's output,
-    /// copied anywhere) is withheld with it. `None` when every artifact
-    /// that holds them is allowed: they are open as those are.
-    fn holders_fail(&self, sha256: &str) -> Result<Option<Withholding>> {
-        for holder in self.holders(sha256)? {
-            if !self.hash_verdict(&holder)?.name_ok {
+    /// AL-W4: why bytes a scan recorded as a file of each of `holders`
+    /// ([`holders`](Self::holders)) may not be shown: the file of a
+    /// withheld artifact (a withheld job's output, copied anywhere) is
+    /// withheld with it. `None` when every artifact that holds them is
+    /// allowed; a registry record or model of the same bytes is judged
+    /// beside this, never replaced by it.
+    fn holders_fail(&self, holders: &[String]) -> Result<Option<Withholding>> {
+        for holder in holders {
+            if !self.hash_verdict(holder)?.name_ok {
                 return Ok(Some(why(
                     ReasonCode::WithheldJob,
                     "",
@@ -1282,6 +1283,12 @@ impl ExportBoundary<'_> {
         let hash = normal_hash(hash);
         if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(false);
+        }
+        // Without a usable digest bridge, an index of artifacts cannot say
+        // which bytes their files hold: as far as anyone can tell, it knows
+        // every hash (fail closed).
+        if !self.bridge && self.lineage.holds_artifacts().map_err(refused)? {
+            return Ok(true);
         }
         Ok(!self
             .lineage
@@ -1319,23 +1326,29 @@ impl ExportBoundary<'_> {
                 "",
                 "only cache hits hold it: no job here computed it",
             ));
-        } else if self.bridge && !self.holders(hash)?.is_empty() {
+        } else {
             // AL-W4: the bytes of a file of produced artifacts, open only
             // as every one of them is.
-            judged.content.extend(self.holders_fail(hash)?);
-        } else {
-            let mut record_open = false;
+            let holders = self.holders(hash)?;
+            if !holders.is_empty() {
+                judged.content.extend(self.holders_fail(&holders)?);
+            }
             let records: Vec<usize> = self.registry.indices_with_sha(hash).collect();
+            let tenants = self.models.tenants_of(hash);
+            let mut record_open = false;
             for &index in &records {
                 if self.record_allowed(index)? {
                     record_open = true;
                     break;
                 }
             }
-            let tenants = self.models.tenants_of(hash);
             let model_open =
                 !tenants.is_empty() && tenants.iter().all(|t| tenant_label_internal(t));
-            if !record_open && !model_open {
+            // A record or model of the bytes is judged as well: open
+            // artifacts holding them never stand in for a withheld record.
+            let judged_by_registries =
+                holders.is_empty() || !records.is_empty() || !tenants.is_empty();
+            if judged_by_registries && !record_open && !model_open {
                 judged
                     .content
                     .push(if records.is_empty() && tenants.is_empty() {

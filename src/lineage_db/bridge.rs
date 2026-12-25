@@ -86,6 +86,28 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("record digests: commit: {e}")))
     }
 
+    /// Whether the index holds any artifact row: without a usable bridge
+    /// ([`bridge_present`](Self::bridge_present)) the files of those
+    /// artifacts are not known, so neither is which bytes they hold.
+    pub(crate) fn holds_artifacts(&self) -> Result<bool> {
+        let fail = |e: rusqlite::Error| TrainError::other(format!("look up artifacts: {e}"));
+        let present: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                 AND name = 'artifacts')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(fail)?;
+        if !present {
+            return Ok(false);
+        }
+        self.conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM artifacts)", [], |r| r.get(0))
+            .map_err(fail)
+    }
+
     /// Whether the file-list tables exist. A db only ever opened read-only
     /// by an older binary's writer may lack them; then no file list is
     /// known.
