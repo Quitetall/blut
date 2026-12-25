@@ -6,6 +6,12 @@
 //! leaves are judged as origin `Config{path}` with its folder added as a
 //! base, to [`MAX_CONFIG_DEPTH`] levels.
 //!
+//! A `.toml` config that is a BLUT DAG file (`blut run FILE.toml`,
+//! `commands::dag_file`: it lowers to a plan) is judged with the DAG schema
+//! ([`dag_view`]): each node's `sh` is a shell script and its `run` an argv,
+//! read with the node's command environment (`[defaults]` and the node's own
+//! `env` and `env_pass`), as the plan it lowers to runs them.
+//!
 //! A config larger than [`MAX_CONFIG_BYTES`] is past the judge's bound; one
 //! that is not a regular file (a FIFO, a socket, a device), cannot be read
 //! or does not parse is unjudgeable. A directory so named is read as a
@@ -105,12 +111,75 @@ pub(super) fn read(path: &Path, format: Format) -> Config {
             .and_then(|value| serde_json::to_value(value).ok()),
         Format::Toml => toml::from_str::<toml::Value>(&text)
             .ok()
-            .and_then(|value| serde_json::to_value(value).ok()),
+            .and_then(|value| serde_json::to_value(value).ok())
+            .map(|value| match path.parent() {
+                Some(folder) if is_dag_file(&text, folder) => dag_view(value),
+                _ => value,
+            }),
     };
     match parsed {
         Some(value) => Config::Parsed(value),
         None => Config::Unjudgeable,
     }
+}
+
+/// Whether `text`, a `.toml` file in `folder`, is a BLUT DAG file: it
+/// lowers to a plan as `blut run` lowers it.
+fn is_dag_file(text: &str, folder: &Path) -> bool {
+    crate::commands::dag_file::lower_toml(text, folder).is_ok()
+}
+
+/// A DAG file's leaves (`value`, parsed) as the judge reads a plan's
+/// command nodes: in each `[[node]]`, `sh` becomes `shell` and `run`
+/// becomes `argv`, and its `env` and `env_pass` are `[defaults]`'s with its
+/// own added (its `env` wins), as `commands::dag_file` lowers them. Every
+/// leaf of the file is kept, `[defaults]` included, so what a stage that
+/// reads the raw file sees is judged too.
+pub(super) fn dag_view(mut value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let defaults = value.get("defaults");
+    let env = defaults
+        .and_then(|defaults| defaults.get("env"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let passed = defaults
+        .and_then(|defaults| defaults.get("env_pass"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(Value::Array(nodes)) = value.get_mut("node") {
+        for node in nodes {
+            let Value::Object(node) = node else {
+                continue;
+            };
+            if let Some(script) = node.remove("sh") {
+                node.insert("shell".into(), script);
+            }
+            if let Some(argv) = node.remove("run") {
+                node.insert("argv".into(), argv);
+            }
+            let mut merged = env.clone();
+            if let Some(Value::Object(own)) = node.get("env") {
+                merged.extend(own.clone());
+            }
+            if !merged.is_empty() {
+                node.insert("env".into(), Value::Object(merged));
+            }
+            let mut names = passed.clone();
+            if let Some(Value::Array(own)) = node.get("env_pass") {
+                for name in own {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+            if !names.is_empty() {
+                node.insert("env_pass".into(), Value::Array(names));
+            }
+        }
+    }
+    value
 }
 
 #[cfg(test)]
@@ -151,6 +220,30 @@ mod tests {
         // The leaf's spelling names the format when its target does not.
         assert_eq!(config_format("cfg/link.json", &e), Some(Format::Json));
         assert_eq!(read(tmp.path(), Format::Json), Config::Directory);
+        // A DAG file is read with the DAG schema; a TOML that is not one
+        // (no version, an unknown key) is read as it is.
+        let dag = write(
+            "dag.toml",
+            "version = 1\n[defaults]\nenv = { A = \"1\" }\nenv_pass = [\"P\"]\n\
+             [[node]]\nid = \"a\"\nsh = \"x > y\"\nenv = { B = \"2\" }\n\
+             [[node]]\nid = \"b\"\nrun = [\"sh\", \"-c\", \"x\"]\nenv_pass = [\"Q\", \"P\"]\n",
+        );
+        assert_eq!(
+            read(&dag, named(&dag)),
+            Config::Parsed(json!({
+                "version": 1,
+                "defaults": {"env": {"A": "1"}, "env_pass": ["P"]},
+                "node": [
+                    {"id": "a", "shell": "x > y", "env": {"A": "1", "B": "2"}, "env_pass": ["P"]},
+                    {"id": "b", "argv": ["sh", "-c", "x"], "env": {"A": "1"}, "env_pass": ["P", "Q"]},
+                ],
+            }))
+        );
+        let not_dag = write("n.toml", "[[node]]\nid = \"a\"\nsh = \"x > y\"\n");
+        assert_eq!(
+            read(&not_dag, named(&not_dag)),
+            Config::Parsed(json!({"node": [{"id": "a", "sh": "x > y"}]}))
+        );
         let big = "x".repeat(MAX_CONFIG_BYTES as usize + 1);
         assert_eq!(read(&write("f.json", &big), Format::Json), Config::TooLarge);
         #[cfg(unix)]

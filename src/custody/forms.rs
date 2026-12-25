@@ -14,7 +14,8 @@
 //!    quote runs to the end;
 //! 5. `$NAME` and `${NAME}` expanded from the environment its reader starts
 //!    with (the stage environment, or a command node's own), when it holds
-//!    `$` (an unset name expands to nothing);
+//!    `$` (an unset name expands to nothing; a name whose value is not known,
+//!    `super::env::StageEnv::unknown`, makes the leaf unjudgeable);
 //! 6. a leading `~` or `~user` expanded.
 //!
 //! A backquote anywhere, a `$` form other than `$NAME` and `${NAME}`
@@ -23,7 +24,7 @@
 //! unbalanced shell script make the leaf unjudgeable. More than the bound's
 //! forms is past the bound.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::shell;
@@ -75,6 +76,10 @@ pub(super) struct Expansion<'a> {
     /// environment plus the run-facts variables, or a command node's own
     /// (`super::env::StageEnv::command`).
     pub env: &'a BTreeMap<String, String>,
+    /// The names whose value its reader starts with is not known (the
+    /// engine sets them later, or the value is not UTF-8): a reference to
+    /// one is unjudgeable.
+    pub unknown: &'a BTreeSet<String>,
     /// The launch's home.
     pub home: Option<&'a Path>,
 }
@@ -136,7 +141,7 @@ pub(super) fn forms(
                     }
                 }
                 Step::Vars if form.contains('$') => {
-                    let (text, inserted) = expand_vars(form, expansion.env)?;
+                    let (text, inserted) = expand_vars(form, expansion.env, expansion.unknown)?;
                     Some((text, *from_env || inserted))
                 }
                 Step::Tilde if form.starts_with('~') => {
@@ -337,8 +342,13 @@ pub(super) fn references(text: &str) -> Result<Vec<&str>, FormError> {
 }
 
 /// `text` with each `$NAME` and `${NAME}` replaced by its value in `env`
-/// (empty when unset), and whether any value put text in it.
-fn expand_vars(text: &str, env: &BTreeMap<String, String>) -> Result<(String, bool), FormError> {
+/// (empty when unset), and whether any value put text in it; unjudgeable
+/// when it names one of `unknown`.
+fn expand_vars(
+    text: &str,
+    env: &BTreeMap<String, String>,
+    unknown: &BTreeSet<String>,
+) -> Result<(String, bool), FormError> {
     let mut out = String::with_capacity(text.len());
     let mut inserted = false;
     let mut rest = text;
@@ -350,6 +360,8 @@ fn expand_vars(text: &str, env: &BTreeMap<String, String>) -> Result<(String, bo
                 if let Some(value) = env.get(name) {
                     out.push_str(value);
                     inserted |= !value.is_empty();
+                } else if unknown.contains(name) {
+                    return Err(FormError::Unjudgeable);
                 }
                 rest = &tail[len..];
             }
@@ -419,6 +431,7 @@ mod tests {
             field,
             Expansion {
                 env: &env,
+                unknown: &BTreeSet::from(["LATER".to_string()]),
                 home: Some(Path::new("/home/u")),
             },
             16,
@@ -471,6 +484,8 @@ mod tests {
             "%FF%FE",
             "~nosuchuser-blut/x",
             "~+/x",
+            // A variable whose value the reader starts with is not known.
+            "$LATER/x",
         ] {
             assert_eq!(
                 all(leaf, Field::Plain),
@@ -489,8 +504,10 @@ mod tests {
     #[test]
     fn past_the_form_bound() {
         let env = env();
+        let unknown = BTreeSet::new();
         let expansion = Expansion {
             env: &env,
+            unknown: &unknown,
             home: Some(Path::new("/home/u")),
         };
         let leaf = r#"~/a%20\"b\" $DATA"#;
@@ -505,8 +522,10 @@ mod tests {
     #[test]
     fn forms_the_environment_filled_are_marked() {
         let env = env();
+        let unknown = BTreeSet::new();
         let expansion = Expansion {
             env: &env,
+            unknown: &unknown,
             home: Some(Path::new("/home/u")),
         };
         let marked = |leaf: &str| -> Vec<(String, bool)> {

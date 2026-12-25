@@ -129,14 +129,36 @@ run is handed (`BLUT_JOB_ID`, `BLUT_JOB_DIR`, `BLUT_RUN_UID`,
 `BLUT_TRIAL_DIR` and the rest of `RunFacts::env`), which win, as they do
 when a stage starts. The launch, each node-start gate and a resume judge
 with it: `$NAME` expands from it, and an `env_pass` or `judged_env` value is
-the value it holds. A command node (an object with a `shell` or an `argv`)
-starts with less, and every leaf inside it is read with what it starts
-with (`custody::env::StageEnv::command`, as `commands::stage` builds it):
-the base variables of the launching process (`PATH`, `HOME`, `USER`,
-`LANG`, `TMPDIR`; on Windows `SYSTEMROOT`, `COMSPEC` and `PATHEXT` too),
-its `env_pass` names, its literal `env`, then the run-facts variables. A
+the value it holds. A command node (an object with a `shell` or an `argv`,
+and a `node` or `node_gpu` stage's args, an object with an `id`, a `code`
+and a `run`, whose `run` is its argv) starts with less, and every leaf
+inside it is read with what it starts with
+(`custody::env::StageEnv::command`, as `commands::stage` builds it): the
+base variables of the launching process (`PATH`, `HOME`, `USER`, `LANG`,
+`TMPDIR`; on Windows `SYSTEMROOT`, `COMSPEC` and `PATHEXT` too), its
+`env_pass` names, its literal `env`, then the run-facts variables. A
 variable of the launching process that the node is not handed is unset in
-it (`cat i${TERM}cu` reads `icu` there, not `i<TERM>cu`). The record keeps
+it (`cat i${TERM}cu` reads `icu` there, not `i<TERM>cu`).
+
+Some values are not known when the judge runs. A reference to one is
+unjudgeable, in a command node and in any other leaf:
+
+- a variable the engine sets on a process after its own `env` and
+  `env_pass` (`commands::stage::ENGINE_ENV`): the checkpoint slot's
+  (`BLUT_CHECKPOINT_DIR`, `BLUT_RESUME`, `BLUT_RUN_ID`,
+  `BLUT_ATTEMPT_ID`), the drain handoff's (`BLUT_DRAIN_FILE`,
+  `BLUT_CHECKPOINT_STATUS`), a nested launch's (`BLUT_PARENT_LEASE`,
+  `BLUT_PARENT_JOB`, `BLUT_PARENT_NODE`) and `CUDA_VISIBLE_DEVICES`;
+- in a node stage's args, a variable the stage sets on its program
+  (`commands::node::stage::NODE_ENV`: `PATH`, `VIRTUAL_ENV`, `PYTHONPATH`,
+  `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED`, `BLUT_OPENS`,
+  `BLUT_OUT_DIR`, `BLUT_SEED`, `BLUT_SMOKE`, `CUDA_VISIBLE_DEVICES`);
+- a variable of the launching process whose value is not UTF-8: a stage
+  that inherits it gets bytes no text spells, and a command node is not
+  handed it at all. An `env_pass` entry that names one is unjudgeable as
+  well, since it hands a stage a value the judge cannot read.
+
+A run-facts variable keeps its value: the engine sets it last. The record keeps
 the names of these variables and a digest of their values, never the
 values themselves, and the inputs keep an `Env` value only as its digest
 (§5.2).
@@ -161,7 +183,8 @@ is a leaf, and every form of a leaf must pass. The forms are:
 - the leaf with `$NAME` and `${NAME}` expanded from the environment its
   reader starts with (§3.2: the stage environment, or a command node's
   own). An unset variable expands to empty (in a shell script, and in any
-  leaf of a command node, it is unjudgeable, below). Any other `$` form
+  leaf of a command node, it is unjudgeable, below); one whose value is not
+  known (§3.2) makes the leaf unjudgeable. Any other `$` form
   (`$(`, a backquote, `${NAME:-x}`) makes the leaf unjudgeable. A URL a form names that an expansion put environment text
   into is recorded as `sha256:<hex>` of its text, so no environment value
   reaches the record (§5.2);
@@ -170,7 +193,8 @@ is a leaf, and every form of a leaf must pass. The forms are:
 Forms compose, up to 16 per leaf.
 
 A **shell script** is a command node's `shell` field, and each entry of an
-`argv` that runs a shell: one of whose words names, by its file name, a
+`argv` (or of a node stage's `run`) that runs a shell: one of whose words
+names, by its file name, a
 shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash`, `yash`, `fish`,
 `csh`, `tcsh`, `rbash`, `posh`, `pdksh`, `oksh`, `loksh`, `busybox`,
 `elvish`, `nu`, `xonsh`, `pwsh`, `powershell`, `cmd`, `cmd.exe`) or a
@@ -200,10 +224,13 @@ anything outside it is unjudgeable. It holds:
 - leading `NAME=word` and `NAME+=word` assignments, and `export` of
   `NAME=word` or `NAME`, for a `NAME` the shell does not read itself (`IFS`,
   `HOME`, `PWD`, `OLDPWD`, `CDPATH`, `ENV`, `SHELLOPTS`, `GLOBIGNORE`,
-  `POSIXLY_CORRECT`, `PS4`, `PROMPT_COMMAND`, `FPATH`, `HISTFILE`, every
-  `BASH…`);
-- the reserved words `!`, `time`, `if`, `then`, `else`, `elif`, `while`,
-  `until` and `do` before a command, `fi` and `done` alone, and `set` with
+  `POSIXLY_CORRECT`, `PS4`, `PROMPT_COMMAND`, `FPATH`, `HISTFILE`,
+  zsh's `ZDOTDIR`, `NULLCMD` and `READNULLCMD`, `PSModulePath`, and every
+  `BASH…`, `ZSH…`, `XDG_…`, `XONSH…`, `NU_…` and `POWERSHELL…`, which
+  other shells read their startup files by);
+- the reserved words `!`, `time` (with `-p`, `--` or both after it, and
+  no other flag), `if`, `then`, `else`, `elif`, `while`, `until` and `do`
+  before a command, `fi` and `done` alone, and `set` with
   the flags `e`, `u`, `x`, `v`, `f` and `C` and `-o` of `errexit`,
   `nounset`, `pipefail`, `xtrace`, `verbose`, `noclobber` or `noglob` only
   (`set -euo pipefail`).
@@ -223,7 +250,8 @@ Outside it, among others:
   `mapfile`, `readarray`, `getopts`, `let`, `unset`, `alias`, `unalias`,
   `for`, `select`, `case`, `function`, `coproc`, `trap`, `shopt`,
   `enable`, `hash`, and `fc` and `history`, which re-run a command edited),
-  `printf -v`, `wait -p` and `export` with a flag;
+  `printf -v`, `wait` with a flag cluster that holds `p` (`wait -fp`), and
+  `export` with a flag;
 - a word that binds a name it computes: a `$NAME` before its first `=`
   (`env $N=…`, `declare "$N=…"`);
 - after a program that hands its arguments to a shell (those that make an
@@ -231,7 +259,19 @@ Outside it, among others:
   or later words whose text, read as a script from any word on where the
   shell's command may begin, falls outside the grammar
   (`ssh h cd /x \; cat y`, `watch . f`, `ssh h printf -v "$N" x`), and more
-  than 128 such words.
+  than 128 such words;
+- after a program that runs its command with an environment other than
+  its own, any later word that holds a `$`: one that resets it (`sudo`,
+  `su`, `doas`, `runuser`, `env -i`, `env -u NAME`, `env -`), runs the
+  command elsewhere (`ssh`, a batch submitter, `tmux` and `screen`, whose
+  server has its own), or runs a startup file or hook first (`zsh`, `fish`,
+  `nix-shell`, `bash -l`, `sh -i`, `bash --rcfile f`). Only a POSIX shell
+  (`sh`, `bash`, `dash`, `ash`, `ksh`, …) with no login or interactive flag,
+  `env` without those flags, `flock` and `watch` keep the environment the
+  judge reads (`custody::shell::replaces_env`).
+
+A script is read once per text and depth, and at most 4 MiB of text in all,
+nested readings included; past that it is outside the grammar.
 
 A command that runs a script may not set a variable the shell reads itself
 (those above) through its `env` or `env_pass` (`"env": {"BASH_ENV": …}`).
@@ -382,7 +422,23 @@ judge cannot know it reads the value the judge expands.
    larger than 1 MiB. A config that is not a regular file (a FIFO, a socket,
    a device), cannot be read or does not parse is unjudgeable; a directory
    so named is read as a directory. Its reads are the launch's reads; its
-   leaves are not recorded as leaves (§5.2).
+   leaves are not recorded as leaves (§5.2). A config in the job's own
+   directory (its records, such as `launch.json` and `custody.json`, and
+   what the job wrote there) is open to the job and is not parsed: nothing
+   in it is an input the launch names, and a token of the plan (its
+   `launch` key) reads `launch.json` there by its prefix once the job has
+   started.
+   A `.toml` config that is a BLUT DAG file (it lowers to a plan as
+   `blut run FILE.toml` lowers it, `commands::dag_file`) is judged with the
+   DAG schema (`custody::config_files::dag_view`): each `[[node]]`'s `sh` is
+   a shell script and its `run` an argv, read with the command environment
+   the node runs with (`[defaults]`'s `env` and `env_pass` with the node's
+   own added, its `env` winning), as the plan's command nodes are. A reason
+   in such a file points at `/node/<i>/shell` or `/node/<i>/argv`. Any other
+   config is judged as data: shell text in it under any key (a CI file's
+   `run:`) is a leaf like any other, which its operators and redirections
+   leave unjudgeable: a launch that names such a file is Restricted, an
+   over-refusal the allowlist accepts.
 
 **Coverage.** Every `/` and `\` of the form must lie inside one of:
 
@@ -411,8 +467,9 @@ URL, a handle, an id, a name) count as letters:
 - in a `shell` or `argv` field, a shell operator, or a redirection and its
   target;
 - any of these with leading `([{"'` and trailing `)]}"',.;:!?` stripped,
-  but for a `?` in a shell script or right after a span (`/srv/open/ic?`),
-  which is a glob.
+  but for a `?` in a shell script, right after a span (`/srv/open/ic?`), or
+  followed by more than trailing punctuation in its white-space word (an
+  item of a list or a call, `ic?,notes.txt`), which is a glob.
 
 Anything else makes the leaf unjudgeable. That includes:
 
