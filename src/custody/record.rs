@@ -442,7 +442,8 @@ pub(crate) fn lines_restricted(job_dir: &Path) -> bool {
 
 /// How a prune meets a job directory (G13): whole, or part-removed by an
 /// earlier run, whose marker says whether that run mirrored the custody
-/// before it began removing.
+/// before it began removing and nothing ran in the directory since
+/// (`job_retention` checks the `state` file against the marker).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PruneStart {
     Whole,
@@ -454,10 +455,12 @@ pub(crate) enum PruneStart {
 /// gone the mirror is the only custody authority left (§5.6, §6.2).
 ///
 /// A whole directory is mirrored ([`mirror_before_prune`]). A part-removed
-/// one is never read again: what is left of its custody files may say less
-/// than the whole did, and mirroring it would shrink the mirror. The mirror
-/// a run wrote before it began removing stands; a removal no run mirrored
-/// first (an older binary's) leaves the mirror restricted.
+/// one is never mirrored again: what is left of its custody files may say
+/// less than the whole did, and mirroring it would shrink the mirror. The
+/// mirror a run wrote before it began removing stands, unless what is left
+/// of the record and the log says the job is not Open
+/// ([`left_says_restricted`]); a removal no run mirrored first (an older
+/// binary's), or one the job ran again since, leaves the mirror restricted.
 ///
 /// Before the mirror stops holding the job Open, the validation is made
 /// stale ([`super::sweep::mark_stale`]): the signal that what rests on the
@@ -480,7 +483,8 @@ pub(crate) fn custody_before_prune(
     };
     match start {
         PruneStart::Whole => mirror_before_prune(stores, boundary, dir, job),
-        PruneStart::Resumed { mirrored: true } => Ok(false),
+        PruneStart::Resumed { mirrored: true } if !left_says_restricted(dir) => Ok(false),
+        PruneStart::Resumed { mirrored: true } => hold_restricted(stores, boundary, dir, job),
         PruneStart::Resumed { mirrored: false } => hold_restricted(stores, boundary, dir, job),
     }
 }
@@ -540,6 +544,27 @@ fn mirror_before_prune(
         index.mirror_custody_inputs(job, &texts, &reads)?;
     }
     Ok(was_open && effective == VerdictWord::Restricted)
+}
+
+/// Whether what is left of a part-removed job directory's custody says the
+/// job is not Open, failing closed: a record left beside its log, by their
+/// effective custody; a log alone, by its last word (a tightening, a
+/// revocation, a restricted resume or rejudge restrict, and only a
+/// rejudge to Open opens again); a record or log that cannot be read says
+/// so.
+fn left_says_restricted(dir: &Path) -> bool {
+    let Ok(log) = read_log(dir) else {
+        return true;
+    };
+    match read_record(dir) {
+        Ok(Some(record)) => super::effective(Some(&record), &log) != super::VerdictWord::Open,
+        Ok(None) => log.iter().fold(false, |restricted, entry| match entry {
+            LogEntry::Rejudged { verdict, .. } => *verdict != super::VerdictWord::Open,
+            entry if entry.tightens() => true,
+            _ => restricted,
+        }),
+        Err(_) => true,
+    }
 }
 
 /// A removal no run mirrored first: the mirror is held restricted, as is

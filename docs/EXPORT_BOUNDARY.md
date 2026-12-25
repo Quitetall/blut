@@ -945,11 +945,17 @@ whenever the index holds a job pending (§9).
 
 The removal deletes the custody record first, so a directory part-removed
 is withheld (the index mirrors a record the directory no longer holds) until
-it is gone. Its marker says the run mirrored the custody first; a run that
-resumes the removal never reads the part-removed directory again and keeps
-that mirror. A marker that does not say so (an older binary's) leaves the
-mirror restricted, mirroring a record left in the directory restricted when
-the index has none.
+it is gone. Its marker says the run mirrored the custody first, and when the
+job's `state` file was last written as that run read it; a run that resumes
+the removal never mirrors the part-removed directory again and keeps that
+mirror while `state` is unchanged or gone and what is left of the record
+and the log does not say the job is not Open (a record beside its log by
+their effective custody; a log alone by its last word, which only a rejudge
+to Open opens again; one that cannot be read says so). Otherwise (a marker
+that does not say so, an older binary's; a job that ran again in the
+directory since; remains that tighten it) the mirror is held restricted,
+mirroring a record left in the directory restricted when the index has
+none.
 
 - A read's `kind` is its kind (`path`, `write`, `record`, `run`, `hash`,
   `model`, `url`). A write target's value is its ancestor joined with the
@@ -1092,7 +1098,13 @@ bytes are content-open only when one of them is open too.
 edge, such a file, a record's or a binding's bytes, a model) from one none
 does. An index that holds artifacts without a usable digest bridge (one only
 an older binary wrote) cannot say which bytes their files hold, so it knows
-every hash. A remote GUI's workspace answer is served with a file digest only when
+every hash. With the bridge, an artifact whose file list is not known (never
+recorded, or by an older scan) has file digests no store knows: while a job
+that is not allowed holds such an artifact (as producer or from cache),
+every hash counts as known. That is judged once per boundary, and only for
+a hash no store names: one pass over `artifacts` looking each up in
+`artifact_digests_known` by its key, then the verdict of each job holding
+an unlisted artifact until one is withheld. A remote GUI's workspace answer is served with a file digest only when
 the boundary allows it or no store knows it (a file made in the workspace),
 and only the digest of the route's own `FileVersion` (`/answer/version`) is
 asked that way; an object of its shape anywhere else is judged as written.
@@ -1501,10 +1513,12 @@ Each run of the sweep:
      runtime gate tightened, and every job `custody_pending` holds: the jobs
      granted or reading it (at launch or at runtime), the jobs that read a
      path at, inside or around its directory under any spelling of the jobs
-     root, and inside it wherever the predicate places a read (any folder
-     named `train-jobs` followed by its id, given or canonical), at launch
-     or at runtime (AL-P12: a runtime read records no grant naming the
-     job), its outputs, and the records in its directory;
+     root, and at, inside or around it wherever the predicate places a read
+     (as spelled and canonical, so a read spelled inside one job's directory
+     that resolves into another's reaches both; and any folder named
+     `train-jobs` followed by its id), at launch or at runtime (AL-P12: a
+     runtime read records no grant naming the job), its outputs, and the
+     records in its directory;
    - every Open job the last validation did not cover (launched since);
    - by environment: a name added to `judged_env` reaches every Open job
      whose stage environment (`base.env_names`) held it. A job directory

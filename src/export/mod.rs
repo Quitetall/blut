@@ -234,6 +234,9 @@ struct Memo {
     ledger: Option<HashMap<String, String>>,
     /// Every spelling of every withheld record, built on first use.
     withheld_names: Option<Rc<crate::custody::NameIndex>>,
+    /// Whether a job that is not allowed holds an artifact whose file list
+    /// is not known (`knows_hash`), judged on first use.
+    unlisted_withheld: Option<bool>,
 }
 
 /// The export boundary over one lineage index: see the module docs.

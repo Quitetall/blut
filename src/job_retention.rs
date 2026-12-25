@@ -31,7 +31,10 @@
 //! record, everything but `state` and the marker, then `state`, the marker
 //! and the directory. A run interrupted part-way leaves the marker, and the
 //! next run finishes the directory, keeping the mirror the first run wrote
-//! (a marker that does not say it mirrored leaves the mirror restricted).
+//! while `state` is as that run read it (or gone) and what is left of the
+//! custody does not say the job is not Open. Otherwise (a marker that does
+//! not say it mirrored, a job that ran again since) the mirror is held
+//! restricted.
 //! Until then `blut jobs` still reads the job's state. A marker that is not
 //! a record of the directory's own job is ignored.
 
@@ -200,6 +203,12 @@ pub(crate) struct PruneRecord {
     /// the removal keeps that mirror ([`crate::custody::record::PruneStart`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) custody_mirrored: bool,
+    /// The `state` file's modification time (unix nanoseconds) as the run
+    /// read it before it mirrored: a run that resumes the removal trusts
+    /// the mirror only while `state` is unchanged or gone, so a job that ran
+    /// again since never keeps a mirror its new run outgrew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) state_modified_ns: Option<i64>,
 }
 
 /// How to run [`prune`].
@@ -272,6 +281,33 @@ fn modified_unix(path: &Path) -> Option<i64> {
         .map(|t| t.as_second())
 }
 
+/// The modification time of `dir`'s `state` file, in unix nanoseconds:
+/// `None` when the file is gone, an error when it cannot be read.
+fn state_modified_ns(dir: &Path) -> std::io::Result<Option<i64>> {
+    match std::fs::metadata(dir.join(STATE_FILE)) {
+        Ok(meta) => Ok(Some(
+            meta.modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|since| i64::try_from(since.as_nanos()).ok())
+                .unwrap_or(i64::MIN),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether nothing ran in `dir` since the run that wrote the marker
+/// `record` read it: its `state` is as that run read it, or gone (the
+/// removal got past everything else, and a new run writes it anew).
+fn marker_holds(dir: &Path, record: &PruneRecord) -> bool {
+    match state_modified_ns(dir) {
+        Ok(None) => true,
+        Ok(Some(now)) => record.state_modified_ns == Some(now),
+        Err(_) => false,
+    }
+}
+
 fn rfc3339(unix: i64) -> String {
     jiff::Timestamp::from_second(unix).map_or_else(|_| unix.to_string(), |t| t.to_string())
 }
@@ -290,6 +326,7 @@ fn marker_record(dir: &Path, job_id: &str) -> Option<PruneRecord> {
 /// retained.
 fn classify(job_id: &str, dir: &Path, now_unix: i64) -> Verdict {
     if let Some(record) = marker_record(dir, job_id) {
+        let custody_mirrored = record.custody_mirrored && marker_holds(dir, &record);
         return match read_state(dir) {
             Some(state) if !is_terminal(state) => Verdict::Keep(
                 KeepReason::NotTerminal,
@@ -303,7 +340,7 @@ fn classify(job_id: &str, dir: &Path, now_unix: i64) -> Verdict {
                 retain_secs: record.job.retain_secs,
                 expires_unix: i64::MIN,
                 resumed: true,
-                custody_mirrored: record.custody_mirrored,
+                custody_mirrored,
             }),
         };
     }
@@ -598,6 +635,8 @@ pub(crate) fn prune(
                 });
                 continue;
             }
+            // Read before the mirror: a run after it changes `state`.
+            let state_modified_ns = state_modified_ns(&candidate.dir).ok().flatten();
             let start = if candidate.resumed {
                 crate::custody::record::PruneStart::Resumed {
                     mirrored: candidate.custody_mirrored,
@@ -622,6 +661,7 @@ pub(crate) fn prune(
                 jobs_dir: report.jobs_dir.clone(),
                 job: pruned.clone(),
                 custody_mirrored: true,
+                state_modified_ns,
             };
             if let Err(e) = remove_job_dir(&candidate.dir, &serde_json::to_vec(&record)?) {
                 report.kept.push(Kept {
@@ -887,6 +927,7 @@ mod tests {
         for mirrored in [false, true] {
             let mut body = record("j", 9);
             body.custody_mirrored = mirrored;
+            body.state_modified_ns = state_modified_ns(&dir).unwrap();
             std::fs::write(dir.join(MARKER), serde_json::to_vec(&body).unwrap()).unwrap();
             let Verdict::Expired(candidate) = classify("j", &dir, now()) else {
                 panic!("a marker resumes");
@@ -894,6 +935,48 @@ mod tests {
             assert!(candidate.resumed);
             assert_eq!(candidate.custody_mirrored, mirrored);
         }
+    }
+
+    /// Review finding (round 3): a job run again in a part-removed
+    /// directory may have read and been tightened after the mirror its
+    /// marker vouches for. Its marker is trusted only while `state` is as
+    /// the first run read it, or gone.
+    #[test]
+    fn a_marker_vouches_for_the_mirror_only_while_the_job_has_not_run_since() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dir = job(root, "j", Some(1), Some("done"), 30 * DAY);
+        let mut body = record("j", 9);
+        body.custody_mirrored = true;
+        body.state_modified_ns = state_modified_ns(&dir).unwrap();
+        assert!(body.state_modified_ns.is_some());
+        std::fs::write(dir.join(MARKER), serde_json::to_vec(&body).unwrap()).unwrap();
+        let mirrored = || match classify("j", &dir, now()) {
+            Verdict::Expired(candidate) => {
+                assert!(candidate.resumed);
+                candidate.custody_mirrored
+            }
+            other => panic!("a marker beside a terminal state resumes: {other:?}"),
+        };
+        assert!(mirrored(), "nothing ran since");
+
+        // The job ran again and finished: `state` was written anew.
+        let path = dir.join(STATE_FILE);
+        std::fs::write(&path, "done").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(DAY))
+            .unwrap();
+        assert!(!mirrored(), "a run since outgrew the mirror");
+
+        // A marker that names no `state` vouches only once `state` is gone.
+        body.state_modified_ns = None;
+        std::fs::write(dir.join(MARKER), serde_json::to_vec(&body).unwrap()).unwrap();
+        assert!(!mirrored());
+        std::fs::remove_file(&path).unwrap();
+        assert!(mirrored(), "the removal got past everything but the marker");
     }
 
     #[test]
@@ -969,6 +1052,7 @@ mod tests {
                 resumed: false,
             },
             custody_mirrored: false,
+            state_modified_ns: None,
         }
     }
 

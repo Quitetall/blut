@@ -335,12 +335,14 @@ impl RuntimeReads {
     }
 
     /// The Open jobs that read, at launch or at runtime, a path the
-    /// predicate places inside the directory of `job`
-    /// ([`ExportBoundary::job_holding`]: under any spelling of the jobs
-    /// root, given or canonical, or under any folder named `train-jobs`
+    /// predicate places at, inside or around the directory of `job`
+    /// ([`ExportBoundary::jobs_read_by`]: as spelled and canonical, under
+    /// any spelling of the jobs root or under any folder named `train-jobs`
     /// followed by the job id), so the sweep reaches every job the
-    /// predicate withholds with it. Every Open job's path reads are placed
-    /// once per sweep.
+    /// predicate withholds with it. A read is filed under every job it
+    /// reads: one spelled inside one job's directory that resolves into
+    /// another's under both. Every Open job's path reads are placed once
+    /// per sweep.
     fn reading_inside(
         &self,
         lineage: &LineageDb,
@@ -349,22 +351,23 @@ impl RuntimeReads {
     ) -> Result<Vec<String>> {
         if self.inside.get().is_none() {
             let mut inside: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            let mut place = |reader: &str, path: &Path| {
-                if let Some(holder) = boundary.job_holding(path) {
-                    inside.entry(holder).or_default().insert(reader.to_string());
+            let mut place = |reader: &str, path: &Path| -> Result<()> {
+                for job in boundary.jobs_read_by(path)? {
+                    inside.entry(job).or_default().insert(reader.to_string());
                 }
+                Ok(())
             };
             for reader in &self.open {
                 for (kind, value) in lineage.custody_reads_of(reader)? {
                     if kind == "path" || kind == "write" {
-                        place(reader, Path::new(&value));
+                        place(reader, Path::new(&value))?;
                     }
                 }
             }
             for (reader, read) in &self.reads {
                 match read {
-                    super::Read::Path { value, .. } => place(reader, value),
-                    super::Read::Write { value, rest } => place(reader, &value.join(rest)),
+                    super::Read::Path { value, .. } => place(reader, value)?,
+                    super::Read::Write { value, rest } => place(reader, &value.join(rest))?,
                     _ => {}
                 }
             }
@@ -499,7 +502,7 @@ impl<'a> Reach<'a> {
             self.jobs.extend(self.runtime.near(form));
         }
         self.records.extend(boundary.records_near(path));
-        if let Some(job) = boundary.job_holding(path) {
+        for job in boundary.jobs_holding(path) {
             self.hashes.extend(lineage.outputs_of(&job)?);
         }
         Ok(())

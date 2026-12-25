@@ -80,6 +80,17 @@ pub(super) fn most_severe(reasons: &[Withholding]) -> Option<&Withholding> {
         .or_else(|| reasons.first())
 }
 
+/// `path` as spelled, then canonical when that differs: the forms the
+/// predicate judges a read by.
+fn path_forms(path: &Path) -> Vec<PathBuf> {
+    let canonical_path = canonical(path);
+    let mut forms = vec![path.to_path_buf()];
+    if canonical_path != path {
+        forms.push(canonical_path);
+    }
+    forms
+}
+
 /// Whether `value` is an environment value's URL as the record keeps it:
 /// `sha256:<hex>` of its text (§5.2), which no prefix can match again.
 fn hidden_url(value: &str) -> bool {
@@ -717,12 +728,7 @@ impl ExportBoundary<'_> {
     /// at, inside or around the directory of a job that is not Open (other
     /// than `job`'s own).
     pub(super) fn path_fails(&self, path: &Path, job: Option<&str>) -> Result<Option<Withholding>> {
-        let canonical_path = canonical(path);
-        let mut forms = vec![path.to_path_buf()];
-        if canonical_path != path {
-            forms.push(canonical_path);
-        }
-        for form in &forms {
+        for form in &path_forms(path) {
             let at: Vec<usize> = self
                 .registry
                 .records_at(form)
@@ -776,15 +782,39 @@ impl ExportBoundary<'_> {
                 format!("the directory of the withheld job {other}"),
             )))
         };
-        if let Some(owner) = self.job_of(path) {
-            return check(&owner);
-        }
-        for other in self.job_dirs_around(path)? {
+        for other in self.jobs_at_or_around(path)? {
             if let Some(reason) = check(&other)? {
                 return Ok(Some(reason));
             }
         }
         Ok(None)
+    }
+
+    /// The jobs whose directories a read of `path`, in this one spelling,
+    /// reads as the predicate places it: the job holding it, or else each
+    /// job whose directory it holds ([`job_dirs_fail`](Self::job_dirs_fail)
+    /// withholds the read when one of them is not Open).
+    fn jobs_at_or_around(&self, path: &Path) -> Result<Vec<String>> {
+        match self.job_of(path) {
+            Some(owner) => Ok(vec![owner]),
+            None => self.job_dirs_around(path),
+        }
+    }
+
+    /// Every job whose directory a read of `path` reads as the predicate
+    /// places it ([`path_fails`](Self::path_fails)): for `path` as spelled
+    /// and canonical, the job holding it or each job whose directory it
+    /// holds. A read spelled inside one job's directory that resolves into
+    /// another's reads both. Distinct, sorted. An error when the stores'
+    /// own jobs root cannot be listed.
+    pub(crate) fn jobs_read_by(&self, path: &Path) -> Result<Vec<String>> {
+        let mut jobs = Vec::new();
+        for form in &path_forms(path) {
+            jobs.extend(self.jobs_at_or_around(form)?);
+        }
+        jobs.sort();
+        jobs.dedup();
+        Ok(jobs)
     }
 
     /// The job whose directory `path` is in (not the jobs root itself),
@@ -1279,6 +1309,14 @@ impl ExportBoundary<'_> {
     /// binding's bytes; the model registry as a model. A hash no store
     /// knows says nothing of any data here; one a store knows is shown
     /// only as the boundary allows it ([`ExportBoundary::allows`]).
+    ///
+    /// The file digests of an artifact whose file list is not known are
+    /// known to no store, though its files hold them: while a job that is
+    /// not allowed holds such an artifact, every hash counts as known
+    /// (fail closed). That is judged once per boundary, and only for a
+    /// hash no store names: one indexed pass over `artifacts` and a
+    /// verdict of each job holding an artifact with no known list, until
+    /// one is withheld ([`unlisted_withheld`](Self::unlisted_withheld)).
     pub fn knows_hash(&self, hash: &str) -> Result<bool> {
         let hash = normal_hash(hash);
         if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1297,7 +1335,32 @@ impl ExportBoundary<'_> {
             .is_empty()
             || !self.holders(&hash)?.is_empty()
             || !self.registry.shas_with_prefix(&hash).is_empty()
-            || !self.models.tenants_of(&hash).is_empty())
+            || !self.models.tenants_of(&hash).is_empty()
+            || self.unlisted_withheld()?)
+    }
+
+    /// Whether a job that is not allowed holds an artifact whose file list
+    /// is not known (`knows_hash`). Judged once per boundary.
+    fn unlisted_withheld(&self) -> Result<bool> {
+        if !self.bridge {
+            return Ok(false);
+        }
+        if let Some(known) = self.memo.borrow().unlisted_withheld {
+            return Ok(known);
+        }
+        let mut withheld = false;
+        for job in self
+            .lineage
+            .jobs_holding_unlisted_artifacts()
+            .map_err(refused)?
+        {
+            if !self.job_allowed(&job)? {
+                withheld = true;
+                break;
+            }
+        }
+        self.memo.borrow_mut().unlisted_withheld = Some(withheld);
+        Ok(withheld)
     }
 
     fn compute_hash(&self, hash: &str) -> Result<HashJudgement> {
@@ -1710,10 +1773,17 @@ impl ExportBoundary<'_> {
         })
     }
 
-    /// The job whose directory holds `path`, if one does, under any
-    /// spelling of the jobs root.
-    pub(crate) fn job_holding(&self, path: &Path) -> Option<String> {
-        self.job_of(path).or_else(|| self.job_of(&canonical(path)))
+    /// The jobs whose directories hold `path`, under any spelling of the
+    /// jobs root, as spelled and canonical: two when a path spelled inside
+    /// one job's directory resolves into another's. Distinct, sorted.
+    pub(crate) fn jobs_holding(&self, path: &Path) -> Vec<String> {
+        let mut jobs: Vec<String> = path_forms(path)
+            .iter()
+            .filter_map(|form| self.job_of(form))
+            .collect();
+        jobs.sort();
+        jobs.dedup();
+        jobs
     }
 
     /// The directory of `job` under every spelling of the jobs root, each
