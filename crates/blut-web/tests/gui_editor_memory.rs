@@ -316,3 +316,98 @@ fn a_request_parses_only_what_it_may_with_its_slot_free() {
         )
     );
 }
+
+/// `n` chains of 120 nested single-key objects (`{"":{"":…0…}}`), joined
+/// by commas: the text a `serde_json` value holds in about 120 times its
+/// length, twice what nested arrays take.
+fn nested_objects(n: usize) -> String {
+    let one = format!("{}0{}", "{\"\":".repeat(120), "}".repeat(120));
+    vec![one.as_str(); n].join(",")
+}
+
+/// An `apply` moves each edit's node into the plan; it does not copy it
+/// while the edits are alive. And an edit is one node, so the edits of one
+/// request are at most `MAX_EDIT_BYTES` (256 KiB) together: with the buffer
+/// (at most 2 MiB), a slot parses at most about 2.3 MiB of text, some
+/// 270 MiB as values. Before, each added or set node was cloned (an apply
+/// of one 2 MiB edit of nested objects peaked at 501 MiB, half of it the
+/// clone), and the edits could be 2 MiB.
+#[test]
+fn an_apply_moves_its_edits_into_the_plan_and_parses_at_most_its_limits() {
+    use blut_web::gui::editor::ops::{EditOp, MAX_EDIT_BYTES};
+    const LIMIT: usize = 256 * 1024;
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, _dir) = app();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let edit = |chains: usize| {
+        format!(
+            r#"{{"op":"add_node","node":{{"stage":"s","args":[{}]}}}}"#,
+            nested_objects(chains)
+        )
+    };
+    // Just under the limit: what parsing the edit alone costs, then the
+    // whole apply (413: the node's args render past the budget).
+    let op = edit((LIMIT - 1024) / 602);
+    assert!(op.len() <= LIMIT);
+    let (_, parse) = peak_of(|| drop(serde_json::from_str::<EditOp>(&op).unwrap()));
+    let body = format!(r#"{{"text":"{{\"name\":\"p\",\"nodes\":[]}}","ops":[{op}]}}"#);
+    let size = body.len();
+    let app2 = app.clone();
+    let (status, peak) = peak_of(|| {
+        runtime.block_on(async move {
+            app2.oneshot(request("POST", "/api/plan/apply", body))
+                .await
+                .unwrap()
+                .status()
+        })
+    });
+    eprintln!(
+        "edit {} bytes parses in {} MiB; apply peak {} MiB",
+        op.len(),
+        parse / MIB,
+        peak / MIB
+    );
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // The edit's parse, once, beside the body and a rendering budget.
+    assert!(
+        peak <= parse + parse / 2 + 2 * size + 4 * MAX_FILE_BYTES,
+        "apply: {} MiB, the edit's parse {} MiB",
+        peak / MIB,
+        parse / MIB
+    );
+    // Past the limit: refused before any edit is parsed.
+    let op = edit(LIMIT / 602 + 16);
+    assert!(op.len() > LIMIT);
+    let body = format!(r#"{{"text":"{{}}","ops":[{op}]}}"#);
+    let size = body.len();
+    let ((status, answer), peak) = peak_of(|| {
+        runtime.block_on(async move {
+            let res = app
+                .oneshot(request("POST", "/api/plan/apply", body))
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), MIB).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        })
+    });
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
+    assert!(answer.contains("bytes of JSON"), "{answer}");
+    assert!(peak <= 2 * size + MIB, "{} MiB", peak / MIB);
+    assert_eq!(MAX_EDIT_BYTES, LIMIT);
+}
+
+/// A parse message is cut holding no more than what it keeps: serde writes
+/// its message in one piece, and the cut keeps only its ends of that piece.
+/// Before, the whole piece was copied into the tail before it was trimmed
+/// (16 MiB for a 16 MiB message).
+#[test]
+fn a_parse_message_is_cut_holding_no_more_than_it_keeps() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let message = "\u{7f}".repeat(16 * MIB);
+    let (cut, peak) = peak_of(|| types::bounded(&message));
+    eprintln!("cut {} bytes, peak {} bytes", cut.len(), peak);
+    assert!(cut.len() < 2 * types::MAX_MESSAGE_BYTES, "{}", cut.len());
+    assert!(cut.ends_with("\u{7f}") && cut.contains("bytes left out"));
+    assert!(peak < 64 * 1024, "{peak} bytes held to cut it");
+}

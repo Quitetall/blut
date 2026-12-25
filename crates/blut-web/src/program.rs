@@ -51,20 +51,25 @@
 //!   passing `HOME` would send a program to the user database's home
 //!   directory instead;
 //! - so must the places programs find code in under those directories
-//!   while no variable names another (`DEFAULT_CODE`: Python's user site,
-//!   Git's and ssh's configuration, BLUT's default interpreter, llama.cpp
-//!   checkout, code store and containment script, …), and `/tmp`, and
-//!   blut-web refuses to start when one does;
+//!   while no variable passed names another (`DEFAULT_CODE`: Python's user
+//!   site, Git's, ssh's and kubectl's configuration, BLUT's default
+//!   interpreter, llama.cpp checkout, code store and containment script,
+//!   …), and the temporary directories with their TorchInductor caches
+//!   (`SYSTEM_TEMPS`), and blut-web refuses to start when one does;
 //! - a variable that names one file or directory of data or configuration
 //!   (`BLUT_TRAIN_JOBS_DIR`, `BLUT_TENANTS_CONFIG`, …) is made absolute
 //!   against that directory, which is how blut-web itself reads it, even
 //!   when it lies in the workspace;
-//! - a command line (`BLUT_MODEL_GATE_CMD`, `GIT_SSH_COMMAND`) is passed
-//!   only to a program that runs in the directory blut-web was started in.
+//! - a command line (`BLUT_MODEL_GATE_CMD`, `GIT_SSH_COMMAND`, `CC`, Git's
+//!   configuration from the environment) is passed only to a program that
+//!   runs in the directory blut-web was started in.
 //!
 //! A step is in the workspace when it is the workspace's directory however
 //! it is spelled (by device and inode on Unix: a case-insensitive file
-//! system, or a bind mount, gives one directory several names).
+//! system, or a bind mount, gives one directory several names), or a mount
+//! point that shows a directory or file in the workspace elsewhere (read
+//! from the mount table on Linux; [`leads_in`]). A list entry, the start
+//! directory, a program and the state dir are judged the same way.
 //!
 //! A variable [`kind_of`] does not name is passed as it is: the guarantee
 //! covers the variables and places named here, not every variable some
@@ -119,12 +124,14 @@ pub fn resolve_here(program: &Path) -> Result<PathBuf, String> {
     resolve(program, &cwd, std::env::var_os("PATH").as_deref())
 }
 
-/// Whether `program`, or the file a symlink there leads to, lies under
-/// `root`, which must be canonical. A path [`resolve`] answered is canonical
-/// already; the second check covers a path that is not.
+/// Whether `program`, or the file a symlink there leads to, lies in the
+/// workspace with the canonical root `root`: under it by name, or, for the
+/// file it leads to, at a step that is the workspace or a directory in it
+/// under another name ([`leads_in`]). A path [`resolve`] answered is
+/// canonical already; the second check covers a path that is not.
 pub fn inside(program: &Path, root: &Path) -> bool {
     program.starts_with(root)
-        || std::fs::canonicalize(program).is_ok_and(|real| real.starts_with(root))
+        || std::fs::canonicalize(program).is_ok_and(|real| leads_in(&real, root))
 }
 
 /// What a [`Launcher`] does with one variable of this process's environment
@@ -278,12 +285,18 @@ const CODE: &[&str] = &[
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     // Compiled kernels and extensions a training script loads, and the
-    // temporary directory TorchInductor keeps its under by default.
+    // temporary directory TorchInductor keeps its under by default: Python
+    // takes the first of `TMPDIR`, `TEMP` and `TMP` that is set
+    // (`tempfile.gettempdir`).
     "TMPDIR",
+    "TEMP",
+    "TMP",
     "TORCHINDUCTOR_CACHE_DIR",
     "TORCH_EXTENSIONS_DIR",
     "TRITON_CACHE_DIR",
     "TRITON_HOME",
+    // Kernels Triton loads in place of the ones it compiles.
+    "TRITON_OVERRIDE_DIR",
     "CUDA_CACHE_PATH",
     "NUMBA_CACHE_DIR",
     // Remote code: Hugging Face's modules (`trust_remote_code`) and Torch
@@ -354,8 +367,36 @@ const PROGRAMS: &[&str] = &[
 
 /// Variables, besides BLUT's own ([`COMMAND_SUFFIX`]), that hold a command
 /// line ([`Kind::CommandLine`]): Git runs `GIT_SSH_COMMAND` through the
-/// shell.
-const COMMAND_LINES: &[&str] = &["GIT_SSH_COMMAND"];
+/// shell; Triton runs `CC` to build its launcher, and TorchInductor and
+/// PyTorch's extensions split `CXX` into a command; and Git's configuration
+/// given in the environment (`GIT_CONFIG_COUNT` with its
+/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, [`GIT_CONFIG_PAIR`],
+/// and `GIT_CONFIG_PARAMETERS`) can set `core.sshCommand`, `core.fsmonitor`
+/// or `core.hooksPath`, each a command Git runs.
+const COMMAND_LINES: &[&str] = &[
+    "GIT_SSH_COMMAND",
+    "CC",
+    "CXX",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+/// The starts of the names of Git's numbered configuration pairs
+/// (`GIT_CONFIG_KEY_0`, `GIT_CONFIG_VALUE_0`), each a [`Kind::CommandLine`]
+/// with `GIT_CONFIG_COUNT`: all of them reach a program, or none does, since
+/// Git refuses a count whose pairs are missing.
+const GIT_CONFIG_PAIR: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
+/// Lists of files a program reads code from, split like `PATH`
+/// ([`Kind::SearchList`]): `KUBECONFIG`, the kubeconfig files `kubectl`
+/// merges, which can name a credential plugin it runs (BLUT's Kubernetes
+/// launcher runs `kubectl`).
+const FILE_LISTS: &[&str] = &["KUBECONFIG"];
+
+/// The start and end of the name of a Triton variable that names a tool it
+/// runs or a library or directory of code it loads (`TRITON_PTXAS_PATH`,
+/// `TRITON_LIBDEVICE_PATH`, `TRITON_LIBCUDA_PATH`): a [`Kind::Code`].
+const TRITON_CODE: (&str, &str) = ("TRITON_", "_PATH");
 
 /// The XDG base directories.
 const BASE_DIRS: &[&str] = &[
@@ -407,6 +448,9 @@ pub fn kind_of(name: &str) -> Option<Kind> {
         _ if PATHS.contains(&name) => Kind::Path,
         _ if PROGRAMS.contains(&name) => Kind::Program,
         _ if COMMAND_LINES.contains(&name) => Kind::CommandLine,
+        _ if GIT_CONFIG_PAIR.iter().any(|start| name.starts_with(start)) => Kind::CommandLine,
+        _ if FILE_LISTS.contains(&name) => Kind::SearchList,
+        _ if name.starts_with(TRITON_CODE.0) && name.ends_with(TRITON_CODE.1) => Kind::Code,
         _ if !own(name) => return None,
         _ if name.ends_with(COMMAND_SUFFIX) => Kind::CommandLine,
         _ if PROGRAM_SUFFIXES.iter().any(|end| name.ends_with(end)) => Kind::Program,
@@ -440,17 +484,33 @@ pub struct Launcher {
     notes: Vec<String>,
 }
 
+/// The home directory the user database gives this process's user, which
+/// OpenSSH reads `~/.ssh` under whatever `HOME` says; `None` when it gives
+/// none. Off Unix, where there is no such database, the home directory a
+/// program takes while `HOME` is unset or empty, and `None` while it is set.
+fn account_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        nix::unistd::User::from_uid(nix::unistd::getuid())
+            .ok()
+            .flatten()
+            .map(|user| user.dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var_os("HOME")
+            .is_none_or(|home| home.is_empty())
+            .then(std::env::home_dir)
+            .flatten()
+    }
+}
+
 impl Launcher {
     /// A launcher for this process's environment and working directory
     /// (see [`Launcher::new`]).
     pub fn from_env(root: &Path, fallback: &Path) -> Result<Self, String> {
         let start = std::env::current_dir().ok();
-        // `home_dir` answers `HOME` when that is set and not empty, and else
-        // what the user database says, as a program does.
-        let user_home = std::env::var_os("HOME")
-            .is_none_or(|home| home.is_empty())
-            .then(std::env::home_dir)
-            .flatten();
+        let user_home = account_home();
         Self::new(
             root,
             start.as_deref(),
@@ -472,14 +532,17 @@ impl Launcher {
     /// with the environment `vars`. A program runs in `start` when that lies
     /// outside the workspace, else in `fallback`, which must lie outside it
     /// (the GUI's state dir). `user_home` is the home directory the user
-    /// database gives, which a program takes when `vars` has no `HOME` or an
-    /// empty one; it is held to the rule `HOME` is ([`Kind::Home`]).
+    /// database gives (`None` when it gives none), which a program takes
+    /// when `vars` has no `HOME` or an empty one; it is held to the rule
+    /// `HOME` is ([`Kind::Home`]) then, and ssh reads its configuration
+    /// under it whatever `HOME` says (`DEFAULT_CODE`).
     ///
     /// Refused, with every reason, when one of BLUT's own variables names a
     /// program or script that leads into the workspace, or is relative while
     /// `start` is unknown, or when the home directory or an XDG base
     /// directory does (see [`Kind`]), or a place programs find code in by
-    /// default does (`DEFAULT_CODE`).
+    /// default does (`DEFAULT_CODE`, the temporary directories), or when
+    /// the mount table cannot be read ([`leads_in`]).
     pub fn new(
         root: &Path,
         start: Option<&Path>,
@@ -490,7 +553,7 @@ impl Launcher {
         // Where blut-web was started, inside the workspace or not: a
         // relative path means a file there to blut-web.
         let started = start.and_then(|dir| std::fs::canonicalize(dir).ok());
-        let start = started.clone().filter(|dir| !dir.starts_with(root));
+        let start = started.clone().filter(|dir| !leads_in(dir, root));
         let mut launcher = Self {
             dir: start.clone().unwrap_or_else(|| fallback.to_path_buf()),
             start,
@@ -500,12 +563,17 @@ impl Launcher {
         };
         let vars: Vec<(OsString, OsString)> = vars.into_iter().collect();
         let mut refused = Vec::new();
+        if let Err(why) = mount_table() {
+            refused.push(why);
+        }
         // The home directory a program gets, absolute, unless it was refused,
         // and the XDG base directories passed as they are.
         let mut home: Option<PathBuf> = None;
         let mut home_set = false;
         let mut base_dirs: Vec<(&str, PathBuf)> = Vec::new();
-        let mut tmpdir = false;
+        // The variables a program gets (kept or set): one that is removed
+        // or refused leaves the program to its default place.
+        let mut passed: Vec<&str> = Vec::new();
         for (name, value) in &vars {
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -523,12 +591,14 @@ impl Launcher {
             let change = change(var, value, root, started.as_deref(), &mut |what| {
                 launcher.notes.push(format!("{label}: {what}"))
             });
+            if matches!(change, Change::Keep | Change::Set(_)) {
+                passed.push(name_str);
+            }
             match (kind, &change) {
                 (Kind::Home, Change::Keep) => home = Some(PathBuf::from(value)),
                 (Kind::Home, Change::Set(value)) => home = Some(PathBuf::from(value)),
                 (Kind::Home, _) => home = None,
                 (Kind::BaseDir, Change::Keep) => base_dirs.push((name_str, PathBuf::from(value))),
-                (_, Change::Keep | Change::Set(_)) if name_str == "TMPDIR" => tmpdir = true,
                 _ => {}
             }
             match change {
@@ -553,19 +623,26 @@ impl Launcher {
                 None => home = Some(user_home.to_path_buf()),
             }
         }
+        // Whether a program gets the variable `name`: kept or set by the
+        // launcher, or, for one the launcher does not name, set at all.
         let set = |name: &str| {
-            vars.iter().any(|(n, value)| {
-                n == name
-                    && !value.is_empty()
-                    && (!BASE_DIRS.contains(&name) || Path::new(value).is_absolute())
-            })
+            passed.contains(&name)
+                || (kind_of(name).is_none()
+                    && vars.iter().any(|(n, value)| n == name && !value.is_empty()))
         };
-        // An XDG base directory that is set: its value when that is passed
-        // as it is, else none (it was refused); one that is not: the one
-        // under the home directory.
+        // An XDG base directory a program gets: its value, passed as it is;
+        // one it does not get: the one under the home directory. The user
+        // database's home is the home directory while `HOME` is unset or
+        // empty, and held to its rule above then.
         let base = |base: Base| {
             let (name, under) = match base {
                 Base::Home => return home.clone(),
+                Base::Account if !home_set => return home.clone(),
+                Base::Account => {
+                    return user_home
+                        .filter(|home| home.is_absolute())
+                        .map(Path::to_path_buf);
+                }
                 Base::Config => ("XDG_CONFIG_HOME", ".config"),
                 Base::Data => ("XDG_DATA_HOME", ".local/share"),
                 Base::State => ("XDG_STATE_HOME", ".local/state"),
@@ -580,7 +657,7 @@ impl Launcher {
                 home.as_ref().map(|home| home.join(under))
             }
         };
-        refused.extend(default_code_refusals(root, &base, &set, tmpdir));
+        refused.extend(default_code_refusals(root, &base, &set));
         if refused.is_empty() {
             return Ok(launcher);
         }
@@ -712,7 +789,9 @@ fn change(
         let Ok(real) = std::fs::canonicalize(path) else {
             return Err("not found");
         };
-        if real.starts_with(root) {
+        // By identity, not by name: the workspace, or a directory in it,
+        // under another name (a bind mount) is the workspace.
+        if leads_in(&real, root) {
             return Err("in the workspace");
         }
         if file && !real.is_file() {
@@ -907,29 +986,40 @@ fn code_within(var: Var<'_>, path: &Path, root: &Path) -> Option<String> {
             return Some(format!("{} contains the workspace", code.display()));
         }
     }
-    if var.name == "TMPDIR"
-        && let Some(cache) = inductor_cache(path, root)
-    {
-        return Some(format!(
-            "the workspace lies in {}, a TorchInductor cache",
-            cache.display()
-        ));
+    if TEMP_VARS.contains(&var.name) {
+        if let Some(cache) = inductor_cache(path, root) {
+            return Some(format!(
+                "the workspace lies in {}, a TorchInductor cache",
+                cache.display()
+            ));
+        }
+        return inductor_links(path, root);
     }
     None
 }
 
+/// The variables that name the temporary directory, in the order Python
+/// takes them (`tempfile.gettempdir`: the first that is set and usable).
+const TEMP_VARS: &[&str] = &["TMPDIR", "TEMP", "TMP"];
+
 /// Where a [`Kind::Code`] directory holds code, when that is not the
-/// directory itself: the paths under its value that must neither lead into
-/// the workspace nor contain it. A temporary directory holds code only in
-/// the TorchInductor caches in it ([`inductor_cache`]); Triton's home holds
-/// its cache under `.triton`; BLUT's home its containment script under
-/// `blut`; BLUT's data root its code store and installed cookbooks.
+/// directory itself (`""`): the paths under its value that must neither
+/// lead into the workspace nor contain it. A temporary directory holds code
+/// only in the TorchInductor caches in it ([`inductor_cache`],
+/// [`inductor_links`]); Triton's home holds its cache under `.triton`;
+/// BLUT's home its containment script under `blut`; BLUT's data root its
+/// code store and installed cookbooks; a llama.cpp checkout its tools in
+/// `build/bin`, besides the scripts in it.
 const CODE_WITHIN: &[(&str, &[&str])] = &[
     ("TMPDIR", &[]),
+    ("TEMP", &[]),
+    ("TMP", &[]),
     ("TRITON_HOME", &[".triton"]),
     ("BLUT_HOME", &["blut", "blut/run_contained.sh"]),
     ("BLUT_TRAIN_DATA_DIR", &["code", "cookbooks.json"]),
     ("LAMU_TRAIN_DATA_DIR", &["code", "cookbooks.json"]),
+    ("BLUT_LLAMACPP_DIR", &["", "build/bin"]),
+    ("LAMU_LLAMACPP_DIR", &["", "build/bin"]),
 ];
 
 /// The TorchInductor cache in the temporary directory `tmp` that the
@@ -950,6 +1040,50 @@ fn inductor_cache(tmp: &Path, root: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Why the TorchInductor caches in the temporary directory `tmp` are not
+/// held to the rule for the workspace with the canonical root `root`: a
+/// `torchinductor_*` entry there leads into the workspace at some step, a
+/// link through `/proc` included, or contains it ([`code_refusal`],
+/// [`contains`]), or `tmp` exists but cannot be listed. Each user's cache
+/// counts. `None` when none does, and when `tmp` does not exist.
+fn inductor_links(tmp: &Path, root: &Path) -> Option<String> {
+    let unlisted = |e: std::io::Error| {
+        Some(format!(
+            "{} cannot be listed ({e}), so the TorchInductor caches in it cannot be checked",
+            tmp.display()
+        ))
+    };
+    let entries = match std::fs::read_dir(tmp) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return unlisted(e),
+    };
+    for entry in entries {
+        let name = match entry {
+            Ok(entry) => entry.file_name(),
+            Err(e) => return unlisted(e),
+        };
+        let inductor = name
+            .as_encoded_bytes()
+            .get(..INDUCTOR.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(INDUCTOR.as_bytes()));
+        if !inductor {
+            continue;
+        }
+        let cache = tmp.join(&name);
+        if let Some(why) = code_refusal(&cache, root) {
+            return Some(format!("its TorchInductor cache {why}"));
+        }
+        if contains(&cache, root) {
+            return Some(format!(
+                "its TorchInductor cache {} contains the workspace",
+                cache.display()
+            ));
+        }
+    }
+    None
+}
+
 /// The start of a TorchInductor cache's name in the temporary directory.
 const INDUCTOR: &str = "torchinductor_";
 
@@ -958,6 +1092,9 @@ const INDUCTOR: &str = "torchinductor_";
 enum Base {
     /// The home directory.
     Home,
+    /// The home directory the user database gives, whatever `HOME` says:
+    /// OpenSSH reads `~/.ssh` there. Unknown when the database gives none.
+    Account,
     /// `XDG_CONFIG_HOME`, or `~/.config` while it is unset or not absolute.
     Config,
     /// `XDG_DATA_HOME`, or `~/.local/share`.
@@ -969,12 +1106,13 @@ enum Base {
 }
 
 /// A place where a program blut-web starts finds code by name while none of
-/// the variables `unless` is set: `rel` under `base` (the base itself when
-/// empty), and what it is. Each must neither lead into the workspace at any
-/// step nor contain it, or blut-web refuses to start: no variable can be
-/// left out to keep a program from it. An XDG base directory set to an
-/// absolute value is a [`Kind::BaseDir`] instead; the places under it are
-/// still here.
+/// the variables `unless` is passed to it: `rel` under `base` (the base
+/// itself when empty), and what it is. Each must neither lead into the
+/// workspace at any step nor contain it, or blut-web refuses to start: no
+/// variable can be left out to keep a program from it. A variable that is
+/// set but not passed (the launcher removed it) leaves the program here
+/// too. An XDG base directory set to an absolute value is a
+/// [`Kind::BaseDir`] instead; the places under it are still here.
 struct DefaultCode {
     base: Base,
     rel: &'static str,
@@ -983,13 +1121,16 @@ struct DefaultCode {
 }
 
 /// The places [`DefaultCode`] describes: the XDG base directories; Python's
-/// user site, Git's and ssh's configuration, Cargo's and rustup's homes,
-/// and the caches Triton, CUDA, PyTorch and Hugging Face load compiled or
-/// remote code from; and BLUT's default interpreter, llama.cpp checkout,
-/// managed venv and trainer scripts, code store, installed cookbooks and
-/// containment script (`src/paths.rs`, `src/config.rs`,
-/// `src/config/launcher/local.rs` in the engine). With the temporary
-/// directory ([`TMP`]), these are the defaults blut-web checks; a program
+/// user site, Git's, ssh's and kubectl's configuration, Cargo's and
+/// rustup's homes, and the caches Triton, CUDA, PyTorch and Hugging Face
+/// load compiled or remote code from; and BLUT's default interpreter,
+/// llama.cpp checkout and its tools, managed venv and its interpreter,
+/// trainer scripts, code store, installed cookbooks (both also where
+/// BLUT before 0.4 kept them) and containment script (`src/paths.rs`,
+/// `src/config.rs`, `src/config/launcher/local.rs` in the engine). A file
+/// BLUT runs is a row of its own, since a link there can lead elsewhere
+/// than the directory it is in. With the temporary directories
+/// ([`SYSTEM_TEMPS`]), these are the defaults blut-web checks; a program
 /// may find code in others.
 #[rustfmt::skip]
 const DEFAULT_CODE: &[DefaultCode] = &[
@@ -1000,7 +1141,9 @@ const DEFAULT_CODE: &[DefaultCode] = &[
     DefaultCode { base: Base::Home, rel: ".local/lib", what: "Python's user site", unless: &["PYTHONUSERBASE"] },
     DefaultCode { base: Base::Home, rel: ".gitconfig", what: "Git's global configuration", unless: &["GIT_CONFIG_GLOBAL"] },
     DefaultCode { base: Base::Config, rel: "git", what: "Git's global configuration", unless: &["GIT_CONFIG_GLOBAL"] },
-    DefaultCode { base: Base::Home, rel: ".ssh", what: "ssh's configuration", unless: &[] },
+    DefaultCode { base: Base::Home, rel: ".ssh", what: "ssh's configuration (for programs that take it under HOME)", unless: &[] },
+    DefaultCode { base: Base::Account, rel: ".ssh", what: "ssh's configuration (under the user database's home directory, where OpenSSH reads it whatever HOME says)", unless: &[] },
+    DefaultCode { base: Base::Home, rel: ".kube", what: "kubectl's configuration", unless: &["KUBECONFIG"] },
     DefaultCode { base: Base::Home, rel: ".cargo", what: "Cargo's home", unless: &["CARGO_HOME"] },
     DefaultCode { base: Base::Home, rel: ".rustup", what: "rustup's home", unless: &["RUSTUP_HOME"] },
     DefaultCode { base: Base::Home, rel: ".triton", what: "Triton's cache", unless: &["TRITON_HOME"] },
@@ -1011,40 +1154,48 @@ const DEFAULT_CODE: &[DefaultCode] = &[
     DefaultCode { base: Base::Home, rel: "local-llm/.venv", what: "BLUT's default interpreter's venv", unless: &["BLUT_TRAIN_PYTHON", "LAMU_TRAIN_PYTHON"] },
     DefaultCode { base: Base::Home, rel: "local-llm/.venv/bin/python", what: "BLUT's default interpreter", unless: &["BLUT_TRAIN_PYTHON", "LAMU_TRAIN_PYTHON"] },
     DefaultCode { base: Base::Home, rel: "llama.cpp", what: "the llama.cpp checkout BLUT runs tools from", unless: &["BLUT_LLAMACPP_DIR", "LAMU_LLAMACPP_DIR"] },
-    DefaultCode { base: Base::Home, rel: ".local/share/lamu", what: "BLUT's managed venv, trainer scripts and pre-0.4 data root", unless: &[] },
+    DefaultCode { base: Base::Home, rel: "llama.cpp/build/bin", what: "the llama.cpp tools BLUT runs", unless: &["BLUT_LLAMACPP_DIR", "LAMU_LLAMACPP_DIR"] },
+    DefaultCode { base: Base::Home, rel: ".local/share/lamu", what: "BLUT's managed venv and trainer scripts", unless: &[] },
     DefaultCode { base: Base::Home, rel: ".local/share/lamu/train-venv", what: "BLUT's managed venv", unless: &["BLUT_TRAIN_PYTHON", "LAMU_TRAIN_PYTHON"] },
+    DefaultCode { base: Base::Home, rel: ".local/share/lamu/train-venv/bin/python", what: "BLUT's managed venv's interpreter", unless: &["BLUT_TRAIN_PYTHON", "LAMU_TRAIN_PYTHON"] },
     DefaultCode { base: Base::Home, rel: ".local/share/lamu/python", what: "BLUT's installed trainer scripts", unless: &[] },
-    DefaultCode { base: Base::Home, rel: ".local/share/lamu/train-data/code", what: "BLUT's pre-0.4 code store", unless: &["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR", "BLUT_CODE_DIR"] },
-    DefaultCode { base: Base::Home, rel: ".local/share/lamu/train-data/cookbooks.json", what: "BLUT's pre-0.4 installed cookbooks", unless: &["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR", "BLUT_COOKBOOKS_FILE"] },
+    DefaultCode { base: Base::Home, rel: ".local/share/lamu/python/trainer.py", what: "BLUT's installed trainer script", unless: &["BLUT_TRAINER_PY", "LAMU_TRAINER_PY"] },
+    DefaultCode { base: Base::Data, rel: "lamu/train-data/code", what: "BLUT's pre-0.4 code store", unless: &["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR", "BLUT_CODE_DIR"] },
+    DefaultCode { base: Base::Data, rel: "lamu/train-data/cookbooks.json", what: "BLUT's pre-0.4 installed cookbooks", unless: &["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR", "BLUT_COOKBOOKS_FILE"] },
     DefaultCode { base: Base::Data, rel: "blut/train-data/code", what: "BLUT's code store", unless: &["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR", "BLUT_CODE_DIR"] },
     DefaultCode { base: Base::Data, rel: "blut/train-data/cookbooks.json", what: "BLUT's installed cookbooks", unless: &["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR", "BLUT_COOKBOOKS_FILE"] },
     DefaultCode { base: Base::Cache, rel: "blut", what: "the directory BLUT writes and runs its containment script in", unless: &["BLUT_HOME", "BLUT_RUN_CONTAINED"] },
     DefaultCode { base: Base::Cache, rel: "blut/run_contained.sh", what: "BLUT's containment script", unless: &["BLUT_HOME", "BLUT_RUN_CONTAINED"] },
 ];
 
-/// The temporary directory a program uses while `TMPDIR` is not passed.
-/// TorchInductor keeps compiled kernels in a `torchinductor_<user>`
-/// directory there while `TORCHINDUCTOR_CACHE_DIR` is unset
-/// ([`inductor_cache`]). Like a `TMPDIR`, it may contain the workspace.
-const TMP: &str = "/tmp";
+/// The temporary directories a program falls back to: Python takes the
+/// first of `TMPDIR`, `TEMP` and `TMP` that is set and usable, then these
+/// in order (`tempfile.gettempdir`), and the engine `/tmp` while `TMPDIR`
+/// is unset. TorchInductor keeps compiled kernels in a
+/// `torchinductor_<user>` directory there while `TORCHINDUCTOR_CACHE_DIR`
+/// is unset ([`inductor_cache`], [`inductor_links`]). Each is checked
+/// whatever the variables say, since a variable naming a directory that is
+/// not usable leaves a program to these. Like a `TMPDIR`, one may contain
+/// the workspace.
+const SYSTEM_TEMPS: &[&str] = &["/tmp", "/var/tmp", "/usr/tmp"];
 
 /// Why blut-web refuses to start for the default places programs find code
-/// in ([`DEFAULT_CODE`], and [`TMP`] when `TMPDIR` is not passed, `tmpdir`
-/// false), for a workspace with the canonical root `root`: with each base
-/// directory as `base` gives it (`None` when it is unknown, or was refused
-/// already) and the variables `set` says are set. One line each.
+/// in ([`DEFAULT_CODE`], and the [`SYSTEM_TEMPS`] with their TorchInductor
+/// caches while `TORCHINDUCTOR_CACHE_DIR` is not passed), for a workspace
+/// with the canonical root `root`: with each base directory as `base`
+/// gives it (`None` when it is unknown, or was refused already) and the
+/// variables `set` says a program gets. One line each.
 fn default_code_refusals(
     root: &Path,
     base: &dyn Fn(Base) -> Option<PathBuf>,
     set: &dyn Fn(&str) -> bool,
-    tmpdir: bool,
 ) -> Vec<String> {
     let mut refused = Vec::new();
     let mut refuse = |path: &Path, what: &str, unless: &[&str], why: String| {
         let unset = match unless {
             [] => String::new(),
-            [one] => format!(", while {one} is unset"),
-            [rest @ .., last] => format!(", while {} and {last} are unset", rest.join(", ")),
+            [one] => format!(", while {one} is not passed"),
+            [rest @ .., last] => format!(", while {} and {last} are not passed", rest.join(", ")),
         };
         refused.push(format!("{}: {what}{unset}, and {why}", path.display()));
     };
@@ -1053,6 +1204,9 @@ fn default_code_refusals(
             contains(path, root).then(|| format!("{} contains the workspace", path.display()))
         })
     };
+    // A place two rows name (`~/.ssh` when `HOME` is the user database's
+    // home) is checked once.
+    let mut checked: Vec<PathBuf> = Vec::new();
     for code in DEFAULT_CODE {
         if code.unless.iter().any(|&name| set(name)) {
             continue;
@@ -1065,29 +1219,43 @@ fn default_code_refusals(
         } else {
             base.join(code.rel)
         };
+        if checked.contains(&path) {
+            continue;
+        }
+        checked.push(path.clone());
         if let Some(why) = check(&path, root) {
             refuse(&path, code.what, code.unless, why);
         }
     }
-    let tmp = Path::new(TMP);
-    if !tmpdir && leads_in(tmp, root) {
-        refuse(
-            tmp,
-            "the temporary directory while TMPDIR is not passed",
-            &[],
-            format!("{TMP} leads into the workspace"),
-        );
-    }
-    if !tmpdir
-        && !set("TORCHINDUCTOR_CACHE_DIR")
-        && let Some(cache) = inductor_cache(tmp, root)
-    {
-        refuse(
-            &cache,
-            "a TorchInductor cache",
-            &["TORCHINDUCTOR_CACHE_DIR"],
-            "the workspace lies in it".to_string(),
-        );
+    let inductor = !set("TORCHINDUCTOR_CACHE_DIR");
+    for tmp in SYSTEM_TEMPS.iter().map(Path::new) {
+        if leads_in(tmp, root) {
+            refuse(
+                tmp,
+                "a temporary directory programs fall back to",
+                &[],
+                format!("{} leads into the workspace", tmp.display()),
+            );
+        }
+        if !inductor {
+            continue;
+        }
+        if let Some(cache) = inductor_cache(tmp, root) {
+            refuse(
+                &cache,
+                "a TorchInductor cache",
+                &["TORCHINDUCTOR_CACHE_DIR"],
+                "the workspace lies in it".to_string(),
+            );
+        }
+        if let Some(why) = inductor_links(tmp, root) {
+            refuse(
+                tmp,
+                "a temporary directory programs fall back to",
+                &["TORCHINDUCTOR_CACHE_DIR"],
+                why,
+            );
+        }
     }
     refused
 }
@@ -1153,17 +1321,128 @@ fn per_process(step: &Path) -> bool {
 
 /// Whether finding `path`, which is absolute, passes through `root`, which
 /// must be canonical, at any step (see [`through`]): a step under `root` by
-/// name, or a step that is the directory `root` under another spelling
-/// ([`DirId`]). The walk goes down from `/`, so a step under the workspace
-/// by any spelling comes after the step that is its root.
+/// name, a step that is the directory `root` under another spelling
+/// ([`DirId`]), or a step at or under a mount point that shows a directory
+/// or file in the workspace elsewhere (a bind mount, [`mount_aliases`]).
+/// The walk goes down from `/`, so a step under the workspace by any
+/// spelling comes after the step that is its root or a mount of a part of
+/// it.
 ///
 /// When it does not, no change made in the workspace changes what `path`
 /// names: every directory and link on the way lies outside it.
-fn leads_in(path: &Path, root: &Path) -> bool {
+pub fn leads_in(path: &Path, root: &Path) -> bool {
     let id = DirId::of(root);
+    let aliases = mount_aliases(root);
     through(path, |step| {
-        step.starts_with(root) || id.as_ref().is_some_and(|id| id.is(step))
+        step.starts_with(root)
+            || id.as_ref().is_some_and(|id| id.is(step))
+            || aliases.iter().any(|alias| step.starts_with(alias))
     })
+}
+
+/// The mount table of this process's mount namespace, which the programs
+/// it starts share: `/proc/self/mountinfo` on Linux. Elsewhere none is read
+/// (an empty table), and a bind mount (a macOS `bindfs`, a Windows
+/// junction to a volume) is not told apart from any other directory.
+fn mount_table() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
+            format!(
+                "/proc/self/mountinfo: cannot be read ({e}), so a directory in the \
+                 workspace mounted elsewhere cannot be found; mount /proc"
+            )
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(String::new())
+    }
+}
+
+/// The mount points that show the workspace with the canonical root `root`,
+/// or a directory or file in it, elsewhere ([`aliases_in`]), from this
+/// process's mount table; none when that cannot be read
+/// ([`Launcher::new`] refuses to start then).
+fn mount_aliases(root: &Path) -> Vec<PathBuf> {
+    mount_table().map_or_else(|_| Vec::new(), |table| aliases_in(&table, root))
+}
+
+/// The mount points in the mount table `table` (`/proc/self/mountinfo`'s
+/// form) that show a part of the workspace with the canonical root `root`
+/// elsewhere: those of its file system's device whose root in that file
+/// system lies at or under the workspace's, mounted outside the workspace.
+/// The mount the workspace is found through is the last one with the
+/// longest mount point above `root`, as a later mount covers an earlier.
+fn aliases_in(table: &str, root: &Path) -> Vec<PathBuf> {
+    struct Mount {
+        device: String,
+        within: PathBuf,
+        at: PathBuf,
+    }
+    let mounts: Vec<Mount> = table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(2);
+            let device = fields.next()?.to_string();
+            let within = PathBuf::from(unescape(fields.next()?));
+            let at = PathBuf::from(unescape(fields.next()?));
+            Some(Mount { device, within, at })
+        })
+        .collect();
+    let Some(host) = mounts
+        .iter()
+        .filter(|mount| root.starts_with(&mount.at))
+        .max_by_key(|mount| mount.at.components().count())
+    else {
+        return Vec::new();
+    };
+    let Ok(rest) = root.strip_prefix(&host.at) else {
+        return Vec::new();
+    };
+    let workspace = host.within.join(rest);
+    mounts
+        .iter()
+        .filter(|mount| {
+            mount.device == host.device
+                && mount.within.starts_with(&workspace)
+                && !mount.at.starts_with(root)
+        })
+        .map(|mount| mount.at.clone())
+        .collect()
+}
+
+/// A path as `/proc/self/mountinfo` writes it, with a space, tab, newline
+/// or backslash as `\` and three octal digits, as it is.
+fn unescape(field: &str) -> OsString {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|digits| bytes[i] == b'\\' && digits.iter().all(|d| (b'0'..=b'7').contains(d)));
+        match octal {
+            Some(digits) => {
+                let value = digits.iter().fold(0u32, |n, d| n * 8 + u32::from(d - b'0'));
+                out.push(u8::try_from(value).unwrap_or(b'?'));
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        OsString::from_vec(out)
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(&out).into_owned())
+    }
 }
 
 /// Whether the workspace with the canonical root `root` lies in the
@@ -2378,10 +2657,25 @@ mod tests {
             );
             assert!(t.launcher_with(Some(&t.start), vars, None).is_ok());
         }
-        // A `HOME` that is set is the one a program takes.
+        // A `HOME` that is set is the one a program takes; but ssh still
+        // reads its configuration under the user database's home.
         let home = t.p("abs");
         let vars = [("HOME", home.as_str())];
-        assert!(t.launcher_with(Some(&t.start), &vars, Some(ws)).is_ok());
+        let why = t
+            .launcher_with(Some(&t.start), &vars, Some(ws))
+            .unwrap_err();
+        assert!(!why.contains("HOME: unset"), "{why}");
+        assert!(
+            why.starts_with(&format!(
+                "{}/.ssh: ssh's configuration (under the user database's home",
+                ws.display()
+            )),
+            "{why}"
+        );
+        assert!(
+            t.launcher_with(Some(&t.start), &vars, Some(&t.root.join("abs")))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2536,7 +2830,7 @@ mod tests {
         assert!(
             why.contains(&format!(
                 "{}: BLUT's default interpreter, while BLUT_TRAIN_PYTHON and \
-                 LAMU_TRAIN_PYTHON are unset, and {} leads into the workspace",
+                 LAMU_TRAIN_PYTHON are not passed, and {} leads into the workspace",
                 python.display(),
                 python.display()
             )),
@@ -2580,7 +2874,7 @@ mod tests {
         assert!(why.contains("BLUT's installed cookbooks, while"), "{why}");
         assert!(
             why.contains(&format!(
-                "{}: the XDG data directory, while XDG_DATA_HOME is unset, and {} \
+                "{}: the XDG data directory, while XDG_DATA_HOME is not passed, and {} \
                  contains the workspace",
                 home.join(".local/share").display(),
                 home.join(".local/share").display()
@@ -2595,7 +2889,7 @@ mod tests {
         let (ws, home) = under_home(&t, ".local/lib/python3.14/site-packages");
         let why = Launcher::new(&ws, Some(&t.start), &t.state, [], Some(&home)).unwrap_err();
         assert!(
-            why.contains("Python's user site, while PYTHONUSERBASE is unset"),
+            why.contains("Python's user site, while PYTHONUSERBASE is not passed"),
             "{why}"
         );
         // A workspace in the home directory, beside these, is the rule.
@@ -2657,8 +2951,8 @@ mod tests {
         let why = Launcher::new(tmp, Some(&t.start), &t.state, [], None).unwrap_err();
         assert!(
             why.contains(
-                "/tmp: the temporary directory while TMPDIR is not passed, and /tmp leads \
-                 into the workspace"
+                "/tmp: a temporary directory programs fall back to, and /tmp leads into \
+                 the workspace"
             ),
             "{why}"
         );
@@ -2672,7 +2966,7 @@ mod tests {
         assert_eq!(inductor_cache(tmp, Path::new("/tmp/elsewhere/ws")), None);
         let why = Launcher::new(&cache.join("ws"), Some(&t.start), &t.state, [], None).unwrap_err();
         assert!(
-            why.contains("a TorchInductor cache, while TORCHINDUCTOR_CACHE_DIR is unset"),
+            why.contains("a TorchInductor cache, while TORCHINDUCTOR_CACHE_DIR is not passed"),
             "{why}"
         );
         let elsewhere = t.p("abs/inductor");
@@ -2802,5 +3096,476 @@ mod tests {
                 launcher.notes()
             );
         }
+    }
+
+    /// The workspace under a second name, as in
+    /// `a_step_that_is_the_workspace_under_another_name_leads_into_it`: a
+    /// list entry, the start directory and a program are judged by identity
+    /// too, not by name. Before, `PYTHONPATH` and `LD_PRELOAD` through a
+    /// bind mount of the workspace were passed unchanged, a program started
+    /// there ran in the workspace, and `inside` said a `--cli` there was
+    /// outside it.
+    #[test]
+    fn a_list_entry_start_directory_or_program_in_the_workspace_by_another_name_is_in_it() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        let other = t.root.join("WS");
+        symlink(&t.ws, &other).unwrap();
+        exe(&t.ws.join("bin/blut"), "workspace");
+        let launch = |start: &Path, vars: &[(&str, String)]| {
+            let vars = vars.iter().map(|(name, value)| (os(name), os(value)));
+            Launcher::new(&other, Some(start), &t.state, vars, None).unwrap()
+        };
+        let launcher = launch(
+            &t.start,
+            &[
+                ("PATH", format!("{}:{}", t.p("ws/bin"), t.p("abs/bin"))),
+                ("PYTHONPATH", format!("{}:{}", t.p("ws/py"), t.p("abs/py"))),
+                (
+                    "LD_LIBRARY_PATH",
+                    format!("{}:{}", t.p("ws/lib"), t.p("abs/lib")),
+                ),
+                ("LD_PRELOAD", format!("{} libm.so.6", t.p("ws/lib/libx.so"))),
+                ("LD_AUDIT", t.p("ws/lib/libx.so")),
+            ],
+        );
+        assert_eq!(
+            launcher.changes(),
+            [
+                (os("PATH"), Some(os(t.p("abs/bin")))),
+                (os("PYTHONPATH"), Some(os(t.p("abs/py")))),
+                (os("LD_LIBRARY_PATH"), Some(os(t.p("abs/lib")))),
+                (os("LD_PRELOAD"), Some(os("libm.so.6"))),
+                (os("LD_AUDIT"), None),
+            ]
+        );
+        assert!(
+            launcher
+                .notes()
+                .iter()
+                .filter(|n| n.contains("dropped (in the workspace)"))
+                .count()
+                == 5,
+            "{:?}",
+            launcher.notes()
+        );
+        // Started in the workspace under its real name: programs run in the
+        // state dir, and a command line reaches none of them.
+        let launcher = launch(&t.ws, &[("BLUT_MODEL_GATE_CMD", "./gate.sh".into())]);
+        assert_eq!(launcher.dir(), t.state);
+        let cmd = launcher.command(Path::new("/bin/true")).unwrap();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(envs, [(OsStr::new("BLUT_MODEL_GATE_CMD"), None)]);
+        // A `--cli` there is inside it.
+        assert!(inside(&t.ws.join("bin/blut"), &other));
+        assert!(!inside(&t.root.join("abs/bin"), &other));
+    }
+
+    /// A code variable the launcher does not pass leaves a program to its
+    /// default place, which is then checked as if the variable were unset.
+    /// Before, the default was skipped whenever blut-web's own environment
+    /// had the variable, passed or not.
+    #[test]
+    fn a_code_variable_not_passed_leaves_its_default_place_held_to_the_rule() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        let home = t.root.join("home");
+        std::fs::create_dir_all(home.join(".cache")).unwrap();
+        symlink(t.ws.join("hf"), home.join(".cache/huggingface")).unwrap();
+        symlink(t.ws.join("triton"), home.join(".triton")).unwrap();
+        for (name, value, what) in [
+            ("HF_HOME", t.p("ws/hf"), "Hugging Face's home"),
+            ("TRITON_HOME", t.p("ws"), "Triton's cache"),
+        ] {
+            let why = with_home(&t, &t.ws, &home, &[(name, value.as_str())]).unwrap_err();
+            assert!(why.contains(what), "{name}: {why}");
+        }
+        // Named elsewhere, it is passed, and the default is not used.
+        let elsewhere = t.p("abs/hf");
+        let launcher = with_home(
+            &t,
+            &t.ws,
+            &home,
+            &[
+                ("HF_HOME", elsewhere.as_str()),
+                ("TRITON_HOME", elsewhere.as_str()),
+            ],
+        );
+        assert!(launcher.is_ok(), "{launcher:?}");
+        // TorchInductor's cache: a `TORCHINDUCTOR_CACHE_DIR` that is not
+        // passed leaves the workspace in the temporary directory's cache.
+        let cache = Path::new("/tmp/torchinductor_someone");
+        let inner = cache.join("ws/cache").display().to_string();
+        let why = Launcher::new(
+            &cache.join("ws"),
+            Some(&t.start),
+            &t.state,
+            [(os("TORCHINDUCTOR_CACHE_DIR"), os(&inner))],
+            None,
+        )
+        .unwrap_err();
+        assert!(why.contains("a TorchInductor cache"), "{why}");
+    }
+
+    /// Python's temporary directory is the first of `TMPDIR`, `TEMP` and
+    /// `TMP` that is set, and TorchInductor keeps compiled kernels in a
+    /// `torchinductor_<user>` directory there. Before, `TEMP` and `TMP`
+    /// were passed as they were, and a cache in the temporary directory
+    /// that is a link into the workspace was not seen.
+    #[test]
+    fn every_temporary_directory_and_its_torchinductor_caches_are_held_to_the_rule() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(t.one(name, t.p("ws/tmp")), Some(None), "{name}");
+            assert_eq!(t.one(name, "/proc/self/cwd/tmp"), Some(None), "{name}");
+            assert_eq!(t.one(name, t.p("abs/tmp")), None, "{name}");
+            assert_eq!(t.one(name, "tmp"), set(t.start.join("tmp")), "{name}");
+        }
+        // A temporary directory that holds a TorchInductor cache leading
+        // into the workspace, or one the workspace lies in.
+        let tmp = t.root.join("abs/tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        symlink(t.ws.join("kernels"), tmp.join("torchinductor_someone")).unwrap();
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(t.one(name, tmp.display().to_string()), Some(None), "{name}");
+        }
+        std::fs::create_dir_all(t.root.join("torchinductor_u/ws")).unwrap();
+        let ws = t.root.join("torchinductor_u/ws");
+        for name in ["TEMP", "TMP"] {
+            let launcher = Launcher::new(
+                &ws,
+                Some(&t.start),
+                &t.state,
+                [(os(name), os(&t.root))],
+                None,
+            )
+            .unwrap();
+            assert_eq!(launcher.changes(), [(os(name), None)], "{name}");
+        }
+    }
+
+    /// The pre-0.4 data root is under the XDG data directory, as the engine
+    /// takes it (`lamu/train-data`), not under the home directory. Before,
+    /// it was checked only under `~/.local/share`.
+    #[test]
+    fn the_pre_0_4_code_store_is_checked_where_the_engine_finds_it() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        let home = t.root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let xdg = t.root.join("abs/xdg");
+        std::fs::create_dir_all(xdg.join("lamu")).unwrap();
+        symlink(t.ws.join("td"), xdg.join("lamu/train-data")).unwrap();
+        let data = xdg.display().to_string();
+        let why = with_home(&t, &t.ws, &home, &[("XDG_DATA_HOME", data.as_str())]).unwrap_err();
+        assert!(why.contains("BLUT's pre-0.4 code store"), "{why}");
+        assert!(why.contains("BLUT's pre-0.4 installed cookbooks"), "{why}");
+    }
+
+    /// The files BLUT runs from its default places, not only the
+    /// directories: a venv's interpreter is a link, and a link there into
+    /// the workspace runs the workspace's file.
+    #[test]
+    fn a_file_blut_runs_from_a_default_place_that_links_into_the_workspace_is_refused() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        let home = t.root.join("home");
+        for dir in [
+            ".local/share/lamu/train-venv/bin",
+            ".local/share/lamu/python",
+            "llama.cpp",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        exe(&t.ws.join("python"), "workspace");
+        symlink(
+            t.ws.join("python"),
+            home.join(".local/share/lamu/train-venv/bin/python"),
+        )
+        .unwrap();
+        symlink(
+            t.ws.join("trainer.py"),
+            home.join(".local/share/lamu/python/trainer.py"),
+        )
+        .unwrap();
+        symlink(t.ws.join("build"), home.join("llama.cpp/build")).unwrap();
+        let why = with_home(&t, &t.ws, &home, &[]).unwrap_err();
+        for what in [
+            "BLUT's managed venv's interpreter",
+            "BLUT's installed trainer script",
+            "the llama.cpp tools BLUT runs",
+        ] {
+            assert!(why.contains(what), "{what}: {why}");
+        }
+        // `BLUT_LLAMACPP_DIR`'s tools.
+        let llama = t.root.join("abs/llama");
+        std::fs::create_dir_all(&llama).unwrap();
+        symlink(t.ws.join("build"), llama.join("build")).unwrap();
+        let value = llama.display().to_string();
+        let why = t
+            .launcher_in(Some(&t.start), &[("BLUT_LLAMACPP_DIR", value.as_str())])
+            .unwrap_err();
+        assert!(
+            why.starts_with(&format!(
+                "BLUT_LLAMACPP_DIR: {value}/build/bin leads into the workspace"
+            )),
+            "{why}"
+        );
+    }
+
+    /// OpenSSH reads `~/.ssh` under the user database's home directory,
+    /// whatever `HOME` says. Before, only `$HOME/.ssh` was checked.
+    #[test]
+    fn ssh_configuration_is_checked_under_the_user_databases_home() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        let account = t.root.join("account");
+        std::fs::create_dir_all(&account).unwrap();
+        symlink(t.ws.join("ssh"), account.join(".ssh")).unwrap();
+        let home = t.p("abs");
+        let why = t
+            .launcher_with(Some(&t.start), &[("HOME", home.as_str())], Some(&account))
+            .unwrap_err();
+        assert!(why.contains("ssh's configuration"), "{why}");
+        // Elsewhere, it is the rule.
+        let account = t.root.join("abs");
+        assert!(
+            t.launcher_with(Some(&t.start), &[("HOME", home.as_str())], Some(&account))
+                .is_ok()
+        );
+    }
+
+    /// Variables the stack BLUT runs reads code or commands from, named:
+    /// a compiler Triton or TorchInductor runs, Git's configuration from
+    /// the environment, Triton's tools and override kernels, kubectl's
+    /// configuration.
+    #[test]
+    fn compilers_git_configuration_triton_tools_and_kubeconfig_are_named() {
+        let t = tree();
+        for name in [
+            "CC",
+            "CXX",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_12",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            assert_eq!(kind_of(name), Some(Kind::CommandLine), "{name}");
+        }
+        for name in [
+            "TRITON_PTXAS_PATH",
+            "TRITON_LIBCUDA_PATH",
+            "TRITON_OVERRIDE_DIR",
+        ] {
+            assert_eq!(kind_of(name), Some(Kind::Code), "{name}");
+            assert_eq!(t.one(name, t.p("ws/bin/ptxas")), Some(None), "{name}");
+        }
+        assert_eq!(kind_of("KUBECONFIG"), Some(Kind::SearchList));
+        std::fs::write(t.root.join("abs/kube.json"), "{}").unwrap();
+        assert_eq!(
+            t.one(
+                "KUBECONFIG",
+                format!("{}:{}", t.p("ws/kube.json"), t.p("abs/kube.json"))
+            ),
+            set(t.p("abs/kube.json"))
+        );
+        // A run, in the workspace, gets no compiler and no Git
+        // configuration from the environment.
+        let launcher = t.launcher(&[
+            ("CC", "./cc"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.sshCommand"),
+            ("GIT_CONFIG_VALUE_0", "./ssh"),
+        ]);
+        let cmd = launcher.command_in(Path::new("/bin/true"), &t.ws).unwrap();
+        let mut removed: Vec<_> = cmd.get_envs().collect();
+        removed.sort();
+        assert_eq!(
+            removed,
+            [
+                (OsStr::new("CC"), None),
+                (OsStr::new("GIT_CONFIG_COUNT"), None),
+                (OsStr::new("GIT_CONFIG_KEY_0"), None),
+                (OsStr::new("GIT_CONFIG_VALUE_0"), None),
+            ]
+        );
+    }
+
+    /// `contains` judges by identity: a directory that holds the workspace
+    /// under a spelling no name test sees (`x/../a` for `a`) contains it.
+    #[test]
+    fn a_directory_that_holds_the_workspace_under_another_spelling_contains_it() {
+        let t = tree();
+        std::fs::create_dir_all(t.root.join("x")).unwrap();
+        std::fs::create_dir_all(t.root.join("a/ws")).unwrap();
+        let spelled = t.root.join("x/../a/ws");
+        assert!(contains(&t.root.join("a"), &spelled));
+        assert!(!contains(&t.root.join("abs"), &spelled));
+        let a = t.p("a");
+        let why = Launcher::new(
+            &spelled,
+            Some(&t.start),
+            &t.state,
+            [(os("XDG_CONFIG_HOME"), os(&a))],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            why.starts_with(&format!("XDG_CONFIG_HOME: {a} contains the workspace")),
+            "{why}"
+        );
+        let removed = Launcher::new(
+            &spelled,
+            Some(&t.start),
+            &t.state,
+            [(os("VIRTUAL_ENV"), os(&a))],
+            None,
+        )
+        .unwrap();
+        assert_eq!(removed.changes(), [(os("VIRTUAL_ENV"), None)]);
+    }
+
+    /// The mount points that show a part of the workspace elsewhere, read
+    /// from a mount table: a bind mount of a directory or file in it, on
+    /// the workspace's device; not one of another device, of a directory
+    /// beside it, or inside the workspace itself. A path is written with
+    /// octal escapes, and a later mount over the same point covers an
+    /// earlier one.
+    #[test]
+    fn a_mount_that_shows_a_part_of_the_workspace_elsewhere_is_an_alias() {
+        let table = "\
+22 1 259:2 / / rw - ext4 /dev/root rw
+30 22 259:3 / /srv rw - xfs /dev/data rw
+31 30 259:3 /my\\040work/ws/venv /opt/venv rw - xfs /dev/data rw
+32 30 259:3 /my\\040work/ws/bin/python /usr/local/bin/python rw - xfs /dev/data rw
+33 30 259:3 /my\\040work/other /opt/other rw - xfs /dev/data rw
+34 30 259:4 /my\\040work/ws/venv /opt/elsewhere rw - xfs /dev/more rw
+35 30 259:3 /my\\040work/ws/py /srv/my\\040work/ws/lib rw - xfs /dev/data rw
+36 30 259:3 /my\\040work/ws /mnt/whole rw - xfs /dev/data rw
+37 30 259:3 /my\\040work/wsx /opt/wsx rw - xfs /dev/data rw
+";
+        let root = Path::new("/srv/my work/ws");
+        assert_eq!(
+            aliases_in(table, root),
+            [
+                PathBuf::from("/opt/venv"),
+                PathBuf::from("/usr/local/bin/python"),
+                PathBuf::from("/mnt/whole"),
+            ]
+        );
+        // A workspace on the root file system: nothing of its device shows
+        // a part of it elsewhere.
+        assert!(aliases_in(table, Path::new("/home/u/ws")).is_empty());
+        assert_eq!(unescape("a\\040b\\134c\\011"), OsString::from("a b\\c\t"));
+        assert_eq!(unescape("\\04"), OsString::from("\\04"));
+        assert!(aliases_in("", root).is_empty());
+    }
+
+    /// The TorchInductor caches in a temporary directory: each user's, and
+    /// a link there that leads into the workspace, or through /proc, or a
+    /// cache that contains the workspace, is a reason; a directory that
+    /// cannot be listed is one too, one that does not exist is none.
+    #[test]
+    fn a_torchinductor_cache_in_a_temporary_directory_that_links_into_the_workspace_is_found() {
+        let t = tree();
+        let tmp = t.root.join("abs/tmp");
+        std::fs::create_dir_all(tmp.join("torchinductor_mine")).unwrap();
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        assert_eq!(inductor_links(&tmp, &t.ws), None);
+        assert_eq!(inductor_links(&t.root.join("abs/none"), &t.ws), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            symlink(&t.ws, tmp.join("unrelated")).unwrap();
+            assert_eq!(inductor_links(&tmp, &t.ws), None);
+            symlink(t.ws.join("kernels"), tmp.join("TorchInductor_someone")).unwrap();
+            let why = inductor_links(&tmp, &t.ws).unwrap();
+            assert!(
+                why.contains("TorchInductor_someone leads into the workspace"),
+                "{why}"
+            );
+            std::fs::remove_file(tmp.join("TorchInductor_someone")).unwrap();
+            symlink("/proc/self/cwd", tmp.join("torchinductor_x")).unwrap();
+            let why = inductor_links(&tmp, &t.ws).unwrap();
+            assert!(why.contains("passes through /proc"), "{why}");
+            std::fs::remove_file(tmp.join("torchinductor_x")).unwrap();
+            symlink(&t.root, tmp.join("torchinductor_y")).unwrap();
+            let why = inductor_links(&tmp, &t.ws).unwrap();
+            assert!(
+                why.contains("torchinductor_y contains the workspace"),
+                "{why}"
+            );
+            std::fs::remove_file(tmp.join("torchinductor_y")).unwrap();
+            assert_eq!(inductor_links(&tmp, &t.ws), None);
+            // Unlistable: a reason, unless this runs as root.
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o300)).unwrap();
+            let unlistable = inductor_links(&tmp, &t.ws);
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if std::fs::read_dir("/root").is_err() {
+                assert!(unlistable.unwrap().contains("cannot be listed"));
+            }
+        }
+    }
+
+    /// A bind mount of a directory in the workspace, in a mount namespace
+    /// of its own: a program, list entry, start directory or code
+    /// directory through it leads into the workspace. It needs
+    /// `unshare -Urm`, so it is run by hand:
+    /// `unshare -Urm <test binary> --ignored --exact
+    /// program::tests::a_directory_in_the_workspace_mounted_elsewhere_leads_into_it`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a mount namespace: run under `unshare -Urm`"]
+    fn a_directory_in_the_workspace_mounted_elsewhere_leads_into_it() {
+        let t = tree();
+        std::fs::create_dir_all(t.ws.join("venv/bin")).unwrap();
+        std::fs::write(t.ws.join("venv/bin/python"), b"").unwrap();
+        for alias in ["alias", "alias-start", "alias-ws"] {
+            std::fs::create_dir_all(t.root.join(alias)).unwrap();
+        }
+        let bind = |from: &Path, to: &Path| {
+            // The test's own tool, not a program blut-web runs.
+            const MOUNT: &str = "mount";
+            let ran = std::process::Command::new(MOUNT)
+                .arg("--bind")
+                .arg(from)
+                .arg(to)
+                .status()
+                .unwrap();
+            assert!(ran.success(), "mount --bind: run this under `unshare -Urm`");
+        };
+        bind(&t.ws.join("venv"), &t.root.join("alias"));
+        bind(&t.ws.join("bin"), &t.root.join("alias-start"));
+        bind(&t.ws, &t.root.join("alias-ws"));
+        let alias = t.p("alias");
+        assert!(leads_in(&t.root.join("alias/bin/python"), &t.ws));
+        assert!(!leads_in(&t.root.join("abs/bin"), &t.ws));
+        assert!(inside(&t.root.join("alias/bin/python"), &t.ws));
+        assert!(inside(&t.root.join("alias-ws/bin"), &t.ws));
+        let python = format!("{alias}/bin/python");
+        let why = t
+            .launcher_in(Some(&t.start), &[("BLUT_TRAIN_PYTHON", &python)])
+            .unwrap_err();
+        assert!(why.contains("leads into the workspace"), "{why}");
+        let launcher = t.launcher(&[
+            ("PYTHONPATH", &format!("{alias}/bin:{}", t.p("abs/py"))),
+            ("LD_PRELOAD", &format!("{alias}/bin/python")),
+            ("VIRTUAL_ENV", &alias),
+        ]);
+        assert_eq!(
+            launcher.changes(),
+            [
+                (os("PYTHONPATH"), Some(os(t.p("abs/py")))),
+                (os("LD_PRELOAD"), None),
+                (os("VIRTUAL_ENV"), None),
+            ]
+        );
+        // Started in a mounted directory of the workspace: programs run in
+        // the state dir instead.
+        let started = t
+            .launcher_in(Some(&t.root.join("alias-start")), &[])
+            .unwrap();
+        assert_eq!(started.dir(), t.state);
     }
 }

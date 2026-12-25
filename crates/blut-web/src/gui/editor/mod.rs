@@ -38,19 +38,25 @@
 //! parsed, checked, edited and rendered in process, on the blocking pool. A
 //! request's body is read first, as bytes and at most `BODY_LIMIT` of them
 //! (twice a file and 64 KiB), in one of [`slots::CONCURRENT_INTAKE`] intake
-//! slots and within [`slots::BODY_TIMEOUT`] (408 after), so slow clients
-//! hold a few bodies at most and no other slot. Nothing in it is parsed, and
-//! no workspace file is read, until the request holds its slot: a request
-//! that finds none free is refused (503) then, having cost no more than its
-//! body. Parsing can cost many times the body (a `serde_json` value of
-//! nested arrays takes about 60 times their text), so it is work that only
-//! a slot may do, and a slot's parse is bounded by the body: about 60 times
-//! `BODY_LIMIT` at the most. What is only passed on is never parsed: an
-//! `apply`'s edits are counted and measured as the text sent before any is
-//! parsed, and a script's `args` go to `blut-dsl` as sent.
+//! slots, at most [`slots::INTAKE_PER_PRINCIPAL`] of them one token's,
+//! within [`slots::BODY_TIMEOUT`] and, after [`slots::BODY_GRACE`], at no
+//! less than [`slots::BODY_RATE`] (408 otherwise), so slow clients hold a
+//! few bodies at most and no other slot, and no one client holds them all.
+//! Nothing in it is parsed, and no workspace file is read, until the
+//! request holds its slot: a request that finds none free is refused (503)
+//! then, having cost no more than its body. Parsing can cost many times the
+//! text parsed (a `serde_json` value of nested objects takes about 120
+//! times their text, of nested arrays about 60), so it is work that only a
+//! slot may do, and a slot's parse is bounded by the limits on what it
+//! parses: a buffer of at most [`MAX_FILE_BYTES`] and edits of at most
+//! [`ops::MAX_EDIT_BYTES`], about 270 MiB as values at the most. What is
+//! only passed on is never parsed: an `apply`'s edits are counted and
+//! measured as the text sent before any is parsed, and moved into the plan
+//! once they are, and a script's `args` go to `blut-dsl` as sent.
 
 use std::ffi::OsString;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -85,16 +91,22 @@ const BODY_LIMIT: usize = 2 * MAX_FILE_BYTES + 64 * 1024;
 /// Read the request body as bytes, refusing (as an [`ApiError`]) a body
 /// that is not `application/json` or is over `limit` bytes (the editor's
 /// routes pass [`BODY_LIMIT`]). The body is read in an intake slot
-/// ([`slots::Capacity::intake`], 503 when none is free) and within
-/// [`slots::Capacity::body_timeout`] (408 after), so a flood of slow bodies
-/// holds no more than a few of them, and a stalled one holds its slot that
-/// long at most. Nothing in it is parsed: a route takes its slot next, then
-/// calls [`parse_body`]. The ComfyUI routes read their bodies here too.
+/// ([`slots::Capacity::take_intake`], 503 when none is free or the
+/// request's principal holds its share), within
+/// [`slots::Capacity::body_timeout`] and, after
+/// [`slots::Capacity::body_grace`], at no less than
+/// [`slots::Capacity::body_rate`] (408 otherwise), so a flood of slow
+/// bodies holds no more than a few of them, a stalled one holds its slot
+/// for the grace period at most, and no one client holds every slot.
+/// Nothing in it is parsed: a route takes its slot next, then calls
+/// [`parse_body`]. The ComfyUI routes read their bodies here too.
 pub(in crate::gui) async fn read_body(
     gui: &GuiState,
     request: Request,
     limit: usize,
 ) -> Result<Bytes, ApiError> {
+    use axum::body::HttpBody as _;
+    use http_body_util::BodyExt as _;
     let is_json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -107,34 +119,79 @@ pub(in crate::gui) async fn read_body(
             "send the request body as application/json",
         ));
     }
-    let _intake = gui.editor.intake.take()?;
-    let timeout = gui.editor.body_timeout;
-    let read = tokio::time::timeout(timeout, axum::body::to_bytes(request.into_body(), limit))
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::REQUEST_TIMEOUT,
-                format!(
-                    "the request body did not arrive within {} ms",
-                    timeout.as_millis()
-                ),
-            )
-        })?;
-    read.map_err(|e| {
-        let inner = e.into_inner();
-        if inner
-            .downcast_ref::<http_body_util::LengthLimitError>()
-            .is_some()
-        {
-            ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("the request body is over {limit} bytes"),
-            )
-        } else {
+    let principal = request
+        .extensions()
+        .get::<GuiPrincipal>()
+        .map(|admitted| admitted.0.token_id.clone());
+    let _intake = gui.editor.take_intake(principal.as_deref())?;
+    let over = || {
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the request body is over {limit} bytes"),
+        )
+    };
+    let mut body = request.into_body();
+    if body.size_hint().lower() > limit as u64 {
+        return Err(over());
+    }
+    let capacity = &gui.editor;
+    let started = tokio::time::Instant::now();
+    let end = started + capacity.body_timeout;
+    let mut frames: Vec<Bytes> = Vec::new();
+    let mut received = 0usize;
+    loop {
+        // By the grace period and a second for each `body_rate` bytes
+        // received, more must have come.
+        let paced = started
+            + capacity.body_grace
+            + Duration::from_secs_f64(received as f64 / capacity.body_rate.max(1) as f64);
+        let deadline = paced.min(end);
+        let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) if deadline == end => {
+                return Err(ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    format!(
+                        "the request body did not arrive within {} ms",
+                        capacity.body_timeout.as_millis()
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    format!(
+                        "the request body arrived at under {} bytes a second after its first {} ms",
+                        capacity.body_rate,
+                        capacity.body_grace.as_millis()
+                    ),
+                ));
+            }
+        };
+        let frame = frame.map_err(|e| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
-                format!("could not read the request body: {inner}"),
+                format!("could not read the request body: {e}"),
             )
+        })?;
+        if let Ok(data) = frame.into_data() {
+            received += data.len();
+            if received > limit {
+                return Err(over());
+            }
+            frames.push(data);
+        }
+    }
+    Ok(match frames.len() {
+        0 => Bytes::new(),
+        1 => frames.swap_remove(0),
+        _ => {
+            let mut whole = Vec::with_capacity(received);
+            for frame in frames {
+                whole.extend_from_slice(&frame);
+            }
+            Bytes::from(whole)
         }
     })
 }
@@ -637,7 +694,7 @@ pub(crate) async fn apply(
         })?;
         let canonical = is_canonical_text(&spec, &text);
         drop(text);
-        let edited = ops::apply(spec, &edits).map_err(|d| {
+        let edited = ops::apply(spec, edits).map_err(|d| {
             ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "the edit was refused")
                 .with_diagnostics(d)
         })?;
@@ -776,7 +833,7 @@ pub(crate) struct StarRequest<'a> {
     /// The script's `build(args)` argument, a JSON object of at most
     /// [`MAX_ARGS_BYTES`]. Default `{}`. Kept as the JSON text sent,
     /// borrowed from the body, and handed to `blut-dsl` as it is: parsed
-    /// here, a value of nested arrays would take about 60 times its text.
+    /// here, a value of nested objects would take about 120 times its text.
     #[serde(default, borrow)]
     args: Option<&'a RawValue>,
 }

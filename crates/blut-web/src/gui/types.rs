@@ -278,7 +278,10 @@ impl std::fmt::Write for Kept {
             rest = &rest[end..];
             self.head_closed = !rest.is_empty();
         }
-        self.tail.extend(rest.bytes());
+        // Only the last `half` bytes of this piece can be kept: a piece is
+        // often the whole message, as large as the text it quotes.
+        let keep = rest.len().saturating_sub(self.half);
+        self.tail.extend(&rest.as_bytes()[keep..]);
         let excess = self.tail.len().saturating_sub(self.half);
         self.tail.drain(..excess);
         Ok(())

@@ -302,6 +302,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "include_dir",
+ "nix",
  "proc-macro2",
  "serde",
  "serde_json",
