@@ -848,6 +848,18 @@ shares. So a 0.4.0-alpha.1 sidecar must not run against stores a current
 Whether a later release breaks the old readers on purpose is owner decision
 O15 (§13.2).
 
+Status lines say it themselves (G16). The status writer
+(`framework::status::spawn_status_writer_checked`, and `jobs::append_status`)
+stamps every line it writes while the job's custody is not Open
+(`effective` over its record and log; a record or log that cannot be read,
+or no record, is not Open) with `"data_class":"restricted"`. It reads the
+custody again at each lifecycle line, and at a step line once 500 ms have
+passed, so a runtime tightening reaches the next line. A blut-notify
+0.4.0-alpha.1 keeps such a line on the box; an Open job's lines carry no
+stamp, and every current reader already withholds a job that is not Open.
+Ledger lines (the experiment ledger's verdict and champion lines) carry no
+such stamp: those still need the upgrade above (O15).
+
 `sla.jsonl` keeps older readers silent the same way. `sla::judge_breaches`
 writes every breach as `data_class: Restricted`, and marks one whose job the
 predicate admits with `admitted: true`. blut-notify 0.4.0-alpha.1 acts on
@@ -912,7 +924,22 @@ One writer fills them, `custody::schema::mirror`, one transaction per record.
 (§4.1, §9); ingest and `blut lineage reindex` call it again from the job
 directories, and the rows mirror `custody.json` after a job directory is
 pruned. The index holds one record per job: a row with another record digest
-is refused.
+is refused. A mirror never loosens (G13): a row that holds the job
+restricted stays so, whatever `effective` the writer read, so an ingest or a
+reindex that read the log before a sweep revoked the job cannot write its
+stale Open over the revocation. Only the owner's act opens it
+(`blut export attest`, `blut export rejudge`, which set the word
+themselves).
+
+`blut queue prune-jobs` mirrors each job's custody before it removes the
+directory (`custody::record::mirror_before_prune`, G13): the record, the
+custody inputs, and an `effective` that is Open only when the predicate
+allows the job then, with its directory. Anything the predicate withholds it
+for, the mirror holds restricted from then on (and pending, when it held it
+Open). A directory without a record, or with one the index holds another of,
+leaves the mirror restricted. A mirror it cannot write keeps the directory
+(`unchecked`, `custody: …`), and when it stopped holding a job Open, the
+prune makes the validation stale and runs a quick sweep (§9).
 
 - A read's `kind` is its kind (`path`, `write`, `record`, `run`, `hash`,
   `model`, `url`). A write target's value is its ancestor joined with the
@@ -939,8 +966,13 @@ The sweep (§9) writes this file last, by atomic rename. It holds:
   none: an open that writes nothing (a read-only open makes one, a
   read-write close removes it) leaves the validation fresh (R2.12);
 - the Open jobs it covered, sorted (`jobs`): a sidecar admits only these;
-- the time (`validated_unix`), under `"schema":"blut.custody-validated/v2"`.
-  A v1 file is stale.
+- the time (`validated_unix`), under
+  `"schema":"blut.custody-validated/v2+judge<N>"`, where `<N>` is the judge
+  floor (`MIN_ACCEPTED_JUDGE`) it judged under. A file under any other
+  schema is stale: one written before a binary raised the floor, a v1 file,
+  and a `v2` one that names no floor. The sidecars hold every job then, and
+  the next sweep is full, so a job resting on a record that fell below the
+  floor is re-judged before any sidecar admits it (G15).
 
 ## 6. The allow predicate
 
@@ -993,7 +1025,9 @@ row names a record or a pin (D6). Otherwise the registry counts as empty.
    Open lies at or inside one. This is one merge walk over sorted paths. The
    reads the runtime additions name (`custody-inputs.d/`, or the index's
    `custody_inputs` once the directory is pruned) are held to the same; a
-   runtime addition that cannot be read withholds the job. A runtime
+   runtime addition that cannot be read withholds the job, and so does a
+   pruned job whose runtime additions the index never mirrored (an ingest
+   that failed, a killed run pruned before one; G14, AL-P13). A runtime
    addition records no grants, so each path it read must also be covered now
    by a grant the launch judge would find (§3.4): the job's own directory or
    an Open job's, an allowed record at it or an allowed directory record
@@ -1037,6 +1071,18 @@ content-open.
 
 A hash that no authority knows is neither (D9 reversed).
 
+**A file digest (AL-W4).** The SHA-256 a scan recorded of a file of one or
+more artifacts (`artifact_digests`), and no producer's content id, is
+judged by those artifacts: it is content-open only when every content id
+holding it is name-open, and withheld with any one that is not. The bytes of
+a withheld job's output, copied anywhere, are withheld with it.
+`ExportBoundary::knows_hash` tells a hash some store knows (an artifact, an
+edge, such a file, a record's or a binding's bytes, a model) from one none
+does: a remote GUI's workspace answer is served with a file digest only when
+the boundary allows it or no store knows it (a file made in the workspace),
+and only the digest of the route's own `FileVersion` (`/answer/version`) is
+asked that way; an object of its shape anywhere else is judged as written.
+
 The registry part of these judgements works as follows:
 
 - Restricted metadata makes a record restricted whole.
@@ -1061,7 +1107,17 @@ The registry part of these judgements works as follows:
   from the tenant and the current metadata; the stored clinical bit is not
   trusted alone;
 - no restricted record lies inside or around it (`restricted_near`);
-- it is not in the directory of a job that is not Open;
+- it is not in the directory of a job that is not Open, under any spelling
+  the jobs root has had: the stores' own, given and canonical; each
+  `paths::jobs_dir_spellings` names (`$BLUT_TRAIN_JOBS_DIR`,
+  `$LAMU_TRAIN_JOBS_DIR`, `$BLUT_TRAIN_DATA_DIR/train-jobs`,
+  `$LAMU_TRAIN_DATA_DIR/train-jobs`, and `blut/train-jobs` and the pre-0.4
+  `lamu/train-jobs` under the data directory and `~/.local/share`), given
+  and canonical; and any folder named `train-jobs` followed by a job id. A
+  record registered before the jobs root moved still names its job
+  (allowlist audit, 2026-12-24); a grant names only the stores' own root.
+  A read at or around a spelling of the root reads the job directories in
+  that spelling only;
 - every content id holding its bytes is name-open.
 
 A record withheld for what it is (its metadata, its bytes or a binding of
@@ -1378,6 +1434,12 @@ the sweep from the sidecar, as below. The `custody` word marker is ignored.
 - after a runtime gate tightens a job (`RunCustody::tighten`, or a restricted
   resume), quick, so what rests on the job is re-judged; the validation is
   made stale first, so the sidecars hold until a sweep completes;
+- after `blut export rejudge` finds a job Restricted that the record, its
+  log or the mirror held Open (G15): `custody::attest::rejudge` makes the
+  validation stale as a runtime tightening does, and the command then runs
+  a quick sweep;
+- after `blut queue prune-jobs` stopped the mirror holding a job Open (§5.6),
+  the same way;
 - on `blut lineage reindex` and `blut export sweep`;
 - from a held sidecar, which may run `blut export sweep --quick` at most once
   per poll interval (O14). A sweep that cannot start, exits with an error
@@ -1405,7 +1467,8 @@ Each run of the sweep:
    - by the reads their runtime additions name, which `custody_reads` does
      not hold: read from each job directory's `custody-inputs.d/`, or from
      the index's `custody_inputs` once it is pruned. A job whose runtime
-     additions cannot be read is re-judged, and so revoked (§6.2). A changed
+     additions cannot be read, or a pruned one whose runtime additions the
+     index never mirrored (G14), is re-judged, and so revoked (§6.2). A changed
      URL prefix reaches every job that read a URL at runtime, since no
      grant names one;
    - through the records a change re-judges: those at, inside or around a
@@ -1422,8 +1485,10 @@ Each run of the sweep:
      mirrored, cannot be checked: the job is revoked;
    - through every job revoked, every job the mirror holds Open whose log a
      runtime gate tightened, and every job `custody_pending` holds: the jobs
-     granted or reading it (at launch or at runtime), its outputs, and the
-     records in its directory;
+     granted or reading it (at launch or at runtime), the jobs that read a
+     path at, inside or around its directory under any spelling of the jobs
+     root (at launch or at runtime, AL-P12: a runtime read records no grant
+     naming the job), its outputs, and the records in its directory;
    - every Open job the last validation did not cover (launched since);
    - by environment: a name added to `judged_env` reaches every Open job
      whose stage environment (`base.env_names`) held it. A job directory

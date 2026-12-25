@@ -763,7 +763,8 @@ impl ExportBoundary<'_> {
     }
 
     /// Why `path` is at, inside or around the directory of a job that is
-    /// not Open, other than `job`, if it is.
+    /// not Open, other than `job`, if it is: a directory under any spelling
+    /// the jobs root has had ([`job_of`](Self::job_of)).
     fn job_dirs_fail(&self, path: &Path, job: Option<&str>) -> Result<Option<Withholding>> {
         let check = |other: &str| -> Result<Option<Withholding>> {
             if Some(other) == job || self.job_allowed(other)? {
@@ -775,20 +776,20 @@ impl ExportBoundary<'_> {
                 format!("the directory of the withheld job {other}"),
             )))
         };
-        if let Some(owner) = self.owning_job(path) {
+        if let Some(owner) = self.job_of(path) {
             return check(&owner);
         }
-        if self.jobs_dir.starts_with(path) || self.jobs_dir_given.starts_with(path) {
-            for other in self.job_dirs()? {
-                if let Some(reason) = check(&other)? {
-                    return Ok(Some(reason));
-                }
+        for other in self.job_dirs_around(path)? {
+            if let Some(reason) = check(&other)? {
+                return Ok(Some(reason));
             }
         }
         Ok(None)
     }
 
-    /// The job whose directory `path` is in (not the jobs root itself).
+    /// The job whose directory `path` is in (not the jobs root itself),
+    /// under the jobs root as the stores name it, given or canonical: the
+    /// directory a grant names.
     pub(super) fn owning_job(&self, path: &Path) -> Option<String> {
         let rel = path
             .strip_prefix(&self.jobs_dir)
@@ -800,13 +801,85 @@ impl ExportBoundary<'_> {
         }
     }
 
-    /// The names of the directories in the job directories, read once.
-    fn job_dirs(&self) -> Result<Vec<String>> {
-        if let Some(dirs) = &self.memo.borrow().job_dirs {
+    /// Every spelling of the jobs root: the stores' own, given and
+    /// canonical, then each the root has had on this host.
+    fn job_roots(&self) -> impl Iterator<Item = &PathBuf> + '_ {
+        [&self.jobs_dir, &self.jobs_dir_given]
+            .into_iter()
+            .chain(&self.old_job_roots)
+    }
+
+    /// The job whose directory `path` is in, and the rest of `path` inside
+    /// it, under any spelling the jobs root has had ([`job_roots`]), or, by
+    /// its shape, under any folder named `train-jobs`: a path recorded
+    /// before the jobs root moved still names its job (§6.4). What lies
+    /// there is withheld with that job; a grant names only
+    /// [`owning_job`](Self::owning_job)'s.
+    ///
+    /// [`job_roots`]: Self::job_roots
+    fn job_and_rest(&self, path: &Path) -> Option<(String, PathBuf)> {
+        use std::path::Component;
+        for root in self.job_roots() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let mut parts = rel.components();
+                if let Some(Component::Normal(job)) = parts.next() {
+                    return Some((job.to_string_lossy().into_owned(), parts.as_path().into()));
+                }
+            }
+        }
+        let parts: Vec<Component<'_>> = path.components().collect();
+        parts
+            .windows(2)
+            .enumerate()
+            .find_map(|(at, pair)| match pair {
+                [Component::Normal(folder), Component::Normal(job)]
+                    if *folder == "train-jobs"
+                        && job.to_str().is_some_and(super::looks_like_job_id) =>
+                {
+                    let rest: PathBuf = parts[at + 2..].iter().collect();
+                    Some((job.to_string_lossy().into_owned(), rest))
+                }
+                _ => None,
+            })
+    }
+
+    /// The job whose directory `path` is in, under any spelling of the
+    /// jobs root ([`job_and_rest`](Self::job_and_rest)).
+    pub(super) fn job_of(&self, path: &Path) -> Option<String> {
+        self.job_and_rest(path).map(|(job, _)| job)
+    }
+
+    /// The names of the job directories a read of `path` reads: those of
+    /// each spelling of the jobs root that `path` is or holds. The stores'
+    /// own root counts under either spelling; another spelling the root
+    /// has had on this host counts only when it is there (§6.4).
+    fn job_dirs_around(&self, path: &Path) -> Result<Vec<String>> {
+        let own = [&self.jobs_dir, &self.jobs_dir_given]
+            .into_iter()
+            .any(|root| root.starts_with(path));
+        let roots = own.then_some(&self.jobs_dir).into_iter().chain(
+            self.old_job_roots
+                .iter()
+                .filter(|root| root.starts_with(path)),
+        );
+        let mut dirs = Vec::new();
+        for root in roots {
+            dirs.extend(self.job_dirs_in(root)?);
+        }
+        dirs.sort();
+        dirs.dedup();
+        Ok(dirs)
+    }
+
+    /// The names of the directories in the jobs root spelled `root`, read
+    /// once. The stores' own root must read; another spelling that is not
+    /// a directory holds none.
+    fn job_dirs_in(&self, root: &Path) -> Result<Vec<String>> {
+        if let Some(dirs) = self.memo.borrow().job_dirs.get(root) {
             return Ok(dirs.clone());
         }
         let mut dirs = Vec::new();
-        match std::fs::read_dir(&self.jobs_dir) {
+        match std::fs::read_dir(root) {
             Ok(entries) => {
                 for entry in entries {
                     let entry = entry.map_err(refused)?;
@@ -816,10 +889,13 @@ impl ExportBoundary<'_> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if root != self.jobs_dir && e.kind() == std::io::ErrorKind::NotADirectory => {}
             Err(e) => return Err(refused(format!("read the job directories: {e}"))),
         }
-        dirs.sort();
-        self.memo.borrow_mut().job_dirs = Some(dirs.clone());
+        self.memo
+            .borrow_mut()
+            .job_dirs
+            .insert(root.to_path_buf(), dirs.clone());
         Ok(dirs)
     }
 
@@ -1016,8 +1092,17 @@ impl ExportBoundary<'_> {
                 out.push(reason);
             }
         }
-        if let Some(reads) = self.lineage.custody_runtime_reads(job).map_err(refused)? {
-            out.extend(self.runtime_reads_fail(job, &reads)?);
+        // §6.2 item 5: a runtime addition that cannot be read withholds the
+        // job. Ingest, and a prune, mirror them before the directory goes;
+        // none mirrored (ingest failed, the run was killed and its directory
+        // pruned) is no evidence it read nothing (G14, AL-P13).
+        match self.lineage.custody_runtime_reads(job).map_err(refused)? {
+            Some(reads) => out.extend(self.runtime_reads_fail(job, &reads)?),
+            None => out.push(why(
+                ReasonCode::Store,
+                "/runtime",
+                "its directory is pruned, and its runtime custody inputs were never mirrored",
+            )),
         }
         Ok(())
     }
@@ -1160,6 +1245,54 @@ impl ExportBoundary<'_> {
         Ok(out)
     }
 
+    /// AL-W4: why the bytes `sha256`, the file digest a scan recorded of
+    /// one or more artifacts ([`holders`](Self::holders)), may not be
+    /// shown: the file of a withheld artifact (a withheld job's output,
+    /// copied anywhere) is withheld with it. `None` when every artifact
+    /// that holds them is allowed: they are open as those are.
+    fn holders_fail(&self, sha256: &str) -> Result<Option<Withholding>> {
+        for holder in self.holders(sha256)? {
+            if !self.hash_verdict(&holder)?.name_ok {
+                return Ok(Some(why(
+                    ReasonCode::WithheldJob,
+                    "",
+                    format!("its bytes are a file of {holder}, which is withheld"),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The content ids whose artifact files a scan recorded the bytes
+    /// `sha256` among (`artifact_digests`); none without the bridge.
+    fn holders(&self, sha256: &str) -> Result<Vec<String>> {
+        if !self.bridge {
+            return Ok(Vec::new());
+        }
+        self.lineage.content_ids_holding(sha256).map_err(refused)
+    }
+
+    /// Whether any store knows `hash` (AL-W4): the lineage index as an
+    /// artifact, an edge's input or output, or the file digest a scan
+    /// recorded of an artifact; the dataset registry as a record's or a
+    /// binding's bytes; the model registry as a model. A hash no store
+    /// knows says nothing of any data here; one a store knows is shown
+    /// only as the boundary allows it ([`ExportBoundary::allows`]).
+    pub fn knows_hash(&self, hash: &str) -> Result<bool> {
+        let hash = normal_hash(hash);
+        if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        Ok(!self
+            .lineage
+            .hashes_known_with_prefix(&hash)
+            .map_err(refused)?
+            .is_empty()
+            || !self.holders(&hash)?.is_empty()
+            || !self.registry.shas_with_prefix(&hash).is_empty()
+            || !self.models.tenants_of(&hash).is_empty())
+    }
+
     fn compute_hash(&self, hash: &str) -> Result<HashJudgement> {
         let computing = self.lineage.computing_producers_of(hash).map_err(refused)?;
         let producers = self.lineage.producers_of(hash).map_err(refused)?;
@@ -1186,6 +1319,10 @@ impl ExportBoundary<'_> {
                 "",
                 "only cache hits hold it: no job here computed it",
             ));
+        } else if self.bridge && !self.holders(hash)?.is_empty() {
+            // AL-W4: the bytes of a file of produced artifacts, open only
+            // as every one of them is.
+            judged.content.extend(self.holders_fail(hash)?);
         } else {
             let mut record_open = false;
             let records: Vec<usize> = self.registry.indices_with_sha(hash).collect();
@@ -1264,8 +1401,8 @@ impl ExportBoundary<'_> {
         for &index in &records {
             let entry = &self.registry.records[index];
             let Some(owner) = self
-                .owning_job(&entry.path)
-                .or_else(|| self.owning_job(&entry.given))
+                .job_of(&entry.path)
+                .or_else(|| self.job_of(&entry.given))
             else {
                 continue;
             };
@@ -1276,8 +1413,8 @@ impl ExportBoundary<'_> {
                 let open = &self.registry.records[other];
                 open.record.created_at < entry.record.created_at
                     && self.statically_open(other)
-                    && self.owning_job(&open.path).is_none()
-                    && self.owning_job(&open.given).is_none()
+                    && self.job_of(&open.path).is_none()
+                    && self.job_of(&open.given).is_none()
             });
             if !earlier_open {
                 tainted = true;
@@ -1392,7 +1529,7 @@ impl ExportBoundary<'_> {
             }
         }
         for path in [&entry.path, &entry.given] {
-            if self.owning_job(path).is_some()
+            if self.job_of(path).is_some()
                 && let Some(reason) = self.job_dirs_fail(path, None)?
             {
                 out.push(reason);
@@ -1411,7 +1548,7 @@ impl ExportBoundary<'_> {
         for cid in self.content_ids_at(&entry.record, &entry.path)? {
             if let Some(first) = self.lineage.first_produced(&cid).map_err(refused)?
                 && entry.record.created_at < first
-                && self.owning_job(&entry.path).is_none()
+                && self.job_of(&entry.path).is_none()
             {
                 continue;
             }
@@ -1458,7 +1595,7 @@ impl ExportBoundary<'_> {
         // At or around the job directories: what lies in them is judged by
         // its own job.
         for path in [&entry.path, &entry.given] {
-            if self.owning_job(path).is_none()
+            if self.job_of(path).is_none()
                 && let Some(reason) = self.job_dirs_fail(path, None)?
             {
                 judged.reasons.push(reason);
@@ -1486,10 +1623,8 @@ impl ExportBoundary<'_> {
         } else {
             Vec::new()
         };
-        if let Some(job) = self.owning_job(path)
-            && let Ok(rel) = path
-                .strip_prefix(self.jobs_dir.join(&job).join("stages"))
-                .or_else(|_| path.strip_prefix(self.jobs_dir_given.join(&job).join("stages")))
+        if let Some((job, rest)) = self.job_and_rest(path)
+            && let Ok(rel) = rest.strip_prefix("stages")
             && let Some(std::path::Component::Normal(stage)) = rel.components().next()
             && let Some(idx) = stage
                 .to_str()
@@ -1562,25 +1697,43 @@ impl ExportBoundary<'_> {
         })
     }
 
-    /// The job whose directory holds `path`, if one does.
+    /// The job whose directory holds `path`, if one does, under any
+    /// spelling of the jobs root.
     pub(crate) fn job_holding(&self, path: &Path) -> Option<String> {
-        self.owning_job(path)
-            .or_else(|| self.owning_job(&canonical(path)))
+        self.job_of(path).or_else(|| self.job_of(&canonical(path)))
     }
 
-    /// The ids of the registry records in the directory of `job`.
+    /// The directory of `job` under every spelling of the jobs root, each
+    /// as it is spelled and canonical: what a read inside it names.
+    pub(crate) fn job_dir_spellings(&self, job: &str) -> Vec<PathBuf> {
+        if !safe_job_component(job) {
+            return Vec::new();
+        }
+        let mut out: Vec<PathBuf> = Vec::new();
+        for root in self.job_roots() {
+            let dir = root.join(job);
+            let real = canonical(&dir);
+            out.push(dir);
+            out.push(real);
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The ids of the registry records in the directory of `job`, under
+    /// any spelling of the jobs root ([`job_of`](Self::job_of)).
     pub(crate) fn records_in_job(&self, job: &str) -> Vec<String> {
-        let mut out: Vec<String> = [self.jobs_dir.join(job), self.jobs_dir_given.join(job)]
+        let mut out: Vec<String> = self
+            .registry
+            .records
             .iter()
-            .flat_map(|dir| {
-                self.registry
-                    .records_at(dir)
+            .filter(|entry| {
+                [&entry.path, &entry.given]
                     .iter()
-                    .copied()
-                    .chain(self.registry.records_inside(dir))
-                    .collect::<Vec<_>>()
+                    .any(|path| self.job_of(path).as_deref() == Some(job))
             })
-            .map(|i| self.registry.records[i].record.id.clone())
+            .map(|entry| entry.record.id.clone())
             .collect();
         out.sort();
         out.dedup();

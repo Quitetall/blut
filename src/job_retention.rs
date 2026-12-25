@@ -546,6 +546,7 @@ pub(crate) fn prune(
     } else {
         ledger_jobs()?
     };
+    let mut any_tightened = false;
     for candidate in expired {
         if report.pruned.len() >= opts.limit {
             report.deferred += 1;
@@ -577,6 +578,17 @@ pub(crate) fn prune(
                 });
                 continue;
             }
+            match mirror_custody(&candidate.dir) {
+                Ok(tightened) => any_tightened |= tightened,
+                Err(e) => {
+                    report.kept.push(Kept {
+                        job_id,
+                        reason: KeepReason::Unchecked,
+                        detail: Some(format!("custody: {e}")),
+                    });
+                    continue;
+                }
+            }
             let record = PruneRecord {
                 event: "prune".into(),
                 at_unix: opts.now_unix,
@@ -599,8 +611,37 @@ pub(crate) fn prune(
         on_prune(&pruned);
         report.pruned.push(pruned);
     }
+    if any_tightened && let Ok(stores) = crate::export::Stores::from_env() {
+        crate::custody::sweep::after_tightening(&stores, "a pruned job");
+    }
     report.kept.sort_by(|a, b| a.job_id.cmp(&b.job_id));
     Ok(report)
+}
+
+/// Mirror the custody of the job directory `dir` into this host's lineage
+/// index before the directory is removed (G13,
+/// docs/EXPORT_BOUNDARY.md §5.6): once it is gone, the mirror is all that
+/// says what the job read and whether it is Open, and a mirror ingest never
+/// wrote, or wrote before a runtime addition or a tightening, would say
+/// less than the directory did. See
+/// [`crate::custody::record::mirror_before_prune`]. No index: nothing to
+/// mirror into, and nothing to judge the job by once its directory is
+/// gone (it is withheld). True when the mirror stopped holding the job
+/// Open. An error keeps the directory.
+fn mirror_custody(dir: &Path) -> crate::error::Result<bool> {
+    let stores = crate::export::Stores::from_env()?;
+    let lineage = match stores.lineage.try_exists() {
+        Ok(true) => crate::lineage_db::LineageDb::open_at(&stores.lineage)?,
+        Ok(false) => return Ok(false),
+        Err(source) => {
+            return Err(crate::error::TrainError::Io {
+                path: stores.lineage.clone(),
+                source,
+            });
+        }
+    };
+    let boundary = crate::export::ExportBoundary::open(&lineage, &stores)?;
+    crate::custody::record::mirror_before_prune(&boundary, dir)
 }
 
 /// The state and the driver, read once more right before a directory is

@@ -185,6 +185,7 @@ pub(super) fn run_export_cmd(cmd: ExportCommand, yes: bool) -> Result<()> {
                 _ => return Err(anyhow!("give a job, or --all")),
             };
             let by = actor();
+            let mut restricted = false;
             for job in jobs {
                 let effective = crate::custody::attest::rejudge(
                     &stores,
@@ -195,9 +196,23 @@ pub(super) fn run_export_cmd(cmd: ExportCommand, yes: bool) -> Result<()> {
                 .map_err(|e| anyhow!("{e}"))?;
                 let word = match effective {
                     crate::custody::VerdictWord::Open => "open",
-                    crate::custody::VerdictWord::Restricted => "restricted",
+                    crate::custody::VerdictWord::Restricted => {
+                        restricted = true;
+                        "restricted"
+                    }
                 };
                 println!("{job}: {word}");
+            }
+            if restricted {
+                // G15: re-judge what rests on the jobs found restricted
+                // and validate again; until then the sidecars hold.
+                crate::custody::sweep::sweep(&stores, crate::custody::sweep::Mode::Quick).map_err(
+                    |e| {
+                        anyhow!(
+                            "{e}; the sidecars hold until `blut export sweep` validates the stores"
+                        )
+                    },
+                )?;
             }
         }
         ExportCommand::Attest {

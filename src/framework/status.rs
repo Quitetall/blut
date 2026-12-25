@@ -288,8 +288,73 @@ pub struct HostedEvent {
     /// When the line was written (unix ms); see the type docs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<u64>,
+    /// `"restricted"` on a line written while the job's custody was not
+    /// Open (G16, docs/EXPORT_BOUNDARY.md §5.4): a sidecar that classes a
+    /// status line by its tenant and the line's own `data_class` (the
+    /// published `blut-notify` 0.4.0-alpha.1) keeps it on the box. The
+    /// status writer stamps it; a forwarded line that has it keeps it.
+    /// Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_class: Option<String>,
     #[serde(flatten)]
     pub event: StageEvent,
+}
+
+/// The `data_class` of a status line of a job whose custody is not Open.
+pub(crate) const RESTRICTED_LINE: &str = "restricted";
+
+/// Stamp `line`, a status line as JSON, restricted (G16): the member
+/// [`HostedEvent::data_class`] serializes to, set to [`RESTRICTED_LINE`].
+/// The member is named by serde, never spelled here: the classifier's keys
+/// are spelled in `custody::markers` alone.
+pub(crate) fn stamp_restricted(line: &mut serde_json::Value) {
+    #[derive(Serialize)]
+    struct Mark {
+        data_class: &'static str,
+    }
+    if let Some(fields) = line.as_object_mut()
+        && let Ok(serde_json::Value::Object(mark)) = serde_json::to_value(Mark {
+            data_class: RESTRICTED_LINE,
+        })
+    {
+        fields.extend(mark);
+    }
+}
+
+/// Whether the lines the status writer of the job directory `dir` writes
+/// now are restricted ([`crate::custody::record::lines_restricted`]):
+/// read again at every lifecycle line, and at a step line when
+/// [`STEP_FLUSH_INTERVAL`] has passed since the last read.
+struct LineClass {
+    dir: std::path::PathBuf,
+    read_at: Option<std::time::Instant>,
+    restricted: bool,
+}
+
+impl LineClass {
+    fn new(dir: &std::path::Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            read_at: None,
+            restricted: true,
+        }
+    }
+
+    /// Stamp `line` when the job is not Open; `lifecycle` reads its custody
+    /// again. A line already stamped keeps its stamp.
+    fn stamp(&mut self, line: &mut HostedEvent, lifecycle: bool) {
+        if lifecycle
+            || self
+                .read_at
+                .is_none_or(|at| at.elapsed() >= STEP_FLUSH_INTERVAL)
+        {
+            self.restricted = crate::custody::record::lines_restricted(&self.dir);
+            self.read_at = Some(std::time::Instant::now());
+        }
+        if self.restricted {
+            line.data_class = Some(RESTRICTED_LINE.to_string());
+        }
+    }
 }
 
 impl HostedEvent {
@@ -301,6 +366,7 @@ impl HostedEvent {
             trace_id: None,
             parent_span_id: None,
             at_ms: None,
+            data_class: None,
             event,
         }
     }
@@ -557,6 +623,7 @@ pub fn spawn_status_writer_checked(
     // writer so one status.jsonl carries the whole multi-host story).
     let local_host = hub.host.clone();
     let mut remote_rx = hub.remote_rx.lock().ok().and_then(|mut g| g.take());
+    let mut class = LineClass::new(job_dir);
     Ok(tokio::spawn(async move {
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
         let reopen = |p: &std::path::Path| {
@@ -577,6 +644,7 @@ pub fn spawn_status_writer_checked(
                 if hosted.at_ms.is_none() {
                     hosted.at_ms = Some(now_unix_ms());
                 }
+                class.stamp(&mut hosted, $flush);
                 let line = serde_json::to_string(&hosted)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                 writeln!(writer, "{line}")?;

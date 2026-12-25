@@ -799,6 +799,53 @@ pub fn jobs_dir() -> Result<PathBuf> {
         .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_TRAIN_JOBS_DIR"))
 }
 
+/// Every spelling the jobs directory has had on this host, as far as this
+/// process can tell: [`jobs_dir`] now; each of its variables as set, a
+/// `LAMU_*` fallback included even where its `BLUT_*` name wins
+/// (`$BLUT_TRAIN_JOBS_DIR`, `$BLUT_TRAIN_DATA_DIR/train-jobs`); and its
+/// default and pre-0.4 default (`<data>/blut/train-jobs`,
+/// `<data>/lamu/train-jobs`) under the data directory `$XDG_DATA_HOME`
+/// names now and under `~/.local/share`. A path recorded before the jobs
+/// directory moved (a registry record under the pre-0.4 root) names a job
+/// by one of them: the export boundary takes each as a jobs root
+/// (docs/EXPORT_BOUNDARY.md §6.4). Absolute paths only, sorted, distinct;
+/// none needs to exist.
+pub(crate) fn jobs_dir_spellings() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = jobs_dir().into_iter().collect();
+    for name in ["BLUT_TRAIN_JOBS_DIR", "LAMU_TRAIN_JOBS_DIR"] {
+        if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
+            out.push(PathBuf::from(value));
+        }
+    }
+    for name in ["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR"] {
+        if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
+            out.push(PathBuf::from(value).join("train-jobs"));
+        }
+    }
+    let spec = spec(Store::Jobs);
+    let home = dirs::home_dir();
+    let data = [
+        dirs::data_local_dir(),
+        home.as_ref().map(|home| home.join(".local").join("share")),
+    ];
+    for base in data.into_iter().flatten() {
+        let bases = Bases {
+            home: home.clone(),
+            data: Some(base),
+            ..Bases::default()
+        };
+        for (at, rel) in std::iter::once(spec.new).chain(spec.legacy) {
+            if let Some(base) = bases.get(at) {
+                out.push(base.join(rel));
+            }
+        }
+    }
+    out.retain(|path| path.is_absolute());
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// A directory override whose paths end up inside JSON (artifact handles,
 /// sidecars, lineage). A non-UTF-8 value cannot be recorded there, so it is
 /// refused up front, naming the variable, rather than ignored (it used to
@@ -1202,6 +1249,46 @@ mod tests {
             got,
             Some(PathBuf::from("/home/someone/.config/blut/broker.toml"))
         );
+    }
+
+    /// allowlist-audit.md: the export boundary takes every spelling the
+    /// jobs root has had as a jobs root. Each variable as set (a `LAMU_*`
+    /// fallback too, where its `BLUT_*` name wins) and the new and pre-0.4
+    /// defaults under the data directory and under `~/.local/share`.
+    #[test]
+    fn every_spelling_of_the_jobs_root_is_named() {
+        let _g = lock();
+        let spellings = with_env(
+            &[
+                ("BLUT_TRAIN_JOBS_DIR", Some("/b/jobs")),
+                ("LAMU_TRAIN_JOBS_DIR", Some("/l/jobs")),
+                ("BLUT_TRAIN_DATA_DIR", Some("/bd")),
+                ("LAMU_TRAIN_DATA_DIR", Some("/ld")),
+                ("XDG_DATA_HOME", Some("/xdg")),
+                ("HOME", Some("/h")),
+            ],
+            jobs_dir_spellings,
+        );
+        for expected in [
+            "/b/jobs",
+            "/l/jobs",
+            "/bd/train-jobs",
+            "/ld/train-jobs",
+            "/xdg/blut/train-jobs",
+            "/xdg/lamu/train-jobs",
+            "/h/.local/share/blut/train-jobs",
+            "/h/.local/share/lamu/train-jobs",
+        ] {
+            assert!(
+                spellings.contains(&PathBuf::from(expected)),
+                "{expected}: {spellings:?}"
+            );
+        }
+        assert!(spellings.iter().all(|path| path.is_absolute()));
+        let mut sorted = spellings.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, spellings);
     }
 
     #[test]
