@@ -286,17 +286,26 @@ const MAPPED_TABLES: [&str; 4] = ["datasets", "open_roots", "judged_env", "model
 /// index's `custody_reads` does not hold, since only the launch's record
 /// is mirrored there. Read from each job's directory, or from the index's
 /// `custody_inputs` once the directory is pruned. A job whose additions
-/// cannot be read is `unreadable`: the predicate withholds it (§6.2), and
-/// the sweep re-judges it so the sidecars hold it too.
+/// cannot be read, or whose directory is pruned with none mirrored, is
+/// `unreadable`: the predicate withholds it (§6.2), and the sweep re-judges
+/// it so the sidecars hold it too.
 #[derive(Default)]
 struct RuntimeReads {
     reads: Vec<(String, super::Read)>,
     unreadable: BTreeSet<String>,
+    /// The Open jobs, as the sweep began.
+    open: Vec<String>,
+    /// The Open jobs reading inside each job's directory, as the predicate
+    /// places a read ([`RuntimeReads::reading_inside`]), built on first use.
+    inside: std::cell::OnceCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl RuntimeReads {
     fn load(stores: &Stores, lineage: &LineageDb, open: &BTreeSet<String>) -> Result<Self> {
-        let mut out = Self::default();
+        let mut out = Self {
+            open: open.iter().cloned().collect(),
+            ..Self::default()
+        };
         for job in open {
             let dir = stores.jobs.join(job);
             let reads = if crate::export::looks_like_job_id(job) && dir.is_dir() {
@@ -309,12 +318,67 @@ impl RuntimeReads {
                     }
                 }
             } else {
-                lineage.custody_runtime_reads(job)?.unwrap_or_default()
+                // A pruned job whose runtime additions ingest never
+                // mirrored: what it read at runtime is unknown (AL-P13).
+                match lineage.custody_runtime_reads(job)? {
+                    Some(reads) => reads,
+                    None => {
+                        out.unreadable.insert(job.clone());
+                        continue;
+                    }
+                }
             };
             out.reads
                 .extend(reads.into_iter().map(|(_, read)| (job.clone(), read)));
         }
         Ok(out)
+    }
+
+    /// The Open jobs that read, at launch or at runtime, a path the
+    /// predicate places at, inside or around the directory of `job`
+    /// ([`ExportBoundary::jobs_read_by`]: as spelled and canonical, under
+    /// any spelling of the jobs root or under any folder named `train-jobs`
+    /// followed by the job id), so the sweep reaches every job the
+    /// predicate withholds with it. A read is filed under every job it
+    /// reads: one spelled inside one job's directory that resolves into
+    /// another's under both. Every Open job's path reads are placed once
+    /// per sweep.
+    fn reading_inside(
+        &self,
+        lineage: &LineageDb,
+        boundary: &ExportBoundary<'_>,
+        job: &str,
+    ) -> Result<Vec<String>> {
+        if self.inside.get().is_none() {
+            let mut inside: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut place = |reader: &str, path: &Path| -> Result<()> {
+                for job in boundary.jobs_read_by(path)? {
+                    inside.entry(job).or_default().insert(reader.to_string());
+                }
+                Ok(())
+            };
+            for reader in &self.open {
+                for (kind, value) in lineage.custody_reads_of(reader)? {
+                    if kind == "path" || kind == "write" {
+                        place(reader, Path::new(&value))?;
+                    }
+                }
+            }
+            for (reader, read) in &self.reads {
+                match read {
+                    super::Read::Path { value, .. } => place(reader, value)?,
+                    super::Read::Write { value, rest } => place(reader, &value.join(rest))?,
+                    _ => {}
+                }
+            }
+            let _ = self.inside.set(inside);
+        }
+        Ok(self
+            .inside
+            .get()
+            .and_then(|inside| inside.get(job))
+            .map(|readers| readers.iter().cloned().collect())
+            .unwrap_or_default())
     }
 
     /// The jobs that read at runtime a path at, inside or around `path`.
@@ -438,7 +502,7 @@ impl<'a> Reach<'a> {
             self.jobs.extend(self.runtime.near(form));
         }
         self.records.extend(boundary.records_near(path));
-        if let Some(job) = boundary.job_holding(path) {
+        for job in boundary.jobs_holding(path) {
             self.hashes.extend(lineage.outputs_of(&job)?);
         }
         Ok(())
@@ -472,7 +536,11 @@ impl<'a> Reach<'a> {
     }
 
     /// What rests on the job `job`, revoked or tightened: the jobs granted
-    /// or reading it, its outputs, and the records in its directory.
+    /// or reading it, those that read a path at, inside or around its
+    /// directory (at launch or at runtime, under any spelling of the jobs
+    /// root, and inside it wherever the predicate places a read: a runtime
+    /// read carries no grant naming the job, AL-P12), its outputs, and the
+    /// records in its directory.
     fn through_job(
         &mut self,
         lineage: &LineageDb,
@@ -482,6 +550,16 @@ impl<'a> Reach<'a> {
         self.jobs.extend(lineage.open_jobs_naming("job", job)?);
         self.jobs.extend(lineage.open_jobs_naming("run", job)?);
         self.jobs.extend(self.runtime.naming("run", job));
+        for dir in boundary.job_dir_spellings(job) {
+            if let Some(text) = dir.to_str() {
+                self.jobs.extend(lineage.open_jobs_reading_near(text)?);
+            }
+            self.jobs.extend(self.runtime.near(&dir));
+        }
+        // Inside it as the predicate places a read: also under a folder
+        // named `train-jobs` no spelling of the root names.
+        self.jobs
+            .extend(self.runtime.reading_inside(lineage, boundary, job)?);
         self.hashes.extend(lineage.outputs_of(job)?);
         for id in boundary.records_in_job(job) {
             if let Some((sha, path)) = boundary.record_by_id(&id) {

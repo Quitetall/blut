@@ -227,8 +227,9 @@ struct Memo {
     covers_in_progress: HashSet<usize>,
     /// Whether each SHA-256 is restricted by where a record of it lies.
     tainted: HashMap<String, bool>,
-    /// The directories in the job directories, read on first use.
-    job_dirs: Option<Vec<String>>,
+    /// The directories in each spelling of the jobs root, read on first
+    /// use of that root.
+    job_dirs: HashMap<PathBuf, Vec<String>>,
     /// The hash of every artifact sidecar in the job directories, read on
     /// first use (`lineage::sidecar_hashes_under`).
     sidecar_hashes: Option<Rc<Vec<String>>>,
@@ -236,6 +237,9 @@ struct Memo {
     ledger: Option<HashMap<String, String>>,
     /// Every spelling of every withheld record, built on first use.
     withheld_names: Option<Rc<crate::custody::NameIndex>>,
+    /// Whether a job that is not allowed holds an artifact whose file list
+    /// is not known (`knows_hash`), judged on first use.
+    unlisted_withheld: Option<bool>,
 }
 
 /// The export boundary over one lineage index: see the module docs.
@@ -248,6 +252,12 @@ pub struct ExportBoundary<'db> {
     /// `jobs_dir` as the stores name it, for paths recorded before it was
     /// canonical.
     jobs_dir_given: PathBuf,
+    /// Every other spelling the jobs root has had on this host, as given and
+    /// canonical ([`crate::paths::jobs_dir_spellings`]): a path recorded
+    /// before the root moved names a job by one of them (§6.4). They mark
+    /// what a job's directory holds, so it is withheld with the job; they
+    /// grant nothing.
+    old_job_roots: Vec<PathBuf>,
     run_ledger: PathBuf,
     memo: RefCell<Memo>,
 }
@@ -268,6 +278,7 @@ impl<'db> ExportBoundary<'db> {
         }
         let models = ModelSnapshot::load(&stores.models).map_err(refused)?;
         let jobs_dir = std::fs::canonicalize(&stores.jobs).unwrap_or_else(|_| stores.jobs.clone());
+        let old_job_roots = old_job_roots(&[jobs_dir.clone(), stores.jobs.clone()]);
         Ok(Self {
             lineage,
             bridge,
@@ -275,6 +286,7 @@ impl<'db> ExportBoundary<'db> {
             models,
             jobs_dir,
             jobs_dir_given: stores.jobs.clone(),
+            old_job_roots,
             run_ledger: stores.run_ledger.clone(),
             memo: RefCell::new(Memo::default()),
         })
@@ -431,6 +443,27 @@ pub fn tenant_allowed(label: &str) -> bool {
 /// Whether `value` has the shape of a job id (`YYYYMMDD-HHMMSS-NNNNNNNNN`).
 pub fn looks_like_job_id(value: &str) -> bool {
     crate::lineage_db::bridge::is_job_id(value)
+}
+
+/// The spellings of the jobs root other than `current` (the stores' own,
+/// as given and canonical): each of [`crate::paths::jobs_dir_spellings`]
+/// (read once per process), as given and canonical. A spelling that is
+/// `/`, or that holds a current one, would make every folder beside the
+/// jobs a job: it is left out.
+fn old_job_roots(current: &[PathBuf]) -> Vec<PathBuf> {
+    static SPELLINGS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let spellings = SPELLINGS.get_or_init(crate::paths::jobs_dir_spellings);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in spellings {
+        if let Ok(real) = std::fs::canonicalize(root) {
+            out.push(real);
+        }
+        out.push(root.clone());
+    }
+    out.retain(|root| root.parent().is_some() && !current.iter().any(|now| now.starts_with(root)));
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Whether `value` is a job id the boundary can resolve to a directory: no

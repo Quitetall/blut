@@ -72,7 +72,9 @@ CREATE TABLE IF NOT EXISTS custody_pending (
 /// it again from the job directory. The index keeps one record per job: a
 /// row with another record digest is refused. A job it stops holding Open
 /// (an ingest of a log a runtime gate tightened) is left pending, in the
-/// same transaction, for the sweep to reach what rests on it.
+/// same transaction, for the sweep to reach what rests on it. It never
+/// loosens a row that holds the job restricted: an owner's attestation or
+/// rejudge opens it (`LineageDb::set_custody_effective`).
 pub fn mirror(
     conn: &Connection,
     record: &CustodyRecordV2,
@@ -98,20 +100,28 @@ pub fn mirror(
     // record their custody at the same time.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(fail)?;
-    let held: Option<String> = tx
+    let held: Option<(String, String)> = tx
         .query_row(
-            "SELECT record_digest FROM custody_records WHERE job_id = ?1",
+            "SELECT record_digest, effective FROM custody_records WHERE job_id = ?1",
             params![record.job_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(fail)?;
-    if held.as_deref().is_some_and(|held| held != record_digest) {
+    if held.as_ref().is_some_and(|(held, _)| held != record_digest) {
         return Err(TrainError::other(format!(
             "mirror custody record: the index holds another record for job {}",
             record.job_id
         )));
     }
+    // A mirror never loosens (G13): a reindex or an ingest that read the
+    // log before a sweep revoked the job would write its stale Open over
+    // the revocation. Only an owner's act opens a job the mirror holds
+    // restricted, and it sets the word itself (`set_custody_effective`).
+    let effective = match held {
+        Some((_, word)) if word != "open" => VerdictWord::Restricted,
+        _ => effective,
+    };
     leave_pending(&tx, &record.job_id, effective)?;
     tx.execute(
         "INSERT OR REPLACE INTO custody_records (job_id, schema, judge, verdict, effective, \

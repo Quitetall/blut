@@ -422,56 +422,49 @@ fn workspace_judged(
     Ok(serde_json::Value::Object(judged))
 }
 
-/// Take out of `judged` the digest of each workspace file a remote answer
-/// is of (a `FileVersion`: `{path, sha256, bytes}`, whose `sha256` the route
-/// computed from bytes the answer holds and the judge reads as content),
-/// into `out`. The launch judge reads a 64-hex leaf no store knows as an
-/// unknown hash (§3.3 item 3, D9), as every workspace file's digest is, so
-/// the digests are asked of the stores alone ([`digest_unrestricted`]).
+/// Take out of `judged` the digest of the workspace file a remote answer
+/// is of, into `out`: the `sha256` of the route's own `FileVersion`
+/// (`{path, sha256, bytes}`) at `/answer/version`, which the route computed
+/// from bytes the answer holds and the judge would read as content. The
+/// launch judge reads a 64-hex leaf no store knows as an unknown hash
+/// (§3.3 item 3, D9), as every workspace file's digest is, so the digest is
+/// asked of the stores alone ([`digest_unrestricted`]). Nothing else is
+/// taken (AL-W4): an object of that shape in the file's content, the query
+/// or the body is the file's own, and its leaves are judged as they are.
 fn take_file_digests(value: &mut serde_json::Value, out: &mut Vec<String>) {
     use serde_json::Value;
-    match value {
-        Value::Object(members) => {
-            let version = members.len() == 3
-                && members.contains_key("path")
-                && members.contains_key("bytes")
-                && members
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .is_some_and(|hex| {
-                        hex.len() == 64
-                            && hex
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    });
-            if version && let Some(Value::String(digest)) = members.remove("sha256") {
-                out.push(digest);
-            }
-            for member in members.values_mut() {
-                take_file_digests(member, out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                take_file_digests(item, out);
-            }
-        }
-        _ => {}
+    let Some(Value::Object(members)) = value.pointer_mut("/answer/version") else {
+        return;
+    };
+    let version = members.len() == 3
+        && members.contains_key("path")
+        && members.get("bytes").is_some_and(Value::is_u64)
+        && members
+            .get("sha256")
+            .and_then(Value::as_str)
+            .is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+    if version && let Some(Value::String(digest)) = members.remove("sha256") {
+        out.push(digest);
     }
 }
 
-/// Whether the stores hold the file digest `digest` withheld for anything
-/// but being unknown: a workspace file whose bytes are a restricted
-/// record's or a withheld job's (a clinical file copied in) refuses the
-/// answer; one no store knows does not.
+/// Whether the workspace file digest `digest` may be shown (AL-W4): the
+/// boundary allows it ([`blut::export::ExportBoundary::allows`]), or no
+/// store knows it at all ([`blut::export::ExportBoundary::knows_hash`]), as
+/// a file made in the workspace is known to none. A digest a store knows
+/// and the boundary withholds refuses the answer: the bytes of a withheld
+/// job's artifact or of a restricted record copied into the workspace, and
+/// a content id that only cache hits hold.
 fn digest_unrestricted(
     boundary: &blut::export::ExportBoundary<'_>,
     digest: &str,
 ) -> blut::error::Result<bool> {
-    Ok(match blut::custody::Authorities::hash(boundary, digest)? {
-        blut::custody::Answer::Open(_) => true,
-        blut::custody::Answer::Withheld(code) => code == blut::custody::ReasonCode::UnknownHash,
-    })
+    Ok(boundary.allows(blut::export::Subject::Hash(digest))? || !boundary.knows_hash(digest)?)
 }
 
 /// `bytes` as JSON leaves ([`parsed_leaves`]), or as one text leaf when
@@ -628,27 +621,37 @@ mod tests {
         let mut judged = json!({
             "answer": {
                 "version": {"path": "plan.json", "sha256": digest, "bytes": 3},
-                "files": [{"path": "a.json", "sha256": digest, "bytes": 1}],
+                "files": [{"path": "a.json", "sha256": other, "bytes": 1}],
                 "text": {"sha256": other, "path": "x", "bytes": 1, "more": 1},
                 "short": {"path": "p", "sha256": "ab", "bytes": 1},
             },
-            "query": {"sha256": other},
+            "query": {"path": "x", "sha256": other, "bytes": 1},
+            "body": {"version": {"path": "plan.json", "sha256": other, "bytes": 3}},
         });
         let mut digests = Vec::new();
         take_file_digests(&mut judged, &mut digests);
-        assert_eq!(digests, [digest.clone(), digest.clone()]);
+        // AL-W4: only the route's own version at `/answer/version`; an
+        // object of its shape anywhere else is the file's or the request's
+        // own, and is judged.
+        assert_eq!(digests, std::slice::from_ref(&digest));
         assert_eq!(
             judged,
             json!({
                 "answer": {
                     "version": {"path": "plan.json", "bytes": 3},
-                    "files": [{"path": "a.json", "bytes": 1}],
+                    "files": [{"path": "a.json", "sha256": other, "bytes": 1}],
                     "text": {"sha256": other, "path": "x", "bytes": 1, "more": 1},
                     "short": {"path": "p", "sha256": "ab", "bytes": 1},
                 },
-                "query": {"sha256": other},
+                "query": {"path": "x", "sha256": other, "bytes": 1},
+                "body": {"version": {"path": "plan.json", "sha256": other, "bytes": 3}},
             })
         );
+        // A version that is not the route's shape keeps its digest.
+        let mut odd = json!({"answer": {"version": {"path": "p", "sha256": digest, "bytes": "3"}}});
+        let mut none = Vec::new();
+        take_file_digests(&mut odd, &mut none);
+        assert!(none.is_empty());
     }
 
     /// Finding 5 (O9): a remote GUI's workspace answer is judged as the

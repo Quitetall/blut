@@ -965,6 +965,41 @@ fn clinical_stores() -> &'static Path {
             },
         )
         .unwrap();
+        // AL-W4: a withheld job's artifact (no custody record), one of
+        // whose files a workspace later holds a copy of: the index knows
+        // the file's digest.
+        let index = blut::lineage_db::LineageDb::open_at(dir.join("lineage.db")).unwrap();
+        index
+            .record_run(&blut::lineage_db::RunRow {
+                job_id: WITHHELD_JOB.into(),
+                recipe: "r".into(),
+                tenant: "research/dev".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let content = "e".repeat(64);
+        index
+            .record_artifact(&blut::lineage_db::ArtifactRow {
+                job_id: WITHHELD_JOB.into(),
+                stage_idx: 0,
+                stage_name: "train".into(),
+                content_hash: content.clone(),
+                kind: "plan".into(),
+                schema_ver: 1,
+                sidecar_path: None,
+                produced_unix: Some(1),
+            })
+            .unwrap();
+        index
+            .record_artifact_digests(
+                &content,
+                &[blut::lineage_db::FileDigestRow::new(
+                    "plan.json",
+                    sha256_hex(COPIED.as_bytes()),
+                )],
+            )
+            .unwrap();
+        drop(index);
         for (key, value) in [
             ("BLUT_TRAIN_DATA_DIR", dir.clone()),
             ("BLUT_TRAIN_JOBS_DIR", dir.join("train-jobs")),
@@ -1088,6 +1123,69 @@ async fn remote_gui_workspace_answers_are_judged() {
     let served = send(&local, "GET", "/api/plan/file?path=ward.json", None, here).await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.text);
     assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
+/// The job whose artifact's file a workspace holds a copy of (AL-W4).
+const WITHHELD_JOB: &str = "20261224-000000-000000901";
+
+/// The bytes of that file: a plan that names nothing.
+const COPIED: &str = "{\"name\":\"copied\",\"nodes\":[],\"edges\":[],\"version\":1}\n";
+
+/// AL-W4: with `--allow-remote-gui`, a workspace file whose bytes are a
+/// file of a withheld job's artifact is refused. Its digest was asked of
+/// the stores as a hash, and the judge's "no authority knows it" (the
+/// index knows it only as an artifact's file) served it. A file digest any
+/// store knows is served only when the boundary allows it. On a loopback
+/// bind the same answer is local and served.
+#[tokio::test]
+async fn remote_gui_workspace_answers_of_a_withheld_artifacts_file_are_refused() {
+    let stores = clinical_stores();
+    let fx = fixture();
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
+    )
+    .unwrap();
+    std::fs::write(fx.workspace.join("copied.json"), COPIED).unwrap();
+    let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    // The control: a file no store knows is served.
+    let open = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=plan.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.text);
+    let copied = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=copied.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(copied.status, StatusCode::FORBIDDEN, "{}", copied.text);
+    assert!(!copied.text.contains("copied"), "{}", copied.text);
+
+    let local = workspace_app(&fx.workspace, &fx.audit, HOST);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let served = send(&local, "GET", "/api/plan/file?path=copied.json", None, here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    let answer: Value = serde_json::from_str(&served.text).unwrap();
+    assert_eq!(
+        answer["version"]["sha256"],
+        sha256_hex(COPIED.as_bytes()),
+        "the digest the index knows"
+    );
 }
 
 /// AL-W3: with `--allow-remote-gui`, a workspace file whose JSON holds a
