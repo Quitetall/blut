@@ -79,6 +79,23 @@ pub const ENV_OPENS: &str = "BLUT_OPENS";
 pub const OPENS_FILE: &str = "opens";
 /// The trial's seed, for a program that reads it from its environment.
 pub const ENV_SEED: &str = "BLUT_SEED";
+
+/// The variables this stage sets on the program after its `env_pass`
+/// (`commands::stage::ENGINE_ENV` and the run facts come after these):
+/// the launch judge reads a reference to one in a node's `run` as
+/// unjudgeable (`custody::env`, docs/EXPORT_BOUNDARY.md §3.2).
+pub(crate) const NODE_ENV: &[&str] = &[
+    "PATH",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED",
+    ENV_OPENS,
+    ENV_OUT_DIR,
+    ENV_SEED,
+    ENV_SMOKE,
+    "CUDA_VISIBLE_DEVICES",
+];
 /// Where the scoring helper is written, inside the copy.
 pub const HELPER_PATH: &str = ".blut/blut_score.py";
 /// What `plan check`'s lowering puts where an id would be.
@@ -540,6 +557,11 @@ fn prepare(
         // without this a program with no GPU lease would still find the card.
         env.insert("CUDA_VISIBLE_DEVICES".into(), String::new());
     }
+    debug_assert!(
+        env.keys().all(|name| NODE_ENV.contains(&name.as_str())),
+        "a node stage variable is not in NODE_ENV: {:?}",
+        env.keys().collect::<Vec<_>>()
+    );
     let spec = CommandSpec::from_argv(args.id.clone(), argv, work.clone())
         .with_env(env)
         .with_env_pass(args.env_pass.clone())

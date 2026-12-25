@@ -347,15 +347,22 @@ pub(super) fn after_short_flags(form: &str, at: usize) -> bool {
 const LEADING: &[char] = &['(', '[', '{', '"', '\''];
 
 /// `word` with its leading and trailing punctuation stripped. A `?` is a
-/// glob, not punctuation, in a shell script and right after bytes a span
-/// claims (`/srv/open/ic?`): there it stays.
+/// glob, not punctuation, in a shell script, right after bytes a span
+/// claims (`/srv/open/ic?`), and where more than trailing punctuation
+/// follows it in its white-space word (an item of a list or a call, a
+/// value: `ic?,x`), which no walk reads as a glob (AL-R15): there it stays.
 fn stripped(form: &str, word: Range<usize>, cover: &Cover, field: Field) -> Range<usize> {
     let text = &form[word.clone()];
     let start = word.start + (text.len() - text.trim_start_matches(LEADING).len());
+    let word_end = super::walk::word_end(form, word.start);
     let mut end = word.end;
     while let Some(c) = form[start..end].chars().next_back() {
-        let glob =
-            c == '?' && (field == Field::Script || (end - 1 > start && cover.claimed[end - 2]));
+        let inside = || {
+            form.get(end..word_end)
+                .is_some_and(|rest| rest.chars().any(|c| !super::walk::TRAILING.contains(&c)))
+        };
+        let glob = c == '?'
+            && (field == Field::Script || (end - 1 > start && cover.claimed[end - 2]) || inside());
         if glob || !super::walk::TRAILING.contains(&c) {
             break;
         }
