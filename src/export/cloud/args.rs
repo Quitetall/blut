@@ -17,8 +17,10 @@
 //!   it (§15).
 //! - Multi-word text is the fixed word `text`.
 //! - A read is the admitted id of what it names, or `withheld`.
-//! - An object member whose key is not a parameter key (`Ident`), or whose
-//!   key matches what a token is withheld for, is left out; an environment
+//! - An object member whose key the launch judge did not class as a token
+//!   (at `<member>~key`: a key it found reads in, text, or one it did not
+//!   class), whose key is not a parameter key (`Ident`), or whose key
+//!   matches what a token is withheld for, is left out; an environment
 //!   value, which custody never stores, is left out.
 //!
 //! A run with no custody record, or whose record is not Open, has no
@@ -253,7 +255,7 @@ fn leaf_text(inputs: &[InputEntry], pointer: &str) -> Option<String> {
 /// key that holds one as a word (`ward7_eeg`, `data/ward7`) names it. Each
 /// spelling is also indexed lowercased, for a letter whose lower case the
 /// index does not fold (the Kelvin sign's is `k`).
-fn withheld_spellings<J: Judge>(judge: &J) -> Result<NameIndex> {
+pub(crate) fn withheld_spellings<J: Judge>(judge: &J) -> Result<NameIndex> {
     let mut spellings = Vec::new();
     for record in judge.records() {
         if judge.admit_record(&record)?.is_none() {
@@ -321,16 +323,27 @@ impl<J: Judge> Builder<'_, J> {
             Value::Object(members) => {
                 let mut out = BTreeMap::new();
                 for (key, v) in members {
-                    // A key is checked as a token is: the text a token is
-                    // withheld for does not leave as a key either.
+                    let escaped = key.replace('~', "~0").replace('/', "~1");
+                    let member = format!("{pointer}/{escaped}");
+                    // A key leaves only as the token the judge classed it
+                    // (G7): one it found reads in, or text, or did not
+                    // class, is left out with its value, as that text as a
+                    // value would not leave either. A token key is checked
+                    // as a token is: the text a token is withheld for does
+                    // not leave as a key either.
+                    let key_class = self
+                        .leaves
+                        .get(&crate::custody::judge::key_pointer(&member));
+                    if !matches!(key_class, Some(LeafClass::Token)) {
+                        continue;
+                    }
                     let Some(name) = Name::<Ident>::parse(key) else {
                         continue;
                     };
                     if self.names_withheld(key)? {
                         continue;
                     }
-                    let escaped = key.replace('~', "~0").replace('/', "~1");
-                    out.insert(name, self.arg(v, &format!("{pointer}/{escaped}"))?);
+                    out.insert(name, self.arg(v, &member)?);
                 }
                 Arg::Object(out)
             }

@@ -33,7 +33,7 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
-use blut_types::cloud::{Admitted, Classified, Fingerprinted, Label};
+use blut_types::cloud::{Admitted, Classified, Fingerprinted, Grammar, Label, Name};
 use serde::Serialize;
 
 use super::admit::Admissible;
@@ -75,6 +75,9 @@ pub trait Judge {
     fn admit_tenant(&self, label: &str) -> Option<Open<token::Tenant>>;
     /// The experiment `name` of `tenant`, when an export may name it.
     fn admit_experiment(&self, tenant: &str, name: &str) -> Option<Open<token::Experiment>>;
+    /// `text` as a name of grammar `G`, when it matches the grammar and
+    /// holds no spelling of a record the boundary withholds (G1).
+    fn admit_name<G: Grammar>(&self, text: &str) -> Option<Name<G>>;
     /// The path `path`, when an export may name it.
     fn admit_path(&self, path: &Path) -> Result<Option<Open<token::Path>>>;
     /// `row`, when an export may name every subject it is about.
@@ -132,6 +135,10 @@ impl Judge for ExportBoundary<'_> {
 
     fn admit_experiment(&self, tenant: &str, name: &str) -> Option<Open<token::Experiment>> {
         ExportBoundary::admit_experiment(self, tenant, name)
+    }
+
+    fn admit_name<G: Grammar>(&self, text: &str) -> Option<Name<G>> {
+        ExportBoundary::admit_name(self, text)
     }
 
     fn admit_path(&self, path: &Path) -> Result<Option<Open<token::Path>>> {

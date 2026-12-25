@@ -133,7 +133,7 @@ fn side<J: Judge>(judge: &J, job: &str) -> Result<Option<Side>> {
     }
     let mut metrics = BTreeMap::new();
     for (name, value) in db.headline_metrics(job).map_err(refused)? {
-        let Some(name) = Name::<Ident>::parse(&name) else {
+        let Some(name) = judge.admit_name::<Ident>(&name) else {
             continue;
         };
         if let Some(row) = judge.admit(Metric {

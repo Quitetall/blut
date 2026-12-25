@@ -421,7 +421,7 @@ fn fill<J: Judge>(
     }
     let mut metrics = Vec::new();
     for (name, value) in db.final_metrics(job).map_err(refused)? {
-        let Some(name) = Name::<Ident>::parse(&name) else {
+        let Some(name) = judge.admit_name::<Ident>(&name) else {
             continue;
         };
         let Some(row) = judge.admit(Metric {

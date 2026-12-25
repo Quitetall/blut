@@ -382,7 +382,11 @@ fn admitted_jobs(
         let Some(job) = boundary.admit_job(&summary.id)? else {
             continue;
         };
-        if let Some(row) = boundary.admit(JobRow(summary))? {
+        // The numbers the list shows are drawn from no line an export
+        // withholds (G2): the local summary's read every line.
+        #[allow(clippy::disallowed_methods)] // of the job admitted above
+        let progress = blut::jobs::open_progress(&summary.id);
+        if let Some(row) = boundary.admit(JobRow(summary, progress))? {
             out.push((job, row));
         }
     }
@@ -397,8 +401,9 @@ fn stage_vocabulary() -> Stages {
 
 // ── jobs ───────────────────────────────────────────────────────────
 
-/// A job's summary: admitted for its job.
-struct JobRow(blut::jobs::JobSummary);
+/// A job's summary, with the numbers an export may draw from its status
+/// lines ([`blut::jobs::open_progress`]): admitted for its job.
+struct JobRow(blut::jobs::JobSummary, blut::jobs::ProgressNumbers);
 
 impl Admissible for JobRow {
     fn subjects(&self) -> Vec<Subject<'_>> {
@@ -425,20 +430,22 @@ struct JobEntry {
 }
 
 impl JobEntry {
+    /// The entry of the admitted `row`: its state, and its numbers as no
+    /// restricted line gives them (G2).
     fn of(id: Open<token::Job>, row: &Admitted<JobRow>) -> Self {
-        let summary = &row.row().0;
+        let JobRow(summary, progress) = row.row();
         Self {
             id,
             state: job_state_word(summary.state),
-            last_step: summary
+            last_step: progress
                 .last_step
-                .map(|_| row.measure(|r: &JobRow| r.0.last_step.unwrap_or_default())),
-            last_loss: summary
+                .map(|_| row.measure(|r: &JobRow| r.1.last_step.unwrap_or_default())),
+            last_loss: progress
                 .last_loss
-                .map(|_| row.measure(|r: &JobRow| r.0.last_loss.unwrap_or_default())),
-            final_loss: summary
+                .map(|_| row.measure(|r: &JobRow| r.1.last_loss.unwrap_or_default())),
+            final_loss: progress
                 .final_loss
-                .map(|_| row.measure(|r: &JobRow| r.0.final_loss.unwrap_or_default())),
+                .map(|_| row.measure(|r: &JobRow| r.1.final_loss.unwrap_or_default())),
         }
     }
 }
@@ -469,15 +476,11 @@ pub(crate) async fn jobs(State(state): State<AppState>) -> Response {
 }
 
 /// Whether a status line says it carries restricted data: a `data_class`
-/// that is `Restricted`, or that names no class (fail closed). Such a line
-/// is withheld whole.
+/// that is `Restricted`, or that names no class (fail closed), on the line
+/// or on the trainer update a `stage_step` line forwards. Such a line is
+/// withheld whole ([`blut_types::trust::line_marked_restricted`]).
 fn restricted_line(line: &serde_json::Value) -> bool {
-    line.get("data_class").is_some_and(|class| {
-        class
-            .as_str()
-            .map(blut_types::trust::DataClass::from_marker)
-            .is_none_or(|class| class == blut_types::trust::DataClass::Restricted)
-    })
+    blut_types::trust::line_marked_restricted(line)
 }
 
 /// The export lines of the status lines `lines` of the admitted `job`.
@@ -1665,6 +1668,7 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
             "blut::queue::snapshot",
             "blut::queue::snapshot_with",
             "blut::queue::waiting_order",
+            "blut::jobs::open_progress",
             "blut::lineage_db::LineageDb::runs_for_experiment_tenant",
             "blut::lineage_db::LineageDb::top_runs_by_metric",
             "blut::lineage_db::LineageDb::metric_series",
@@ -1694,6 +1698,7 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
                     let next = lines.get(i + 1).copied().unwrap_or_default();
                     assert!(
                         next.contains("list_jobs()")
+                            || next.contains("open_progress(&summary.id)")
                             || next.contains("snapshot_with(")
                             || next.contains("waiting_order()"),
                         "{file}:{}: an allow that admits nothing: {next}",
@@ -1702,7 +1707,7 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
                 }
             }
         }
-        assert_eq!(allows, 3, "the admission sites");
+        assert_eq!(allows, 4, "the admission sites");
     }
 
     #[tokio::test]

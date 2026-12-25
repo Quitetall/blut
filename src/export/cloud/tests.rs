@@ -87,6 +87,18 @@ impl Judge for Fake {
         (self.shown(tenant) && self.shown(name)).then(|| mint_unjudged(name))
     }
 
+    fn admit_name<G: blut_types::cloud::Grammar>(
+        &self,
+        text: &str,
+    ) -> Option<blut_types::cloud::Name<G>> {
+        let withheld = args::withheld_spellings(self).ok()?;
+        withheld
+            .find(text)
+            .is_empty()
+            .then(|| blut_types::cloud::Name::parse(text))
+            .flatten()
+    }
+
     fn admit_path(&self, path: &Path) -> Result<Option<Open<token::Path>>> {
         let text = path.display().to_string();
         Ok(self.shown(&text).then(|| mint_unjudged(&text)))
@@ -411,6 +423,40 @@ fn catalog_cloud_keeps_an_open_versions_name_when_a_sibling_is_withheld() {
 /// The custody record of an Open launch of `job` in `jobs`, with `values`
 /// and their leaves' classes.
 fn launched(
+    jobs: &Path,
+    index: &LineageDb,
+    job: &str,
+    values: Vec<(Origin, serde_json::Value)>,
+    mut leaves: BTreeMap<String, LeafClass>,
+) {
+    // Each object key the test did not class is a token, as the launch
+    // judge classes a plain key (at `<member>~key`).
+    fn keys(value: &serde_json::Value, pointer: &str, out: &mut BTreeMap<String, LeafClass>) {
+        match value {
+            serde_json::Value::Object(members) => {
+                for (key, v) in members {
+                    let member = format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1"));
+                    out.entry(crate::custody::judge::key_pointer(&member))
+                        .or_insert(LeafClass::Token);
+                    keys(v, &member, out);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for (i, v) in values.iter().enumerate() {
+                    keys(v, &format!("{pointer}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (i, (_, value)) in values.iter().enumerate() {
+        keys(value, &format!("/{i}"), &mut leaves);
+    }
+    launched_classed(jobs, index, job, values, leaves);
+}
+
+/// [`launched`] with exactly the leaf classes `leaves`, keys included.
+fn launched_classed(
     jobs: &Path,
     index: &LineageDb,
     job: &str,
@@ -966,4 +1012,56 @@ fn only_a_local_view_makes_the_walkers_capability() {
     }
     assert!(found.is_empty(), "{found:#?}");
     assert_eq!(minted, LOCAL_VIEWS, "every listed view makes one");
+}
+
+/// G7: an object key leaves only as the token the launch judge classed it
+/// (its leaf at `<member>~key`). A key the judge found a read in (an
+/// unregistered path under an open root, `cohort/sub_jd.edf`), a key it
+/// classed as text, and a key it classed not at all are left out with
+/// their values: the same text as a value would be `withheld` or `text`.
+#[test]
+fn a_key_leaves_only_as_the_token_the_judge_classed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut fake, _) = chain();
+    fake.jobs = Some(dir.path().to_path_buf());
+    let args = serde_json::json!({
+        "cohort/sub_jd.edf": 1,
+        "note": {"lr": 0.5},
+        "bare": 2,
+        "keep": {"lr": 0.5},
+    });
+    let read = Read::Write {
+        value: "/srv/open".into(),
+        rest: "cohort/sub_jd.edf".into(),
+    };
+    let leaves: BTreeMap<String, LeafClass> = [
+        (
+            "/0/cohort~1sub_jd.edf~key",
+            LeafClass::Reads { reads: vec![read] },
+        ),
+        ("/0/note~key", LeafClass::Text),
+        ("/0/keep~key", LeafClass::Token),
+        ("/0/keep/lr~key", LeafClass::Token),
+    ]
+    .into_iter()
+    .map(|(p, c)| (p.to_string(), c))
+    .collect();
+    launched_classed(
+        dir.path(),
+        &fake.db,
+        JOB,
+        vec![(Origin::RecipeArgs, args)],
+        leaves,
+    );
+    let args::RunArgs::Shown(shown) =
+        args::for_run(&fake, &mint_unjudged(JOB), TENANT, None).unwrap()
+    else {
+        panic!("the arguments are shown");
+    };
+    assert_eq!(
+        to_value(&shown).unwrap(),
+        serde_json::json!({"inputs": [{"origin": "recipe-args", "value": {
+            "keep": {"lr": 0.5},
+        }}]})
+    );
 }

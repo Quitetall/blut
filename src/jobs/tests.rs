@@ -1208,3 +1208,57 @@ fn launch_provenance_records_the_launch_folder_and_home() {
         sandbox.root().join("home").to_str()
     );
 }
+
+/// G2: the numbers an export shows of a job (the web's `/api/jobs`) are
+/// drawn from no line an export withholds. A step line marked restricted,
+/// bare or forwarded inside a `stage_step` update, or a mark that is not a
+/// string, counts for nothing there; the local summary still reads it.
+#[test]
+fn open_progress_draws_nothing_from_a_restricted_line() {
+    with_jobs_dir(|| {
+        let id = "test-open-progress";
+        let dir = paths::job_dir(id).unwrap();
+        let lines = [
+            r#"{"kind":"step","step":10,"total":500,"loss":0.5,"lr":0.0001,"vram_mb":0}"#,
+            r#"{"kind":"step","step":411,"total":500,"loss":0.07,"lr":0.0001,"vram_mb":0,"data_class":"restricted"}"#,
+            r#"{"kind":"stage_step","node_idx":0,"stage_name":"train","update":{"kind":"step","step":412,"total":500,"loss":0.0831,"lr":0.0001,"vram_mb":0,"data_class":"restricted"}}"#,
+            r#"{"kind":"stage_step","node_idx":0,"stage_name":"train","data_class":"restricted","update":{"kind":"step","step":413,"total":500,"loss":0.0832,"lr":0.0001,"vram_mb":0}}"#,
+            r#"{"kind":"step","step":414,"total":500,"loss":0.0833,"lr":0.0001,"vram_mb":0,"data_class":7}"#,
+            r#"{"kind":"done","final_loss":0.0812,"checkpoint_dir":"/x","data_class":"restricted"}"#,
+        ];
+        std::fs::write(dir.join("status.jsonl"), lines.join("\n") + "\n").unwrap();
+        write_state(id, JobState::Done).unwrap();
+        let local = list_jobs().unwrap().pop().unwrap();
+        assert_eq!(local.last_step, Some(414));
+        assert_eq!(local.final_loss, Some(0.0812));
+        assert_eq!(
+            open_progress(id),
+            ProgressNumbers {
+                last_loss: Some(0.5),
+                last_step: Some(10),
+                final_loss: None,
+            }
+        );
+        // An open mark counts.
+        std::fs::write(
+            dir.join("status.jsonl"),
+            r#"{"kind":"stage_step","node_idx":0,"stage_name":"train","data_class":"internal","update":{"kind":"step","step":7,"total":9,"loss":0.25,"lr":0.0001,"vram_mb":0}}"#
+                .to_string()
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(open_progress(id).last_step, Some(7));
+        assert_eq!(
+            open_progress("test-no-such-job"),
+            ProgressNumbers::default()
+        );
+        assert!(!paths::jobs_dir().unwrap().join("test-no-such-job").exists());
+        assert_eq!(
+            open_progress(&format!(
+                "../{}/{id}",
+                dir.parent().unwrap().file_name().unwrap().to_str().unwrap()
+            )),
+            ProgressNumbers::default()
+        );
+    });
+}

@@ -251,7 +251,8 @@ pub(crate) struct NodeObservation {
     /// Grant from the last `stage_admitted`.
     pub grant: Option<blut_types::admission::NodeResources>,
     /// The last progress payload: a `stage_step` update, or a `telemetry`
-    /// line that names the node.
+    /// line that names the node. A line marked restricted, or forwarding an
+    /// update marked so, is none ([`blut_types::trust::line_marked_restricted`]).
     pub last_telemetry: Option<Value>,
 }
 
@@ -317,14 +318,19 @@ fn fold_status(lines: &[String], n_nodes: usize) -> Vec<NodeObservation> {
                 if !terminal {
                     o.status = Some(NodeStatus::Running);
                 }
+                // A usage sample is drawn from no line marked restricted
+                // (G2): the queue's observed usage leaves the box.
                 if kind == "stage_step"
+                    && !blut_types::trust::line_marked_restricted(&ev)
                     && let Some(update) = ev.get("update")
                 {
                     o.last_telemetry = Some(update.clone());
                 }
             }
             "telemetry" => {
-                o.last_telemetry = Some(ev.clone());
+                if !blut_types::trust::line_marked_restricted(&ev) {
+                    o.last_telemetry = Some(ev.clone());
+                }
             }
             "stage_held" => {
                 if !terminal {
@@ -664,6 +670,31 @@ mod tests {
         assert_eq!(o[0].status, Some(NodeStatus::Done));
         assert_eq!(o[0].begin_at_ms, None);
         assert_eq!(o[0].end_at_ms, None);
+    }
+
+    /// G2: a node's last usage sample (the queue's observed usage, which
+    /// `/api/queue` shows) is drawn from no line marked restricted, nor from
+    /// a `stage_step` forwarding an update marked so; the open sample
+    /// before them stands.
+    #[test]
+    fn a_usage_sample_is_drawn_from_no_restricted_line() {
+        let open = json!({"kind":"telemetry","telemetry":"gauge","name":"rss_bytes",
+                          "value":2048.0,"node_idx":0,"at_ms":7});
+        for marked in [
+            json!({"kind":"telemetry","telemetry":"gauge","name":"rss_bytes",
+                   "value":9999.0,"node_idx":0,"at_ms":8,"data_class":"restricted"}),
+            json!({"kind":"stage_step","node_idx":0,"stage_name":"a",
+                   "update":{"kind":"gpu_gauge","gpu_mem_mib":18000.0,"data_class":"restricted"}}),
+            json!({"kind":"stage_step","node_idx":0,"stage_name":"a","data_class":1,
+                   "update":{"kind":"gpu_gauge","gpu_mem_mib":18000.0}}),
+        ] {
+            let o = fold_status(&lines(&[open.clone(), marked.clone()]), 1);
+            assert_eq!(o[0].last_telemetry.as_ref(), Some(&open), "{marked}");
+        }
+        let step = json!({"kind":"stage_step","node_idx":0,"stage_name":"a","data_class":"internal",
+                          "update":{"kind":"gpu_gauge","gpu_mem_mib":18000.0}});
+        let o = fold_status(&lines(&[open, step.clone()]), 1);
+        assert_eq!(o[0].last_telemetry.as_ref(), step.get("update"));
     }
 
     #[test]

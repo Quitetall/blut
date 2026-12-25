@@ -96,10 +96,15 @@ pub struct ExportLine<J: AdmittedJob, V> {
 
 impl<J: AdmittedJob, V: Vocabulary> ExportLine<J, V> {
     /// The status line `line` of the admitted job `job`: `None` unless it is
-    /// a JSON object whose `kind` is one of [`KINDS`]. Its stage is shown
-    /// when `stages` holds the name; any field that is not one of the
-    /// numbers above is left out.
+    /// a JSON object whose `kind` is one of [`KINDS`], and `None` for a line
+    /// marked restricted, or forwarding a trainer update marked so
+    /// ([`crate::trust::line_marked_restricted`]): such a line is withheld
+    /// whole, whoever relays it. Its stage is shown when `stages` holds the
+    /// name; any field that is not one of the numbers above is left out.
     pub fn of(job: J, line: &serde_json::Value, stages: &V) -> Option<Self> {
+        if crate::trust::line_marked_restricted(line) {
+            return None;
+        }
         let object = line.as_object()?;
         let kind = object.get("kind")?.as_str()?;
         let kind = *KINDS.iter().find(|word| word.as_str() == kind)?;
@@ -205,6 +210,44 @@ mod tests {
             serde_json::json!("stage_end"),
         ] {
             assert!(ExportLine::of(job(), &unknown, &Stages).is_none());
+        }
+    }
+
+    /// G2: a line marked restricted leaves in no form, and nor does a
+    /// `stage_step` line whose forwarded trainer update is marked so (the
+    /// stage relays the update as it was written, so the mark is inside
+    /// it). A mark that is not a string fails closed; an open mark leaves.
+    #[test]
+    fn a_line_marked_restricted_or_forwarding_a_marked_update_does_not_leave() {
+        let step = |outer: Option<serde_json::Value>, inner: Option<serde_json::Value>| {
+            let mut update = serde_json::json!({"kind": "step", "step": 412, "total": 500,
+                                                "loss": 0.0831, "lr": 1e-4, "vram_mb": 0});
+            if let Some(class) = inner {
+                update["data_class"] = class;
+            }
+            let mut line = serde_json::json!({"kind": "stage_step", "node_idx": 0,
+                                              "stage_name": "train", "update": update});
+            if let Some(class) = outer {
+                line["data_class"] = class;
+            }
+            line
+        };
+        let restricted = serde_json::json!("restricted");
+        for line in [
+            step(Some(restricted.clone()), None),
+            step(None, Some(restricted.clone())),
+            step(None, Some(serde_json::json!("Clinical"))),
+            step(None, Some(serde_json::json!(1))),
+            step(Some(serde_json::json!(null)), None),
+            serde_json::json!({"kind": "step", "step": 412, "total": 500, "loss": 0.0831,
+                               "lr": 1e-4, "vram_mb": 0, "data_class": "restricted"}),
+        ] {
+            assert!(ExportLine::of(job(), &line, &Stages).is_none(), "{line}");
+        }
+        for open in [None, Some(serde_json::json!("internal"))] {
+            let line = step(open.clone(), open);
+            let out = ExportLine::of(job(), &line, &Stages).unwrap();
+            assert_eq!(out.step.map(Measure::get), Some(412), "{line}");
         }
     }
 }
