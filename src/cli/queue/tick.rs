@@ -101,6 +101,9 @@ fn text(r: &TickReport) -> String {
         for f in &p.foreign {
             let _ = writeln!(out, "{prefix}not BLUT's, beats its cap: {f}");
         }
+        if let Some(note) = p.cpuset.as_ref().and_then(|pin| pin.note.as_deref()) {
+            let _ = writeln!(out, "{prefix}cpuset: {note}");
+        }
         for e in &p.errors {
             let _ = writeln!(out, "error: {e}");
         }

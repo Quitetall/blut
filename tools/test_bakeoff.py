@@ -687,8 +687,30 @@ class SamplerLimits(unittest.TestCase):
                     with open(os.path.join(path, name), "w") as f:
                         f.write(value + "\n")
             lim = resp_sample.effective_limits(root, "blut.slice/blut-ci.slice")
-            self.assertEqual(lim, {"cpu_max_cores": 12.0, "memory_high_bytes": 6442450944, "memory_max_bytes": 8589934592})
+            self.assertEqual(lim, {"cpu_max_cores": 12.0, "memory_high_bytes": 6442450944, "memory_max_bytes": 8589934592,
+                                   "cpus_allowed": None})
             self.assertEqual(resp_sample.effective_limits(root, "other.slice")["cpu_max_cores"], None)
+
+    def test_a_cpu_pin_is_fewer_cpus_than_the_user_manager_has(self):
+        """PT-PIN: ``cpuset.cpus.effective`` of the slice, against the user
+        manager's own; none when it has them all or the controller is not
+        there."""
+        self.assertEqual(resp_sample.parse_cpu_list("0-15,16,28-31\n"), 21)
+        self.assertEqual(resp_sample.parse_cpu_list("\n"), 0)
+        for bad in ("a-b", "3-1"):
+            with self.assertRaises(resp_sample.InputError):
+                resp_sample.parse_cpu_list(bad)
+        with tempfile.TemporaryDirectory() as root:
+            child = os.path.join(root, "blut.slice", "blut-ci.slice")
+            os.makedirs(child)
+            self.assertIsNone(resp_sample.effective_limits(root, "blut.slice/blut-ci.slice")["cpus_allowed"])
+            for path, cpus in ((root, "0-31"), (child, "16-31")):
+                with open(os.path.join(path, "cpuset.cpus.effective"), "w") as f:
+                    f.write(cpus + "\n")
+            self.assertEqual(resp_sample.effective_limits(root, "blut.slice/blut-ci.slice")["cpus_allowed"], 16)
+            with open(os.path.join(child, "cpuset.cpus.effective"), "w") as f:
+                f.write("0-31\n")
+            self.assertIsNone(resp_sample.effective_limits(root, "blut.slice/blut-ci.slice")["cpus_allowed"])
 
 
 @unittest.skipIf(tomllib is None, "needs Python 3.11+")
@@ -705,7 +727,8 @@ class Participation(unittest.TestCase):
         return os.path.join(BAKEOFF, f"schedule-{name}.toml")
 
     def make_run(self, name, rep, profile, *, idle_ms=6.9, load_ms=6.9, idle_missed=0, load_missed=0,
-                 busy=0.97, cores=12.0, mem=6442450944, state=None, smoke=False, sched_sha=None, cpus=None):
+                 busy=0.97, cores=12.0, mem=6442450944, state=None, smoke=False, sched_sha=None, cpus=None,
+                 pinned=None):
         cpus = cpus or self.CPUS
         d = os.path.join(self.tmp.name, f"{name}-r{rep}")
         os.makedirs(d)
@@ -731,7 +754,8 @@ class Participation(unittest.TestCase):
         with open(os.path.join(d, "samples.jsonl"), "w") as f:
             b = tot = 0
             for i, t in enumerate(range(a0, l1, 1000)):
-                lim = {"cpu_max_cores": cores, "memory_high_bytes": mem, "memory_max_bytes": None}
+                lim = {"cpu_max_cores": cores, "memory_high_bytes": mem, "memory_max_bytes": None,
+                       "cpus_allowed": pinned}
                 f.write(json.dumps({"schema": "blut.resp-sample/v1", "seq": i, "t_unix_ms": t,
                                     "stat": {"busy": b, "total": tot},
                                     "presence": {"override": {"state": state}},
@@ -863,6 +887,13 @@ class Participation(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(any("under away" in p for p in v["runs"][0]["problems"]))
 
+    def test_a_cpu_pin_under_away_fails(self):
+        """PT-PIN: away gives every CPU back; a pin left in force fails."""
+        runs = [self.make_run("a", r, "away", cores=None, mem=None, pinned=16) for r in (1, 2)]
+        code, v, _ = self.judge("away", runs)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("CPUs pinned to 16 under away" in p for p in v["runs"][0]["problems"]), v)
+
     def test_a_load_that_never_saturates_exits_2(self):
         runs = [self.make_run("a", r, "away", cores=None, mem=None, cpus=4096) for r in (1, 2)]
         code, _, err = self.judge("away", runs)
@@ -969,10 +1000,12 @@ class ParticipationSchedules(unittest.TestCase):
         with open(shim, "w") as f:
             f.write(f'#!/bin/sh\necho "$*" >> {log}\ncase "$2" in is-active) exit {0 if active else 3} ;; esac\n')
         os.chmod(shim, 0o755)
+        props = re.search(r'(?m)^CAP_PROPS="[^"]*"\n', text).group(0)
+        self.assertIn("AllowedCPUs", props, "PT-PIN's property is one of the caps")
         script = (
             "set -euo pipefail\nsay() { echo \"run.sh: $*\" >&2; }\n"
             f"SYSTEMCTL={shim} CONTROL={control} PCONTROL={pcontrol} work={work} sched_cap_slices=ci.slice\n"
-            'CAP_PROPS="CPUQuota CPUWeight IOWeight MemoryHigh MemoryMax"\n' + funcs + body)
+            + props + funcs + body)
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, check=False)
         calls = []
         if os.path.exists(log):
@@ -1013,6 +1046,8 @@ class ParticipationSchedules(unittest.TestCase):
         self.blut_drop_in("ci.slice", "IOWeight", os.path.join(self.tmp.name, "blut-bakeoff-t9", "r1-B", "state", "admission"))
         gone = self.blut_state("gone", "ci.slice", 1)
         self.blut_drop_in("ci.slice", "MemoryMax", gone)
+        # PT-PIN: a pin left by the present arm is lifted before the away arm.
+        self.blut_drop_in("ci.slice", "AllowedCPUs", gone)
         r, control, calls = self.caps_shell("reset_caps r1B\nreset_caps r1B\ncheck_caps r1B\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, ["--user daemon-reload"], "one reload, and none with nothing to lift")
@@ -1053,6 +1088,9 @@ class ParticipationSchedules(unittest.TestCase):
             # set-property without --runtime writes the persistent directory.
             (pcontrol, "50-MemoryHigh.conf", "[Slice]\nMemoryHigh=40G\n"),
             (pcontrol, "override.conf", "[Slice]\nCPUQuota=50%\n"),
+            # PT-PIN: set-property AllowedCPUs would pin both arms.
+            (control, "50-AllowedCPUs.conf", "[Slice]\nAllowedCPUs=16-31\n"),
+            (pcontrol, "50-AllowedCPUs.conf", "[Slice]\nAllowedCPUs=16-31\n"),
         ):
             keep = self.drop_in(directory, "ci.slice", name, text)
             r, _, calls = self.caps_shell("check_caps preflight\necho passed\n")

@@ -71,6 +71,16 @@
 //!   have loaded. Until then the cap is pending, a `MemoryMax=` drop-in that
 //!   would kill is not kept for the next reload, and the tick freezes batch
 //!   work (S2c) to get there.
+//! - `cpuset` (PT-PIN, owner decision of 2026-12-24): `AllowedCPUs=`, so
+//!   BLUT's work stays off the cores the desktop uses while the owner is
+//!   there. `"auto"` (the default of every profile but `away` that caps the
+//!   slice) is the host's efficiency cores, read at each tick from
+//!   `/sys/devices/cpu_atom/cpus` ([`read_cpu_host`]); a list is used as
+//!   written. No E-cores, a list with no online CPU, or a user manager
+//!   without the `cpuset` controller (`AllowedCPUs=` would not be enforced)
+//!   pins nothing, and the reports say why ([`Pin`]). It comes and goes as
+//!   the other caps do: entering `away` removes its drop-in, so the slice
+//!   has every CPU again.
 //!
 //! A profile without caps lifts every cap BLUT set, and so does turning
 //! `[presence]` off. With no caps configured, nothing applied before and no
@@ -93,7 +103,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::config::broker::BrokerConfig;
-use crate::config::broker::presence::{PresenceConfig, SliceCaps};
+use crate::config::broker::presence::{
+    CpuSet, PresenceConfig, SliceCaps, format_cpu_list, parse_cpu_list,
+};
 
 /// What the last tick did, in the admission state directory.
 pub(crate) const CAPS_FILE: &str = "participation.json";
@@ -113,6 +125,7 @@ const CALL: Duration = Duration::from_secs(5);
 /// The bound of one `systemctl --user daemon-reload`.
 const RELOAD: Duration = Duration::from_secs(30);
 
+const ALLOWED_CPUS: &str = "AllowedCPUs";
 const CPU_QUOTA: &str = "CPUQuota";
 const CPU_WEIGHT: &str = "CPUWeight";
 const IO_WEIGHT: &str = "IOWeight";
@@ -120,8 +133,18 @@ const MEMORY_HIGH: &str = "MemoryHigh";
 const MEMORY_MAX: &str = "MemoryMax";
 
 /// Every property this module caps.
-pub(crate) const PROPERTIES: [&str; 5] =
-    [CPU_QUOTA, CPU_WEIGHT, IO_WEIGHT, MEMORY_HIGH, MEMORY_MAX];
+pub(crate) const PROPERTIES: [&str; 6] = [
+    ALLOWED_CPUS,
+    CPU_QUOTA,
+    CPU_WEIGHT,
+    IO_WEIGHT,
+    MEMORY_HIGH,
+    MEMORY_MAX,
+];
+
+/// The properties BLUT 0.4 capped with `set-property --runtime`: only
+/// these of its `50-<Property>.conf` drop-ins can be 0.4's.
+const PROPERTIES_0_4: [&str; 5] = [CPU_QUOTA, CPU_WEIGHT, IO_WEIGHT, MEMORY_HIGH, MEMORY_MAX];
 
 /// What `systemctl show` calls `property`: `CPUQuota=` reads back as
 /// `CPUQuotaPerSecUSec`.
@@ -163,6 +186,253 @@ pub(crate) fn wanted(caps: &SliceCaps, cpus: u32) -> BTreeMap<String, String> {
         out.insert(MEMORY_MAX.to_string(), ram.to_string());
     }
     out
+}
+
+// ── The CPU pin (PT-PIN) ────────────────────────────────────────────────
+
+/// Whether the user manager may use the `cpuset` controller, which
+/// `AllowedCPUs=` needs: the `cgroup.controllers` of its root cgroup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CpusetController {
+    /// `cpuset` is in it.
+    Delegated,
+    /// It is not, so `AllowedCPUs=` on a slice of it would not be enforced.
+    /// The text says what was read.
+    NotDelegated(String),
+    /// Unknown; the text says why.
+    Unknown(String),
+}
+
+/// What the tick knows of the host's CPUs for `cpuset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CpuHost {
+    /// The efficiency cores, as a canonical CPU list, or why none are known.
+    pub(crate) efficiency: Result<String, String>,
+    /// The CPUs online, when known.
+    pub(crate) online: Option<BTreeSet<u32>>,
+    pub(crate) controller: CpusetController,
+}
+
+/// Where [`read_cpu_host`] reads: `/sys`, `/sys/fs/cgroup` and `/proc`, or
+/// the test seams' (`$BLUT_SYSFS_ROOT`, `$BLUT_CGROUP_ROOT`,
+/// `$BLUT_PROC_ROOT`) where [`super::probe::seams`] honours them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostRoots {
+    pub(crate) sysfs: PathBuf,
+    pub(crate) cgroup: PathBuf,
+    pub(crate) proc: PathBuf,
+}
+
+impl HostRoots {
+    pub(crate) fn from_seams() -> Self {
+        let seams = super::probe::seams().unwrap_or_default();
+        Self {
+            sysfs: seams.sysfs_root.unwrap_or_else(|| "/sys".into()),
+            cgroup: seams.cgroup_root.unwrap_or_else(|| "/sys/fs/cgroup".into()),
+            proc: seams.proc_root.unwrap_or_else(|| "/proc".into()),
+        }
+    }
+}
+
+/// A CPU list file of the kernel's: `Ok(None)` when it is absent.
+fn read_cpu_list(path: &Path) -> Result<Option<BTreeSet<u32>>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_cpu_list(&text)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+/// The efficiency cores under `sysfs`: `devices/cpu_atom/cpus` of a hybrid
+/// Intel CPU, beside a non-empty `devices/cpu_core/cpus`, less the CPUs
+/// `online` does not list.
+fn efficiency_cores(sysfs: &Path, online: Option<&BTreeSet<u32>>) -> Result<String, String> {
+    let atom_path = sysfs.join("devices/cpu_atom/cpus");
+    let core_path = sysfs.join("devices/cpu_core/cpus");
+    let Some(mut atom) = read_cpu_list(&atom_path)? else {
+        return Err(format!(
+            "{} is absent: not a hybrid Intel CPU, so no efficiency cores are known",
+            atom_path.display()
+        ));
+    };
+    if let Some(online) = online {
+        atom.retain(|cpu| online.contains(cpu));
+    }
+    if atom.is_empty() {
+        return Err(format!("{} lists no online CPU", atom_path.display()));
+    }
+    match read_cpu_list(&core_path)? {
+        Some(core) if !core.is_empty() => Ok(format_cpu_list(&atom)),
+        _ => Err(format!(
+            "{} lists no performance core: every CPU is an efficiency core, so pinning \
+             to them would leave the desktop nothing",
+            core_path.display()
+        )),
+    }
+}
+
+/// The user manager's root cgroup, from `proc`'s `self/cgroup`: cut after
+/// `user@<uid>.service` when this process runs under it
+/// ([`super::probe::user_manager_cgroup`]), else
+/// `/user.slice/user-<uid>.slice/user@<uid>.service` of its login session's
+/// `user-<uid>.slice` (as scripts/responsiveness/sample.py finds it).
+fn manager_cgroup(proc: &Path) -> Result<String, String> {
+    let path = proc.join("self/cgroup");
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if let Some(manager) = super::probe::user_manager_cgroup(&text) {
+        return Ok(manager);
+    }
+    let cgroup = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::trim)
+        .ok_or_else(|| format!("{} has no cgroup v2 line", path.display()))?;
+    let uid = cgroup.split('/').find_map(|p| {
+        p.strip_prefix("user-")
+            .and_then(|p| p.strip_suffix(".slice"))
+            .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
+    });
+    match uid {
+        Some(uid) => Ok(format!("/user.slice/user-{uid}.slice/user@{uid}.service")),
+        None => Err(format!(
+            "{} ({cgroup}) names no user manager",
+            path.display()
+        )),
+    }
+}
+
+/// Whether the user manager may use `cpuset` ([`CpusetController`]).
+fn cpuset_controller(roots: &HostRoots) -> CpusetController {
+    let manager = match manager_cgroup(&roots.proc) {
+        Ok(manager) => manager,
+        Err(why) => return CpusetController::Unknown(why),
+    };
+    let path = roots
+        .cgroup
+        .join(manager.trim_start_matches('/'))
+        .join("cgroup.controllers");
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text.split_whitespace().any(|c| c == "cpuset") => CpusetController::Delegated,
+        Ok(text) => CpusetController::NotDelegated(format!(
+            "{} lists {}",
+            path.display(),
+            match text.trim() {
+                "" => "no controller",
+                listed => listed,
+            }
+        )),
+        Err(e) => CpusetController::Unknown(format!("read {}: {e}", path.display())),
+    }
+}
+
+/// The host's CPUs for `cpuset`, read under `roots`: files only.
+pub(crate) fn read_cpu_host(roots: &HostRoots) -> CpuHost {
+    let online = read_cpu_list(&roots.sysfs.join("devices/system/cpu/online"))
+        .ok()
+        .flatten()
+        .filter(|online| !online.is_empty());
+    CpuHost {
+        efficiency: efficiency_cores(&roots.sysfs, online.as_ref()),
+        online,
+        controller: cpuset_controller(roots),
+    }
+}
+
+/// What `cpuset` of the profile in force comes to on this host (PT-PIN).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Pin {
+    /// The profile's `cpuset`: `auto` or a CPU list.
+    pub(crate) wanted: String,
+    /// The CPUs BLUT's slice is held to (`AllowedCPUs=`); absent: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cpus: Option<String>,
+    /// Whether the user manager has the `cpuset` controller `AllowedCPUs=`
+    /// needs: `delegated`, `not-delegated` or `unknown`; absent when there
+    /// were no CPUs to pin to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) controller: Option<String>,
+    /// Why nothing is pinned, or what is not known about the pin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+}
+
+/// [`Pin::controller`] of a user manager without the `cpuset` controller.
+pub(crate) const NOT_DELEGATED: &str = "not-delegated";
+
+/// `cpuset` on `host`: the E-cores for `auto`, the list as written,
+/// nothing when neither can be enforced.
+pub(crate) fn pin(cpuset: &CpuSet, host: &CpuHost) -> Pin {
+    let mut out = Pin {
+        wanted: cpuset.as_str().to_string(),
+        ..Pin::default()
+    };
+    let cpus = match cpuset {
+        CpuSet::Auto => match &host.efficiency {
+            Ok(cpus) => cpus.clone(),
+            Err(why) => {
+                out.note = Some(format!(
+                    "no CPU pinning: {why}; set cpuset to a CPU list (\"16-31\") to pin"
+                ));
+                return out;
+            }
+        },
+        CpuSet::List(list) => {
+            let named = parse_cpu_list(list).unwrap_or_default();
+            if let Some(online) = &host.online
+                && named.is_disjoint(online)
+            {
+                out.note = Some(format!(
+                    "no CPU pinning: cpuset = \"{list}\" names no online CPU (online: {})",
+                    format_cpu_list(online)
+                ));
+                return out;
+            }
+            list.clone()
+        }
+    };
+    match &host.controller {
+        CpusetController::Delegated => {
+            out.controller = Some("delegated".into());
+            out.cpus = Some(cpus);
+        }
+        CpusetController::NotDelegated(why) => {
+            out.controller = Some(NOT_DELEGATED.into());
+            out.note = Some(format!(
+                "no CPU pinning: the cpuset controller is not delegated to the user manager \
+                 ({why}), so AllowedCPUs={cpus} would not be enforced; delegate it \
+                 (Delegate= of user@.service, docs/HOST_SCHEDULING.md PT-PIN) and log in again"
+            ));
+        }
+        CpusetController::Unknown(why) => {
+            out.controller = Some("unknown".into());
+            out.note = Some(format!(
+                "whether the user manager has the cpuset controller is unknown ({why}): \
+                 AllowedCPUs={cpus} is set, and holds only if it has"
+            ));
+            out.cpus = Some(cpus);
+        }
+    }
+    out
+}
+
+/// [`wanted`], with `AllowedCPUs=` when `caps.cpuset` pins on the host
+/// `host` reads (called only for a profile with a `cpuset`), and the
+/// [`Pin`] it came to.
+pub(crate) fn wanted_with_pin(
+    caps: &SliceCaps,
+    cpus: u32,
+    host: impl FnOnce() -> CpuHost,
+) -> (BTreeMap<String, String>, Option<Pin>) {
+    let mut out = wanted(caps, cpus);
+    let pin = caps.cpuset.as_ref().map(|set| pin(set, &host()));
+    if let Some(cpus) = pin.as_ref().and_then(|p| p.cpus.clone()) {
+        out.insert(ALLOWED_CPUS.to_string(), cpus);
+    }
+    (out, pin)
 }
 
 /// Whether any profile of `cfg` sets a participation cap.
@@ -494,13 +764,15 @@ pub(crate) fn foreign_drop_ins(live: &Live) -> Vec<String> {
 }
 
 /// The `set-property --runtime` drop-ins (`50-<Property>.conf`) of the
-/// capped properties on `slice` under `control` that hold `[Slice]` and that
-/// one assignment, as BLUT 0.4 wrote them: each property and its value.
+/// properties BLUT 0.4 capped on `slice` under `control` that hold `[Slice]`
+/// and that one assignment, as BLUT 0.4 wrote them: each property and its
+/// value. 0.4 never set `AllowedCPUs`, so its `50-AllowedCPUs.conf` is the
+/// owner's.
 pub(crate) fn set_property_drop_ins(control: &Path, slice: &str) -> BTreeMap<String, String> {
     let Ok(dir) = slice_dir(control, slice) else {
         return BTreeMap::new();
     };
-    PROPERTIES
+    PROPERTIES_0_4
         .iter()
         .filter_map(|property| {
             let text = std::fs::read_to_string(dir.join(format!("50-{property}.conf"))).ok()?;
@@ -535,7 +807,8 @@ pub(crate) fn remove_set_property_drop_in(
 // ── The live slice ──────────────────────────────────────────────────────
 
 /// What [`Live`] asks `systemctl show` for.
-const SHOWN: [&str; 8] = [
+const SHOWN: [&str; 9] = [
+    ALLOWED_CPUS,
     "CPUQuotaPerSecUSec",
     CPU_WEIGHT,
     IO_WEIGHT,
@@ -651,12 +924,19 @@ pub(crate) fn parse_timespan_usec(text: &str) -> Option<u64> {
 }
 
 /// Whether `shown` (what `systemctl show` printed) is `value` of `property`
-/// as BLUT wrote it: `CPUQuota=1280%` shows as `12.800000s`, the rest as
-/// written.
+/// as BLUT wrote it: `CPUQuota=1280%` shows as `12.800000s`,
+/// `AllowedCPUs=16-23,28` as the same CPUs in systemd's form (`16-23 28`),
+/// the rest as written.
 pub(crate) fn in_force(property: &str, value: &str, shown: Option<&str>) -> bool {
     let Some(shown) = shown.map(str::trim) else {
         return false;
     };
+    if property == ALLOWED_CPUS {
+        return match (parse_cpu_list(value), parse_cpu_list(shown)) {
+            (Ok(want), Ok(shown)) => !want.is_empty() && want == shown,
+            _ => false,
+        };
+    }
     if property == CPU_QUOTA {
         let pct = value
             .trim()
@@ -719,6 +999,10 @@ pub(crate) struct Applied {
     /// next tick reloads.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) reload_pending: bool,
+    /// What the profile's `cpuset` came to (PT-PIN); absent for a profile
+    /// without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cpuset: Option<Pin>,
     /// What failed in the last tick.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) errors: Vec<String>,
@@ -787,6 +1071,9 @@ pub(crate) trait SliceControl {
     fn reload(&mut self) -> Result<(), String>;
     /// `systemctl --user show` of `slice` ([`SHOWN`]).
     fn show(&mut self, slice: &str) -> Result<Live, String>;
+    /// The host's CPUs for `cpuset` ([`read_cpu_host`]); asked only while
+    /// the profile in force has one.
+    fn cpu_host(&mut self) -> CpuHost;
 }
 
 /// The user manager of this session: drop-ins in [`control_dir`], and
@@ -858,6 +1145,10 @@ impl SliceControl for UserManager {
         let out = super::rules::run_for_stdout(&mut cmd, CALL).map_err(|r| reading_text(&r))?;
         Ok(Live::parse(&out))
     }
+
+    fn cpu_host(&mut self) -> CpuHost {
+        read_cpu_host(&HostRoots::from_seams())
+    }
 }
 
 fn reading_text(r: &super::rules::Reading) -> String {
@@ -904,6 +1195,9 @@ pub(crate) struct CapsReport {
     pub(crate) others: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) reload_pending: bool,
+    /// [`Applied::cpuset`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cpuset: Option<Pin>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) errors: Vec<String>,
 }
@@ -1375,21 +1669,20 @@ pub(crate) fn tick_caps(
         return None;
     }
     let prev = prev.unwrap_or_default();
-    let (name, want, target, slice_error) = match state {
+    let (name, want, pin, target, slice_error) = match state {
         Some(state) if enabled => {
             let (name, profile) = pcfg.profile_for(state, trigger);
             match target_slice(cfg) {
-                Ok(target) => (
-                    name,
-                    wanted(&profile.slice_caps, machine_cpus()),
-                    target,
-                    None,
-                ),
+                Ok(target) => {
+                    let (want, pin) =
+                        wanted_with_pin(&profile.slice_caps, machine_cpus(), || ctl.cpu_host());
+                    (name, want, pin, target, None)
+                }
                 // The caps cannot go anywhere: lift what is applied.
-                Err(e) => (name, BTreeMap::new(), None, Some(e)),
+                Err(e) => (name, BTreeMap::new(), None, None, Some(e)),
             }
         }
-        _ => ("off", BTreeMap::new(), None, None),
+        _ => ("off", BTreeMap::new(), None, None, None),
     };
 
     let tick = Tick {
@@ -1403,6 +1696,22 @@ pub(crate) fn tick_caps(
     if let Some(e) = slice_error {
         next.errors.insert(0, format!("participation slice: {e}"));
     }
+    // A pin that cannot be applied is said once in the log, each time what
+    // it comes to changes, and in every report: a warning when something is
+    // to be fixed (the controller, a list), news when `"auto"` finds no
+    // efficiency cores on this host, which is no fault.
+    if let Some(p) = pin.as_ref()
+        && let Some(note) = p.note.as_deref()
+        && prev.cpuset.as_ref().and_then(|p| p.note.as_deref()) != Some(note)
+        && !dry_run
+    {
+        if p.controller.is_none() && p.wanted == CpuSet::Auto.as_str() {
+            tracing::info!("presence caps: cpuset of profile {name}: {note}");
+        } else {
+            tracing::warn!("presence caps: cpuset of profile {name}: {note}");
+        }
+    }
+    next.cpuset = pin;
     let report = CapsReport {
         profile: name.to_string(),
         slice: next.slice.clone().or(target),
@@ -1416,6 +1725,7 @@ pub(crate) fn tick_caps(
         foreign: next.foreign.clone(),
         others: next.others.clone(),
         reload_pending: next.reload_pending,
+        cpuset: next.cpuset.clone(),
         errors: next.errors.clone(),
     };
     if dry_run {
@@ -1507,12 +1817,15 @@ pub(crate) fn host_view(
     let state = eff.as_ref().map(|e| e.state);
     let source = eff.as_ref().map(|e| e.source.clone()).unwrap_or_default();
     let frozen = eff.as_ref().map_or(0, |e| e.frozen);
-    let (profile, wanted_now) = match &eff {
+    let (profile, wanted_now, pin) = match &eff {
         Some(eff) => {
             let (name, profile) = eff.profile(pcfg);
-            (name, wanted(&profile.slice_caps, machine_cpus()))
+            let (want, pin) = wanted_with_pin(&profile.slice_caps, machine_cpus(), || {
+                read_cpu_host(&HostRoots::from_seams())
+            });
+            (name, want, pin)
         }
-        None => ("off", BTreeMap::new()),
+        None => ("off", BTreeMap::new(), None),
     };
     let target = target_slice(cfg);
     let mut view = json!({
@@ -1534,6 +1847,9 @@ pub(crate) fn host_view(
         "applied_at_unix_ms": applied.as_ref().map(|a| a.at_unix_ms),
         "frozen": frozen,
     });
+    if let Some(pin) = pin {
+        view["cpuset"] = json!(pin);
+    }
     if let Some(t) = eff.as_ref().and_then(|e| e.trigger.as_ref()) {
         view["trigger"] = json!({
             "trigger": t.trigger,
@@ -1574,6 +1890,10 @@ mod tests {
         fail_reload: bool,
         /// A manager whose search path lacks the control directory.
         blind: bool,
+        /// What [`SliceControl::cpu_host`] answers.
+        host: CpuHost,
+        /// How many times it was asked.
+        host_reads: usize,
     }
 
     impl Fake {
@@ -1590,6 +1910,12 @@ mod tests {
                 calls: Vec::new(),
                 fail_reload: false,
                 blind: false,
+                host: CpuHost {
+                    efficiency: Err("no E-cores here".into()),
+                    online: None,
+                    controller: CpusetController::Delegated,
+                },
+                host_reads: 0,
             }
         }
 
@@ -1746,6 +2072,10 @@ mod tests {
             let values = self.in_force(slice);
             let need_reload = self.files(slice) != self.loaded[slice].1;
             let mut text = String::new();
+            text.push_str(&format!(
+                "AllowedCPUs={}\n",
+                values.get(ALLOWED_CPUS).map_or("", String::as_str)
+            ));
             let quota = values
                 .get(CPU_QUOTA)
                 .and_then(|v| v.strip_suffix('%')?.parse::<u64>().ok())
@@ -1772,6 +2102,11 @@ mod tests {
                 if need_reload { "yes" } else { "no" }
             ));
             Ok(Live::parse(&text))
+        }
+
+        fn cpu_host(&mut self) -> CpuHost {
+            self.host_reads += 1;
+            self.host.clone()
         }
     }
 
@@ -2563,5 +2898,375 @@ mod tests {
             json["changes"],
             serde_json::json!(["b.slice IOWeight=20", "daemon-reload"])
         );
+    }
+
+    // ── PT-PIN ──────────────────────────────────────────────────────────
+
+    /// A host under temp `/sys`, `/sys/fs/cgroup` and `/proc` roots: the
+    /// E-cores and P-cores of `cpu_atom` and `cpu_core` (`None`: absent),
+    /// the CPUs online, this process's cgroup and the user manager's
+    /// controllers.
+    struct Roots {
+        dir: tempfile::TempDir,
+    }
+
+    impl Roots {
+        fn new(atom: Option<&str>, core: Option<&str>, online: &str) -> Self {
+            let r = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            for (path, text) in [
+                ("sys/devices/cpu_atom/cpus", atom),
+                ("sys/devices/cpu_core/cpus", core),
+                ("sys/devices/system/cpu/online", Some(online)),
+            ] {
+                if let Some(text) = text {
+                    r.write(path, &format!("{text}\n"));
+                }
+            }
+            r.cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope");
+            r.controllers("cpuset cpu io memory pids");
+            r
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn cgroup(&self, line: &str) {
+            self.write("proc/self/cgroup", &format!("{line}\n"));
+        }
+
+        fn controllers(&self, list: &str) {
+            self.write(
+                "cg/user.slice/user-1000.slice/user@1000.service/cgroup.controllers",
+                &format!("{list}\n"),
+            );
+        }
+
+        fn roots(&self) -> HostRoots {
+            HostRoots {
+                sysfs: self.dir.path().join("sys"),
+                cgroup: self.dir.path().join("cg"),
+                proc: self.dir.path().join("proc"),
+            }
+        }
+
+        fn read(&self) -> CpuHost {
+            read_cpu_host(&self.roots())
+        }
+    }
+
+    /// The i9-14900K this was written on: 8 P-cores with SMT (0-15) and 16
+    /// E-cores (16-31).
+    fn i9() -> Roots {
+        Roots::new(Some("16-31"), Some("0-15"), "0-31")
+    }
+
+    #[test]
+    fn the_e_cores_and_the_cpuset_controller_are_read_from_files() {
+        let host = i9().read();
+        assert_eq!(host.efficiency, Ok("16-31".into()));
+        assert_eq!(host.online.as_ref().map(BTreeSet::len), Some(32));
+        assert_eq!(host.controller, CpusetController::Delegated);
+
+        // Offline E-cores are not pinned to.
+        let part = Roots::new(Some("16-31"), Some("0-15"), "0-23");
+        assert_eq!(part.read().efficiency, Ok("16-23".into()));
+
+        // Not hybrid: no cpu_atom.
+        let plain = Roots::new(None, None, "0-15");
+        let why = plain.read().efficiency.unwrap_err();
+        assert!(why.contains("cpu_atom/cpus is absent"), "{why}");
+        assert!(why.contains("not a hybrid Intel CPU"), "{why}");
+        // E-cores only: pinning would leave the desktop nothing.
+        let atoms = Roots::new(Some("0-3"), None, "0-3");
+        let why = atoms.read().efficiency.unwrap_err();
+        assert!(why.contains("no performance core"), "{why}");
+        let bad = Roots::new(Some("lots"), Some("0-15"), "0-31");
+        assert!(
+            bad.read()
+                .efficiency
+                .unwrap_err()
+                .contains("not a CPU number")
+        );
+
+        // The user manager without cpuset (systemd's default Delegate=).
+        let r = i9();
+        r.controllers("cpu memory pids");
+        match r.read().controller {
+            CpusetController::NotDelegated(why) => {
+                assert!(
+                    why.contains("user@1000.service/cgroup.controllers"),
+                    "{why}"
+                );
+                assert!(why.ends_with("lists cpu memory pids"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A login session's scope: the manager of its user slice.
+        let r = i9();
+        r.cgroup("0::/user.slice/user-1000.slice/session-3.scope");
+        assert_eq!(r.read().controller, CpusetController::Delegated);
+        // A container's root cgroup names no user manager.
+        r.cgroup("0::/");
+        assert!(
+            matches!(r.read().controller, CpusetController::Unknown(why) if why.contains("names no user manager"))
+        );
+        let r = i9();
+        std::fs::remove_file(r.dir.path().join("proc/self/cgroup")).unwrap();
+        assert!(matches!(r.read().controller, CpusetController::Unknown(_)));
+    }
+
+    fn host(efficiency: Result<&str, &str>, controller: CpusetController) -> CpuHost {
+        CpuHost {
+            efficiency: efficiency.map(str::to_string).map_err(str::to_string),
+            online: Some((0..32).collect()),
+            controller,
+        }
+    }
+
+    #[test]
+    fn the_pin_is_the_e_cores_or_the_list_and_nothing_it_cannot_enforce() {
+        let i9 = host(Ok("16-31"), CpusetController::Delegated);
+        let p = pin(&CpuSet::Auto, &i9);
+        assert_eq!(
+            (p.wanted.as_str(), p.cpus.as_deref()),
+            ("auto", Some("16-31"))
+        );
+        assert_eq!(p.note, None);
+        let p = pin(&CpuSet::List("8-15".into()), &i9);
+        assert_eq!(p.cpus.as_deref(), Some("8-15"), "a list beats detection");
+
+        // No E-cores: no pin, and the note says what to write instead.
+        let plain = host(Err("not hybrid"), CpusetController::Delegated);
+        let p = pin(&CpuSet::Auto, &plain);
+        assert_eq!(p.cpus, None);
+        let note = p.note.unwrap();
+        assert!(note.starts_with("no CPU pinning: not hybrid"), "{note}");
+        assert!(note.contains("cpuset to a CPU list"), "{note}");
+        // ... but a list pins there too.
+        assert_eq!(
+            pin(&CpuSet::List("4-7".into()), &plain).cpus.as_deref(),
+            Some("4-7")
+        );
+        // A list of offline CPUs only.
+        let p = pin(&CpuSet::List("40-47".into()), &i9);
+        assert_eq!(p.cpus, None);
+        assert!(
+            p.note
+                .unwrap()
+                .contains("names no online CPU (online: 0-31)")
+        );
+
+        // Without the cpuset controller AllowedCPUs= would not hold.
+        let undelegated = host(
+            Ok("16-31"),
+            CpusetController::NotDelegated("x lists cpu memory pids".into()),
+        );
+        let p = pin(&CpuSet::Auto, &undelegated);
+        assert_eq!(p.cpus, None);
+        let note = p.note.unwrap();
+        assert!(
+            note.contains("not delegated") && note.contains("x lists cpu memory pids"),
+            "{note}"
+        );
+        assert!(
+            note.contains("AllowedCPUs=16-31 would not be enforced"),
+            "{note}"
+        );
+        // Unknown: set, and said so.
+        let unknown = host(Ok("16-31"), CpusetController::Unknown("no proc".into()));
+        let p = pin(&CpuSet::Auto, &unknown);
+        assert_eq!(p.cpus.as_deref(), Some("16-31"));
+        assert!(p.note.unwrap().contains("unknown (no proc)"));
+
+        // Only a profile with a cpuset reads the host.
+        let mut reads = 0;
+        let (w, p) = wanted_with_pin(&SliceCaps::new().with_io_weight(Some(5)), 32, || {
+            reads += 1;
+            i9.clone()
+        });
+        assert_eq!((reads, p), (0, None));
+        assert!(!w.contains_key("AllowedCPUs"));
+        let caps = SliceCaps::new().with_cpuset(Some(CpuSet::Auto));
+        let (w, _) = wanted_with_pin(&caps, 32, || i9.clone());
+        assert_eq!(w["AllowedCPUs"], "16-31");
+        let (w, _) = wanted_with_pin(&caps, 32, || undelegated.clone());
+        assert!(w.is_empty(), "nothing to apply: {w:?}");
+    }
+
+    #[test]
+    fn allowed_cpus_is_in_force_when_the_slice_shows_the_same_cpus() {
+        assert!(in_force("AllowedCPUs", "16-31", Some("16-31")));
+        assert!(in_force("AllowedCPUs", "16-23,28", Some("16-23 28")));
+        assert!(!in_force("AllowedCPUs", "16-31", Some("")));
+        assert!(!in_force("AllowedCPUs", "16-31", Some("0-31")));
+        assert!(!in_force("AllowedCPUs", "16-31", None));
+        // 0.4 never set it: an owner's 50-AllowedCPUs.conf is never 0.4's.
+        let control = tempfile::tempdir().unwrap();
+        let dir = control.path().join("b.slice.d");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("50-AllowedCPUs.conf"), "[Slice]\nAllowedCPUs=\n").unwrap();
+        assert!(set_property_drop_ins(control.path(), "b.slice").is_empty());
+    }
+
+    const PINNED: &str = "[presence]\nslice = \"b.slice\"\n\
+                          [presence.profiles.present]\nclasses = [\"ci\"]\ncpu = \"40%\"\n\
+                          [presence.profiles.away]\n";
+
+    fn tick_state(
+        fake: &mut Fake,
+        config: &BrokerConfig,
+        state: Option<PresenceState>,
+        now: u64,
+    ) -> CapsReport {
+        let dir = fake.state.path().to_path_buf();
+        tick_caps(&dir, config, state, None, false, fake, now).expect("a tick")
+    }
+
+    /// PT-PIN, owner decision of 2026-12-24: present confines BLUT's slice
+    /// to the E-cores beside its other caps; away lifts the pin with them,
+    /// so the slice has every CPU again; back, pinned again.
+    #[test]
+    fn present_pins_the_slice_to_the_e_cores_and_away_lifts_the_pin() {
+        let config = cfg(PINNED);
+        let mut fake = Fake::new();
+        fake.host = host(Ok("16-31"), CpusetController::Delegated);
+
+        let a = tick_state(&mut fake, &config, Some(PresenceState::Present), 1);
+        assert_eq!(a.wanted["AllowedCPUs"], "16-31");
+        assert_eq!(written(&fake, "b.slice")["AllowedCPUs"], "16-31");
+        assert_eq!(fake.in_force("b.slice")["AllowedCPUs"], "16-31");
+        assert_eq!(a.live["AllowedCPUs"], "16-31");
+        assert!(a.changes.contains(&"b.slice AllowedCPUs=16-31".to_string()));
+        assert!(a.errors.is_empty(), "{:?}", a.errors);
+        let pin = a.cpuset.clone().unwrap();
+        assert_eq!(
+            (pin.wanted.as_str(), pin.cpus.as_deref()),
+            ("auto", Some("16-31"))
+        );
+        let record = load(fake.state.path()).unwrap();
+        assert_eq!(record.cpuset, Some(pin));
+        assert_eq!(record.properties["AllowedCPUs"], "16-31");
+
+        // Steady: nothing written, nothing reloaded.
+        fake.calls.clear();
+        tick_state(&mut fake, &config, Some(PresenceState::Present), 2);
+        assert_eq!(fake.calls, ["show b.slice"]);
+
+        // Away: the pin goes with the other caps, at one reload.
+        let reads = fake.host_reads;
+        let b = tick_state(&mut fake, &config, Some(PresenceState::Away), 3);
+        assert!(
+            b.changes
+                .contains(&"b.slice AllowedCPUs lifted".to_string()),
+            "{:?}",
+            b.changes
+        );
+        assert!(written(&fake, "b.slice").is_empty());
+        assert_eq!(
+            fake.in_force("b.slice").get("AllowedCPUs"),
+            None,
+            "every CPU"
+        );
+        assert_eq!(b.cpuset, None, "away has no cpuset");
+        assert_eq!(fake.host_reads, reads, "away reads no host");
+        assert_eq!(
+            fake.calls.iter().filter(|c| *c == "daemon-reload").count(),
+            1,
+            "one reload since the steady tick: {:?}",
+            fake.calls
+        );
+
+        // Back: pinned again.
+        tick_state(&mut fake, &config, Some(PresenceState::Present), 4);
+        assert_eq!(fake.in_force("b.slice")["AllowedCPUs"], "16-31");
+
+        // [presence] turned off: lifted.
+        let c = tick_state(&mut fake, &BrokerConfig::default(), None, 5);
+        assert!(
+            c.changes
+                .contains(&"b.slice AllowedCPUs lifted".to_string())
+        );
+        assert_eq!(fake.in_force("b.slice").get("AllowedCPUs"), None);
+        assert!(load(fake.state.path()).is_none());
+    }
+
+    /// Without the cpuset controller, or without E-cores, nothing is
+    /// pinned, the other caps still are, and the report says why; a pin
+    /// applied before is lifted.
+    #[test]
+    fn a_pin_that_cannot_hold_is_not_set_and_is_reported() {
+        let config = cfg(PINNED);
+        let mut fake = Fake::new();
+        fake.host = host(Ok("16-31"), CpusetController::Delegated);
+        tick_state(&mut fake, &config, Some(PresenceState::Present), 1);
+        assert_eq!(fake.in_force("b.slice")["AllowedCPUs"], "16-31");
+
+        fake.host = host(
+            Ok("16-31"),
+            CpusetController::NotDelegated("cg lists cpu memory pids".into()),
+        );
+        let a = tick_state(&mut fake, &config, Some(PresenceState::Present), 2);
+        assert!(
+            a.changes
+                .contains(&"b.slice AllowedCPUs lifted".to_string()),
+            "{:?}",
+            a.changes
+        );
+        assert_eq!(fake.in_force("b.slice").get("AllowedCPUs"), None);
+        assert!(
+            fake.in_force("b.slice").contains_key("CPUQuota"),
+            "the other caps stay"
+        );
+        let note = a.cpuset.as_ref().and_then(|p| p.note.clone()).unwrap();
+        assert!(note.contains("not delegated"), "{note}");
+        assert!(
+            a.errors.is_empty(),
+            "a note, not a failed tick: {:?}",
+            a.errors
+        );
+        assert_eq!(
+            load(fake.state.path()).unwrap().cpuset.unwrap().note,
+            Some(note)
+        );
+
+        let mut plain = Fake::new();
+        let b = tick_state(&mut plain, &config, Some(PresenceState::Present), 1);
+        assert!(!b.wanted.contains_key("AllowedCPUs"));
+        assert!(written(&plain, "b.slice").contains_key("CPUQuota"));
+        assert!(b.cpuset.unwrap().note.unwrap().contains("no E-cores here"));
+    }
+
+    /// A pin left by a BLUT that stopped ticking (it crashed, or its state
+    /// is gone) is lifted like any other cap, `[presence]` on or off: the
+    /// slice never stays on the E-cores.
+    #[test]
+    fn a_pin_left_by_a_blut_that_stopped_ticking_is_lifted() {
+        let pinned = BTreeMap::from([("AllowedCPUs".to_string(), "16-31".to_string())]);
+        for (what, config, state) in [
+            ("presence off", BrokerConfig::default(), None),
+            ("away", cfg(PINNED), Some(PresenceState::Away)),
+        ] {
+            let mut fake = Fake::new();
+            let (_other, owner) = other_blut("b.slice", &pinned, Some(1));
+            left_by(&mut fake, &owner, "b.slice", &pinned);
+            assert_eq!(fake.in_force("b.slice")["AllowedCPUs"], "16-31", "{what}");
+            let dir = fake.state.path().to_path_buf();
+            assert!(strays(&mut fake, &owner_of(&dir), 2), "{what}");
+            let report = tick_caps(&dir, &config, state, None, false, &mut fake, 2)
+                .unwrap_or_else(|| panic!("{what}: nothing done"));
+            assert!(
+                report
+                    .changes
+                    .contains(&"b.slice AllowedCPUs lifted".to_string()),
+                "{what}: {:?}",
+                report.changes
+            );
+            assert_eq!(fake.in_force("b.slice").get("AllowedCPUs"), None, "{what}");
+        }
     }
 }

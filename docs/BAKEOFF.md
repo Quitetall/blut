@@ -212,7 +212,10 @@ ticking blut holds caps on those slices, or while those slices have, in the
 runtime or the persistent control directory
 (`$XDG_CONFIG_HOME/systemd/user.control`, where `set-property` without
 `--runtime` writes), a drop-in that sorts after blut's and sets a capped
-property (`50-CPUQuota.conf`, `50-MemoryHigh.conf`, an `override.conf`, …).
+property (`50-CPUQuota.conf`, `50-MemoryHigh.conf`, `50-AllowedCPUs.conf`,
+an `override.conf`, …). PT-PIN's `AllowedCPUs` drop-in is one of blut's
+caps here like the others: lifted between arms, so the `away` arm starts on
+every CPU.
 Such a drop-in is the owner's, or an older blut's, and would decide the caps
 in both arms. `--dry-run` prints both.
 
@@ -222,7 +225,11 @@ in both arms. `--dry-run` prints both.
   the profile, and the caps the kernel enforces on blut's queue slices (the
   tightest `cpu.max`, `memory.high` and `memory.max` on each slice's cgroup
   path, which `sample.py` now records as `limits`) are at most 40% of the
-  host's cores and 6 GB under `present`, and absent under `away`;
+  host's cores and 6 GB under `present`, and absent under `away`; under
+  `away` no slice may be pinned either (`limits.cpus_allowed`: the CPUs in
+  the slice's `cpuset.cpus.effective` when fewer than the user manager's,
+  PT-PIN). `present` records the pin but does not require it (a host
+  without efficiency cores or the cpuset controller has none);
 - `present`: each of p50, p95 and p99 under load at most 1.10, 1.25 and 1.50
   times idle (a rise under 1 ms is no difference), and at most 1 more missed
   frame in 100 than idle;

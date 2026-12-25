@@ -70,6 +70,9 @@ async fn run_boxed(args: ShowArgs) -> anyhow::Result<()> {
             evidence: vec![e.to_string()],
         });
     }
+    if let Some(finding) = participation.as_ref().and_then(cpuset_finding) {
+        report.findings.push(finding);
+    }
     if args.json {
         /// The report with `participation` last, keys in the report's order.
         #[derive(serde::Serialize)]
@@ -188,9 +191,44 @@ pub(crate) fn setup_findings(manifest: &Path) -> Vec<Finding> {
 }
 
 /// The participation view of this host, when `[presence]` is configured or
-/// caps are applied. Reads `broker.toml` and the admission state files only.
+/// caps are applied. Reads `broker.toml`, the admission state files and the
+/// host files the CPU pin reads (PT-PIN) only; a read-only CLI entry, so
+/// the test seams hold.
 fn participation_view() -> Option<serde_json::Value> {
+    let _seams = crate::broker::probe::allow_seams();
     crate::broker::participation_view()
+}
+
+/// `participation.cpuset` (PT-PIN): the profile in force asks for a CPU pin
+/// that is not set. A warning when the user manager lacks the cpuset
+/// controller, which the owner can delegate; a fact otherwise (no E-cores
+/// on this CPU).
+fn cpuset_finding(p: &serde_json::Value) -> Option<Finding> {
+    let pin = p.get("cpuset")?;
+    if pin.get("cpus").is_some_and(|c| !c.is_null()) && pin.get("note").is_none() {
+        return None;
+    }
+    let note = pin.get("note")?.as_str()?.to_string();
+    let (severity, message) = if pin.get("controller").and_then(serde_json::Value::as_str)
+        == Some(crate::broker::presence_caps::NOT_DELEGATED)
+    {
+        (
+            Severity::Warn,
+            "BLUT's work is not kept off the desktop's cores: the user manager lacks the \
+                 cpuset controller",
+        )
+    } else {
+        (
+            Severity::Info,
+            "the CPU pin of the profile in force (cpuset) is not what it asks for",
+        )
+    };
+    Some(Finding {
+        id: "participation.cpuset".into(),
+        severity,
+        message: message.into(),
+        evidence: vec![note],
+    })
 }
 
 /// The participation section of the table form.
@@ -230,6 +268,17 @@ fn render_participation(p: &serde_json::Value) -> String {
     let _ = writeln!(out, "  applied  {}{applied_by}", props(&p["applied"]));
     if p["live"].as_object().is_some_and(|m| !m.is_empty()) {
         let _ = writeln!(out, "  in force {}", props(&p["live"]));
+    }
+    if let Some(pin) = p["cpuset"].as_object() {
+        let wanted = pin.get("wanted").and_then(|v| v.as_str()).unwrap_or("?");
+        let cpus = pin
+            .get("cpus")
+            .and_then(|v| v.as_str())
+            .map_or_else(|| "no pin".to_string(), |c| format!("CPUs {c}"));
+        let _ = writeln!(out, "  cpuset   {cpus} (cpuset = \"{wanted}\")");
+        if let Some(note) = pin.get("note").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "  cpuset   {note}");
+        }
     }
     if p["reload_pending"].as_bool() == Some(true) {
         let _ = writeln!(

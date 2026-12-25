@@ -54,10 +54,43 @@ fn shim() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/participation/systemctl-shim.sh")
 }
 
+/// A sandbox with the participation `systemctl` stand-in, and `/sys` read
+/// from an empty `<sandbox>/sysfs`: no efficiency cores, so the default
+/// `cpuset = "auto"` pins nothing unless a test makes the CPU hybrid
+/// ([`hybrid`]).
 fn sandbox(broker: &str) -> Sandbox {
     let mut sb = Sandbox::new(broker);
     sb.set("BLUT_SYSTEMCTL", Some(shim().into()));
+    let sysfs = sb.path().join("sysfs");
+    std::fs::create_dir_all(&sysfs).unwrap();
+    sb.set("BLUT_SYSFS_ROOT", Some(sysfs.into()));
     sb
+}
+
+/// PT-PIN: make the sandbox's CPU an i9-14900K (8 P-cores with SMT, 0-15;
+/// 16 E-cores, 16-31), with this process under a user manager whose root
+/// cgroup has `controllers`.
+fn hybrid(sb: &mut Sandbox, controllers: &str) {
+    let root = sb.path().to_path_buf();
+    for (path, text) in [
+        ("sysfs/devices/cpu_atom/cpus", "16-31\n".to_string()),
+        ("sysfs/devices/cpu_core/cpus", "0-15\n".to_string()),
+        ("sysfs/devices/system/cpu/online", "0-31\n".to_string()),
+        (
+            "proc/self/cgroup",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/t.scope\n".to_string(),
+        ),
+        (
+            "cgroup/user.slice/user-1000.slice/user@1000.service/cgroup.controllers",
+            format!("{controllers}\n"),
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    sb.set("BLUT_CGROUP_ROOT", Some(root.join("cgroup").into()));
+    sb.set("BLUT_PROC_ROOT", Some(root.join("proc").into()));
 }
 
 /// `<slice> <property>=<value>` each time a capped property in force
@@ -732,4 +765,139 @@ fn host_show_reports_the_profile_and_what_is_applied() {
     assert!(text.contains("IOWeight=50"), "{text}");
     assert!(text.contains("in force "), "{text}");
     drop(sb);
+}
+
+// ── PT-PIN: keep off the desktop's cores ────────────────────────────────
+
+/// Owner decision of 2026-12-24: while the owner is there, BLUT's slice
+/// runs on the E-cores only (`AllowedCPUs=`, the default `cpuset = "auto"`
+/// of a present profile that caps the slice); away gives every CPU back at
+/// the same reload as the other caps, and present pins again.
+#[test]
+fn present_keeps_blut_off_the_desktop_cores_and_away_gives_them_back() {
+    let mut sb = sandbox(&with_caps(PRESENT));
+    hybrid(&mut sb, "cpuset cpu io memory pids");
+    let mut applied = vec!["blut.slice AllowedCPUs=16-31".to_string()];
+    applied.extend(present_caps());
+
+    tick();
+    assert_eq!(caps(&sb), applied);
+    assert_eq!(
+        reloads(&sb),
+        1,
+        "one reload puts the pin and the caps in force"
+    );
+    assert!(blut_drop_ins(&sb, SLICE).contains(&"AllowedCPUs".to_string()));
+    assert_eq!(live(&sb, SLICE)["AllowedCPUs"], "16-31");
+    let file = participation(&sb).expect("participation.json");
+    assert_eq!(file["properties"]["AllowedCPUs"], "16-31");
+    assert_eq!(file["live"]["AllowedCPUs"], "16-31");
+    assert_eq!(
+        file["cpuset"],
+        serde_json::json!({"wanted": "auto", "cpus": "16-31", "controller": "delegated"})
+    );
+    assert!(file.get("errors").is_none(), "{file}");
+
+    let out = harness::child_output("cli_child", &["host", "show", "--json"]);
+    let text = harness::cli_text(&out);
+    let report: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{e}: {text}\n{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(
+        report["participation"]["cpuset"]["cpus"], "16-31",
+        "{report}"
+    );
+    assert_eq!(report["participation"]["wanted"]["AllowedCPUs"], "16-31");
+
+    // Away: the pin is lifted with the caps, at one reload: every CPU.
+    sb.away();
+    tick();
+    assert_eq!(caps(&sb)[applied.len()], "blut.slice AllowedCPUs=");
+    assert_eq!(caps(&sb).len(), 2 * applied.len(), "{:?}", caps(&sb));
+    assert_eq!(reloads(&sb), 2);
+    assert!(blut_drop_ins(&sb, SLICE).is_empty());
+    assert!(!live(&sb, SLICE).contains_key("AllowedCPUs"));
+    let file = participation(&sb).unwrap();
+    assert_eq!(file["profile"], "away");
+    assert!(file.get("cpuset").is_none(), "{file}");
+
+    // Back: pinned again.
+    sb.present();
+    tick();
+    assert_eq!(live(&sb, SLICE)["AllowedCPUs"], "16-31");
+
+    // [presence] turned off: the pin goes too.
+    std::fs::write(sb.path().join("broker.toml"), "[queue]\n").unwrap();
+    tick();
+    assert!(!live(&sb, SLICE).contains_key("AllowedCPUs"));
+    assert!(blut_drop_ins(&sb, SLICE).is_empty());
+}
+
+/// A pin left by a BLUT that stopped ticking (killed while present) is
+/// lifted by the next tick of any BLUT, even with `[presence]` off: the
+/// slice never stays on the E-cores.
+#[test]
+fn a_pin_left_by_a_blut_that_died_is_lifted() {
+    let mut sb = sandbox(&with_caps(PRESENT));
+    hybrid(&mut sb, "cpuset cpu io memory pids");
+    tick();
+    assert_eq!(live(&sb, SLICE)["AllowedCPUs"], "16-31");
+    // It died and its state is gone; the BLUT that ticks next has no
+    // [presence] at all.
+    std::fs::remove_file(sb.admission().join("participation.json")).unwrap();
+    std::fs::write(sb.path().join("broker.toml"), "[queue]\n").unwrap();
+    tick();
+    assert!(
+        !live(&sb, SLICE).contains_key("AllowedCPUs"),
+        "{:?}",
+        caps(&sb)
+    );
+    assert!(blut_drop_ins(&sb, SLICE).is_empty());
+}
+
+/// Without the cpuset controller (systemd's default `Delegate=` of
+/// `user@.service`), `AllowedCPUs=` would not be enforced: nothing is
+/// pinned, the other caps are applied, and `blut host show` warns.
+#[test]
+fn without_the_cpuset_controller_nothing_is_pinned_and_host_show_warns() {
+    let mut sb = sandbox(&with_caps(PRESENT));
+    hybrid(&mut sb, "cpu io memory pids");
+    tick();
+    assert_eq!(caps(&sb), present_caps(), "the caps, no pin");
+    let file = participation(&sb).unwrap();
+    assert_eq!(file["cpuset"]["controller"], "not-delegated", "{file}");
+    assert!(file["cpuset"].get("cpus").is_none(), "{file}");
+    let note = file["cpuset"]["note"].as_str().unwrap();
+    assert!(note.contains("not delegated"), "{note}");
+    assert!(note.contains("lists cpu io memory pids"), "{note}");
+    assert!(file.get("errors").is_none(), "a note, not an error: {file}");
+
+    let out = harness::child_output("cli_child", &["host", "show"]);
+    let text = harness::cli_text(&out);
+    assert!(text.contains("participation.cpuset"), "{text}");
+    assert!(text.contains("lacks the cpuset controller"), "{text}");
+    assert!(
+        text.contains("cpuset   no pin (cpuset = \"auto\")"),
+        "{text}"
+    );
+}
+
+/// A CPU without E-cores: `"auto"` pins nothing and says so; a list pins.
+#[test]
+fn without_e_cores_auto_pins_nothing_and_a_list_pins() {
+    let sb = sandbox(&with_caps(PRESENT));
+    tick();
+    assert_eq!(caps(&sb), present_caps());
+    let file = participation(&sb).unwrap();
+    let note = file["cpuset"]["note"].as_str().unwrap();
+    assert!(note.contains("not a hybrid Intel CPU"), "{note}");
+    drop(sb);
+
+    let mut sb = sandbox(&with_caps("cpu = 4\ncpuset = \"2-3,6\"\n"));
+    hybrid(&mut sb, "cpuset cpu memory pids");
+    tick();
+    assert_eq!(
+        caps(&sb),
+        ["blut.slice AllowedCPUs=2-3,6", "blut.slice CPUQuota=400%"]
+    );
+    assert_eq!(participation(&sb).unwrap()["live"]["AllowedCPUs"], "2-3 6");
 }
