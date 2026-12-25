@@ -599,6 +599,97 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **blut-web judges every path by identity, a bind mount of part of the
+  workspace included (docs/GUI.md §2 item 8).** Only `leads_in` and
+  `contains` compared a step with the workspace by device and inode. A list
+  entry (`PATH`, `PYTHONPATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD`, `LD_AUDIT`),
+  the directory blut-web was started in, `--cli` and `--dsl`, and the state
+  dir were compared by name. Through a second name for the workspace,
+  `PYTHONPATH` and `LD_PRELOAD` were passed unchanged with nothing logged,
+  and a program started from it ran in the workspace, where `./gate.sh`
+  named the workspace's script. All six now use `program::leads_in`. That
+  test also stops at a mount point that shows a directory or file in the
+  workspace elsewhere, such as `/srv/ws/venv` bind-mounted onto
+  `/opt/venv`. Such mounts are read from `/proc/self/mountinfo` on Linux,
+  and blut-web refuses to start when it cannot read that file. Before, a
+  bind mount of a directory in the workspace was not found at all.
+  Tests:
+  `program::tests::a_list_entry_start_directory_or_program_in_the_workspace_by_another_name_is_in_it`,
+  `a_mount_that_shows_a_part_of_the_workspace_elsewhere_is_an_alias`,
+  `a_directory_that_holds_the_workspace_under_another_spelling_contains_it`.
+  A bind mount itself is tested by
+  `a_directory_in_the_workspace_mounted_elsewhere_leads_into_it`, which is
+  ignored by default and run by hand under `unshare -Urm`.
+- **A default place where programs find code is checked whenever the
+  variable that names another is not passed, and more of them are checked
+  (docs/GUI.md §2 item 8).**
+  - Before, a variable that was set but that the launcher removed counted
+    as naming another place. With `HF_HOME=<ws>/hf`, removed, and
+    `~/.cache/huggingface` a link into the workspace, the link was never
+    checked. A refusal now reads "while X is not passed".
+  - The pre-0.4 code store and installed cookbooks are now checked where
+    the engine finds them, `<data>/lamu/train-data/code` and
+    `cookbooks.json`.
+  - These files that BLUT runs are now checked on their own, since a link
+    there can lead elsewhere than the directory it is in:
+    - the managed venv's interpreter;
+    - the installed `trainer.py`;
+    - the llama.cpp tools in `build/bin`, under `~/llama.cpp` and under
+      `BLUT_LLAMACPP_DIR`.
+  - `TEMP` and `TMP` follow `TMPDIR`'s rule. Python's `gettempdir` falls
+    back to them, so TorchInductor's cache could be `<ws>/tmp`.
+  - `/tmp`, `/var/tmp` and `/usr/tmp` are checked whatever those three
+    variables say.
+  - A `torchinductor_*` entry of any user in a temporary directory may not
+    be a link into the workspace or through `/proc`.
+  - ssh's `~/.ssh` is checked under the user database's home directory as
+    well, since OpenSSH reads it there whatever `HOME` says. This uses the
+    `nix` crate's `user` feature; `nix` was already in the tree.
+  - kubectl's `~/.kube` is checked unless `KUBECONFIG` is passed.
+    `KUBECONFIG` is a list of files.
+  - `CC`, `CXX`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`,
+    `GIT_CONFIG_VALUE_<n>` and `GIT_CONFIG_PARAMETERS` are command lines,
+    so a run gets none of them.
+  - `TRITON_<TOOL>_PATH` and `TRITON_OVERRIDE_DIR` are code.
+
+  Each of these was passed unchanged before. Tests in `program::tests`:
+  `a_code_variable_not_passed_leaves_its_default_place_held_to_the_rule`,
+  `every_temporary_directory_and_its_torchinductor_caches_are_held_to_the_rule`,
+  `a_torchinductor_cache_in_a_temporary_directory_that_links_into_the_workspace_is_found`,
+  `the_pre_0_4_code_store_is_checked_where_the_engine_finds_it`,
+  `a_file_blut_runs_from_a_default_place_that_links_into_the_workspace_is_refused`,
+  `ssh_configuration_is_checked_under_the_user_databases_home`,
+  `compilers_git_configuration_triton_tools_and_kubeconfig_are_named`.
+- **One client cannot hold every editor intake slot, and a body must keep
+  arriving (docs/GUI.md §2 item 5).** Before, any admitted token could hold
+  all 8 intake slots with a byte of body each, renewed every 30 s, and
+  every apply, save, check, star and ComfyUI import or export was refused
+  (503). Now:
+  - one principal holds at most 4 slots;
+  - after 5 s, a body must arrive at 64 KiB a second or more, or it is
+    refused (408).
+
+  Tests: `gui_editor::one_principal_holds_at_most_half_the_intake_slots`,
+  `a_body_that_trickles_is_refused_once_it_falls_below_the_minimum_rate`,
+  `a_body_is_read_only_while_its_request_holds_an_intake_slot`, and
+  `slots::tests::a_principal_holds_at_most_its_share_of_the_intake_slots`.
+- **An `apply` moves its edits into the plan, and its edits are at most
+  256 KiB of JSON together.** Each added or set node was cloned while the
+  parsed edits were still held, and the edits could be 2 MiB. A
+  `serde_json` value of nested objects takes about 120 times its text, so
+  a slot's parse is now about 270 MiB at most, where the docs said 250 MiB
+  but did not hold. A node larger than 256 KiB is edited in the raw view.
+  Test:
+  `gui_editor_memory::an_apply_moves_its_edits_into_the_plan_and_parses_at_most_its_limits`.
+- **Cutting a parse message holds no more than it keeps.** `bounded` copied
+  each piece serde wrote into its tail before trimming it, which was 16 MiB
+  for a 16 MiB message. Test:
+  `gui_editor_memory::a_parse_message_is_cut_holding_no_more_than_it_keeps`.
+- **`POST /api/jobs` authorizes a launch before it parses the body.**
+  Before, a viewer's or anonymous body was parsed into a `serde_json` value
+  first, and a body that was not a launch got a 400 or 422 for anyone. Now
+  anyone who may not launch gets a 403, whatever they send. Test:
+  `tests::a_launch_is_authorized_before_its_body_is_parsed`.
 - **A test holds the key fingerprint `blut p2p keys` prints to the one
   `blut p2p peers rotate` checks (PARTICIPATION.md P11).** Nothing tied
   the pubkey line and fingerprint that `keys generate`, `keys show` and

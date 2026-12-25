@@ -292,6 +292,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "include_dir",
+ "nix",
  "serde",
  "serde_json",
  "sha2",
