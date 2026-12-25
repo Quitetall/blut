@@ -581,6 +581,15 @@ class DryRun(unittest.TestCase):
 
         self.assertEqual(len(arms["W"]), 14)
         self.assertEqual(jobs(arms["W"]), jobs(arms["B"]))
+        # Arm B's blut run holds the slots arm W's wrappers take for each job.
+        launched = {}
+        for line in arms["B"]:
+            m = re.match(r"\+\S+ (\S+) \[(\w+)\]: .*? run --class (\w+) .*?jobs/blut-resp-\1\.toml$", line)
+            self.assertIsNotNone(m, line)
+            self.assertEqual(m.group(2), m.group(3), line)
+            launched[m.group(1)] = re.findall(r" --pool (\S+)", line)
+        self.assertEqual(launched, WrapperPools.trace13_pools())
+        self.assertFalse(any("--pool" in line for line in arms["W"]), arms["W"])
 
     def test_without_yes_or_a_quiet_host_nothing_starts(self):
         env = dict(os.environ, BLUT_BAKEOFF_SYSTEMD_RUN=self.shim, BLUT_BAKEOFF_SYSTEMCTL=self.shim, TMPDIR=self.tmp.name)
@@ -593,6 +602,214 @@ class DryRun(unittest.TestCase):
         self.assertIn("--yes", r.stderr)
         self.assertFalse(os.path.exists(self.log), "run.sh started a host program without --yes")
         self.assertFalse(os.path.exists("/tmp/blut-bakeoff-t2"))
+
+
+@unittest.skipIf(tomllib is None, "needs Python 3.11+")
+class WrapperPools(unittest.TestCase):
+    """Arm B holds the slots arm W's wrappers hold: the candidate broker.toml
+    defines the heavy-* pools with the installed wrappers' slot counts, the S5
+    shim takes them, and a trace job's `blut run` names the same pools and class
+    the shim would give it. The shim runs for real here, with a recording
+    `blut` that runs nothing."""
+
+    CANDIDATE = os.path.join(BAKEOFF, "broker.candidate.toml")
+    TRACE13 = os.path.join(HERE, "..", "scripts", "responsiveness", "trace-ci13.jsonl")
+    # The installed wrappers' slots (~/.local/bin/heavy, 2026-12-24): 4tb 2 per
+    # default caller and 4 with HEAVY_SLOTS=4 (HPR); wd 4 (8 until 2026-12-21);
+    # oneoff 2.
+    INSTALLED = {"heavy-4tb": 4, "heavy-4tb-default": 2, "heavy-wd": 4, "heavy-oneoff": 2}
+    # What contrib/wrappers/heavy takes per wrapper with HEAVY_SLOTS unset.
+    SHIM = {
+        "heavy": ["heavy-4tb", "heavy-4tb-default"],
+        "heavy:4tb": ["heavy-4tb", "heavy-4tb-default"],
+        "heavy:wd": ["heavy-wd"],
+        "oneoff": ["heavy-oneoff"],
+        "priority-build": ["heavy-wd"],
+    }
+
+    @classmethod
+    def trace13(cls):
+        with open(cls.TRACE13, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    @classmethod
+    def trace13_pools(cls):
+        """job -> the pools arm B's blut run must take one slot of, per node."""
+        return {j["job"]: cls.SHIM[j.get("wrapper", "heavy")] for j in cls.trace13()}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.load = load_module("load", bakeoff.LOAD_PY)
+        self.jobs = bakeoff.load_jobs(os.path.join(BAKEOFF, "jobs.toml"))
+
+    def arm_b(self):
+        """A run's arm-B paths, its bin/ (install_bin: the S5 shims and the
+        run's blut wrapper) over a recording blut that runs nothing."""
+        root = tempfile.mkdtemp(dir=self.tmp.name)
+        paths = bakeoff.run_paths(os.path.join(root, "state"), root, "~/.local/bin")
+        paths.update(path="/usr/bin:/bin", work_root=root, log=os.path.join(root, "blut.argv"))
+        fake = os.path.join(root, "real-blut")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done > "{paths["log"]}"\n')
+        os.chmod(fake, 0o755)
+        bakeoff.install_bin(paths, fake)
+        return paths
+
+    def chain(self, prog, env, paths=None, want_blut=True):
+        """Run arm B's `prog` on `true`; the argv blut got, or None when the
+        shim took its flock body instead (which runs `true`, nothing else)."""
+        paths = paths or self.arm_b()
+        root = os.path.dirname(paths["state"])
+        home, run = os.path.join(root, "home"), os.path.join(root, "run")
+        os.makedirs(home, exist_ok=True)
+        os.makedirs(run, exist_ok=True)
+        # A clean environment: no HEAVY_* of the caller's, no host helper under
+        # $HOME (priority-build's build-cap and wmd-build-dir), no systemd bus.
+        full = {"PATH": f"{paths['bindir']}:{paths['path']}", "HOME": home, "XDG_RUNTIME_DIR": run, "LANG": "C"}
+        full.update(env)
+        self.assertTrue(full["PATH"].startswith(paths["bindir"] + ":"), full["PATH"])
+        r = subprocess.run([os.path.join(paths["bindir"], prog), "true"], cwd=root, env=full,
+                           capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        if not want_blut:
+            return None if not os.path.exists(paths["log"]) else "blut was called"
+        self.assertTrue(os.path.exists(paths["log"]), f"{prog} never called blut (the flock body ran): {r.stderr}")
+        with open(paths["log"], encoding="utf-8") as f:
+            argv = f.read().splitlines()
+        self.assertEqual(argv[-2:], ["--", "true"])
+        return argv
+
+    @staticmethod
+    def flag(argv, name):
+        return argv[argv.index(name) + 1]
+
+    def test_the_candidate_defines_the_pools_with_the_installed_slot_counts(self):
+        with open(self.CANDIDATE, "rb") as f:
+            pools = tomllib.load(f)["pools"]
+        self.assertEqual({k: v["slots"] for k, v in pools.items() if k.startswith("heavy-")}, self.INSTALLED)
+        # The ledger pools count the installed wrappers' own flock files.
+        for name, prefix in (("heavy-4tb", "4tb-slot"), ("heavy-wd", "wd-slot"), ("heavy-oneoff", "oneoff-slot")):
+            self.assertEqual(pools[name]["legacy_prefix"], prefix)
+            self.assertEqual(pools[name]["legacy_flock_dir"], "${XDG_RUNTIME_DIR:-/tmp}/heavy")
+        self.assertEqual(set(self.load.WRAPPER_POOLS), set(bakeoff.WRAPPERS))
+        self.assertLessEqual({p for ps in self.load.WRAPPER_POOLS.values() for p in ps}, set(pools))
+
+    def test_load_py_names_the_pools_and_class_the_shim_takes(self):
+        for wrapper, (wrap_env, prog) in bakeoff.WRAPPERS.items():
+            for cls in ("ci", "batch"):
+                with self.subTest(wrapper=wrapper, cls=cls):
+                    argv = self.chain(prog, {"BLUT_BROKER_CONFIG": self.CANDIDATE, "HEAVY_CLASS": cls, **wrap_env})
+                    self.assertEqual(argv[0], "run")
+                    self.assertEqual(self.flag(argv, "--class"), cls)
+                    needs = self.flag(argv, "--needs").split(",")
+                    self.assertEqual(needs, [f"pool={p}:1" for p in self.load.WRAPPER_POOLS[wrapper]])
+                    self.assertEqual(list(self.load.WRAPPER_POOLS[wrapper]), self.SHIM[wrapper])
+
+    def test_without_the_pools_the_shim_takes_no_blut_slot(self):
+        # The shim's own fallback, which check_pools keeps a trace replay from
+        # reaching silently: no heavy-* pool, no blut lease.
+        broker = os.path.join(self.tmp.name, "broker.toml")
+        with open(broker, "w", encoding="utf-8") as f:
+            f.write("[queue.slices]\nci = \"ci.slice\"\n")
+        self.assertIsNone(self.chain("oneoff", {"BLUT_BROKER_CONFIG": broker, "HEAVY_CLASS": "ci"}, want_blut=False))
+
+    def emit(self, arm, schedule):
+        sched = bakeoff.load_schedule(os.path.join(BAKEOFF, schedule), self.jobs["jobs"])
+        paths = bakeoff.run_paths(os.path.join(self.tmp.name, "state"), self.tmp.name, "~/.local/bin")
+        out = os.path.join(self.tmp.name, f"load-{arm}-{schedule}")
+        argv = bakeoff.trace_emit_argv(arm, sched, paths, out, os.path.join(self.tmp.name, "scratch"))
+        code, _, err = call(self.load, argv[1:])
+        self.assertEqual(code, 0, err)
+        with open(os.path.join(out, "launch.jsonl"), encoding="utf-8") as f:
+            return argv, out, {rec["job"]: rec for rec in map(json.loads, f)}
+
+    def test_trace13_arm_b_submits_what_the_shim_would(self):
+        emit, out, launch = self.emit("B", "schedule-trace13.toml")
+        self.assertIn("--wrapper-pools", emit)
+        trace = {j["job"]: j for j in self.trace13()}
+        self.assertEqual(set(launch), set(trace))
+        shim, taken = {}, {}
+        for job, rec in sorted(launch.items()):
+            wrapper, cls = trace[job].get("wrapper", "heavy"), trace[job]["class"]
+            with self.subTest(job=job, wrapper=wrapper):
+                argv = rec["argv"]
+                self.assertEqual(argv[1], "run")
+                taken[job] = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--pool"]
+                key = (wrapper, cls)
+                if key not in shim:
+                    wrap_env, prog = bakeoff.WRAPPERS[wrapper]
+                    shim[key] = self.chain(prog, {"BLUT_BROKER_CONFIG": self.CANDIDATE, "HEAVY_CLASS": cls, **wrap_env})
+                # The class and the pools (one slot of each) are the shim's.
+                self.assertEqual(self.flag(argv, "--class"), self.flag(shim[key], "--class"))
+                self.assertEqual([f"pool={p}:1" for p in taken[job]], self.flag(shim[key], "--needs").split(","))
+                # Every node declares needs, so `--pool` gives every node the slots.
+                with open(os.path.join(out, rec["file"]), "rb") as f:
+                    nodes = tomllib.load(f)["node"]
+                self.assertTrue(nodes and all(n.get("needs") for n in nodes), nodes)
+        self.assertEqual(taken, self.trace13_pools())
+        # p01-p03 (priority-build) and p10-p13 (heavy:wd) share wd's 4 slots,
+        # p04-p09 (oneoff) oneoff's 2, and the trial (heavy) 4tb's 2 default slots.
+        self.assertEqual(sorted(j for j, p in taken.items() if p == ["heavy-wd"]),
+                         ["p01", "p02", "p03", "p10", "p11", "p12", "p13"])
+        self.assertEqual(sorted(j for j, p in taken.items() if p == ["heavy-oneoff"]),
+                         ["p04", "p05", "p06", "p07", "p08", "p09"])
+        self.assertEqual(taken["trial"], ["heavy-4tb", "heavy-4tb-default"])
+        bakeoff.check_pools(out, self.CANDIDATE)
+
+    def test_only_arm_b_against_arm_w_takes_the_pools(self):
+        argv, _, launch = self.emit("W", "schedule-trace13.toml")
+        self.assertNotIn("--wrapper-pools", argv)
+        self.assertFalse(any("--pool" in r["argv"] for r in launch.values()))
+        for schedule in ("schedule-present.toml", "schedule-away.toml", "schedule-cluster.toml"):
+            for arm in bakeoff.load_schedule(os.path.join(BAKEOFF, schedule), self.jobs["jobs"])["arms"]:
+                with self.subTest(schedule=schedule, arm=arm):
+                    sched = bakeoff.load_schedule(os.path.join(BAKEOFF, schedule), self.jobs["jobs"])
+                    paths = bakeoff.run_paths(os.path.join(self.tmp.name, "state"), self.tmp.name, "~/.local/bin")
+                    self.assertNotIn("--wrapper-pools", bakeoff.trace_emit_argv(arm, sched, paths, "o", "s"))
+        code, _, err = call(self.load, ["emit", "--trace", self.TRACE13, "--arm", "wrappers", "--wrapper-pools",
+                                        "--out", os.path.join(self.tmp.name, "x"), "--scratch", os.path.join(self.tmp.name, "s")])
+        self.assertEqual(code, 2)
+        self.assertIn("--wrapper-pools is the blut arm's", err)
+
+    def test_a_replay_refuses_a_broker_without_the_pools(self):
+        _, out, _ = self.emit("B", "schedule-trace13.toml")
+        broker = os.path.join(self.tmp.name, "broker.toml")
+        with open(self.CANDIDATE, encoding="utf-8") as f:
+            text = f.read()
+        with open(broker, "w", encoding="utf-8") as f:
+            f.write(text.replace("[pools.heavy-oneoff]", "[pools.something-else]"))
+        with self.assertRaisesRegex(bakeoff.BakeoffError, "defines no pool heavy-oneoff"):
+            bakeoff.check_pools(out, broker)
+
+    def test_ci4_arm_b_takes_the_pools_through_the_shim(self):
+        # ci4 and ci4s are jobs schedules: arm B calls the S5 shim itself, which
+        # takes the pools; the run's blut wrapper appends needs_extra.
+        expect = {
+            "a1": ("ci", "pool=heavy-4tb:1,pool=heavy-4tb-default:1"),
+            "b1": ("ci", "pool=heavy-4tb:1,pool=heavy-4tb-default:1"),
+            "c1": ("ci", "pool=heavy-4tb:1,pool=heavy-4tb-default:1"),
+            "h1": ("batch", "pool=heavy-wd:1,ram=1G"),
+            "d1": ("ci", "pool=heavy-4tb:1"),  # hpr-lint: HEAVY_SLOTS=4
+            "a2": ("ci", "pool=heavy-4tb:1,pool=heavy-4tb-default:1"),
+        }
+        for schedule in ("schedule-ci4.toml", "schedule-ci4s.toml"):
+            sched = bakeoff.load_schedule(os.path.join(BAKEOFF, schedule), self.jobs["jobs"])
+            self.assertEqual(sorted(s["id"] for s in sched["submits"]), sorted(expect))
+            for sub in sched["submits"]:
+                with self.subTest(schedule=schedule, sub=sub["id"]):
+                    job = self.jobs["jobs"][sub["job"]]
+                    paths = self.arm_b()
+                    _cwd, env, argv = bakeoff.command("B", sub, job, paths)
+                    # The job's own command is replaced by `true` (chain): only
+                    # the wrapper and its environment decide the class and needs.
+                    self.assertEqual(os.path.dirname(argv[0]), paths["bindir"])
+                    # The scratch broker.toml run.sh copies from the candidate.
+                    os.makedirs(os.path.dirname(env["BLUT_BROKER_CONFIG"]), exist_ok=True)
+                    shutil.copy(self.CANDIDATE, env["BLUT_BROKER_CONFIG"])
+                    got = self.chain(os.path.basename(argv[0]), env, paths)
+                    self.assertEqual((self.flag(got, "--class"), self.flag(got, "--needs")), expect[sub["id"]])
+                    self.assertEqual("--supersede" in got, sub["generation"] is not None)
 
 class MetricsReadTheSamplerTest(unittest.TestCase):
     """metrics() must read the field names sample.py actually writes.
@@ -937,6 +1154,9 @@ class ParticipationSchedules(unittest.TestCase):
         self.assertIn("ci.slice.d/40-blut-participation-*.conf (but another ticking blut's)", r.stdout)
         self.assertIn("blut-presence.timer or .service is active", r.stdout)
         self.assertIn("/ci.slice.d/*.conf sorts after blut's", r.stdout)
+        # No arm W to match: the trace's demand is not throttled to the wrappers' slots.
+        self.assertIn("## arm B", r.stdout)
+        self.assertNotIn("--pool", r.stdout)
 
     def test_cap_slices_are_the_run_slices_and_their_parents(self):
         broker = {"queue": {"slices": {"ci": "blut-ci.slice", "batch": "blut-batch.slice"}},
@@ -1487,6 +1707,8 @@ class ClusterDryRun(unittest.TestCase):
         self.assertEqual(len(jobs_b), 14)
         self.assertEqual(jobs_b, [j for j, _ in jobs_c])
         self.assertEqual({n for _, n in jobs_c}, {"desk", "spare"})
+        # Both arms are blut: neither is throttled to the wrappers' slots.
+        self.assertNotIn("--pool", r.stdout)
 
     def test_run_sh_reverts_the_slices_it_capped(self):
         with open(os.path.join(BAKEOFF, "run.sh")) as f:

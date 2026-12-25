@@ -49,7 +49,20 @@ different schedules or jobs files.
   `batch` for heavy non-CI work). The shim has no supersede or extra-needs
   flags, so a small `blut` wrapper in the run's `bin/` adds the submission's
   `--supersede KEY --supersede-ref REF --generation N` and appends
-  `needs_extra` to `--needs`. blut's state is scratch under the run directory:
+  `needs_extra` to `--needs`. A trace schedule (trace13) makes no shim call:
+  each job is a `load.py` DAG file, which arm W runs node by node through the
+  job's wrapper and arm B as one `blut run` with the job's class. That `blut
+  run` gets a `--pool` for each pool the shim takes for the wrapper, so every
+  node holds one slot of each (`priority-build` and `heavy:wd`: `heavy-wd`;
+  `oneoff`: `heavy-oneoff`; `heavy`: `heavy-4tb` and `heavy-4tb-default`).
+  `broker.candidate.toml` gives the pools the installed wrappers' slot counts
+  (4tb 2, or 4 with `HEAVY_SLOTS=4`; wd 4; oneoff 2), so both arms run as many
+  nodes at once. A pooled node never gets the idle weight (`idle_except`,
+  docs/HOST_SCHEDULING.md), so the trial-like batch job's nodes, which hold
+  `heavy-4tb` slots, run at a numeric weight (100 unless set), not idle. The
+  trace13 runs of 2026-12-20 predate this: their arm B took no slots, so the
+  11 jobs that arrive at 0 s all started at once.
+  blut's state is scratch under the run directory:
   `BLUT_BROKER_CONFIG` (a copy of `broker.candidate.toml`),
   `BLUT_ADMISSION_DIR`, `BLUT_EXP_STATE_DIR`, `BLUT_REGISTRY_DB`, `LAMU_TRAIN_*`
   and `XDG_{CONFIG,DATA,STATE,CACHE}_HOME`. Nothing under `~/.config`,
@@ -171,9 +184,11 @@ A recorded rerun that passes is still owed.
 
 The load is trace13's shape (13 CI projects and a trial-like batch job,
 about 49 cores of declared demand at the start, at half time scale) through
-`load.py`, so it needs no repositories and repeats exactly. The trace13 rerun
-that docs/PARTICIPATION.md also asks for is the H2 schedule above, run again
-with `broker.candidate.toml` as PT-ADM leaves it.
+`load.py`, so it needs no repositories and repeats exactly. With no arm W to
+match, its jobs take no `heavy-*` pool slots: every node starts as soon as
+its job is submitted and its dependencies end, as the `away` check assumes.
+The trace13 rerun that docs/PARTICIPATION.md also asks for is the H2
+schedule above, run again with `broker.candidate.toml` as PT-ADM leaves it.
 
 **The frame-time probe** (`scripts/responsiveness/frametime.py`) stands in
 for a game: a frame loop paced to a 144 Hz display, each frame a fixed CPU

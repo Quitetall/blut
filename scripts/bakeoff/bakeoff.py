@@ -7,7 +7,8 @@ Subcommands (docs/BAKEOFF.md):
 - ``plan``: print each submission of a schedule and the exact command it
   starts in arm W (today's wrappers) or arm B (blut through the S5 shims).
   Both arms get the same submissions in the same order; only the wrapper
-  differs.
+  differs. On a trace schedule, arm B's ``blut run`` takes the heavy-* pool
+  slots the shim would (``--pool``) whenever the schedule also runs arm W.
 - ``prepare``: make one shared clone per (project, commit) under the jobs
   file's ``work_root``, detached at the commit. The owner's checkouts gain no
   worktree entries.
@@ -583,6 +584,14 @@ def trace_emit_argv(arm: str, sched: dict, paths: dict, out: str, scratch: str) 
     ]
     if arm in ("B", "C"):
         argv += ["--blut", os.path.join(paths["bindir"], "blut")]
+    if arm == "B" and "W" in sched["arms"]:
+        # Against arm W, whose nodes each start through heavy, oneoff or
+        # priority-build and so hold one of their slots, each node takes the
+        # heavy-* pool slots the S5 shim would take for that wrapper, as arm B
+        # of a jobs schedule does through the shim itself. A schedule without
+        # arm W (participation, two nodes) keeps the trace's demand unthrottled,
+        # as participation.py and cluster.py assume.
+        argv.append("--wrapper-pools")
     return argv
 
 
@@ -1116,6 +1125,28 @@ def replay(args) -> int:
     return 0 if all(r and r["exit"] == 0 for r in records) else 1
 
 
+def launch_pools(load_dir: str) -> set:
+    """The pools the emitted ``blut run`` lines take a slot of (``--pool NAME``)."""
+    names = set()
+    with open(os.path.join(load_dir, "launch.jsonl"), encoding="utf-8") as f:
+        for line in f:
+            argv = json.loads(line)["argv"]
+            names.update(argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--pool")
+    return names
+
+
+def check_pools(load_dir: str, broker_path: str) -> None:
+    """Refuse a replay whose jobs name a pool the run's broker.toml does not define."""
+    named = launch_pools(load_dir)
+    if not named:
+        return
+    missing = sorted(named - set(read_toml(broker_path).get("pools") or {}))
+    if missing:
+        raise BakeoffError(
+            f"{broker_path} defines no pool {', '.join(missing)}: arm B would not hold the wrappers' slots"
+        )
+
+
 def replay_trace(args, sched: dict, paths: dict, run_dir: str) -> int:
     """The synthetic trace through load.py; its results become job records."""
     load_dir = os.path.join(run_dir, "load")
@@ -1140,6 +1171,8 @@ def replay_trace(args, sched: dict, paths: dict, run_dir: str) -> int:
     r = subprocess.run([sys.executable, *emit], env=env, timeout=300, check=False)
     if r.returncode != 0:
         raise BakeoffError("load.py emit failed")
+    if args.arm in ("B", "C"):
+        check_pools(load_dir, os.path.join(paths["state"], "broker.toml"))
     assigned = {}
     if args.arm == "C":
         assigned = place_jobs(load_dir, sched["cluster"])
