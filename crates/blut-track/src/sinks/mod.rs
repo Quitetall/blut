@@ -25,7 +25,8 @@ use serde::Deserialize;
 use crate::config::SinkSpec;
 
 /// The sink `spec` describes. `state_dir` is the sidecar's state directory;
-/// a bridge sink keeps its run records and log under `<state_dir>/bridge/<name>`.
+/// a bridge sink keeps its run records and log under `<state_dir>/bridge/<name>`,
+/// and under `<state_dir>/bridge/<name>/off-box` while it is off-box.
 pub fn from_spec(spec: &SinkSpec, state_dir: &Path) -> Result<Box<dyn Sink>, String> {
     Ok(match spec {
         SinkSpec::Mlflow {
@@ -167,6 +168,14 @@ impl Custody {
     /// Whether this run may reach an off-box sink now.
     pub fn allows_off_box(&self) -> bool {
         self.job().is_some()
+    }
+
+    /// Whether only a sweep holds the run: its record and log are Open,
+    /// and the validation is stale or does not cover its job (§9).
+    pub fn awaits_sweep(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| custody::of_job(&run.job_dir, &run.data_dir).awaits_sweep())
     }
 
     /// What an off-box sink may be asked to open for `job`: its run, named
@@ -813,11 +822,23 @@ pub(crate) mod fixture {
                 _ => None,
             };
             let wal = PathBuf::from(format!("{}-wal", self.registry().display()));
+            // Every job there now: what a sweep that judged them covers.
+            let mut jobs: Vec<String> = std::fs::read_dir(self.jobs())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            jobs.sort();
             let validated = CustodyValidated {
                 schema: CUSTODY_VALIDATED_SCHEMA.into(),
                 epochs: vec![StoreEpoch {
                     path: self.registry(),
                     epoch: 1,
+                    generation: None,
+                    history: None,
                 }],
                 files: vec![
                     FileFingerprint {
@@ -829,6 +850,7 @@ pub(crate) mod fixture {
                         path: wal,
                     },
                 ],
+                jobs,
                 validated_unix: 1,
             };
             std::fs::write(
@@ -836,6 +858,19 @@ pub(crate) mod fixture {
                 serde_json::to_vec(&validated).unwrap(),
             )
             .unwrap();
+        }
+
+        /// Cover `job` in the validation, as a sweep that judged it would.
+        pub fn cover(&self, job: &str) {
+            let path = self.data().join(CUSTODY_VALIDATED);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let mut validated: CustodyValidated = serde_json::from_str(&text).unwrap();
+            validated.jobs.push(job.to_string());
+            validated.jobs.sort();
+            validated.jobs.dedup();
+            std::fs::write(&path, serde_json::to_vec(&validated).unwrap()).unwrap();
         }
 
         /// The job `job` of `tenant` with a v2 record of `verdict`, judged
@@ -904,6 +939,7 @@ pub(crate) mod fixture {
             .unwrap();
             std::fs::write(dir.join(TENANT_MARKER), tenant).unwrap();
             std::fs::write(dir.join(CUSTODY_MARKER), CUSTODY_WORD_V2).unwrap();
+            self.cover(job);
             dir
         }
 

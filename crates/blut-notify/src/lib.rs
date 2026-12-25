@@ -523,19 +523,21 @@ pub mod custody {
             }
         }
 
-        /// Run `sweeper` from a held job whose validation is stale.
+        /// Run `sweeper` from a held job whose validation is stale or does
+        /// not cover it.
         pub fn sweeper(mut self, sweeper: Sweeper) -> Self {
             self.sweeper = Some(sweeper);
             self
         }
 
-        /// The custody of the job in `job_dir`. A job held while the
-        /// validation is stale runs the sweep, when it is due, and is read
+        /// The custody of the job in `job_dir`. A job held only because
+        /// the validation is stale, or does not cover it (launched since
+        /// the last sweep), runs the sweep, when it is due, and is read
         /// again after it.
         pub fn job(&mut self, job_dir: &Path) -> RecordCustody {
             let data_dir = self.data_dir.as_deref();
             let custody = of_job(job_dir, data_dir);
-            if custody.job().is_some() || validation_fresh(data_dir) {
+            if custody.job().is_some() || (!custody.awaits_sweep() && validation_fresh(data_dir)) {
                 return custody;
             }
             let swept = self
@@ -633,11 +635,23 @@ pub(crate) mod fixture {
                 _ => None,
             };
             let wal = PathBuf::from(format!("{}-wal", self.registry().display()));
+            // Every job there now: what a sweep that judged them covers.
+            let mut jobs: Vec<String> = std::fs::read_dir(self.jobs())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            jobs.sort();
             let validated = CustodyValidated {
                 schema: CUSTODY_VALIDATED_SCHEMA.into(),
                 epochs: vec![StoreEpoch {
                     path: self.registry(),
                     epoch: 1,
+                    generation: None,
+                    history: None,
                 }],
                 files: vec![
                     FileFingerprint {
@@ -649,6 +663,7 @@ pub(crate) mod fixture {
                         path: wal,
                     },
                 ],
+                jobs,
                 validated_unix: 1,
             };
             std::fs::write(
@@ -656,6 +671,29 @@ pub(crate) mod fixture {
                 serde_json::to_vec(&validated).unwrap(),
             )
             .unwrap();
+        }
+
+        /// Leave `job` out of the validation, as of a job launched since the
+        /// last sweep.
+        pub fn uncover(&self, job: &str) {
+            let path = self.data().join(CUSTODY_VALIDATED);
+            let mut validated: CustodyValidated =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            validated.jobs.retain(|covered| covered != job);
+            std::fs::write(&path, serde_json::to_vec(&validated).unwrap()).unwrap();
+        }
+
+        /// Cover `job` in the validation, as a sweep that judged it would.
+        pub fn cover(&self, job: &str) {
+            let path = self.data().join(CUSTODY_VALIDATED);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let mut validated: CustodyValidated = serde_json::from_str(&text).unwrap();
+            validated.jobs.push(job.to_string());
+            validated.jobs.sort();
+            validated.jobs.dedup();
+            std::fs::write(&path, serde_json::to_vec(&validated).unwrap()).unwrap();
         }
 
         /// The job `job` of `tenant` with a v2 record of `verdict`.
@@ -692,6 +730,7 @@ pub(crate) mod fixture {
             .unwrap();
             std::fs::write(dir.join(TENANT_MARKER), tenant).unwrap();
             std::fs::write(dir.join(CUSTODY_MARKER), CUSTODY_WORD_V2).unwrap();
+            self.cover(job);
             dir
         }
 

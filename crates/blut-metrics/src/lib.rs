@@ -424,8 +424,8 @@ pub fn status_job(status: &Path, data_dir: &Path) -> Option<SidecarJob> {
 /// scraped. A series is labelled with the job, and with its stage when the
 /// stage is one of `stages`; every other label is dropped, and so is a
 /// series whose name is not a `Name`, a span whose name is not a stage, and
-/// a restricted line. A job held while the validation is stale runs
-/// `sweeper`, when it is due, and is judged again after it.
+/// a restricted line. A job held while the validation is stale, or does not
+/// cover it, runs `sweeper`, when it is due, and is judged again after it.
 pub fn scrape_pass(
     statuses: &[PathBuf],
     data_dir: &Path,
@@ -450,9 +450,13 @@ fn scrape_with(
         let Some(text) = read(status) else {
             continue;
         };
-        let mut job = status_job(status, data_dir);
+        let record = status.parent().map(|dir| custody::of_job(dir, data_dir));
+        let mut job = record.as_ref().and_then(|record| record.job().cloned());
         if job.is_none()
-            && !custody::validation_fresh(data_dir)
+            && (record
+                .as_ref()
+                .is_some_and(blut_types::trust::RecordCustody::awaits_sweep)
+                || !custody::validation_fresh(data_dir))
             && sweeper
                 .as_deref_mut()
                 .is_some_and(|sweeper| sweeper.run(Instant::now()))
@@ -933,11 +937,23 @@ mod custody_tests {
                 _ => None,
             };
             let wal = PathBuf::from(format!("{}-wal", self.registry().display()));
+            // Every job there now: what a sweep that judged them covers.
+            let mut jobs: Vec<String> = std::fs::read_dir(self.0.path().join("jobs"))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            jobs.sort();
             let validated = CustodyValidated {
                 schema: CUSTODY_VALIDATED_SCHEMA.into(),
                 epochs: vec![StoreEpoch {
                     path: self.registry(),
                     epoch: 1,
+                    generation: None,
+                    history: None,
                 }],
                 files: vec![
                     FileFingerprint {
@@ -949,6 +965,7 @@ mod custody_tests {
                         path: wal,
                     },
                 ],
+                jobs,
                 validated_unix: 1,
             };
             std::fs::write(
@@ -956,6 +973,19 @@ mod custody_tests {
                 serde_json::to_vec(&validated).unwrap(),
             )
             .unwrap();
+        }
+
+        /// Cover `job` in the validation, as a sweep that judged it would.
+        fn cover(&self, job: &str) {
+            let path = self.data().join(CUSTODY_VALIDATED);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let mut validated: CustodyValidated = serde_json::from_str(&text).unwrap();
+            validated.jobs.push(job.to_string());
+            validated.jobs.sort();
+            validated.jobs.dedup();
+            std::fs::write(&path, serde_json::to_vec(&validated).unwrap()).unwrap();
         }
 
         /// An Open v2 job of `research/dev`.
@@ -983,6 +1013,7 @@ mod custody_tests {
             .unwrap();
             std::fs::write(dir.join(TENANT_MARKER), "research/dev").unwrap();
             std::fs::write(dir.join(CUSTODY_MARKER), CUSTODY_WORD_V2).unwrap();
+            self.cover(job);
             dir
         }
 

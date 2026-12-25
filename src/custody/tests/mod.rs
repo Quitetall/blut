@@ -9,12 +9,14 @@
 //!   the package's acceptance tests;
 //! - `findings`: one test per finding the resolver closes;
 //! - `properties`: the property tests;
-//! - `review`: one test per gap the resolver's adversarial review found.
+//! - `review`: one test per gap the resolver's adversarial review found;
+//! - `repair`: the tests of the first repair round (R1).
 
 mod acceptance;
 mod fake;
 mod findings;
 mod fix_resolver;
 mod properties;
+mod repair;
 mod review;
 mod world;

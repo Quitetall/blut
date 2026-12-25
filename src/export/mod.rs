@@ -231,6 +231,8 @@ struct Memo {
     job_dirs: Option<Vec<String>>,
     /// The run ledger's tenant of each run, read on first use.
     ledger: Option<HashMap<String, String>>,
+    /// Every spelling of every withheld record, built on first use.
+    withheld_names: Option<Rc<crate::custody::NameIndex>>,
 }
 
 /// The export boundary over one lineage index: see the module docs.
@@ -278,6 +280,28 @@ impl<'db> ExportBoundary<'db> {
     /// The lineage index this boundary judges.
     pub fn lineage(&self) -> &'db LineageDb {
         self.lineage
+    }
+
+    /// Every spelling of every record the predicate withholds, to search a
+    /// name for ([`crate::custody::record_spellings`]).
+    pub(crate) fn withheld_names(&self) -> Result<Rc<crate::custody::NameIndex>> {
+        if let Some(names) = &self.memo.borrow().withheld_names {
+            return Ok(Rc::clone(names));
+        }
+        let mut spellings = Vec::new();
+        for id in self.withheld_record_ids()? {
+            if let Some(spelled) = self.withheld_record_spellings(&id)? {
+                spellings.extend(spelled.into_iter().map(|spelling| (id.clone(), spelling)));
+            }
+        }
+        let names = Rc::new(crate::custody::NameIndex::new(spellings));
+        self.memo.borrow_mut().withheld_names = Some(Rc::clone(&names));
+        Ok(names)
+    }
+
+    /// The owner's `judged_env` list, as the registry holds it now (§5.5).
+    pub(crate) fn judged_env(&self) -> &std::collections::BTreeSet<String> {
+        &self.registry.judged_env
     }
 
     /// THE predicate (docs/EXPORT_BOUNDARY.md §6): whether an export may

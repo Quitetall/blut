@@ -165,8 +165,9 @@ pub fn attest_candidates(
 /// The judge `blut export rejudge` reruns until the launch judge is wired
 /// in: it re-derives nothing from the leaves, so it can vouch only for a
 /// record whose own verdict was Open by an accepted judge, and whose log
-/// holds no tightening since the last `Rejudged{open}`: whether a
-/// tightening's cause still holds is what it cannot tell (AL-P1). Its
+/// holds no tightening the last `Rejudged{open}` did not cover (one
+/// appended while it judged included): whether a tightening's cause still
+/// holds is what it cannot tell (AL-P1). Its
 /// grants and reads are then revalidated by [`rejudge`]. Any other record
 /// stays Restricted with its reasons and the log's, each log reason at
 /// `/log/<entry><pointer>`.
@@ -183,16 +184,17 @@ pub fn recorded_judge(rejudging: &Rejudging<'_>) -> Result<Judgement> {
     let log = rejudging.log;
     let since = log
         .iter()
-        .rposition(|entry| {
-            matches!(
-                entry,
-                LogEntry::Rejudged {
-                    verdict: VerdictWord::Open,
-                    ..
-                }
-            )
+        .enumerate()
+        .rev()
+        .find_map(|(at, entry)| match entry {
+            LogEntry::Rejudged {
+                verdict: VerdictWord::Open,
+                covers,
+                ..
+            } => Some(usize::try_from(*covers).unwrap_or(usize::MAX).min(at)),
+            _ => None,
         })
-        .map_or(0, |at| at + 1);
+        .unwrap_or(0);
     for (at, entry) in log.iter().enumerate().skip(since) {
         let held = match entry {
             LogEntry::Tightened { reasons, .. }
@@ -349,6 +351,7 @@ pub fn rejudge(
             verdict,
             judge: super::JUDGE_VERSION,
             by: by.to_string(),
+            covers: u32::try_from(log.len()).unwrap_or(u32::MAX),
             reasons,
         },
     )?;

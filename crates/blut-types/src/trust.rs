@@ -180,7 +180,7 @@ pub const CUSTODY_SCHEMA_V2: &str = "blut.custody/v2";
 /// The schema of the inputs a v2 record was judged on.
 pub const CUSTODY_INPUTS_SCHEMA_V2: &str = "blut.custody-inputs/v2";
 /// The schema of `custody-validated.json`.
-pub const CUSTODY_VALIDATED_SCHEMA: &str = "blut.custody-validated/v1";
+pub const CUSTODY_VALIDATED_SCHEMA: &str = "blut.custody-validated/v2";
 /// A job's immutable custody record, beside its [`TENANT_MARKER`].
 pub const CUSTODY_RECORD: &str = "custody.json";
 /// The full argument set the record was judged on (§5.2).
@@ -481,6 +481,10 @@ pub enum LogEntry {
         verdict: VerdictWord,
         judge: u32,
         by: String,
+        /// How many entries of the log it judged: those before it when the
+        /// rejudge read the log. An open one clears only the tightenings
+        /// among them, so one appended while it judged stands (R1.8).
+        covers: u32,
         reasons: Vec<Reason>,
     },
     /// The owner opened the job on their word (`blut export attest`).
@@ -545,7 +549,8 @@ pub fn parse_log(text: &str) -> Result<Vec<LogEntry>, RecordError> {
 ///   record whose reasons are all [`loosenable`](ReasonCode::loosenable);
 ///   it does not undo a later tightening. `Rejudged{open}` opens a v2
 ///   record whose every reason so far, the log's included, is loosenable,
-///   and clears the tightenings before it.
+///   and clears the tightenings among the entries it `covers` (those the
+///   rejudge read): one appended while it judged stands.
 /// - Nothing loosens `marker`, `tenant`, `restricted-record` or
 ///   `withheld-job`, nor `drifted`, `unresolvable` or `store`, nor a
 ///   tightening that gives no reasons: what it could not name may be any
@@ -567,9 +572,10 @@ pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictW
         },
         None => (false, true, None),
     };
-    let mut tightened = false;
+    // The index of the last tightening that stands.
+    let mut tightened: Option<usize> = None;
     let mut hard = !record_soft;
-    for entry in log {
+    for (at, entry) in log.iter().enumerate() {
         match entry {
             LogEntry::Tightened { reasons, .. }
             | LogEntry::Revoked { reasons, .. }
@@ -578,7 +584,7 @@ pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictW
                 reasons,
                 ..
             } => {
-                tightened = true;
+                tightened = Some(at);
                 hard |= !soft(reasons);
             }
             LogEntry::Resumed {
@@ -598,11 +604,14 @@ pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictW
             LogEntry::Rejudged {
                 verdict: VerdictWord::Open,
                 judge: by,
+                covers,
                 ..
             } => {
                 if record.is_some() && !hard {
                     record_open = true;
-                    tightened = false;
+                    // What it read: never an entry after it.
+                    let covered = usize::try_from(*covers).unwrap_or(usize::MAX).min(at);
+                    tightened = tightened.filter(|last| *last >= covered);
                     judge = Some(*by);
                 }
             }
@@ -614,7 +623,7 @@ pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictW
         }
     }
     let accepted = judge.is_none_or(|judge| judge >= MIN_ACCEPTED_JUDGE);
-    if record_open && !tightened && accepted {
+    if record_open && tightened.is_none() && accepted {
         VerdictWord::Open
     } else {
         VerdictWord::Restricted
@@ -630,22 +639,40 @@ pub struct FileFingerprint {
     pub stat: Option<StatIdentity>,
 }
 
-/// A store's restriction epoch, by its path.
+/// A store's restriction epoch, by its path, with what makes the epoch
+/// mean the same rows the next time it is read (§5.7): the store's
+/// generation (a nonce its custody tables were created with, so a store
+/// replaced in place has another) and a digest of its change rows up to
+/// the epoch (so a store restored from a backup of itself shows). Both are
+/// `None` for a store that does not exist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreEpoch {
     pub path: std::path::PathBuf,
     pub epoch: u64,
+    pub generation: Option<String>,
+    pub history: Option<String>,
 }
 
 /// `<data>/custody-validated.json`: what the sweep last validated (§5.7).
+/// `jobs` are the Open jobs it covered, sorted: a sidecar admits no other.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustodyValidated {
     pub schema: String,
     pub epochs: Vec<StoreEpoch>,
     pub files: Vec<FileFingerprint>,
+    pub jobs: Vec<String>,
     pub validated_unix: i64,
+}
+
+impl CustodyValidated {
+    /// Whether the sweep that wrote it covered `job`.
+    pub fn covers(&self, job: &str) -> bool {
+        self.jobs
+            .binary_search_by(|covered| covered.as_str().cmp(job))
+            .is_ok()
+    }
 }
 
 /// What a stat of a store file found.
@@ -760,6 +787,7 @@ impl SidecarJob {
 pub struct RecordCustody {
     tenant: Option<Tenant>,
     job: Option<SidecarJob>,
+    awaits_sweep: bool,
 }
 
 impl RecordCustody {
@@ -776,6 +804,13 @@ impl RecordCustody {
     /// Whether the job may leave the box.
     pub fn allows_off_box(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Whether only a sweep holds it: its record and log are Open, and the
+    /// validation is stale or does not cover it (a job launched since the
+    /// last sweep). A sidecar may run the sweep for it (§9).
+    pub fn awaits_sweep(&self) -> bool {
+        self.awaits_sweep
     }
 
     /// Its data class: Internal when it may leave the box, else Restricted.
@@ -801,12 +836,15 @@ impl JobCustody {
     /// - its effective custody ([`effective`]) is Open, which needs a judge
     ///   of at least [`MIN_ACCEPTED_JUDGE`], and its log, which must parse,
     ///   holds no `Tightened`, `Revoked` or restricted `Resumed`;
-    /// - `custody-validated.json` reads and parses, names at least one store
-    ///   file, and `stat` finds each file it names as it recorded it.
+    /// - `custody-validated.json` reads and parses, covers this job (the
+    ///   sweep that wrote it re-judged it, or found nothing that could
+    ///   change its custody), names at least one store file, and `stat`
+    ///   finds each file it names as it recorded it.
     ///
     /// Anything else holds the job on the box: a missing or unreadable
     /// record, a legacy job, a record below the judge floor, a stale
-    /// validation. The `custody` word is not read.
+    /// validation or one that does not cover the job (then
+    /// [`RecordCustody::awaits_sweep`]). The `custody` word is not read.
     pub fn of_record(
         job_id: &str,
         read: &mut dyn FnMut(CustodyFile) -> FileRead,
@@ -820,6 +858,7 @@ impl JobCustody {
             }
             MarkerRead::Missing | MarkerRead::Unreadable => None,
         };
+        let mut awaits_sweep = false;
         let job = tenant
             .as_ref()
             .filter(|tenant| !tenant.is_restricted())
@@ -841,12 +880,16 @@ impl JobCustody {
                 {
                     return None;
                 }
+                // From here on the record and log are Open: only a sweep
+                // holds the job.
+                awaits_sweep = true;
                 let FileRead::Text(text) = &validated else {
                     return None;
                 };
                 let validated: CustodyValidated = serde_json::from_str(text).ok()?;
                 // Last: the stores as they are now.
                 let fresh = validated.schema == CUSTODY_VALIDATED_SCHEMA
+                    && validated.covers(job_id)
                     && !validated.files.is_empty()
                     && validated
                         .files
@@ -856,12 +899,17 @@ impl JobCustody {
                             (StatRead::Missing, None) => true,
                             _ => false,
                         });
+                awaits_sweep = !fresh;
                 fresh.then(|| SidecarJob {
                     id: job_id.to_string(),
                     tenant: tenant.clone(),
                 })
             });
-        RecordCustody { tenant, job }
+        RecordCustody {
+            tenant,
+            job,
+            awaits_sweep,
+        }
     }
 }
 
@@ -1137,8 +1185,11 @@ mod tests {
             epochs: vec![StoreEpoch {
                 path: DB.into(),
                 epoch: 7,
+                generation: None,
+                history: None,
             }],
             files,
+            jobs: vec![JOB.into()],
             validated_unix: 0,
         })
         .unwrap()
@@ -1205,6 +1256,11 @@ mod tests {
         wal_now[1].stat = Some(stat());
         let wal_appeared = validated(wal_now);
         let empty = validated(vec![]);
+        let uncovered = {
+            let mut v: CustodyValidated = serde_json::from_str(&good_validated).unwrap();
+            v.jobs.clear();
+            serde_json::to_string(&v).unwrap()
+        };
         let unknown_field = open.replacen('{', r#"{"extra":1,"#, 1);
 
         let mut old_judge = record(VerdictWord::Open, vec![]);
@@ -1215,6 +1271,7 @@ mod tests {
             verdict: VerdictWord::Open,
             judge: MIN_ACCEPTED_JUDGE,
             by: "owner".into(),
+            covers: 1,
             reasons: vec![],
         })
         .unwrap();
@@ -1239,6 +1296,7 @@ mod tests {
             Text(&good_validated),
         );
         assert!(good.allows_off_box());
+        assert!(!good.awaits_sweep());
         assert_eq!(good.job().map(SidecarJob::id), Some(JOB));
         assert_eq!(good.class(), DataClass::Internal);
         assert!(
@@ -1436,6 +1494,10 @@ mod tests {
                 "a validation of nothing",
                 case(Text(&open), Text("research/dev"), Missing, Text(&empty)),
             ),
+            (
+                "a validation that does not cover the job",
+                case(Text(&open), Text("research/dev"), Missing, Text(&uncovered)),
+            ),
         ] {
             assert!(!custody.allows_off_box(), "{why}");
             assert!(custody.job().is_none(), "{why}");
@@ -1533,6 +1595,56 @@ mod tests {
         assert_eq!(checked, 56);
     }
 
+    /// R1.8: an open `Rejudged` clears only the tightenings among the
+    /// entries it judged (`covers`). One a runtime gate appended while the
+    /// rejudge judged stands; before the fix it was cleared too.
+    #[test]
+    fn an_open_rejudge_clears_only_the_tightenings_it_covers() {
+        use VerdictWord::{Open, Restricted};
+        let tightened = LogEntry::Tightened {
+            at_unix: 1,
+            cause: Cause::Node { node: "n".into() },
+            reasons: vec![reason(ReasonCode::Unjudgeable)],
+        };
+        let rejudged = |covers| LogEntry::Rejudged {
+            at_unix: 2,
+            verdict: Open,
+            judge: MIN_ACCEPTED_JUDGE,
+            by: "owner".into(),
+            covers,
+            reasons: vec![],
+        };
+        let open = record(Open, vec![]);
+        // It judged the tightening: cleared.
+        assert_eq!(
+            effective(Some(&open), &[tightened.clone(), rejudged(1)]),
+            Open
+        );
+        // The tightening was appended while it judged: it stands.
+        assert_eq!(
+            effective(Some(&open), &[tightened.clone(), rejudged(0)]),
+            Restricted
+        );
+        // Two tightenings, the second concurrent: the second stands.
+        assert_eq!(
+            effective(
+                Some(&open),
+                &[tightened.clone(), tightened.clone(), rejudged(1)]
+            ),
+            Restricted
+        );
+        // A count past the entry itself reaches no further than it.
+        assert_eq!(
+            effective(Some(&open), &[rejudged(9), tightened.clone()]),
+            Restricted
+        );
+        // A line without the count does not parse: the log fails closed.
+        let line = serde_json::to_string(&rejudged(0)).unwrap();
+        let old = line.replace(r#""covers":0,"#, "");
+        assert_ne!(old, line);
+        assert!(parse_log(&old).is_err());
+    }
+
     /// The log only tightens; an owner act loosens only the reason kinds
     /// §5.3 allows, and never `marker`, `tenant`, `restricted-record` or
     /// `withheld-job`.
@@ -1556,11 +1668,13 @@ mod tests {
             verdict,
             reasons: codes.iter().map(|c| reason(*c)).collect(),
         };
+        // Each covers every entry before it.
         let rejudged = |verdict, codes: &[ReasonCode]| LogEntry::Rejudged {
             at_unix: 1,
             verdict,
             judge: 2,
             by: "owner".into(),
+            covers: u32::MAX,
             reasons: codes.iter().map(|c| reason(*c)).collect(),
         };
         let attested = LogEntry::Attested {
@@ -1711,6 +1825,7 @@ mod tests {
             verdict: Open,
             judge,
             by: "owner".into(),
+            covers: u32::MAX,
             reasons: vec![],
         };
         let below = MIN_ACCEPTED_JUDGE - 1;

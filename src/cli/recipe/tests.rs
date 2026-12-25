@@ -932,6 +932,7 @@ mod launch_custody_input_tests {
             plan,
             marker,
             &crate::cli::launch_options::LaunchOptions::default(),
+            None,
         )
         .unwrap();
         let td = tempfile::tempdir().unwrap();
@@ -961,6 +962,48 @@ mod launch_custody_input_tests {
             nodes,
             template,
         )
+    }
+
+    /// R1.4: the `--experiment` label a launch names, and the experiment of
+    /// its run facts, were never judged, so a label spelling a restricted
+    /// record or a withheld job left with the run's experiment. Both are
+    /// launch options a stage and the ledgers are handed, judged with them.
+    #[test]
+    fn the_experiment_label_is_judged_with_the_launch_options() {
+        let ward = "/srv/ward7-experiment";
+        let open = plan(vec![serde_json::json!({ "lr": 1 })], Vec::new());
+        let judged = |launch: &crate::cli::launch_options::LaunchOptions,
+                      experiment: Option<&str>| {
+            let judge = RuleJudge::new();
+            judge.restrict(ward);
+            let inputs = plan_launch_inputs(&open, None, launch, experiment).unwrap();
+            let td = tempfile::tempdir().unwrap();
+            let judged = JudgedLaunch::judge_by(
+                judge,
+                "job",
+                &td.path().join("job"),
+                &crate::tenant::Tenant::default(),
+                inputs,
+                Some(&open),
+                &[],
+            );
+            match judged.verdict() {
+                Verdict::Open => Vec::new(),
+                Verdict::Restricted(reasons) => reasons
+                    .iter()
+                    .filter_map(|r| r.origin.clone())
+                    .collect::<Vec<_>>(),
+            }
+        };
+        let plain = crate::cli::launch_options::LaunchOptions::default();
+        assert_eq!(judged(&plain, Some(ward)), vec![Origin::LaunchOptions]);
+        let facts = crate::run_facts::RunFacts {
+            experiment: Some(ward.into()),
+            ..Default::default()
+        };
+        let with_facts = crate::cli::launch_options::LaunchOptions::default().with_run_facts(facts);
+        assert_eq!(judged(&with_facts, None), vec![Origin::LaunchOptions]);
+        assert!(judged(&plain, Some("lr-sweep")).is_empty());
     }
 
     /// E10, X22: a `.star` recipe's args may be `{}` while the nodes its

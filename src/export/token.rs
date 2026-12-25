@@ -242,6 +242,106 @@ pub(crate) mod source_guard {
         scan.found
     }
 
+    /// Every hand-written `impl Serialize for T` in `sources`, as
+    /// `file: T`, whose `T` is a class: a type its crate derives
+    /// `Classified` for, or implements it for. What such an impl writes is
+    /// what no derive checked, field by field. A type is named by its crate
+    /// and its name: the orphan rule keeps both impls in its crate.
+    pub(crate) fn hand_serialized_classes(sources: &[(String, syn::File)]) -> BTreeSet<String> {
+        let mut classes = BTreeSet::new();
+        let mut serialized = Vec::new();
+        for (file, ast) in sources {
+            Impls {
+                file,
+                krate: crate_of(file),
+                classes: &mut classes,
+                serialized: &mut serialized,
+            }
+            .visit_file(ast);
+        }
+        serialized
+            .into_iter()
+            .filter(|(file, ty)| classes.contains(&(crate_of(file).to_string(), ty.clone())))
+            .map(|(file, ty)| format!("{file}: {ty}"))
+            .collect()
+    }
+
+    /// The crate `file` (a path from the repository root) belongs to: the
+    /// folder that holds its `src/`.
+    fn crate_of(file: &str) -> &str {
+        if file.starts_with("src/") {
+            return "";
+        }
+        file.find("/src/").map_or("", |at| &file[..at])
+    }
+
+    /// The classes one file declares and the types it serializes by hand,
+    /// each by its crate.
+    struct Impls<'a> {
+        file: &'a str,
+        krate: &'a str,
+        classes: &'a mut BTreeSet<(String, String)>,
+        serialized: &'a mut Vec<(String, String)>,
+    }
+
+    /// The last segment of `ty`, when it is a path.
+    fn type_name(ty: &syn::Type) -> Option<String> {
+        match ty {
+            syn::Type::Path(path) => path.path.segments.last().map(|s| s.ident.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Whether `attr` is a `#[derive(..)]` naming `Classified`.
+    fn derives_classified(attr: &syn::Attribute) -> bool {
+        attr.path().is_ident("derive")
+            && attr
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                )
+                .is_ok_and(|paths| {
+                    paths.iter().any(|path| {
+                        path.segments
+                            .last()
+                            .is_some_and(|s| s.ident == "Classified")
+                    })
+                })
+    }
+
+    impl<'ast> Visit<'ast> for Impls<'_> {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if cfg_test(item_attrs(item)) {
+                return;
+            }
+            let declared = match item {
+                syn::Item::Struct(i) => Some((&i.attrs, &i.ident)),
+                syn::Item::Enum(i) => Some((&i.attrs, &i.ident)),
+                _ => None,
+            };
+            if let Some((attrs, ident)) = declared
+                && attrs.iter().any(derives_classified)
+            {
+                self.classes
+                    .insert((self.krate.to_string(), ident.to_string()));
+            }
+            visit::visit_item(self, item);
+        }
+
+        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+            if let Some((_, path, _)) = &item.trait_
+                && let Some(last) = path.segments.last()
+                && let Some(ty) = type_name(&item.self_ty)
+            {
+                if last.ident == "Classified" {
+                    self.classes.insert((self.krate.to_string(), ty));
+                } else if last.ident == "Serialize" {
+                    self.serialized.push((self.file.to_string(), ty));
+                }
+            }
+            visit::visit_item_impl(self, item);
+        }
+    }
+
     fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let crate_root = dir.join("Cargo.toml").is_file();
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -537,7 +637,9 @@ mod tests {
         const GATEKEEPER: &str = "crates/blut-types/src/cloud/gatekeeper.rs";
         const TOKEN: &str = "src/export/token.rs";
         const CLOUD_VOCAB: &str = "src/export/cloud/vocab.rs";
-        let allowed: [(&str, &[&str]); 6] = [
+        const EXPERIMENT: &str = "crates/blut-types/src/cloud/experiment.rs";
+        const WEB: &str = "crates/blut-web/src/lib.rs";
+        let allowed: [(&str, &[&str]); 7] = [
             // Minting an admitted row: only `admit`, through this module.
             ("admitted_by_the_boundary", &[TOKEN]),
             // Serializing a value as a class, by its tag.
@@ -558,14 +660,27 @@ mod tests {
                     "crates/blut-notify/src/lib.rs",
                     "crates/blut-track/src/sinks/mod.rs",
                     "crates/blut-types/src/cloud/queue.rs",
-                    "crates/blut-web/src/lib.rs",
+                    WEB,
                     CLOUD_VOCAB,
+                ],
+            ),
+            // A name's grammar: what `Name::parse` admits is all its
+            // `admits` says, so each grammar is one review sees (R1.6).
+            (
+                "impl Grammar",
+                &[
+                    CLASSES,
+                    EXPERIMENT,
+                    WEB,
+                    "crates/blut-web/src/gui/run/mod.rs",
+                    "src/export/cloud/card.rs",
+                    "src/export/cloud/diff.rs",
                 ],
             ),
         ];
         let watch = source_guard::Watch {
             idents: &["admitted_by_the_boundary", "serialize_class", "ClassTag"],
-            traits: &["Classified", "AdmittedJob", "Vocabulary"],
+            traits: &["Classified", "AdmittedJob", "Vocabulary", "Grammar"],
             literals: &[],
         };
         let sources = source_guard::sources();
@@ -593,11 +708,80 @@ mod tests {
             ("ClassTag", GATEKEEPER),
             ("impl Vocabulary", "crates/blut-notify/src/lib.rs"),
             ("impl Vocabulary", CLOUD_VOCAB),
+            ("impl Grammar", CLASSES),
+            ("impl Grammar", "src/export/cloud/diff.rs"),
         ] {
             assert!(
                 seen.contains(&(what.to_string(), file.to_string())),
                 "{what} not seen in {file}"
             );
         }
+    }
+
+    /// R1.6: a class serialized by a hand-written `impl Serialize` writes
+    /// what no derive checked, and the Gatekeeper checked it in debug
+    /// builds only, so a release build emitted it unchecked. A hand-written
+    /// `Serialize` on a class lives with the classes; the guard finds one
+    /// planted elsewhere.
+    #[test]
+    fn a_class_is_serialized_by_hand_only_with_the_classes() {
+        const CLASSES: &str = "crates/blut-types/src/cloud/classes.rs";
+        const TOKEN: &str = "src/export/token.rs";
+        let sources = source_guard::sources();
+        let hand = source_guard::hand_serialized_classes(&sources);
+        let wrong: Vec<&String> = hand
+            .iter()
+            .filter(|found| {
+                ![CLASSES, TOKEN]
+                    .iter()
+                    .any(|file| found.starts_with(&format!("{file}: ")))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "outside the class files: {wrong:#?}");
+        for seen in [format!("{CLASSES}: Word"), format!("{TOKEN}: Open")] {
+            assert!(hand.contains(&seen), "{seen} not seen: {hand:#?}");
+        }
+        // Planted: a derived class serialized by hand, and one by
+        // `impl Classified`, in another file; a test module's is left out.
+        let planted = syn::parse_file(
+            "#[derive(Serialize, blut_types::cloud::Classified)] struct Row { id: Word } \
+             impl serde::Serialize for Row { fn serialize() {} } \
+             struct Raw; impl Classified for Raw {} impl Serialize for Raw {} \
+             struct Plain; impl Serialize for Plain {} \
+             #[cfg(test)] mod tests { #[derive(Classified)] struct T; impl Serialize for T {} }",
+        )
+        .unwrap();
+        // Another crate's type of a class's name is not a class.
+        let other = syn::parse_file("enum Raw {} impl Serialize for Raw {}").unwrap();
+        let found = source_guard::hand_serialized_classes(&[
+            ("src/x.rs".into(), planted),
+            ("crates/other/src/y.rs".into(), other),
+        ]);
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            ["src/x.rs: Raw", "src/x.rs: Row"]
+        );
+    }
+
+    /// R1.6: the Gatekeeper's check ran under `cfg!(debug_assertions)`
+    /// only. It checks every build: nothing in its source asks which.
+    #[test]
+    fn the_gatekeeper_checks_every_build() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/blut-types/src/cloud/gatekeeper.rs");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("debug_assertions"), "{}", path.display());
+        let ast = syn::parse_file(&text).unwrap();
+        assert!(
+            source_guard::uses(
+                &ast,
+                source_guard::Watch {
+                    idents: &["check"],
+                    ..Default::default()
+                }
+            )
+            .contains("check"),
+            "the scan reached the Gatekeeper"
+        );
     }
 }

@@ -6762,7 +6762,8 @@ fn every_launch_surface_refuses_every_form_and_an_unknown_reference() {
 
 // ── findings ────────────────────────────────────────────────────────
 
-/// Each finding of the export reviews (E1-E14, G1-G21, X1-X40), with the
+/// Each finding of the export reviews (E1-E14, G1-G21, X1-X40, and the
+/// allowlist's repair round R1.1-R1.11), with the
 /// tests that prove it closed, or the owner decision it waits on
 /// (`O6:`, `O9:`; docs/EXPORT_BOUNDARY.md §13.2).
 const FINDINGS: &[(&str, &[&str])] = &[
@@ -7076,6 +7077,69 @@ const FINDINGS: &[(&str, &[&str])] = &[
             "adversarial_strings_stay_withheld_in_every_cloud_view",
         ],
     ),
+    (
+        "R1.1",
+        &["an_entry_whose_name_is_not_utf8_is_matched_by_a_glob_and_by_a_prefix"],
+    ),
+    (
+        "R1.2",
+        &[
+            "a_remote_node_is_judged_against_this_hosts_stores",
+            "a_worker_judges_the_work_against_its_own_stores",
+        ],
+    ),
+    (
+        "R1.3",
+        &["a_model_registry_write_moves_the_launch_judges_epoch"],
+    ),
+    (
+        "R1.4",
+        &[
+            "an_experiment_name_leaves_only_as_a_word_that_names_nothing_withheld",
+            "the_experiment_label_is_judged_with_the_launch_options",
+        ],
+    ),
+    (
+        "R1.5",
+        &["a_sink_that_moves_off_the_box_sends_nothing_it_held_while_local"],
+    ),
+    (
+        "R1.6",
+        &[
+            "the_typed_emission_is_held_to_its_files",
+            "a_class_is_serialized_by_hand_only_with_the_classes",
+            "the_gatekeeper_checks_every_build",
+        ],
+    ),
+    (
+        "R1.7",
+        &["a_runtime_tightening_sweeps_what_rests_on_the_job"],
+    ),
+    (
+        "R1.8",
+        &[
+            "a_tightening_appended_while_a_rejudge_judges_stands",
+            "an_open_rejudge_clears_only_the_tightenings_it_covers",
+        ],
+    ),
+    (
+        "R1.9",
+        &[
+            "the_sidecars_admit_only_the_jobs_the_last_sweep_covered",
+            "a_line_of_a_job_no_sweep_covered_is_owed_until_one_does",
+        ],
+    ),
+    (
+        "R1.10",
+        &[
+            "a_registry_replaced_in_place_makes_the_next_sweep_full",
+            "a_registry_restored_from_a_backup_makes_the_next_sweep_full",
+        ],
+    ),
+    (
+        "R1.11",
+        &["a_new_judged_env_name_withholds_the_jobs_whose_environment_held_it"],
+    ),
 ];
 
 /// Every finding is in [`FINDINGS`], once, and every test it names exists:
@@ -7084,7 +7148,7 @@ const FINDINGS: &[(&str, &[&str])] = &[
 #[test]
 fn every_finding_names_a_test_that_exists() {
     let mut want: Vec<String> = Vec::new();
-    for (series, last) in [("E", 14), ("G", 21), ("X", 40)] {
+    for (series, last) in [("E", 14), ("G", 21), ("X", 40), ("R1.", 11)] {
         want.extend((1..=last).map(|n| format!("{series}{n}")));
     }
     let listed: Vec<&str> = FINDINGS.iter().map(|(id, _)| *id).collect();

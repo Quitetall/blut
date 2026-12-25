@@ -46,8 +46,8 @@ use protocol::{ClientMsg, ProbeReply, ServerMsg, read_line, write_line};
 const PROBE_JOB_ID: &str = "node-exec-probe";
 
 /// What `blut node-exec` serves with: the host's admission, its broker config
-/// (for the class's slice), where job directories go, the host's name and its
-/// code identity.
+/// (for the class's slice), where job directories go, the host's name, its
+/// code identity and the judge of its own stores.
 #[derive(Clone)]
 pub(crate) struct ServeConfig {
     /// The host's composed admission layers; `None` admits every node.
@@ -60,6 +60,9 @@ pub(crate) struct ServeConfig {
     pub host: String,
     /// Hex digest of this binary's code identity.
     pub code_identity: String,
+    /// The judge of this host's own stores and filesystem: what a node names
+    /// here is judged here (docs/EXPORT_BOUNDARY.md §4.3).
+    pub judge: Arc<dyn crate::custody::gate::LaunchJudge>,
 }
 
 impl std::fmt::Debug for ServeConfig {
@@ -75,7 +78,8 @@ impl std::fmt::Debug for ServeConfig {
 
 impl ServeConfig {
     /// This host's configuration: admission from `broker.toml`, the jobs
-    /// directory, the host name and the installed code identity.
+    /// directory, the host name, the installed code identity and the judge
+    /// of this host's stores.
     pub(crate) fn from_host() -> Result<Self> {
         let configured = crate::broker::host_admission::configured()
             .map_err(|e| anyhow!("host admission: {e}"))?;
@@ -87,6 +91,7 @@ impl ServeConfig {
             jobs_root,
             host: crate::host_identity::hostname(),
             code_identity: protocol::identity_hex(crate::framework::code_identity::current_digest()),
+            judge: crate::custody::gate::launch_judge(),
         })
     }
 }
@@ -397,6 +402,38 @@ where
             request.job_id
         ));
     };
+    // The origin judged the node by its own stores. What it names, and the
+    // environment values its stage is handed here, are judged by this
+    // host's: a path or a variable that is open there may name what is
+    // restricted here, and restricted data never leaves the host that
+    // holds it.
+    let verdict = {
+        let judge = cfg.judge.clone();
+        let stage_name = request.stage.clone();
+        let args = request.args.clone();
+        let tenant = request.tenant.clone();
+        let scope = crate::custody::JobScope {
+            job_id: request.job_id.clone(),
+            job_dir: cfg
+                .jobs_root
+                .join(format!("{}.n{}", request.job_id, request.node_idx)),
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::custody::gate::judge_remote_node(&*judge, &stage_name, &args, &tenant, &scope)
+        })
+        .await
+        .map_err(|e| format!("judge the node on {}: {e}", cfg.host))?
+    };
+    if verdict != crate::custody::Verdict::Open {
+        return Err(format!(
+            "stage '{}' of job {} is not Open by {}'s own stores ({}), and restricted data \
+             never leaves the host that holds it",
+            request.stage,
+            request.job_id,
+            cfg.host,
+            verdict.stderr_line(&request.job_id)
+        ));
+    }
     let input = match &request.input {
         Some(_) => None,
         None => {
@@ -823,6 +860,7 @@ mod tests {
                 jobs_root: self.dir.path().join("remote-jobs"),
                 host: "loopback-host".into(),
                 code_identity: IDENTITY.into(),
+                judge: crate::custody::gate::testing::RuleJudge::new(),
             }
         }
     }
@@ -1310,6 +1348,77 @@ mod tests {
             )
         );
         assert!(!dir.join(blut_types::trust::CUSTODY_RECORD).exists());
+    }
+
+    /// R1.2: the host asked to run a node judged nothing of it by its own
+    /// stores: an arg that names what it holds restricted, or a variable of
+    /// its own environment its stage is handed (`judged_env`, `env_pass`)
+    /// that does, ran, and its outputs went back to the origin's Open job.
+    /// The node is judged here, before its directory exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_node_is_judged_against_this_hosts_stores() {
+        const VAR: &str = "BLUT_R12_EEG_DATA";
+        let sandbox = Sandbox::new();
+        let ward = sandbox.dir.path().join("ward7");
+        std::fs::create_dir_all(&ward).unwrap();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        judge.restrict(ward.display().to_string());
+        judge.judge_env(VAR);
+        let mut cfg = sandbox.cfg(None);
+        cfg.judge = judge.clone();
+        let transport = LoopbackTransport::new(registry(), cfg);
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let say = |job: &str, text: String| {
+            open_request(job, 0, "ssh-test.say", serde_json::json!({ "text": text }))
+        };
+        let dir = |job: &str| {
+            sandbox
+                .dir
+                .path()
+                .join("remote-jobs")
+                .join(format!("{job}.n0"))
+        };
+
+        // An arg naming this host's restricted folder.
+        let request = say("job-arg", ward.join("rec.edf").display().to_string());
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
+        assert!(!dir("job-arg").exists(), "a refused node leaves nothing");
+
+        // This host's environment names it, by a variable its stages are
+        // handed.
+        // SAFETY: TEST_ENV_LOCK is held by the sandbox.
+        unsafe { std::env::set_var(VAR, &ward) };
+        let request = say("job-env", "hi".into());
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
+        assert!(!dir("job-env").exists(), "a refused node leaves nothing");
+
+        // A node naming nothing restricted here runs.
+        let request = say("job-ok", "hi".into());
+        tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dir("job-ok").exists());
+        assert!(
+            judge.judged().iter().any(|(origin, value)| *origin
+                == crate::custody::Origin::Node {
+                    id: "ssh-test.say".into()
+                }
+                && value["text"] == "hi"),
+            "the node's args were judged here"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -28,6 +28,7 @@
 //! that answers to a name in another case is matched without case.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::Metadata;
 use std::ops::Bound;
 use std::ops::Range;
@@ -245,6 +246,11 @@ enum Listing {
         /// Lower-cased name → names, when the directory answers to a name
         /// in another case.
         folded: Option<HashMap<String, Vec<String>>>,
+        /// The names that are not UTF-8. Text never spells one, but a glob
+        /// a stage expands matches it, and so does a name a stage adds to
+        /// (`n?`, `m` read as `m<suffix>`): the walk reaches them by their
+        /// bytes (R1.1).
+        opaque: Vec<OsString>,
     },
     Probe,
     Unresolvable,
@@ -404,7 +410,7 @@ impl Fs {
                 let mut near = Vec::new();
                 for (k, _) in first.char_indices().skip(1) {
                     let names = self.lookup(&at.real, &first[..k]).unwrap_or_default();
-                    near.extend(names.into_iter().map(|name| (name, p + k)));
+                    near.extend(names.into_iter().map(|name| (OsString::from(name), p + k)));
                 }
                 near.extend(
                     self.extensions(&at.real, first)
@@ -455,12 +461,18 @@ impl Fs {
     /// The entries of `dir` whose names `prefix` begins, cut where the
     /// name has a character other than a letter or a digit. None for a
     /// directory too large to list.
-    fn extensions(&mut self, dir: &Path, prefix: &str) -> Vec<String> {
+    fn extensions(&mut self, dir: &Path, prefix: &str) -> Vec<OsString> {
         let listing = self
             .listings
             .entry(dir.to_path_buf())
             .or_insert_with(|| list(dir));
-        let Listing::Listed { names, folded, .. } = listing else {
+        let Listing::Listed {
+            names,
+            folded,
+            opaque,
+            ..
+        } = listing
+        else {
             return Vec::new();
         };
         let cut = |name: &str| {
@@ -468,12 +480,12 @@ impl Fs {
                 .and_then(|tail| tail.chars().next())
                 .is_some_and(|c| !c.is_alphanumeric())
         };
-        match folded {
+        let mut found: Vec<OsString> = match folded {
             None => names
                 .range::<str, _>((Bound::Excluded(prefix), Bound::Unbounded))
                 .take_while(|name| name.starts_with(prefix))
                 .filter(|name| cut(name))
-                .cloned()
+                .map(OsString::from)
                 .collect(),
             Some(_) => {
                 let lower = prefix.to_lowercase();
@@ -484,36 +496,72 @@ impl Fs {
                             .is_some_and(|head| head.to_lowercase() == lower)
                             && cut(name)
                     })
-                    .cloned()
+                    .map(OsString::from)
                     .collect()
             }
-        }
+        };
+        // A name that is not UTF-8: its lossy spelling, whose invalid bytes
+        // are each a character that is not a letter or a digit.
+        found.extend(
+            opaque
+                .iter()
+                .filter(|name| {
+                    let lossy = name.to_string_lossy();
+                    let head = lossy.get(..prefix.len());
+                    let begins = match folded {
+                        None => head == Some(prefix),
+                        Some(_) => {
+                            head.is_some_and(|head| head.to_lowercase() == prefix.to_lowercase())
+                        }
+                    };
+                    begins && cut(&lossy)
+                })
+                .cloned(),
+        );
+        found
     }
 
     /// The entries of `dir` that `stem` followed by `n` `?` matches as a
     /// glob, hidden ones included, in any case where the directory matches
     /// without case. An error when `dir` cannot be listed in full.
-    fn glob(&mut self, dir: &Path, stem: &str, n: usize) -> Result<Vec<String>, ()> {
+    fn glob(&mut self, dir: &Path, stem: &str, n: usize) -> Result<Vec<OsString>, ()> {
         let listing = self
             .listings
             .entry(dir.to_path_buf())
             .or_insert_with(|| list(dir));
-        let Listing::Listed { names, folded, .. } = listing else {
+        let Listing::Listed {
+            names,
+            folded,
+            opaque,
+            ..
+        } = listing
+        else {
             return Err(());
         };
         let length = stem.chars().count() + n;
         let lower = stem.to_lowercase();
-        Ok(names
+        let begins = |name: &str| match folded {
+            None => name.starts_with(stem),
+            Some(_) => name.to_lowercase().starts_with(&lower),
+        };
+        let mut found: Vec<OsString> = names
             .iter()
-            .filter(|name| {
-                name.chars().count() == length
-                    && match folded {
-                        None => name.starts_with(stem),
-                        Some(_) => name.to_lowercase().starts_with(&lower),
-                    }
-            })
-            .cloned()
-            .collect())
+            .filter(|name| name.chars().count() == length && begins(name))
+            .map(OsString::from)
+            .collect();
+        // A name that is not UTF-8 is as many characters as a glob counts
+        // it: each invalid sequence one (its lossy spelling) or each invalid
+        // byte one (a shell, Python's `glob`). Either matches.
+        found.extend(
+            opaque
+                .iter()
+                .filter(|name| {
+                    let lossy = name.to_string_lossy();
+                    (lossy.chars().count()..=name.len()).contains(&length) && begins(&lossy)
+                })
+                .cloned(),
+        );
+        Ok(found)
     }
 
     /// Step into the entry `step.name` of `step.at`, matched up to byte
@@ -610,6 +658,7 @@ impl Fs {
                 first,
                 longest,
                 folded,
+                ..
             } => {
                 if candidate.len() > *longest {
                     return Ok(Vec::new());
@@ -669,16 +718,18 @@ fn list(dir: &Path) -> Listing {
         Err(_) => return Listing::Unresolvable,
     };
     let mut names = BTreeSet::new();
+    let mut opaque = Vec::new();
     for (count, entry) in entries.enumerate() {
         if count >= MAX_LISTED {
             return Listing::Probe;
         }
         match entry {
-            Ok(entry) => {
-                if let Ok(name) = entry.file_name().into_string() {
+            Ok(entry) => match entry.file_name().into_string() {
+                Ok(name) => {
                     names.insert(name);
                 }
-            }
+                Err(name) => opaque.push(name),
+            },
             Err(_) => return Listing::Unresolvable,
         }
     }
@@ -719,6 +770,7 @@ fn list(dir: &Path) -> Listing {
         first,
         longest,
         folded,
+        opaque,
     }
 }
 

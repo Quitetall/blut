@@ -36,7 +36,8 @@ pub struct Launch<'a> {
     pub base: &'a LaunchBase,
     pub inputs: &'a LaunchInputs,
     pub judgement: &'a Judgement,
-    /// The registry's restriction epoch the judgement read (§5.5).
+    /// The restriction epoch the judgement read: the dataset and model
+    /// registries' summed (§5.5).
     pub restriction_epoch: u64,
     pub minted_unix: i64,
 }

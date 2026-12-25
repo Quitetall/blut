@@ -416,11 +416,13 @@ pub(super) fn check_preset_job_id(job_id: &str) -> Result<()> {
 /// ([`crate::custody::LaunchInputs::add_plan`]); what its `marker` records
 /// (the resolved and the source args, and what each registry handle
 /// resolved to); the PlanSpec it was lowered from; the default needs
-/// overlay; and the launch options a stage or the queue is handed.
+/// overlay; and the launch options a stage or the queue is handed, with
+/// the `experiment` label the launch names.
 pub(in crate::cli) fn plan_launch_inputs(
     plan: &crate::framework::plan::CompiledPlan,
     marker: Option<&RecipeMarker>,
     launch: &super::launch_options::LaunchOptions,
+    experiment: Option<&str>,
 ) -> Result<crate::custody::LaunchInputs> {
     let mut inputs = crate::custody::LaunchInputs::of_plan(plan);
     if let Some(marker) = marker {
@@ -436,7 +438,16 @@ pub(in crate::cli) fn plan_launch_inputs(
     if let Some(needs) = &launch.default_needs {
         inputs.add_overlay("default_needs", serde_json::to_value(needs)?);
     }
-    inputs.add_launch_options(launch.judged());
+    let mut options = launch.judged();
+    if let Some(experiment) = experiment {
+        if !options.is_object() {
+            options = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(options) = options.as_object_mut() {
+            options.insert("experiment".into(), serde_json::json!(experiment));
+        }
+    }
+    inputs.add_launch_options(options);
     Ok(inputs)
 }
 
@@ -667,7 +678,7 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
     let custody = judge_launch(
         &job_id,
         &tenant,
-        plan_launch_inputs(&plan, marker.as_ref(), &launch)?,
+        plan_launch_inputs(&plan, marker.as_ref(), &launch, experiment.as_deref())?,
         Some(&plan),
         ctx.run_env(),
         launch.require_open,
