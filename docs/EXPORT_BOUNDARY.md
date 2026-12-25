@@ -1291,9 +1291,12 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 The webhook ingress (`POST /events/{trigger}`, `NoTenantData`) answers a
 request it has not verified against its trigger's own key with one answer,
 401 and fixed text, whether the trigger is configured, enabled, keyed or
-classified or not, and whatever header is missing or stale; a trigger with
-no key is verified against a throwaway one. Only a verified request may
-learn its trigger's configuration is broken (500).
+classified or not, whatever header is missing or stale, and whatever its
+body is; a trigger with no key is verified against a throwaway one. At most
+256 KiB of the body is read, and a longer body is never verified. The body
+is parsed only once the signature over its raw bytes verifies, so only a
+verified request may learn that its body is no JSON object (400), or that
+its trigger's configuration is broken (500) (LG-2.5).
 
 The experiment routes use the engine's export forms (`exp::view::*_export`),
 whose types are in `blut_types::cloud::experiment`:

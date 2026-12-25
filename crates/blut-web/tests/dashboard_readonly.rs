@@ -17,7 +17,7 @@ use axum::http::{Request, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::util::ServiceExt;
 
-fn signed_request(path: &str, body: &'static str, timestamp: i64) -> Request<Body> {
+fn signed_request(path: &str, body: &str, timestamp: i64) -> Request<Body> {
     use hmac::{Hmac, Mac as _};
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"test-webhook-key").unwrap();
     mac.update(timestamp.to_string().as_bytes());
@@ -28,7 +28,7 @@ fn signed_request(path: &str, body: &'static str, timestamp: i64) -> Request<Bod
         .header("content-type", "application/json")
         .header("x-blut-timestamp", timestamp.to_string())
         .header("x-blut-signature", format!("sha256={signature}"))
-        .body(Body::from(body))
+        .body(Body::from(body.to_string()))
         .unwrap()
 }
 
@@ -488,8 +488,9 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
         first_modified,
         "replay must not rewrite the content-addressed event"
     );
-    // A non-object body is refused.
+    // A non-object body is refused, once its signature verifies.
     let bad = app
+        .clone()
         .oneshot(signed_request("/api/events/nightly.v1", "42", timestamp))
         .await
         .unwrap();
@@ -497,5 +498,30 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
         bad.status(),
         StatusCode::BAD_REQUEST,
         "non-object event refused"
+    );
+    // LG-2.5: unsigned, the same body is refused as any unverified request
+    // is, and a body longer than the bound (256 KiB) is never verified,
+    // even signed with the trigger's key.
+    let unsigned_bad = app
+        .clone()
+        .oneshot(
+            Request::post("/api/events/nightly.v1")
+                .header("content-type", "application/json")
+                .header("x-blut-timestamp", timestamp.to_string())
+                .body(Body::from("42"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsigned_bad.status(), StatusCode::UNAUTHORIZED);
+    let long = format!(r#"{{"kind":"webhook","pad":"{}"}}"#, "a".repeat(256 * 1024));
+    let too_long = app
+        .oneshot(signed_request("/api/events/nightly.v1", &long, timestamp))
+        .await
+        .unwrap();
+    assert_eq!(
+        too_long.status(),
+        StatusCode::UNAUTHORIZED,
+        "a body over the bound is refused unverified"
     );
 }

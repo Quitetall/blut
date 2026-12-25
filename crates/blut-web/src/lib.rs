@@ -219,6 +219,10 @@ async fn verdict_line(log: &Path) -> Option<CliVerdict> {
 /// against its trigger's key: it names nothing of the configuration.
 const WEBHOOK_REFUSED: &str = "webhook request refused";
 
+/// The most bytes of a webhook body read. A longer body cannot be verified,
+/// so it gets [`WEBHOOK_REFUSED`] like any other unverified request.
+const WEBHOOK_BODY_MAX: usize = 256 * 1024;
+
 /// The refusal of a launch that is not Open: it names nothing.
 pub(crate) const LAUNCH_REFUSED: Template =
     blut_types::template!("this launch reads restricted data; run it on this host's CLI");
@@ -1018,29 +1022,29 @@ pub(crate) struct CostQuery {
 /// `POST /api/events/{trigger}` — signed, replay-safe webhook ingress. The HMAC
 /// covers `<unix-seconds>.<raw-body>` and arrives as
 /// `X-Blut-Signature: sha256=<hex>` plus `X-Blut-Timestamp`. The trigger's key
-/// is a `SecretRef` in the same configuration sensord consumes.
+/// is a `SecretRef` in the same configuration sensord consumes. At most
+/// [`WEBHOOK_BODY_MAX`] bytes of the body are read, and the body is parsed
+/// only once the signature over those raw bytes verifies.
 pub(crate) async fn webhook_event(
     State(state): State<AppState>,
     AxPath(trigger): AxPath<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     if !blut::trigger::safe_component(&trigger) {
         return err(StatusCode::BAD_REQUEST, "invalid trigger name");
     }
-    // The body must be a JSON object (a well-formed event), bounded in size by
-    // axum's default request-body limit.
-    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&body);
-    let payload = match parsed {
-        Ok(v) if v.is_object() => v,
-        _ => return err(StatusCode::BAD_REQUEST, "event body must be a JSON object"),
-    };
     // Until the signature verifies, every answer is the same one: whether
-    // the trigger is configured, enabled, classified or keyed, and how far a
-    // request got, is the owner's configuration, which an unsigned request
-    // may not probe (R2.6). A trigger with no key is verified against a
-    // throwaway one, so the time taken says no more.
+    // the trigger is configured, enabled, classified or keyed, how far a
+    // request got, and whether its body is an event, is the owner's
+    // configuration or a stage passed, which an unsigned request may not
+    // probe (R2.6, LG-2.5). A trigger with no key is verified against a
+    // throwaway one, so the time taken says no more. The body is not parsed
+    // before then, so an unsigned request costs a bounded read and a MAC.
     let refused = || err(StatusCode::UNAUTHORIZED, WEBHOOK_REFUSED);
+    let Ok(body) = axum::body::to_bytes(body, WEBHOOK_BODY_MAX).await else {
+        return refused();
+    };
     let timestamp = headers
         .get("x-blut-timestamp")
         .and_then(|value| value.to_str().ok())
@@ -1083,6 +1087,11 @@ pub(crate) async fn webhook_event(
     if now.abs_diff(timestamp) > state.triggers.webhook_max_skew_secs {
         return refused();
     }
+    // Verified: the body must be a JSON object (a well-formed event).
+    let payload = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(value) if value.is_object() => value,
+        _ => return err(StatusCode::BAD_REQUEST, "event body must be a JSON object"),
+    };
     // Signed with the trigger's own key: its configuration may be named.
     let Some(tenant) = blut::tenant::Tenant::parse(&binding.tenant) else {
         return err(
@@ -1633,6 +1642,85 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
                 "{trigger} answered differently"
             );
         }
+    }
+
+    /// LG-2.5: a webhook body was parsed before the signature was checked,
+    /// so a body that was not a JSON object got 400 where a well-formed one
+    /// got 401: the split told an unsigned caller a stage was passed, and any
+    /// caller could make the server parse up to axum's 2 MiB limit. The body
+    /// is now read (at most `WEBHOOK_BODY_MAX` bytes) and parsed only once its
+    /// signature verifies. An unsigned or wrongly signed request answers the
+    /// same bytes whatever its body: an event, not JSON, not an object,
+    /// empty, or longer than the bound.
+    #[tokio::test]
+    async fn an_unverified_webhook_request_answers_alike_whatever_its_body() {
+        use hmac::{Hmac, Mac as _};
+        let config = blut::trigger::TriggerConfig::parse(
+            r#"
+[[trigger]]
+name = "unkeyed.v1"
+plan = "p"
+tenant = "shared"
+webhook_secret = { name = "BLUT_LG25_NEVER_SET_KEY" }
+"#,
+        )
+        .unwrap();
+        let mut app_state = state(None);
+        app_state.triggers = Arc::new(config);
+        let app = build_router(app_state);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let bodies: Vec<Vec<u8>> = vec![
+            br#"{"kind":"x"}"#.to_vec(),
+            b"not json".to_vec(),
+            b"[1,2]".to_vec(),
+            Vec::new(),
+            vec![b'x'; super::WEBHOOK_BODY_MAX + 1],
+            format!(r#"{{"kind":"x","pad":"{}"}}"#, "a".repeat(3 << 20)).into_bytes(),
+        ];
+        let mut answers = 0;
+        for trigger in ["absent.v1", "unkeyed.v1"] {
+            for body in &bodies {
+                let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"not-the-key").unwrap();
+                mac.update(now.as_bytes());
+                mac.update(b".");
+                mac.update(body);
+                let wrong = faster_hex::hex_string(&mac.finalize().into_bytes());
+                for signature in [
+                    None,
+                    Some(format!("sha256={}", "0".repeat(64))),
+                    Some(format!("sha256={wrong}")),
+                ] {
+                    let mut request = Request::post(format!("/events/{trigger}"))
+                        .header("content-type", "application/json")
+                        .header("x-blut-timestamp", &now);
+                    if let Some(signature) = &signature {
+                        request = request.header("x-blut-signature", signature);
+                    }
+                    let response = app
+                        .clone()
+                        .oneshot(request.body(Body::from(body.clone())).unwrap())
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let text = axum::body::to_bytes(response.into_body(), 1 << 16)
+                        .await
+                        .unwrap();
+                    let case = format!("{trigger}, {signature:?}, a body of {} bytes", body.len());
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}");
+                    assert_eq!(
+                        &text[..],
+                        br#"{"error":"webhook request refused"}"#,
+                        "{case}"
+                    );
+                    answers += 1;
+                }
+            }
+        }
+        assert_eq!(answers, 36);
     }
 
     /// A store with one operator and one viewer token whose SECRETS are the
