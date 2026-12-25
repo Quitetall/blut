@@ -329,6 +329,30 @@ fn lowercase_hashes(conn: &Connection, path: &Path) -> Result<()> {
         .map_err(|e| TrainError::other(format!("lowercase hashes: commit: {e}")))
 }
 
+/// Switch the index to WAL, retrying for at most 5 s. Launches that start
+/// at once each open the index to record their custody, and each switches a
+/// new file. The switch needs the exclusive lock while the others hold the
+/// shared one, so waiting could deadlock: SQLite then answers SQLITE_BUSY at
+/// once and never calls the busy handler. One opener wins, and the retry
+/// finds the file in WAL already.
+fn set_wal(conn: &Connection) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut pause = std::time::Duration::from_millis(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(TrainError::other(format!("set WAL: {error}"))),
+        }
+    }
+}
+
 /// The embedded lineage index.
 pub struct LineageDb {
     conn: Connection,
@@ -348,13 +372,10 @@ impl LineageDb {
         let conn = Connection::open(path.as_ref())
             .map_err(|e| TrainError::other(format!("open lineage.db: {e}")))?;
         // WAL: concurrent CLI readers while the run loop writes. busy_timeout:
-        // briefly block rather than error on a transient writer lock. It is
-        // set first: switching a new file to WAL takes a lock that launches
-        // opening the index at once (each records its custody) contend for.
+        // briefly block rather than error on a transient writer lock.
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| TrainError::other(format!("set WAL: {e}")))?;
+        set_wal(&conn)?;
         // Migration guard: read the stored version BEFORE stamping. A new file
         // reports 0; a NEWER db (written by a future binary) must error loudly,
         // not get silently re-stamped to this (older) version. Older-than-current

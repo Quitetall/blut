@@ -980,3 +980,35 @@ fn a_legacy_edge_that_lowercases_onto_another_output_is_refused() {
         .unwrap();
     assert_eq!(legacy, 1, "the refused migration changed nothing");
 }
+
+/// Launches that start at once each open the index to record their custody,
+/// and each switches a new file to WAL. Waiting for that switch could
+/// deadlock, so SQLite answers SQLITE_BUSY at once, without the busy
+/// handler. The open must retry it, not fail the launch with "set WAL:
+/// database is locked" (tests/wrappers_shim.rs `parity_default_4tb_runs_two_at_a_time`
+/// failed that way with three launches).
+#[test]
+fn opening_a_new_index_at_once_never_fails_the_wal_switch() {
+    const OPENERS: usize = 8;
+    for round in 0..25 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lineage.db");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
+        let opens: Vec<_> = (0..OPENERS)
+            .map(|_| {
+                let (path, start) = (path.clone(), std::sync::Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    LineageDb::open_at(&path)
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        for open in opens {
+            if let Err(error) = open.join().unwrap() {
+                panic!("round {round}: {error}");
+            }
+        }
+    }
+}
