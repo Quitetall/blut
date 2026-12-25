@@ -220,6 +220,10 @@ async fn verdict_line(log: &Path) -> Option<CliVerdict> {
 /// against its trigger's key: it names nothing of the configuration.
 const WEBHOOK_REFUSED: &str = "webhook request refused";
 
+/// The most bytes of a webhook body read. A longer body cannot be verified,
+/// so it gets [`WEBHOOK_REFUSED`] like any other unverified request.
+const WEBHOOK_BODY_MAX: usize = 256 * 1024;
+
 /// The refusal of a launch that is not Open: it names nothing.
 pub(crate) const LAUNCH_REFUSED: Template =
     blut_types::template!("this launch reads restricted data; run it on this host's CLI");
@@ -383,7 +387,11 @@ fn admitted_jobs(
         let Some(job) = boundary.admit_job(&summary.id)? else {
             continue;
         };
-        if let Some(row) = boundary.admit(JobRow(summary))? {
+        // The numbers the list shows are drawn from no line an export
+        // withholds (G2): the local summary's read every line.
+        #[allow(clippy::disallowed_methods)] // of the job admitted above
+        let progress = blut::jobs::open_progress(&summary.id);
+        if let Some(row) = boundary.admit(JobRow(summary, progress))? {
             out.push((job, row));
         }
     }
@@ -398,8 +406,9 @@ fn stage_vocabulary() -> Stages {
 
 // ── jobs ───────────────────────────────────────────────────────────
 
-/// A job's summary: admitted for its job.
-struct JobRow(blut::jobs::JobSummary);
+/// A job's summary, with the numbers an export may draw from its status
+/// lines ([`blut::jobs::open_progress`]): admitted for its job.
+struct JobRow(blut::jobs::JobSummary, blut::jobs::ProgressNumbers);
 
 impl Admissible for JobRow {
     fn subjects(&self) -> Vec<Subject<'_>> {
@@ -426,20 +435,22 @@ struct JobEntry {
 }
 
 impl JobEntry {
+    /// The entry of the admitted `row`: its state, and its numbers as no
+    /// restricted line gives them (G2).
     fn of(id: Open<token::Job>, row: &Admitted<JobRow>) -> Self {
-        let summary = &row.row().0;
+        let JobRow(summary, progress) = row.row();
         Self {
             id,
             state: job_state_word(summary.state),
-            last_step: summary
+            last_step: progress
                 .last_step
-                .map(|_| row.measure(|r: &JobRow| r.0.last_step.unwrap_or_default())),
-            last_loss: summary
+                .map(|_| row.measure(|r: &JobRow| r.1.last_step.unwrap_or_default())),
+            last_loss: progress
                 .last_loss
-                .map(|_| row.measure(|r: &JobRow| r.0.last_loss.unwrap_or_default())),
-            final_loss: summary
+                .map(|_| row.measure(|r: &JobRow| r.1.last_loss.unwrap_or_default())),
+            final_loss: progress
                 .final_loss
-                .map(|_| row.measure(|r: &JobRow| r.0.final_loss.unwrap_or_default())),
+                .map(|_| row.measure(|r: &JobRow| r.1.final_loss.unwrap_or_default())),
         }
     }
 }
@@ -470,15 +481,11 @@ pub(crate) async fn jobs(State(state): State<AppState>) -> Response {
 }
 
 /// Whether a status line says it carries restricted data: a `data_class`
-/// that is `Restricted`, or that names no class (fail closed). Such a line
-/// is withheld whole.
+/// that is `Restricted`, or that names no class (fail closed), on the line
+/// or on the trainer update a `stage_step` line forwards. Such a line is
+/// withheld whole ([`blut_types::trust::line_marked_restricted`]).
 fn restricted_line(line: &serde_json::Value) -> bool {
-    line.get("data_class").is_some_and(|class| {
-        class
-            .as_str()
-            .map(blut_types::trust::DataClass::from_marker)
-            .is_none_or(|class| class == blut_types::trust::DataClass::Restricted)
-    })
+    blut_types::trust::line_marked_restricted(line)
 }
 
 /// The export lines of the status lines `lines` of the admitted `job`.
@@ -1016,29 +1023,29 @@ pub(crate) struct CostQuery {
 /// `POST /api/events/{trigger}` — signed, replay-safe webhook ingress. The HMAC
 /// covers `<unix-seconds>.<raw-body>` and arrives as
 /// `X-Blut-Signature: sha256=<hex>` plus `X-Blut-Timestamp`. The trigger's key
-/// is a `SecretRef` in the same configuration sensord consumes.
+/// is a `SecretRef` in the same configuration sensord consumes. At most
+/// [`WEBHOOK_BODY_MAX`] bytes of the body are read, and the body is parsed
+/// only once the signature over those raw bytes verifies.
 pub(crate) async fn webhook_event(
     State(state): State<AppState>,
     AxPath(trigger): AxPath<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     if !blut::trigger::safe_component(&trigger) {
         return err(StatusCode::BAD_REQUEST, "invalid trigger name");
     }
-    // The body must be a JSON object (a well-formed event), bounded in size by
-    // axum's default request-body limit.
-    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&body);
-    let payload = match parsed {
-        Ok(v) if v.is_object() => v,
-        _ => return err(StatusCode::BAD_REQUEST, "event body must be a JSON object"),
-    };
     // Until the signature verifies, every answer is the same one: whether
-    // the trigger is configured, enabled, classified or keyed, and how far a
-    // request got, is the owner's configuration, which an unsigned request
-    // may not probe (R2.6). A trigger with no key is verified against a
-    // throwaway one, so the time taken says no more.
+    // the trigger is configured, enabled, classified or keyed, how far a
+    // request got, and whether its body is an event, is the owner's
+    // configuration or a stage passed, which an unsigned request may not
+    // probe (R2.6, LG-2.5). A trigger with no key is verified against a
+    // throwaway one, so the time taken says no more. The body is not parsed
+    // before then, so an unsigned request costs a bounded read and a MAC.
     let refused = || err(StatusCode::UNAUTHORIZED, WEBHOOK_REFUSED);
+    let Ok(body) = axum::body::to_bytes(body, WEBHOOK_BODY_MAX).await else {
+        return refused();
+    };
     let timestamp = headers
         .get("x-blut-timestamp")
         .and_then(|value| value.to_str().ok())
@@ -1081,6 +1088,11 @@ pub(crate) async fn webhook_event(
     if now.abs_diff(timestamp) > state.triggers.webhook_max_skew_secs {
         return refused();
     }
+    // Verified: the body must be a JSON object (a well-formed event).
+    let payload = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(value) if value.is_object() => value,
+        _ => return err(StatusCode::BAD_REQUEST, "event body must be a JSON object"),
+    };
     // Signed with the trigger's own key: its configuration may be named.
     let Some(tenant) = blut::tenant::Tenant::parse(&binding.tenant) else {
         return err(
@@ -1680,6 +1692,85 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
         }
     }
 
+    /// LG-2.5: a webhook body was parsed before the signature was checked,
+    /// so a body that was not a JSON object got 400 where a well-formed one
+    /// got 401: the split told an unsigned caller a stage was passed, and any
+    /// caller could make the server parse up to axum's 2 MiB limit. The body
+    /// is now read (at most `WEBHOOK_BODY_MAX` bytes) and parsed only once its
+    /// signature verifies. An unsigned or wrongly signed request answers the
+    /// same bytes whatever its body: an event, not JSON, not an object,
+    /// empty, or longer than the bound.
+    #[tokio::test]
+    async fn an_unverified_webhook_request_answers_alike_whatever_its_body() {
+        use hmac::{Hmac, Mac as _};
+        let config = blut::trigger::TriggerConfig::parse(
+            r#"
+[[trigger]]
+name = "unkeyed.v1"
+plan = "p"
+tenant = "shared"
+webhook_secret = { name = "BLUT_LG25_NEVER_SET_KEY" }
+"#,
+        )
+        .unwrap();
+        let mut app_state = state(None);
+        app_state.triggers = Arc::new(config);
+        let app = build_router(app_state);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let bodies: Vec<Vec<u8>> = vec![
+            br#"{"kind":"x"}"#.to_vec(),
+            b"not json".to_vec(),
+            b"[1,2]".to_vec(),
+            Vec::new(),
+            vec![b'x'; super::WEBHOOK_BODY_MAX + 1],
+            format!(r#"{{"kind":"x","pad":"{}"}}"#, "a".repeat(3 << 20)).into_bytes(),
+        ];
+        let mut answers = 0;
+        for trigger in ["absent.v1", "unkeyed.v1"] {
+            for body in &bodies {
+                let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"not-the-key").unwrap();
+                mac.update(now.as_bytes());
+                mac.update(b".");
+                mac.update(body);
+                let wrong = faster_hex::hex_string(&mac.finalize().into_bytes());
+                for signature in [
+                    None,
+                    Some(format!("sha256={}", "0".repeat(64))),
+                    Some(format!("sha256={wrong}")),
+                ] {
+                    let mut request = Request::post(format!("/events/{trigger}"))
+                        .header("content-type", "application/json")
+                        .header("x-blut-timestamp", &now);
+                    if let Some(signature) = &signature {
+                        request = request.header("x-blut-signature", signature);
+                    }
+                    let response = app
+                        .clone()
+                        .oneshot(request.body(Body::from(body.clone())).unwrap())
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let text = axum::body::to_bytes(response.into_body(), 1 << 16)
+                        .await
+                        .unwrap();
+                    let case = format!("{trigger}, {signature:?}, a body of {} bytes", body.len());
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}");
+                    assert_eq!(
+                        &text[..],
+                        br#"{"error":"webhook request refused"}"#,
+                        "{case}"
+                    );
+                    answers += 1;
+                }
+            }
+        }
+        assert_eq!(answers, 36);
+    }
+
     /// A store with one operator and one viewer token whose SECRETS are the
     /// strings below (hashes precomputed via `rbac::hash_token`).
     fn two_role_store() -> (blut::rbac::TokenStore, &'static str, &'static str) {
@@ -1713,6 +1804,7 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
             "blut::queue::snapshot",
             "blut::queue::snapshot_with",
             "blut::queue::waiting_order",
+            "blut::jobs::open_progress",
             "blut::lineage_db::LineageDb::runs_for_experiment_tenant",
             "blut::lineage_db::LineageDb::top_runs_by_metric",
             "blut::lineage_db::LineageDb::metric_series",
@@ -1742,6 +1834,7 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
                     let next = lines.get(i + 1).copied().unwrap_or_default();
                     assert!(
                         next.contains("list_jobs()")
+                            || next.contains("open_progress(&summary.id)")
                             || next.contains("snapshot_with(")
                             || next.contains("waiting_order()"),
                         "{file}:{}: an allow that admits nothing: {next}",
@@ -1750,7 +1843,7 @@ webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
                 }
             }
         }
-        assert_eq!(allows, 3, "the admission sites");
+        assert_eq!(allows, 4, "the admission sites");
     }
 
     #[tokio::test]

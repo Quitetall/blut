@@ -88,6 +88,25 @@ pub(crate) const BASE_ENV: &[&str] = &[
     "PATHEXT",
 ];
 
+/// The variables the engine sets on a command (and on a trainer) after its
+/// own `env` and `env_pass`, which the launch judge cannot know the value
+/// of: the checkpoint slot's, the drain handoff's, the nested-launch
+/// lease's and the GPU grant. [`command_env`] sets no other but the run
+/// facts, and `custody::env` reads a reference to one of these as
+/// unjudgeable (docs/EXPORT_BOUNDARY.md §3.2).
+pub(crate) const ENGINE_ENV: &[&str] = &[
+    crate::framework::stage_checkpoint::ENV_CHECKPOINT_DIR,
+    crate::framework::stage_checkpoint::ENV_RESUME,
+    crate::framework::stage_checkpoint::ENV_RUN_ID,
+    crate::framework::stage_checkpoint::ENV_ATTEMPT_ID,
+    crate::framework::stage_checkpoint::ENV_DRAIN_FILE,
+    crate::framework::stage_checkpoint::ENV_CHECKPOINT_STATUS,
+    crate::broker::nested::PARENT_LEASE_ENV,
+    crate::broker::nested::PARENT_JOB_ENV,
+    crate::broker::nested::PARENT_NODE_ENV,
+    "CUDA_VISIBLE_DEVICES",
+];
+
 /// A command exited with a code outside its success codes. A process killed
 /// by a signal on unix reports `128 + signal`, as a shell does.
 ///
@@ -295,6 +314,15 @@ fn restore_hit(
     Ok(())
 }
 
+/// Set one of the engine's own variables, which [`ENGINE_ENV`] lists.
+fn set_engine_var(env: &mut Vec<(String, String)>, name: &str, value: String) {
+    debug_assert!(
+        ENGINE_ENV.contains(&name),
+        "{name} is set by the engine but not in ENGINE_ENV"
+    );
+    set_var(env, name, value);
+}
+
 fn set_var(env: &mut Vec<(String, String)>, name: &str, value: String) {
     match env.iter_mut().find(|(n, _)| n == name) {
         Some(slot) => slot.1 = value,
@@ -327,14 +355,14 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
     let mut env = spec_env(spec);
     if let Some(slot) = ctx.checkpoint.as_ref().filter(|_| spec.checkpoint) {
         for (name, value) in slot.env_vars() {
-            set_var(&mut env, name, value);
+            set_engine_var(&mut env, name, value);
         }
     }
     // A node that drains (CONTRACT.md §13): where BLUT asks it to stop at
     // its next checkpoint, and where it reports its checkpoints.
     if let Some(handoff) = ctx.handoff.as_ref().filter(|_| spec.drain) {
         for (name, value) in handoff.env_vars() {
-            set_var(&mut env, name, value);
+            set_engine_var(&mut env, name, value);
         }
     }
     // The engine's own variables replace whatever the spec set: a run must not
@@ -349,7 +377,7 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
         crate::jobs::current_node_scope(),
     ) {
         for (name, value) in crate::broker::nested::child_env(&job, scope.node_idx) {
-            set_var(&mut env, &name, value);
+            set_engine_var(&mut env, &name, value);
         }
     }
     if gpu {
@@ -365,7 +393,7 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        set_var(&mut env, "CUDA_VISIBLE_DEVICES", list);
+        set_engine_var(&mut env, "CUDA_VISIBLE_DEVICES", list);
     }
     env
 }
@@ -770,6 +798,33 @@ mod tests {
     use super::*;
     use crate::framework::stage::StageDyn;
     use std::sync::Mutex;
+
+    /// AL-E2: every variable the engine sets on a command after its own
+    /// (the checkpoint slot's, the drain handoff's, the nested lease's, the
+    /// GPU grant) is in [`ENGINE_ENV`], the list the launch judge leaves
+    /// out of a command's environment.
+    #[test]
+    fn engine_env_lists_every_variable_the_engine_sets() {
+        use crate::framework::stage_checkpoint::CheckpointSlot;
+        use crate::framework::stage_release::StageHandoff;
+        let slot = CheckpointSlot::new("d", false, "r", "a");
+        let handoff = StageHandoff::new("d".into(), "s".into());
+        let names: Vec<&str> = slot
+            .env_vars()
+            .into_iter()
+            .map(|(name, _)| name)
+            .chain(handoff.env_vars().into_iter().map(|(name, _)| name))
+            .chain([
+                crate::broker::nested::PARENT_LEASE_ENV,
+                crate::broker::nested::PARENT_JOB_ENV,
+                crate::broker::nested::PARENT_NODE_ENV,
+                "CUDA_VISIBLE_DEVICES",
+            ])
+            .collect();
+        for name in names {
+            assert!(ENGINE_ENV.contains(&name), "{name}");
+        }
+    }
 
     /// Every line a command fed its stage's tracker, with the job directory
     /// and the stream, recorded beside `MetricSink::feed_line`.

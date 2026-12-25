@@ -73,6 +73,42 @@ pub(crate) struct RunFacts {
     /// A preflight's smoke run. It belongs to no trial: it gets no marker and
     /// no trial variables, and writes no run record.
     pub(crate) preflight: bool,
+    /// The trial's other jobs started before this one ([`trial_jobs`]):
+    /// every job handed the same `BLUT_TRIAL_DIR`. The launch is judged with
+    /// them (docs/EXPORT_BOUNDARY.md §4.1, G11), so one that is not Open
+    /// makes it Restricted, and one revoked later reaches it through its
+    /// grant.
+    pub(crate) trial_jobs: Vec<String>,
+}
+
+/// The jobs of trial `trial` of experiment `experiment` that `read` holds
+/// a `TrialStarted` of, but `own`: in any tenant and since any queueing,
+/// since `BLUT_TRIAL_DIR` (`<exp state>/<experiment>/trials/<trial>`) names
+/// neither. Each was handed that scratch directory, so what it wrote there
+/// a later job of the trial may read (G11).
+pub(crate) fn trial_jobs(
+    read: &crate::exp::ledger::ExpLedgerRead,
+    experiment: &str,
+    trial: &str,
+    own: &str,
+) -> Vec<String> {
+    let mut jobs: Vec<String> = read
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            blut_types::experiment::ExpRecord::TrialStarted(started)
+                if started.experiment == experiment
+                    && started.trial_id == trial
+                    && started.job_id != own =>
+            {
+                Some(started.job_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    jobs.sort();
+    jobs.dedup();
+    jobs
 }
 
 /// The run's id in the run ledger: the job id, and `<job>~a<n>` for the `n`th
@@ -248,6 +284,70 @@ mod tests {
         }
         assert_eq!(env[ENV_SEED], "3");
         assert!(facts.marker(&Tenant::default()).is_none());
+    }
+
+    /// G11: every job of a trial is handed one scratch directory, which the
+    /// judge never sees unless an argument names it. The jobs it was handed
+    /// to before are each job of the trial the experiment ledger records as
+    /// started, in any tenant (the directory names none) and since any
+    /// queueing, but the job itself.
+    #[test]
+    fn a_trials_earlier_jobs_are_every_job_its_scratch_was_handed_to() {
+        use blut_types::experiment::{TrialRole, TrialStarted};
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = crate::exp::ledger::ExpLedger::at(dir.path().join("exp-ledger.jsonl"));
+        for (tenant, exp, trial, job) in [
+            (
+                "default",
+                "digits",
+                "digits.conv.s3",
+                "20270101-000000-000000001",
+            ),
+            (
+                "research/dev",
+                "digits",
+                "digits.conv.s3",
+                "20270101-000000-000000002",
+            ),
+            (
+                "default",
+                "digits",
+                "digits.conv.s4",
+                "20270101-000000-000000003",
+            ),
+            (
+                "default",
+                "other",
+                "digits.conv.s3",
+                "20270101-000000-000000004",
+            ),
+            (
+                "default",
+                "digits",
+                "digits.conv.s3",
+                "20270101-000000-000000005",
+            ),
+            (
+                "default",
+                "digits",
+                "digits.conv.s3",
+                "20270101-000000-000000001",
+            ),
+        ] {
+            ledger
+                .append(&TrialStarted::new(tenant, exp, 1, trial, TrialRole::Train, 1, job).into())
+                .unwrap();
+        }
+        let read = ledger.read().unwrap();
+        assert_eq!(
+            trial_jobs(
+                &read,
+                "digits",
+                "digits.conv.s3",
+                "20270101-000000-000000005"
+            ),
+            ["20270101-000000-000000001", "20270101-000000-000000002"]
+        );
     }
 
     #[test]

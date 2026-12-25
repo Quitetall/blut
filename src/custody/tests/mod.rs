@@ -15,6 +15,7 @@
 
 mod acceptance;
 mod fake;
+mod final_round;
 mod findings;
 mod fix_resolver;
 mod properties;

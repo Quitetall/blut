@@ -17,7 +17,7 @@ use axum::http::{Request, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::util::ServiceExt;
 
-fn signed_request(path: &str, body: &'static str, timestamp: i64) -> Request<Body> {
+fn signed_request(path: &str, body: &str, timestamp: i64) -> Request<Body> {
     use hmac::{Hmac, Mac as _};
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"test-webhook-key").unwrap();
     mac.update(timestamp.to_string().as_bytes());
@@ -28,7 +28,7 @@ fn signed_request(path: &str, body: &'static str, timestamp: i64) -> Request<Bod
         .header("content-type", "application/json")
         .header("x-blut-timestamp", timestamp.to_string())
         .header("x-blut-signature", format!("sha256={signature}"))
-        .body(Body::from(body))
+        .body(Body::from(body.to_string()))
         .unwrap()
 }
 
@@ -65,6 +65,33 @@ async fn read_until(sock: &mut tokio::net::TcpStream, marker: &str, budget: Dura
     })
     .await
     .unwrap_or(false)
+}
+
+/// Read SSE bytes from `sock` until `marker` appears or `budget` elapses, and
+/// return everything read, when the marker was seen.
+async fn read_text_until(
+    sock: &mut tokio::net::TcpStream,
+    marker: &str,
+    budget: Duration,
+) -> Option<String> {
+    let mut acc: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 2048];
+    tokio::time::timeout(budget, async {
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break None,
+                Ok(n) => {
+                    acc.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&acc);
+                    if text.contains(marker) {
+                        break Some(text.into_owned());
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(None)
 }
 
 fn dir_snapshot(dir: &std::path::Path) -> Vec<(String, u64)> {
@@ -278,6 +305,67 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
         "the tail must resume cleanly after abandoning an oversized record"
     );
 
+    // G2: a line marked restricted, bare or forwarding a marked trainer
+    // update in a `stage_step`, reaches no export: not the stream, not the
+    // status, and the job list's step and loss are drawn from the open
+    // line before them. An open line after them (node 990200, which moves
+    // no step) fences what the stream relayed of them.
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&status)
+            .unwrap();
+        writeln!(
+            f,
+            "{{\"kind\":\"step\",\"step\":990100,\"total\":990999,\"loss\":0.25,\"lr\":0.0001,\"vram_mb\":0}}"
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{{\"kind\":\"step\",\"step\":990412,\"total\":990999,\"loss\":0.0831,\"lr\":0.0001,\"vram_mb\":0,\"data_class\":\"restricted\"}}"
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{{\"kind\":\"stage_step\",\"node_idx\":0,\"stage_name\":\"train\",\"update\":{{\"kind\":\"step\",\"step\":990413,\"total\":990999,\"loss\":0.0832,\"lr\":0.0001,\"vram_mb\":0,\"data_class\":\"restricted\"}}}}"
+        )
+        .unwrap();
+        writeln!(f, "{{\"kind\":\"stage_begin\",\"node_idx\":990200}}").unwrap();
+    }
+    let streamed = read_text_until(&mut sock, "990200", Duration::from_secs(8))
+        .await
+        .expect("the open line after the marked ones must arrive");
+    assert!(
+        streamed.contains("990100"),
+        "the open step line: {streamed}"
+    );
+    for withheld in ["99041", "0.0831", "0.0832"] {
+        assert!(
+            !streamed.contains(withheld),
+            "a line marked restricted must never be streamed: {withheld} in {streamed}"
+        );
+    }
+    for path in ["/api/jobs".to_string(), format!("/api/jobs/{job}/status")] {
+        let res = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "GET {path}");
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        for withheld in ["990412", "990413", "0.0831", "0.0832"] {
+            assert!(!body.contains(withheld), "{withheld} in GET {path}: {body}");
+        }
+        if path == "/api/jobs" {
+            assert!(body.contains("\"last_step\":990100"), "{body}");
+            assert!(body.contains("\"last_loss\":0.25"), "{body}");
+        }
+    }
+
     // ── property (2): GETs are side-effect-free on engine state ────────
     let before = (dir_snapshot(&job_dir), std::fs::read(&status).unwrap());
     for path in ["/api/jobs", &format!("/api/jobs/{job}/status")] {
@@ -400,8 +488,9 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
         first_modified,
         "replay must not rewrite the content-addressed event"
     );
-    // A non-object body is refused.
+    // A non-object body is refused, once its signature verifies.
     let bad = app
+        .clone()
         .oneshot(signed_request("/api/events/nightly.v1", "42", timestamp))
         .await
         .unwrap();
@@ -409,5 +498,30 @@ webhook_secret = { name = "BLUT_TEST_WEBHOOK_KEY" }
         bad.status(),
         StatusCode::BAD_REQUEST,
         "non-object event refused"
+    );
+    // LG-2.5: unsigned, the same body is refused as any unverified request
+    // is, and a body longer than the bound (256 KiB) is never verified,
+    // even signed with the trigger's key.
+    let unsigned_bad = app
+        .clone()
+        .oneshot(
+            Request::post("/api/events/nightly.v1")
+                .header("content-type", "application/json")
+                .header("x-blut-timestamp", timestamp.to_string())
+                .body(Body::from("42"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsigned_bad.status(), StatusCode::UNAUTHORIZED);
+    let long = format!(r#"{{"kind":"webhook","pad":"{}"}}"#, "a".repeat(256 * 1024));
+    let too_long = app
+        .oneshot(signed_request("/api/events/nightly.v1", &long, timestamp))
+        .await
+        .unwrap();
+    assert_eq!(
+        too_long.status(),
+        StatusCode::UNAUTHORIZED,
+        "a body over the bound is refused unverified"
     );
 }

@@ -96,7 +96,7 @@ compile until it is judged.
 | `HpoChoice{dim, i}` | For each value of each choice dimension, the base args with that one choice applied (`hpo::apply_overlay`). A continuous dimension gives numbers |
 | `HpoSpace` | The raw search-space JSON |
 | `Overlay{name}` | Each launch overlay that reaches stage args (default needs, PBT base) |
-| `LaunchOptions` | `--after` jobs, project, class, deadline, control-policy args |
+| `LaunchOptions` | `--after` jobs, project, class, deadline, control-policy args; a trial job's experiment, arm and trial, and the trial's other jobs started before it (`run_facts.trial_jobs`), since every job of a trial is handed one scratch directory (`BLUT_TRIAL_DIR`) that no argument names: each is judged as a job, so one not Open makes the launch Restricted and an Open one is a grant a later revocation reaches it through. A resume of a trial job is judged with the trial's jobs as they are then |
 | `Cluster` | A k8s launch: either the named recipe compiled locally in judge mode, or the file's text, its parsed JSON and `--args` |
 | `Env{name}` | The value of each `env_pass` name of each command node, and of each name in the owner's `judged_env` list |
 | `Config{path}` | The leaves of a config file a read names (§3.3) |
@@ -129,14 +129,36 @@ run is handed (`BLUT_JOB_ID`, `BLUT_JOB_DIR`, `BLUT_RUN_UID`,
 `BLUT_TRIAL_DIR` and the rest of `RunFacts::env`), which win, as they do
 when a stage starts. The launch, each node-start gate and a resume judge
 with it: `$NAME` expands from it, and an `env_pass` or `judged_env` value is
-the value it holds. A command node (an object with a `shell` or an `argv`)
-starts with less, and every leaf inside it is read with what it starts
-with (`custody::env::StageEnv::command`, as `commands::stage` builds it):
-the base variables of the launching process (`PATH`, `HOME`, `USER`,
-`LANG`, `TMPDIR`; on Windows `SYSTEMROOT`, `COMSPEC` and `PATHEXT` too),
-its `env_pass` names, its literal `env`, then the run-facts variables. A
+the value it holds. A command node (an object with a `shell` or an `argv`,
+and a `node` or `node_gpu` stage's args, an object with an `id`, a `code`
+and a `run`, whose `run` is its argv) starts with less, and every leaf
+inside it is read with what it starts with
+(`custody::env::StageEnv::command`, as `commands::stage` builds it): the
+base variables of the launching process (`PATH`, `HOME`, `USER`, `LANG`,
+`TMPDIR`; on Windows `SYSTEMROOT`, `COMSPEC` and `PATHEXT` too), its
+`env_pass` names, its literal `env`, then the run-facts variables. A
 variable of the launching process that the node is not handed is unset in
-it (`cat i${TERM}cu` reads `icu` there, not `i<TERM>cu`). The record keeps
+it (`cat i${TERM}cu` reads `icu` there, not `i<TERM>cu`).
+
+Some values are not known when the judge runs. A reference to one is
+unjudgeable, in a command node and in any other leaf:
+
+- a variable the engine sets on a process after its own `env` and
+  `env_pass` (`commands::stage::ENGINE_ENV`): the checkpoint slot's
+  (`BLUT_CHECKPOINT_DIR`, `BLUT_RESUME`, `BLUT_RUN_ID`,
+  `BLUT_ATTEMPT_ID`), the drain handoff's (`BLUT_DRAIN_FILE`,
+  `BLUT_CHECKPOINT_STATUS`), a nested launch's (`BLUT_PARENT_LEASE`,
+  `BLUT_PARENT_JOB`, `BLUT_PARENT_NODE`) and `CUDA_VISIBLE_DEVICES`;
+- in a node stage's args, a variable the stage sets on its program
+  (`commands::node::stage::NODE_ENV`: `PATH`, `VIRTUAL_ENV`, `PYTHONPATH`,
+  `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED`, `BLUT_OPENS`,
+  `BLUT_OUT_DIR`, `BLUT_SEED`, `BLUT_SMOKE`, `CUDA_VISIBLE_DEVICES`);
+- a variable of the launching process whose value is not UTF-8: a stage
+  that inherits it gets bytes no text spells, and a command node is not
+  handed it at all. An `env_pass` entry that names one is unjudgeable as
+  well, since it hands a stage a value the judge cannot read.
+
+A run-facts variable keeps its value: the engine sets it last. The record keeps
 the names of these variables and a digest of their values, never the
 values themselves, and the inputs keep an `Env` value only as its digest
 (§5.2).
@@ -161,7 +183,8 @@ is a leaf, and every form of a leaf must pass. The forms are:
 - the leaf with `$NAME` and `${NAME}` expanded from the environment its
   reader starts with (§3.2: the stage environment, or a command node's
   own). An unset variable expands to empty (in a shell script, and in any
-  leaf of a command node, it is unjudgeable, below). Any other `$` form
+  leaf of a command node, it is unjudgeable, below); one whose value is not
+  known (§3.2) makes the leaf unjudgeable. Any other `$` form
   (`$(`, a backquote, `${NAME:-x}`) makes the leaf unjudgeable. A URL a form names that an expansion put environment text
   into is recorded as `sha256:<hex>` of its text, so no environment value
   reaches the record (§5.2);
@@ -170,7 +193,8 @@ is a leaf, and every form of a leaf must pass. The forms are:
 Forms compose, up to 16 per leaf.
 
 A **shell script** is a command node's `shell` field, and each entry of an
-`argv` that runs a shell: one of whose words names, by its file name, a
+`argv` (or of a node stage's `run`) that runs a shell: one of whose words
+names, by its file name, a
 shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash`, `yash`, `fish`,
 `csh`, `tcsh`, `rbash`, `posh`, `pdksh`, `oksh`, `loksh`, `busybox`,
 `elvish`, `nu`, `xonsh`, `pwsh`, `powershell`, `cmd`, `cmd.exe`) or a
@@ -200,10 +224,13 @@ anything outside it is unjudgeable. It holds:
 - leading `NAME=word` and `NAME+=word` assignments, and `export` of
   `NAME=word` or `NAME`, for a `NAME` the shell does not read itself (`IFS`,
   `HOME`, `PWD`, `OLDPWD`, `CDPATH`, `ENV`, `SHELLOPTS`, `GLOBIGNORE`,
-  `POSIXLY_CORRECT`, `PS4`, `PROMPT_COMMAND`, `FPATH`, `HISTFILE`, every
-  `BASH…`);
-- the reserved words `!`, `time`, `if`, `then`, `else`, `elif`, `while`,
-  `until` and `do` before a command, `fi` and `done` alone, and `set` with
+  `POSIXLY_CORRECT`, `PS4`, `PROMPT_COMMAND`, `FPATH`, `HISTFILE`,
+  zsh's `ZDOTDIR`, `NULLCMD` and `READNULLCMD`, `PSModulePath`, and every
+  `BASH…`, `ZSH…`, `XDG_…`, `XONSH…`, `NU_…` and `POWERSHELL…`, which
+  other shells read their startup files by);
+- the reserved words `!`, `time` (with `-p`, `--` or both after it, and
+  no other flag), `if`, `then`, `else`, `elif`, `while`, `until` and `do`
+  before a command, `fi` and `done` alone, and `set` with
   the flags `e`, `u`, `x`, `v`, `f` and `C` and `-o` of `errexit`,
   `nounset`, `pipefail`, `xtrace`, `verbose`, `noclobber` or `noglob` only
   (`set -euo pipefail`).
@@ -223,7 +250,8 @@ Outside it, among others:
   `mapfile`, `readarray`, `getopts`, `let`, `unset`, `alias`, `unalias`,
   `for`, `select`, `case`, `function`, `coproc`, `trap`, `shopt`,
   `enable`, `hash`, and `fc` and `history`, which re-run a command edited),
-  `printf -v`, `wait -p` and `export` with a flag;
+  `printf -v`, `wait` with a flag cluster that holds `p` (`wait -fp`), and
+  `export` with a flag;
 - a word that binds a name it computes: a `$NAME` before its first `=`
   (`env $N=…`, `declare "$N=…"`);
 - after a program that hands its arguments to a shell (those that make an
@@ -231,7 +259,19 @@ Outside it, among others:
   or later words whose text, read as a script from any word on where the
   shell's command may begin, falls outside the grammar
   (`ssh h cd /x \; cat y`, `watch . f`, `ssh h printf -v "$N" x`), and more
-  than 128 such words.
+  than 128 such words;
+- after a program that runs its command with an environment other than
+  its own, any later word that holds a `$`: one that resets it (`sudo`,
+  `su`, `doas`, `runuser`, `env -i`, `env -u NAME`, `env -`), runs the
+  command elsewhere (`ssh`, a batch submitter, `tmux` and `screen`, whose
+  server has its own), or runs a startup file or hook first (`zsh`, `fish`,
+  `nix-shell`, `bash -l`, `sh -i`, `bash --rcfile f`). Only a POSIX shell
+  (`sh`, `bash`, `dash`, `ash`, `ksh`, …) with no login or interactive flag,
+  `env` without those flags, `flock` and `watch` keep the environment the
+  judge reads (`custody::shell::replaces_env`).
+
+A script is read once per text and depth, and at most 4 MiB of text in all,
+nested readings included; past that it is outside the grammar.
 
 A command that runs a script may not set a variable the shell reads itself
 (those above) through its `env` or `env_pass` (`"env": {"BASH_ENV": …}`).
@@ -382,7 +422,23 @@ judge cannot know it reads the value the judge expands.
    larger than 1 MiB. A config that is not a regular file (a FIFO, a socket,
    a device), cannot be read or does not parse is unjudgeable; a directory
    so named is read as a directory. Its reads are the launch's reads; its
-   leaves are not recorded as leaves (§5.2).
+   leaves are not recorded as leaves (§5.2). A config in the job's own
+   directory (its records, such as `launch.json` and `custody.json`, and
+   what the job wrote there) is open to the job and is not parsed: nothing
+   in it is an input the launch names, and a token of the plan (its
+   `launch` key) reads `launch.json` there by its prefix once the job has
+   started.
+   A `.toml` config that is a BLUT DAG file (it lowers to a plan as
+   `blut run FILE.toml` lowers it, `commands::dag_file`) is judged with the
+   DAG schema (`custody::config_files::dag_view`): each `[[node]]`'s `sh` is
+   a shell script and its `run` an argv, read with the command environment
+   the node runs with (`[defaults]`'s `env` and `env_pass` with the node's
+   own added, its `env` winning), as the plan's command nodes are. A reason
+   in such a file points at `/node/<i>/shell` or `/node/<i>/argv`. Any other
+   config is judged as data: shell text in it under any key (a CI file's
+   `run:`) is a leaf like any other, which its operators and redirections
+   leave unjudgeable: a launch that names such a file is Restricted, an
+   over-refusal the allowlist accepts.
 
 **Coverage.** Every `/` and `\` of the form must lie inside one of:
 
@@ -411,8 +467,9 @@ URL, a handle, an id, a name) count as letters:
 - in a `shell` or `argv` field, a shell operator, or a redirection and its
   target;
 - any of these with leading `([{"'` and trailing `)]}"',.;:!?` stripped,
-  but for a `?` in a shell script or right after a span (`/srv/open/ic?`),
-  which is a glob.
+  but for a `?` in a shell script, right after a span (`/srv/open/ic?`), or
+  followed by more than trailing punctuation in its white-space word (an
+  item of a list or a call, `ic?,notes.txt`), which is a glob.
 
 Anything else makes the leaf unjudgeable. That includes:
 
@@ -595,7 +652,10 @@ says.
 **What is written.** `custody::record_launch` is the only writer of
 `custody.json`, `custody-inputs.json`, the `tenant` marker and the `custody`
 word. Before it returns, it also writes the record's rows into the lineage
-index (§5.6), so the sweep finds the job while it runs (§9).
+index (§5.6), so the sweep finds the job while it runs (§9). The `tenant`
+marker is written before those rows: a sweep that finds the job in the index
+finds its tenant too, and never revokes an Open launch for a marker not yet
+written.
 `run_record::start_run` takes the `CustodyReceipt` that `record_launch`
 returns, so no run start is recorded without a custody record. If any of
 these writes fails, the launch is refused.
@@ -656,7 +716,14 @@ the launch is Restricted, so it is refused.
     as they are now.
 
   A delta or a re-judgement that is not Open tightens the job the same way
-  (`Tightened{node}`). Each tightening (and a restricted resume) runs a
+  (`Tightened{node}`). A cookbook node (`node`, `node_gpu`) whose args
+  leave out an argument its declaration gives a default (the code
+  snapshot's `blut-cookbook.toml`, or an arm's recorded declaration) is
+  handed that default on its command line; neither source is a launch
+  input, so the stage puts the defaults it fills in through this gate before
+  its command starts. A stage another host sent here under the class it was
+  given (a cloud worker's) has no record here to tighten: a default not Open
+  by this host's stores refuses it, as its args would (§4.3). Each tightening (and a restricted resume) runs a
   quick sweep (§9), so the jobs that rest on the tightened one are re-judged
   and the sidecars hold them until they are. A node placed on an SSH host or a peer whose job
   tightened while it waited is placed again, and so stays on this machine;
@@ -685,9 +752,14 @@ the launch is Restricted, so it is refused.
   (`custody-inputs.json` and every runtime addition, §5.2) is judged again,
   with the resume's bases and with the record's, its environment values by
   name from the stage environment as it is now; a record whose inputs cannot
-  be read resumes Restricted. The resume's verdict is the stricter of these,
-  the effective custody the stricter of it and the record's, and the resumed
-  run's gates start from all of it (§4.2). A job without a v2 record stays
+  be read resumes Restricted. An environment value is recorded only as its
+  digest, so one the stage environment no longer holds with that digest
+  (unset or changed since) cannot be judged again, and the resume is
+  Restricted (`drifted`, naming the variable). The resume's verdict is the
+  stricter of these, the effective custody the stricter of it and the
+  record's, and the resumed run's gates start from all of it (§4.2): when
+  the registry moves, they judge what the job recorded with the record's
+  bases too, as the resume did. A job without a v2 record stays
   withheld (§12).
 - **Remote nodes.** `node-exec` and SSH workers receive the submitting
   job's record digest and effective custody. They refuse anything that is
@@ -703,9 +775,11 @@ the launch is Restricted, so it is refused.
   worker's bases. Anything not Open by the worker's stores is refused there
   (a mesh worker answers `stays-local`), and nothing of it runs. Cloud workers receive
   the effective custody (the job's class at dispatch) and refuse anything
-  that is not Open; carrying the record digest to them needs a field on
-  `ExecutionRequest` and `CloudJob`, so they write no `custody.remote.json`
-  yet. A worker's stage directory is not a job directory: no export reads
+  that is not Open, and a `blut cloud worker` judges the job by its own
+  stores the same way before it makes a stage directory: anything not Open
+  there fails, and nothing of it runs or is uploaded. Carrying the record
+  digest to them needs a field on `ExecutionRequest` and `CloudJob`, so they
+  write no `custody.remote.json` yet. A worker's stage directory is not a job directory: no export reads
   it, and it is removed when the stage ends.
 
 ## 5. Records
@@ -1102,7 +1176,7 @@ Every value that leaves the box has one of these types, from
 | `SidecarJob` | A job id | Only `JobCustody::of_record` (§9) |
 | `Word` | A code literal or an enum variant | `word!("…")`, or `Word::of::<L: Literal>()`: a `const`, which no run-time text can become, leaked or not |
 | `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds, and a record's name, version, kind, modality and dtype, as an admitted row recorded them (`cloud::vocab::Recorded`); configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
-| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer (`model://<name>@<alias>`), metric name, parameter key (O10), a licence's name and its source (`<record>/<source id>`) | Grammar check |
+| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer (`model://<name>@<alias>`), metric name, parameter key (O10), a licence's name and its source (`<record>/<source id>`). An engine export shows a name a user or a trainer chose (an experiment, arm, model, pointer, recipe, trial or metric) only when no spelling of a record the boundary withholds is found in it, as a word and without case (`ExportBoundary::admit_name`, `admit_experiment`; G1) | Grammar check, and the withheld spellings for a chosen name |
 | `Measure<T>` | A number of one admitted row | `Admitted<R>::measure(fn(&R) -> T)` |
 | `Agg<T>` | A count, sum, max or rank over admitted rows | `Agg::sum/count/max/rank(&[Admitted<R>], fn(&R) -> T)` |
 | `Digest` | A hash over emitted content, or an admitted row's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<R: Fingerprinted>::digest()`, the one fingerprint the row's type declares |
@@ -1178,9 +1252,12 @@ The routes and commands that export enforce them too:
   would otherwise say whether some withheld hash begins with it, and an
   operator who can start an Open launch could read prefixes of withheld
   hashes off a trace, one token at a time (§15).
-- **An object key** leaves as a parameter key (`Name<Ident>`). A key that is
-  no parameter key, or that matches what a token is withheld for, is left
-  out with its value.
+- **An object key** leaves as a parameter key (`Name<Ident>`), and only when
+  the launch judge classed it a token (its leaf at `<member>~key`, §5.2). A
+  key it found a read in, a key it classed as text, a key it did not class,
+  a key that is no parameter key, and a key that matches what a token is
+  withheld for are left out with their values (G7): the same text as a
+  value would leave as `withheld` or `text`, never as itself.
 - **Multi-word text** becomes the fixed word `text`.
 - **A read** becomes the admitted `Open<…>`. A read that is content-open but
   not name-open (D3) becomes `withheld`.
@@ -1269,7 +1346,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | CLI `dataset catalog search --cloud` | Admitted records, each with every field of its catalog entry, `clinical: false` included. Consumers and `produced_by` are admitted |
 | Web `/api/models/{name}/{alias}` | `Model{tenant, hash}` for the pointer and for each history entry |
 | Web `/api/exp*` (list, board, runs, curves, scorecard, verdicts) | See the experiment rules below |
-| Web `/api/jobs` | Admitted jobs: id, state, last loss and step |
+| Web `/api/jobs` | Admitted jobs: id, state, last loss and step, drawn from no status line marked restricted (§9; `jobs::open_progress`, G2) |
 | Web `/api/jobs/{id}/status`, `/events` (SSE) | An admitted job. Lines go out as `ExportLine` (§9). SSE admits the job again for each batch |
 | Web `POST /api/jobs/{id}/cancel` | An admitted job. Fixed text |
 | Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority: the answer waits for its verdict (its `custody:` line or its exit, at most 45 s, past the judge's 30 s deadline). A refusal is 403 with fixed text; a CLI that has not said is 202 `judging`, never `started`. No CLI output is relayed |
@@ -1281,7 +1358,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged. A JSON document anywhere in them with a key twice in one object has no one reading (the judge's parser keeps the last value, the answer's bytes hold the first too), so it refuses the answer (403). The SHA-256 the route computed of a file it answers with (a `FileVersion`'s `sha256`) is not a leaf, since no store knows a workspace file's digest (D9); it is asked of the stores alone, and refuses the answer when they withhold it for anything but being unknown (a clinical file's bytes copied into the workspace) |
 | notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate marks the breach `admitted` (§5.4), then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
-| notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`, and a line naming a job that is not admitted is held. A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. What a verdict rests on is read from the whole ledger, and only from lines that are a kind this build knows at `blut.exp-ledger/v1`: any other line (a newer shape or schema, a later kind, a torn line) holds every verdict of the experiment it names, or of every experiment when it names none; a seed whose outcome says a job ran (anything but not admitted or refused) needs a recorded job of its trial; the verdict itself must be in the ledger read. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
+| notify: experiment ledger | The experiment's tenant is open. The event kind, and a trial's job only as a `SidecarJob`; a line naming a job that is not admitted is held. No name leaves: an arm, experiment or model is a name the user chose, and the sidecar cannot ask the registry whether it spells a withheld record (G1). A trial queued, approved or refused names no job while its trial's jobs may be withheld, so it is held: beside the trials started it would count those that ran on withheld data (G3). A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. What a verdict rests on is read from the whole ledger, and only from lines that are a kind this build knows at `blut.exp-ledger/v1`: any other line (a newer shape or schema, a later kind, a torn line) holds every verdict of the experiment it names, or of every experiment when it names none; a seed whose outcome says a job ran (anything but not admitted or refused) needs a recorded job of its trial; the verdict itself must be in the ledger read. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
 | track (MLflow) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
 | metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
@@ -1289,15 +1366,21 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 The webhook ingress (`POST /events/{trigger}`, `NoTenantData`) answers a
 request it has not verified against its trigger's own key with one answer,
 401 and fixed text, whether the trigger is configured, enabled, keyed or
-classified or not, and whatever header is missing or stale; a trigger with
-no key is verified against a throwaway one. Only a verified request may
-learn its trigger's configuration is broken (500).
+classified or not, whatever header is missing or stale, and whatever its
+body is; a trigger with no key is verified against a throwaway one. At most
+256 KiB of the body is read, and a longer body is never verified. The body
+is parsed only once the signature over its raw bytes verifies, so only a
+verified request may learn that its body is no JSON object (400), or that
+its trigger's configuration is broken (500) (LG-2.5).
 
 The experiment routes use the engine's export forms (`exp::view::*_export`),
 whose types are in `blut_types::cloud::experiment`:
 
 - A trial any of whose jobs is not admitted is left out before any row,
   count or sum is drawn.
+- An arm whose name holds a withheld record's spelling is not shown (G1),
+  nor any verdict, curve or diff of it; a move to its checkpoint shows no
+  arm. A model, recipe, trial or metric name that holds one is left out.
 - A scorecard is shown only when it names its producing job, and that job
   (any role, champion-eval included) and its checkpoint are admitted. A
   scorecard with no producer is withheld.
@@ -1326,6 +1409,10 @@ Until those forms and the lineage builders are wired into blut-web, its
 `/api/exp*` and `/api/lineage/*` routes answer only the one fixed refusal
 (503), for open data too, and the export matrix holds them to reaching no
 store (`REFUSING_EXPORTS`).
+
+A node's observed usage (its CPU, memory and GPU memory) is drawn from no
+line marked restricted, nor from a `stage_step` forwarding an update marked
+so (G2); the local view reads the same sample.
 
 A queue hold is `{kind, resource Label, current, limit, unit}`. A number
 leaves only when the hold's maker stated it is this host's own
@@ -1372,6 +1459,14 @@ validation, or one that does not cover the job (it was launched, or its
 dependency tightened, since the last sweep). Local sinks still get
 them. A job held only by the validation (its record and log are Open) runs
 the sweep from the sidecar, as below. The `custody` word marker is ignored.
+
+A line of an admitted job may still say it carries restricted data: a
+`data_class` that is not a string or that reads Restricted, on the line or
+on the trainer update a `stage_step` line forwards as it was written
+(`trust::line_marked_restricted`). Such a line leaves in no form:
+`ExportLine::of` refuses it, whoever relays it (the web's status and event
+stream, blut-notify), and no number an export shows is drawn from it (a
+job's last step and loss, a node's observed usage; G2).
 
 **The sweep.** `custody::sweep` makes revocation reach the sidecars. It runs:
 

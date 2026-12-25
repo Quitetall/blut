@@ -763,6 +763,10 @@ pub struct RunCustody {
     scope: JobScope,
     tenant: Tenant,
     base: LaunchBase,
+    /// On a resume, the record's bases and everything the job recorded
+    /// (§4.3): judged again with those bases too whenever the registry
+    /// moves, as the resume judged them (AL-L10). `None` for a launch.
+    recorded: Option<(LaunchBase, LaunchInputs)>,
     /// The run-facts variables every process of the run is given: with
     /// this process's environment, the stage environment (§3.2).
     run_env: Vec<(String, String)>,
@@ -793,6 +797,7 @@ impl RunCustody {
             scope,
             tenant: tenant.clone(),
             base,
+            recorded: None,
             run_env,
             judge,
             tightened: AtomicBool::new(false),
@@ -821,6 +826,9 @@ impl RunCustody {
     /// judged: it stays withheld and resumes Restricted. Returns the
     /// resume's own verdict.
     ///
+    /// `options` is what the resumed run is handed beside its plan (the
+    /// trial's other jobs, G11), judged and recorded with it.
+    ///
     /// `Err` when the log cannot record the resume: the log is the only
     /// durable carrier of a restricted resume, so such a resume is refused.
     pub fn resume(
@@ -829,8 +837,17 @@ impl RunCustody {
         tenant: &Tenant,
         plan: &CompiledPlan,
         run_env: &[(String, String)],
+        options: LaunchInputs,
     ) -> Result<(Verdict, Arc<Self>)> {
-        Self::resume_by(launch_judge(), job_id, job_dir, tenant, plan, run_env)
+        Self::resume_by(
+            launch_judge(),
+            job_id,
+            job_dir,
+            tenant,
+            plan,
+            run_env,
+            options,
+        )
     }
 
     /// [`resume`](Self::resume) by `judge`.
@@ -841,6 +858,7 @@ impl RunCustody {
         tenant: &Tenant,
         plan: &CompiledPlan,
         run_env: &[(String, String)],
+        options: LaunchInputs,
     ) -> Result<(Verdict, Arc<Self>)> {
         let env = stage_env(run_env);
         let base = launch_base(Some(plan), &env);
@@ -849,13 +867,20 @@ impl RunCustody {
             job_dir: job_dir.to_path_buf(),
         };
         let epoch = judge.restriction_epoch();
+        let mut kept = None;
         let (verdict, inputs) = if let Ok(Some(found)) = record::read_record(job_dir) {
             let seq = next_seq(job_dir, RuntimeInputs::Resume);
             let mut inputs = LaunchInputs::runtime(plan, &Origin::Resume { seq });
-            let (mut recorded, env_names, unread) = recorded_inputs(job_dir, &found);
+            inputs.values.extend(options.values);
+            let (mut recorded, env_entries, unread) = recorded_inputs(job_dir, &found);
             let mut names = super::inputs::env_pass_names(plan);
-            names.extend(env_names);
+            names.extend(env_entries.iter().map(|(name, _)| name.clone()));
             let listed = add_env(&mut inputs, names, judge.as_ref(), &env);
+            // An environment value the job recorded is kept only as its
+            // digest, so it is judged again only when the stage environment
+            // holds it now (AL-L11): one missing or changed is a read the
+            // resume cannot judge again, and it resumes Restricted.
+            let drifted = drifted_env(&env_entries, &env);
             let judge_in = |launch: &LaunchBase, inputs: &LaunchInputs| {
                 judge.judge(
                     &JudgeBase {
@@ -878,6 +903,15 @@ impl RunCustody {
             if listed.is_err() || unread {
                 verdict = with_reason(&verdict, ReasonCode::Store);
             }
+            if !drifted.is_empty() {
+                let mut reasons = verdict.reasons().to_vec();
+                reasons.extend(drifted.into_iter().map(|name| Reason {
+                    code: ReasonCode::Drifted,
+                    origin: Some(Origin::Env { name }),
+                    pointer: String::new(),
+                }));
+                verdict = Verdict::Restricted(reasons);
+            }
             let seq = match record::write_runtime_inputs(
                 job_dir,
                 RuntimeInputs::Resume,
@@ -891,7 +925,6 @@ impl RunCustody {
                     seq
                 }
             };
-            recorded.values.extend(inputs.values);
             let entry = LogEntry::Resumed {
                 at_unix: now_unix(),
                 seq,
@@ -908,6 +941,10 @@ impl RunCustody {
             if entry.tightens() {
                 judge.tightened(job_id);
             }
+            if !recorded.values.is_empty() {
+                kept = Some((found.base.clone(), recorded.clone()));
+            }
+            recorded.values.extend(inputs.values);
             (verdict, recorded)
         } else {
             // No record to judge against (legacy, §12): withheld, and
@@ -917,15 +954,9 @@ impl RunCustody {
                 LaunchInputs::default(),
             )
         };
-        let run = Arc::new(Self::new(
-            scope,
-            tenant,
-            base,
-            run_env.to_vec(),
-            judge,
-            inputs,
-            epoch,
-        ));
+        let mut run = Self::new(scope, tenant, base, run_env.to_vec(), judge, inputs, epoch);
+        run.recorded = kept;
+        let run = Arc::new(run);
         if !matches!(verdict, Verdict::Open) {
             run.tightened.store(true, Ordering::SeqCst);
         }
@@ -1081,9 +1112,15 @@ impl RunCustody {
     /// Judge `inputs` with the record's bases, the stage environment `env`
     /// and the job's scope.
     fn judge_in(&self, inputs: &LaunchInputs, env: &StageEnv) -> Judgement {
+        self.judge_with(&self.base, inputs, env)
+    }
+
+    /// Judge `inputs` with the bases `base`, the stage environment `env`
+    /// and the job's scope.
+    fn judge_with(&self, base: &LaunchBase, inputs: &LaunchInputs, env: &StageEnv) -> Judgement {
         self.judge.judge(
             &JudgeBase {
-                launch: &self.base,
+                launch: base,
                 env,
                 scope: &self.scope,
                 bounds: Bounds::DEFAULT,
@@ -1114,14 +1151,22 @@ impl RunCustody {
                 )
             };
             let rejudged = stale.is_some();
-            if let Some(stale) = stale
-                && let Verdict::Restricted(reasons) = self.judge_in(&stale, env).verdict
-            {
-                return Settled {
-                    epoch,
-                    judgement: None,
-                    restricted: Some(reasons),
-                };
+            if let Some(stale) = stale {
+                // On a resume, what the job recorded is judged with the
+                // record's bases too, as the resume judged it (AL-L10): a
+                // relative path the original launch resolved in its own
+                // folder is judged there again.
+                let mut verdict = self.judge_in(&stale, env).verdict;
+                if let Some((base, recorded)) = &self.recorded {
+                    verdict = stricter(verdict, self.judge_with(base, recorded, env).verdict);
+                }
+                if let Verdict::Restricted(reasons) = verdict {
+                    return Settled {
+                        epoch,
+                        judgement: None,
+                        restricted: Some(reasons),
+                    };
+                }
             }
             let judgement = (!added.values.is_empty()).then(|| self.judge_in(added, env));
             if self.judge.restriction_epoch() != epoch {
@@ -1357,15 +1402,15 @@ fn stricter(one: Verdict, other: Verdict) -> Verdict {
 
 /// Everything the job in `job_dir` recorded (§5.2): its launch's full
 /// argument set (`custody-inputs.json`, by `record`) and each runtime
-/// addition (`custody-inputs.d/`), with the names of the environment
-/// values among them, which are recorded as digests only; and whether any
-/// of it could not be read.
+/// addition (`custody-inputs.d/`), with the environment values among them,
+/// which are recorded by name and digest only (`None` when an entry has
+/// none); and whether any of it could not be read.
 fn recorded_inputs(
     job_dir: &Path,
     found: &blut_types::trust::CustodyRecordV2,
-) -> (LaunchInputs, BTreeSet<String>, bool) {
+) -> (LaunchInputs, Vec<(String, Option<String>)>, bool) {
     let mut inputs = LaunchInputs::default();
-    let mut names = BTreeSet::new();
+    let mut names = Vec::new();
     let mut unread = false;
     let mut files = Vec::new();
     match record::read_inputs(job_dir, found) {
@@ -1384,13 +1429,28 @@ fn recorded_inputs(
     }
     for entry in files.into_iter().flat_map(|file| file.inputs) {
         match entry.origin {
-            Origin::Env { name } => {
-                names.insert(name);
-            }
+            Origin::Env { name } => names.push((name, entry.digest)),
             origin => inputs.push(origin, entry.value),
         }
     }
     (inputs, names, unread)
+}
+
+/// The names of the recorded environment values `entries` (name and
+/// digest, [`recorded_inputs`]) that the stage environment `env` does not
+/// hold now with the digest recorded: unset, changed, or recorded with no
+/// digest. Their values cannot be judged again (AL-L11).
+fn drifted_env(entries: &[(String, Option<String>)], env: &StageEnv) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|(name, digest)| {
+            let now = env.get(name).and_then(|value| {
+                record::env_digest(&serde_json::Value::String(value.clone())).ok()
+            });
+            digest.is_none() || now != *digest
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn next_seq(job_dir: &Path, kind: RuntimeInputs) -> u32 {

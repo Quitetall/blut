@@ -691,24 +691,73 @@ fn stateless_state(id: &str, pid: Option<u32>) -> JobState {
     }
 }
 
+/// A job's last step and loss, and its final loss: the numbers of a
+/// [`JobSummary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProgressNumbers {
+    pub last_loss: Option<f32>,
+    pub last_step: Option<u32>,
+    pub final_loss: Option<f32>,
+}
+
+impl ProgressNumbers {
+    /// The numbers `updates`, in order, leave: the last step's, and the
+    /// final loss of the last `done`.
+    fn of<'a>(updates: impl IntoIterator<Item = &'a StatusUpdate>) -> Self {
+        let mut numbers = Self::default();
+        for u in updates {
+            match u {
+                StatusUpdate::Step { step, loss, .. } => {
+                    numbers.last_loss = Some(*loss);
+                    numbers.last_step = Some(*step);
+                }
+                StatusUpdate::Done { final_loss: fl, .. } => numbers.final_loss = Some(*fl),
+                _ => {}
+            }
+        }
+        numbers
+    }
+}
+
+/// [`JobSummary`]'s numbers of `job_id`, drawn only from the status lines an
+/// export may draw from: a line marked restricted, or one forwarding a
+/// trainer update marked so ([`blut_types::trust::line_marked_restricted`]),
+/// counts for nothing, as the line itself leaves in no form (G2,
+/// docs/EXPORT_BOUNDARY.md §8). A log that cannot be read, or an id that is
+/// not one path component, gives no numbers, and no directory is made. The
+/// local summary ([`list_jobs`]) still reads every line.
+pub fn open_progress(job_id: &str) -> ProgressNumbers {
+    let one_component =
+        !job_id.is_empty() && job_id != "." && job_id != ".." && !job_id.contains(['/', '\\']);
+    let lines = paths::jobs_dir()
+        .ok()
+        .filter(|_| one_component)
+        .and_then(|jobs| read_status_lines_at(&jobs.join(job_id)).ok());
+    let Some(lines) = lines else {
+        return ProgressNumbers::default();
+    };
+    let updates: Vec<StatusUpdate> = lines
+        .iter()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|value| !blut_types::trust::line_marked_restricted(&value))
+        })
+        .filter_map(|line| progress_from_line(line))
+        .map(|progress| progress.update)
+        .collect();
+    ProgressNumbers::of(&updates)
+}
+
 fn summarize(id: &str) -> JobSummary {
     let pid = read_pid(id).unwrap_or(None);
     let on_disk_state = read_state(id).unwrap_or_else(|_| stateless_state(id, pid));
     let spec = read_spec(id).ok();
     let updates = read_status(id).unwrap_or_default();
-    let mut last_loss = None;
-    let mut last_step = None;
-    let mut final_loss = None;
-    for u in &updates {
-        match u {
-            StatusUpdate::Step { step, loss, .. } => {
-                last_loss = Some(*loss);
-                last_step = Some(*step);
-            }
-            StatusUpdate::Done { final_loss: fl, .. } => final_loss = Some(*fl),
-            _ => {}
-        }
-    }
+    let ProgressNumbers {
+        last_loss,
+        last_step,
+        final_loss,
+    } = ProgressNumbers::of(&updates);
     // MONITOR-2: the on-disk `state` file only flips to a terminal value
     // when blut runs the cancel / completion path. A job whose process
     // crashed or was SIGKILL'd out-of-band (OOM killer, host reboot,

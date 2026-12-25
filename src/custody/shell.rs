@@ -7,6 +7,8 @@
 //! allowlist: a construct it does not name is outside it, and a script with
 //! one is unjudgeable.
 
+use std::collections::{BTreeSet, HashMap};
+
 /// A leaf a shell could not read (an unterminated quote or a trailing `\`),
 /// with its reading as if the open quote ran to the end: what a shell that
 /// reads line by line runs before it fails.
@@ -236,7 +238,7 @@ pub(super) fn sets_itself(name: &str) -> bool {
 /// The variables the shell itself reads, which a script may not assign:
 /// they change how it splits words, expands `~`, finds a directory, or
 /// what it runs before the script.
-const SHELL_READS: [&str; 13] = [
+const SHELL_READS: [&str; 17] = [
     "IFS",
     "HOME",
     "PWD",
@@ -250,7 +252,18 @@ const SHELL_READS: [&str; 13] = [
     "PROMPT_COMMAND",
     "FPATH",
     "HISTFILE",
+    // zsh reads `$ZDOTDIR/.zshenv` at every start, and runs `$NULLCMD` or
+    // `$READNULLCMD` for a redirection with no command (AL-R13).
+    "ZDOTDIR",
+    "NULLCMD",
+    "READNULLCMD",
+    "PSModulePath",
 ];
+
+/// The prefixes of the variables a shell reads itself: bash's, zsh's, and
+/// the XDG directories fish, nu, elvish and xonsh read their startup files
+/// from (AL-R13).
+const SHELL_READS_PREFIXES: [&str; 6] = ["BASH", "ZSH", "XDG_", "XONSH", "NU_", "POWERSHELL"];
 
 /// The words that move a script's base or run code wherever they stand,
 /// since a program may hand any word to a shell as its command.
@@ -309,12 +322,19 @@ const BEFORE_COMMAND: [&str; 9] = [
 /// How deep the quoted parts of a script are read as scripts of their own.
 const MAX_NESTING: u32 = 4;
 
-/// What a script the grammar accepts reads: the variables it names, at
-/// every depth of quoting.
+/// What a script the grammar accepts reads and binds: the variables it
+/// names, and the names it assigns or exports, at every depth of quoting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Script {
     pub reads: Vec<String>,
+    /// The names it binds (`D=…`, `export D=…`, `export D`), as the shell
+    /// reads them (`export D'X'=…` binds `DX`, AL-R10).
+    pub binds: Vec<String>,
 }
+
+/// How many bytes of text the grammar reads for one script, its nested
+/// readings included (AL-R14): past it the script is outside the grammar.
+const MAX_READ: usize = 4 * 1024 * 1024;
 
 /// `text` read as a shell script under the narrow grammar (§3.3), or
 /// `None` when any part of it lies outside the grammar. The grammar holds:
@@ -343,14 +363,18 @@ pub(super) struct Script {
 /// where the shell's command may begin, is not a script itself.
 /// Each quoted part of a word is read as a script too (a program may hand
 /// it to a shell), [`MAX_NESTING`] levels deep.
+///
+/// The text read, nested readings included, is bounded ([`MAX_READ`]), and
+/// a text read again at the same depth is not read twice (AL-R14).
 pub(super) fn script(text: &str) -> Option<Script> {
-    let mut reads = Vec::new();
-    if !check(text, 0, &mut reads) {
+    let mut reader = Reader::default();
+    if !reader.check(text, 0) {
         return None;
     }
-    reads.sort();
-    reads.dedup();
-    Some(Script { reads })
+    Some(Script {
+        reads: reader.reads.into_iter().collect(),
+        binds: reader.binds.into_iter().collect(),
+    })
 }
 
 /// The text of an `argv` that runs a shell, as one script: each entry one
@@ -397,24 +421,49 @@ pub(super) fn names_outside_references(text: &str) -> Vec<&str> {
     names
 }
 
-fn check(text: &str, depth: u32, reads: &mut Vec<String>) -> bool {
-    if depth > MAX_NESTING {
-        return false;
+/// One reading of a script and of everything nested in it: what it reads
+/// and binds, how much text it read, and what it found of each text it
+/// read at each depth.
+#[derive(Default)]
+struct Reader {
+    reads: BTreeSet<String>,
+    binds: BTreeSet<String>,
+    read: usize,
+    checked: HashMap<(String, u32), bool>,
+}
+
+impl Reader {
+    fn check(&mut self, text: &str, depth: u32) -> bool {
+        if depth > MAX_NESTING {
+            return false;
+        }
+        let key = (text.to_string(), depth);
+        if let Some(held) = self.checked.get(&key) {
+            return *held;
+        }
+        self.read = self.read.saturating_add(text.len());
+        if self.read > MAX_READ {
+            return false;
+        }
+        let held = self.check_text(text, depth);
+        self.checked.insert(key, held);
+        held
     }
-    let Some(lexed) = Lexer::lex(text) else {
-        return false;
-    };
-    reads.extend(lexed.reads);
-    if !lexed
-        .nested
-        .iter()
-        .all(|nested| check(nested, depth + 1, reads))
-    {
-        return false;
-    }
-    match commands(&lexed.tokens) {
-        Some(commands) => commands.iter().all(|words| command_ok(words, depth, reads)),
-        None => false,
+
+    fn check_text(&mut self, text: &str, depth: u32) -> bool {
+        let Some(lexed) = Lexer::lex(text) else {
+            return false;
+        };
+        self.reads.extend(lexed.reads);
+        for nested in &lexed.nested {
+            if !self.check(nested, depth + 1) {
+                return false;
+            }
+        }
+        match commands(&lexed.tokens) {
+            Some(commands) => commands.iter().all(|words| self.command_ok(words, depth)),
+            None => false,
+        }
     }
 }
 
@@ -818,7 +867,10 @@ fn assignment(word: &Word) -> Option<&str> {
 /// Whether a script, or the environment of a command that runs one, may
 /// set `name`: not a variable the shell reads itself.
 pub(super) fn assignable(name: &str) -> bool {
-    !SHELL_READS.contains(&name) && !name.starts_with("BASH")
+    !SHELL_READS.contains(&name)
+        && !SHELL_READS_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Whether `word` names a program of [`SHELL_RUNNERS`] by its file name.
@@ -858,83 +910,190 @@ fn set_ok(words: &[&Word]) -> bool {
     !owes_option
 }
 
-fn command_ok(words: &[&Word], depth: u32, reads: &mut Vec<String>) -> bool {
-    if words
-        .iter()
-        .any(|word| ANYWHERE.contains(&word.value.as_str()) || word.computes_a_binding())
-    {
-        return false;
-    }
-    let mut i = 0;
-    loop {
-        match words.get(i) {
-            Some(word) if !word.quoted && BEFORE_COMMAND.contains(&word.value.as_str()) => {
-                i += 1;
-                // `time -p`.
-                if word.value == "time" && words.get(i).is_some_and(|w| w.value == "-p") {
-                    i += 1;
-                }
-            }
-            Some(word) => match assignment(word) {
-                Some(name) if !assignable(name) => return false,
-                Some(_) => i += 1,
-                None => break,
-            },
-            None => return true,
-        }
-    }
-    let command = words[i];
-    let rest = &words[i + 1..];
-    // A command a variable names is judged in the form its value fills in.
-    if NOT_COMMANDS.contains(&command.value.as_str()) {
-        return false;
-    }
-    match command.value.as_str() {
-        "fi" | "done" => return rest.is_empty(),
-        "export" => {
-            return rest.iter().all(|word| match assignment(word) {
-                Some(name) => assignable(name),
-                None => {
-                    !word.computed
-                        && word.value.bytes().all(super::forms::name_char)
-                        && word
-                            .value
-                            .bytes()
-                            .next()
-                            .is_some_and(super::forms::name_start)
-                        && assignable(&word.value)
-                }
-            });
-        }
-        "set" => return set_ok(rest),
-        // `printf -v D` and `wait -p D` bind `D`.
-        "printf" if rest.iter().any(|word| word.value.starts_with("-v")) => return false,
-        "wait" if rest.iter().any(|word| word.value.starts_with("-p")) => return false,
-        _ => {}
-    }
-    // A program that hands its arguments to a shell: its command may begin
-    // at any later word (`ssh HOST printf -v …`), so the text from each
-    // word that begins a construct the grammar limits is a script itself.
-    if let Some(at) = words[i..].iter().position(|word| names_a_runner(word)) {
-        let after = &words[i + at + 1..];
-        if after.len() > MAX_RUNNER_WORDS
-            || after
-                .iter()
-                .any(|word| NOT_COMMANDS.contains(&word.value.as_str()))
+impl Reader {
+    fn command_ok(&mut self, words: &[&Word], depth: u32) -> bool {
+        if words
+            .iter()
+            .any(|word| ANYWHERE.contains(&word.value.as_str()) || word.computes_a_binding())
         {
             return false;
         }
-        for k in 0..after.len() {
-            if k > 0 && !begins_a_construct(after[k]) {
-                continue;
-            }
-            let joined: Vec<&str> = after[k..].iter().map(|word| word.value.as_str()).collect();
-            if !check(&joined.join(" "), depth + 1, reads) {
-                return false;
+        let mut i = 0;
+        loop {
+            match words.get(i) {
+                Some(word) if !word.quoted && BEFORE_COMMAND.contains(&word.value.as_str()) => {
+                    i += 1;
+                    // `time -p`, `time --` and `time -p --`: the command is
+                    // the word after them (AL-R11). Any other flag after
+                    // `time` is one the grammar does not read (`time -f`).
+                    if word.value == "time" {
+                        while words
+                            .get(i)
+                            .is_some_and(|w| matches!(w.value.as_str(), "-p" | "--"))
+                        {
+                            i += 1;
+                        }
+                        if words.get(i).is_some_and(|w| w.value.starts_with('-')) {
+                            return false;
+                        }
+                    }
+                }
+                Some(word) => match assignment(word) {
+                    Some(name) if !assignable(name) => return false,
+                    Some(name) => {
+                        self.binds.insert(name.to_string());
+                        i += 1;
+                    }
+                    None => break,
+                },
+                None => return true,
             }
         }
+        let command = words[i];
+        let rest = &words[i + 1..];
+        // A command a variable names is judged in the form its value fills in.
+        if NOT_COMMANDS.contains(&command.value.as_str()) {
+            return false;
+        }
+        match command.value.as_str() {
+            "fi" | "done" => return rest.is_empty(),
+            "export" => {
+                for word in rest {
+                    let name = match assignment(word) {
+                        Some(name) => name,
+                        None if !word.computed
+                            && word.value.bytes().all(super::forms::name_char)
+                            && word
+                                .value
+                                .bytes()
+                                .next()
+                                .is_some_and(super::forms::name_start) =>
+                        {
+                            word.value.as_str()
+                        }
+                        None => return false,
+                    };
+                    if !assignable(name) {
+                        return false;
+                    }
+                    self.binds.insert(name.to_string());
+                }
+                return true;
+            }
+            "set" => return set_ok(rest),
+            // `printf -v D` binds `D`; so does `wait -p D`, alone or in a
+            // cluster of flags (`wait -fp D`, AL-R12).
+            "printf" if rest.iter().any(|word| word.value.starts_with("-v")) => return false,
+            "wait"
+                if rest.iter().any(|word| {
+                    word.value.starts_with('-')
+                        && !word.value.starts_with("--")
+                        && word.value.contains('p')
+                }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        // A program that hands its arguments to a shell: its command may
+        // begin at any later word (`ssh HOST printf -v …`), so the text from
+        // each word that begins a construct the grammar limits is a script
+        // itself.
+        if let Some(at) = words[i..].iter().position(|word| names_a_runner(word)) {
+            let after = &words[i + at + 1..];
+            if after.len() > MAX_RUNNER_WORDS
+                || after
+                    .iter()
+                    .any(|word| NOT_COMMANDS.contains(&word.value.as_str()))
+            {
+                return false;
+            }
+            // A program that runs its command with an environment other than
+            // its own (`sudo`, `env -i`, `ssh`, `tmux`, a shell that reads
+            // startup files): a variable after it is not the one the judge
+            // knows (AL-E4).
+            if let Some(k) = (i + at..words.len())
+                .find(|&k| names_a_runner(words[k]) && replaces_env(&words[k..]))
+                && words[k + 1..].iter().any(|word| word.value.contains('$'))
+            {
+                return false;
+            }
+            for k in 0..after.len() {
+                if k > 0 && !begins_a_construct(after[k]) {
+                    continue;
+                }
+                let joined: Vec<&str> = after[k..].iter().map(|word| word.value.as_str()).collect();
+                if !self.check(&joined.join(" "), depth + 1) {
+                    return false;
+                }
+            }
+        }
+        true
     }
-    true
+}
+
+/// The runners that run a command with the environment they were given:
+/// the POSIX shells, which read no startup file unless they are a login or
+/// interactive shell, `env` unless told to clear or unset, `flock` and
+/// `watch` (which run `sh -c`). Every other runner resets the environment
+/// (`sudo`, `su`, `doas`, `runuser`, `machinectl`), runs the command
+/// elsewhere (`ssh`, `mosh`, `rsh`, a batch submitter, `tmux` and `screen`,
+/// whose server has its own environment), runs a startup file or hook that
+/// may set anything (`zsh`, `fish`, `csh`, `nix-shell`, `devbox`, `npm`) or
+/// runs `$SHELL` (`script`, `parallel`, `entr`).
+const KEEPS_ENV: [&str; 15] = [
+    "sh", "bash", "dash", "ash", "ksh", "mksh", "yash", "posh", "pdksh", "oksh", "loksh", "rbash",
+    "env", "flock", "watch",
+];
+
+/// Whether the runner `words[0]` runs its command with an environment other
+/// than its own ([`KEEPS_ENV`]): a runner not listed there; a POSIX shell
+/// given a login or interactive flag, or an rc file, anywhere after it
+/// (`bash -l`, `sh -ic`, `bash --rcfile f`); `env` given `-i`, `-`, `-u` or
+/// their long forms; `busybox` running anything but `sh` or `ash`.
+fn replaces_env(words: &[&Word]) -> bool {
+    let name = words[0].value.rsplit('/').next().unwrap_or(&words[0].value);
+    match name {
+        "busybox" => match words.get(1) {
+            Some(applet) if matches!(applet.value.as_str(), "sh" | "ash") => {
+                replaces_env(&words[1..])
+            }
+            _ => true,
+        },
+        "env" => {
+            let mut k = 1;
+            while let Some(word) = words.get(k) {
+                let flag = word.value.as_str();
+                if flag == "--" || !flag.starts_with('-') {
+                    return false;
+                }
+                if flag == "-"
+                    || flag == "--ignore-environment"
+                    || flag.starts_with("--unset")
+                    || (!flag.starts_with("--") && flag[1..].contains(['i', 'u']))
+                {
+                    return true;
+                }
+                // The flags that take the next word.
+                k += if matches!(flag, "-C" | "-S" | "-P" | "--chdir" | "--split-string") {
+                    2
+                } else {
+                    1
+                };
+            }
+            false
+        }
+        name if KEEPS_ENV.contains(&name) && name != "env" => words[1..].iter().any(|word| {
+            let flag = word.value.as_str();
+            match flag {
+                "--login" | "--interactive" | "--rcfile" | "--init-file" => true,
+                _ if flag.starts_with("--") => false,
+                _ if flag.starts_with(['-', '+']) => flag[1..].contains(['l', 'i']),
+                _ => false,
+            }
+        }),
+        _ => true,
+    }
 }
 
 /// How many words may follow a program that hands them to a shell.
@@ -1038,6 +1197,11 @@ mod tests {
             ("until [ -e go ]; do sleep 0.1; done", &[]),
             ("[[ -f x ]] && cat x", &[]),
             ("set -e; set +x; set -o pipefail -u", &[]),
+            ("time -p -- cat x && time -- ls", &[]),
+            ("sleep 1 & wait -n", &[]),
+            ("env sh -c 'cat $OUT'", &["OUT"]),
+            ("flock l bash -c \"cat $OUT\"", &["OUT"]),
+            ("sudo cat x", &[]),
         ];
         for &(text, names) in rows {
             let expected: Vec<String> = names.iter().map(|n| n.to_string()).collect();
@@ -1111,6 +1275,32 @@ mod tests {
             "history -s cd x",
             "hash -p ./f cat",
             "wait -p D",
+            // AL-R11, AL-R12: a binding behind `time`'s flags or in a
+            // cluster.
+            "time -- printf -v D x",
+            "time -p -- printf -v D x",
+            "time -f x cat y",
+            "wait -fp D",
+            "wait -n -fp D",
+            // AL-R13: other shells' startup variables.
+            "ZDOTDIR=/x zsh -c y",
+            "export NULLCMD=cat",
+            "XDG_CONFIG_HOME=/x fish -c y",
+            // AL-E4: a variable after a program that replaces the
+            // environment is not the one the judge knows.
+            "sudo cat $OUT",
+            "env -i sh -c 'cat $OUT'",
+            "env -u X sh -c 'cat $OUT'",
+            "env - sh -c 'cat $OUT'",
+            "env --ignore-environment sh -c 'cat $OUT'",
+            "ssh h cat $OUT",
+            "bash -l -c 'cat $OUT'",
+            "sh -ic 'cat $OUT'",
+            "bash --rcfile f -c 'cat $OUT'",
+            "zsh -c 'cat $OUT'",
+            "tmux new 'cat $OUT'",
+            "nix-shell --pure --run 'cat $OUT'",
+            "busybox env -i sh -c 'cat $OUT'",
             // Nested scripts.
             "sh -c 'cd x'",
             "sh -c \"cat *.py\"",
@@ -1131,6 +1321,36 @@ mod tests {
         ] {
             assert_eq!(reads(text), None, "{text:?}");
         }
+    }
+
+    /// AL-R10: the names a script binds, as the shell reads them.
+    #[test]
+    fn a_script_binds_names_as_the_shell_reads_them() {
+        let binds = |text: &str| script(text).map(|script| script.binds);
+        assert_eq!(
+            binds("export D'X'=1; \"E\"F=2 cat x; export G; H\\I=3 ls"),
+            Some(vec!["DX".into(), "EF".into(), "G".into(), "HI".into()])
+        );
+        assert_eq!(binds("cat x"), Some(vec![]));
+    }
+
+    /// AL-R14: a chain of runners is read within a bound, each text once
+    /// per depth.
+    #[test]
+    fn a_runner_chain_is_read_within_a_bound() {
+        // Each word after a runner begins a suffix read as a script, and
+        // each suffix's own runners again, to the nesting bound: without
+        // the memo, four runners each followed by 31 assignments are about
+        // 31^4 readings of up to 64 KiB; with it, about 7.6 MiB, past the
+        // bound of text read, so the script is outside the grammar.
+        let start = std::time::Instant::now();
+        let heavy = format!("ssh {}", format!("A={} ", "x".repeat(512)).repeat(31));
+        assert_eq!(reads(&heavy.repeat(4)), None);
+        let light = format!("ssh {}", "time ".repeat(31));
+        assert!(reads(&light.repeat(4)).is_some());
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let huge = format!("cat {}", "x".repeat(MAX_READ + 1));
+        assert_eq!(reads(&huge), None);
     }
 
     #[test]

@@ -25,6 +25,13 @@
 //!      covers it. `restricted_job_is_refused_by_a_registered_cloud_worker`
 //!      (tests/cloud_integration.rs) pins the behaviour.
 //!
+//! Then, once the stage is known, the worker judges the job by its own stores
+//! (`custody::gate::judge_remote_node`, docs/EXPORT_BOUNDARY.md §4.3), as an
+//! SSH host and a P2P mesh worker do: the submitter judged the args by its
+//! stores, and a path open there may name what is restricted on this machine.
+//! Anything not Open here fails before a stage directory exists, so nothing of
+//! it runs and nothing is uploaded (G10).
+//!
 //! It also re-validates `job.id` as traversal-safe — defense in depth, so the worker
 //! never trusts a foreign queue implementation before joining it into a path.
 
@@ -69,6 +76,8 @@ struct WorkerExecution<'a> {
     matrix: &'a DispatchMatrix,
     worker_trust: TrustLevel,
     work_root: &'a Path,
+    /// What judges a job by this host's stores before it runs (§4.3).
+    judge: Arc<dyn crate::custody::gate::LaunchJudge>,
 }
 
 /// Claim and run at most one job. Returns `Ok(Some(job_id))` if a job was claimed
@@ -102,6 +111,7 @@ pub async fn run_one(
         matrix,
         worker_trust,
         work_root,
+        judge: crate::custody::gate::launch_judge(),
     };
     let result = match execute_with_lease(queue, &execution, &job, &assignment).await? {
         Ok((out_blob_key, out_manifest, compute_ms)) => CloudResult {
@@ -279,6 +289,41 @@ async fn execute_claimed(
             job.stage_name,
             stage.schema(),
             job.stage_schema
+        ))
+        .into());
+    }
+
+    // Gate 3: the job judged by this host's own stores (§4.3, G10). The
+    // submitter judged it by its own; a path or a variable open there may
+    // name what is restricted here, and restricted data never leaves the
+    // host that holds it.
+    let verdict = {
+        let judge = execution.judge.clone();
+        let stage_name = job.stage_name.clone();
+        let args = job.args.clone();
+        let tenant = job.tenant.clone();
+        let scope = crate::custody::JobScope {
+            job_id: job.id.clone(),
+            job_dir: execution.work_root.join(&job.id),
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::custody::gate::judge_remote_node(&*judge, &stage_name, &args, &tenant, &scope)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            crate::custody::Verdict::Restricted(vec![crate::custody::Reason {
+                code: crate::custody::ReasonCode::Unjudgeable,
+                origin: None,
+                pointer: String::new(),
+            }])
+        })
+    };
+    if verdict != crate::custody::Verdict::Open {
+        return Err(ExecutionFailure::protocol(format!(
+            "stage '{}' is not Open by this cloud worker's own stores ({}), and restricted \
+             data never leaves the host that holds it",
+            job.stage_name,
+            verdict.stderr_line(&job.id)
         ))
         .into());
     }
@@ -588,6 +633,7 @@ pub async fn serve(
         matrix,
         worker_trust: options.trust,
         work_root: &options.work_root,
+        judge: crate::custody::gate::launch_judge(),
     };
     loop {
         if shutdown.is_cancelled() || options.max_jobs.is_some_and(|max| report.claimed >= max) {
@@ -840,6 +886,116 @@ mod tests {
         async fn reclaim_expired(&self) -> Result<usize, CloudError> {
             unreachable!()
         }
+    }
+
+    /// G10: a cloud worker checked only the tenant and the class the
+    /// submitter declared (always Internal from a dispatch), never what the
+    /// job names, against its own stores. A path open on the submitter's
+    /// host that names a clinical record on the worker's was read there, and
+    /// the output uploaded to the object store. The worker judges the job by
+    /// its own stores, as an SSH host and a mesh worker do, and anything not
+    /// Open fails before a stage directory exists.
+    #[tokio::test]
+    async fn a_cloud_worker_judges_the_job_by_its_own_stores() {
+        use crate::cloud::queue::MemQueue;
+        use crate::cloud::submitter::{CloudSubmitSpec, CloudSubmitter};
+        use crate::framework::artifact::InvocationKey;
+        use crate::framework::stage::ErasedArtifact;
+        use crate::p2p::smoke::{self, SMOKE_STAGE, SmokeText};
+
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        judge.restrict("/g10-ward");
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let store_root = tempfile::tempdir().unwrap();
+        let store = ObjectStore::local_provider(store_root.path(), "cloud-test").unwrap();
+        let queue = Arc::new(MemQueue::new());
+        let mut registry = Catalog::new();
+        smoke::register(&mut registry);
+        let registry = Arc::new(registry);
+        let submitter = CloudSubmitter::new(store.clone(), queue.clone(), registry.clone());
+        let src = tempfile::tempdir().unwrap();
+        let submit = |id: &'static str, args: serde_json::Value| {
+            let path = src.path().join(format!("{id}.txt"));
+            std::fs::write(&path, b"text").unwrap();
+            let input = ErasedArtifact::from_typed(&SmokeText {
+                content_hash: ContentHash::hash_file(&path).unwrap(),
+                path,
+            })
+            .unwrap();
+            submitter.submit(CloudSubmitSpec {
+                job_id: id.into(),
+                tenant: crate::tenant::Tenant::default(),
+                stage_name: SMOKE_STAGE.into(),
+                invocation_key: InvocationKey::from_digest(ContentHash::of_bytes(id.as_bytes())),
+                input,
+                src_root: src.path().to_path_buf(),
+                args,
+                expected_content_id: None,
+                data_class: crate::p2p::trust::DataClass::Internal,
+                resources: Default::default(),
+                priority: 0,
+                timeout_secs: 30,
+            })
+        };
+        let policy = crate::p2p::dispatch::DefaultDispatchPolicy::new(DispatchMatrix::default());
+        let matrix = DispatchMatrix::default();
+        let work_root = tempfile::tempdir().unwrap();
+        let drain = || {
+            run_one(
+                &store,
+                queue.as_ref(),
+                registry.as_ref(),
+                &policy,
+                &matrix,
+                "cloud-worker-g10",
+                TrustLevel::Registered,
+                30,
+                work_root.path(),
+                None,
+            )
+        };
+
+        submit(
+            "g10-ward",
+            serde_json::json!({ "data": "/g10-ward/rec.edf" }),
+        )
+        .await
+        .expect("the submitter's own class lets it through");
+        assert_eq!(drain().await.unwrap().as_deref(), Some("g10-ward"));
+        let JobStatus::Done(refused) = queue.status("g10-ward").await.unwrap() else {
+            panic!("the refused job ends");
+        };
+        assert_eq!(refused.outcome, JobOutcome::Failed, "{refused:?}");
+        let message = refused.failure.as_ref().map(|f| f.message.clone());
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("this cloud worker's own stores")),
+            "{message:?}"
+        );
+        assert!(refused.output_blob_key.is_none(), "nothing was uploaded");
+        assert!(
+            !work_root.path().join("g10-ward").exists(),
+            "no stage directory was made"
+        );
+        assert!(
+            judge
+                .judged()
+                .iter()
+                .any(|(origin, _)| matches!(origin, crate::custody::Origin::Node { .. })),
+            "the job was judged here: {:?}",
+            judge.judged()
+        );
+
+        // A job that names nothing restricted here runs.
+        submit("g10-open", serde_json::json!({}))
+            .await
+            .expect("submit");
+        assert_eq!(drain().await.unwrap().as_deref(), Some("g10-open"));
+        let JobStatus::Done(ran) = queue.status("g10-open").await.unwrap() else {
+            panic!("the open job ends");
+        };
+        assert_eq!(ran.outcome, JobOutcome::Succeeded, "{ran:?}");
     }
 
     #[tokio::test]

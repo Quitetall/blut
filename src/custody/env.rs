@@ -11,8 +11,22 @@
 //! literal `env`, then the run-facts variables. A variable of the launching
 //! process that the node is not passed is unset in it, so the judge reads
 //! the node's text with that environment, not the launch's.
+//!
+//! Some values are not known when the judge runs, so a reference to them
+//! is unjudgeable ([`StageEnv::unknown`]):
+//!
+//! - the variables the engine sets on a process after its own `env` and
+//!   `env_pass` (`commands::stage::ENGINE_ENV`: the checkpoint, drain and
+//!   nested-launch variables and `CUDA_VISIBLE_DEVICES`), and on a `node`
+//!   or `node_gpu` stage's program (`commands::node::stage::NODE_ENV`), but
+//!   for the run facts, whose value the judge has;
+//! - a variable of the launching process whose value is not UTF-8: a stage
+//!   that inherits it gets its bytes, which no text the judge reads spells,
+//!   and a command node is not handed it at all (`commands::stage`
+//!   passes only UTF-8 values).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 
 use serde_json::{Map, Value};
 
@@ -25,6 +39,13 @@ pub struct StageEnv {
     /// The names of the run-facts variables: the engine sets them on every
     /// process, a command node's included, last.
     run: BTreeSet<String>,
+    /// The names whose value a stage starts with is not known (module
+    /// docs): a reference to one is unjudgeable.
+    unknown: BTreeSet<String>,
+    /// The names of the launching process whose value is not UTF-8: an
+    /// `env_pass` entry naming one hands a stage bytes the judge cannot
+    /// read.
+    not_utf8: BTreeSet<String>,
 }
 
 impl StageEnv {
@@ -34,26 +55,69 @@ impl StageEnv {
         process: impl IntoIterator<Item = (String, String)>,
         run_env: &[(String, String)],
     ) -> Self {
-        let mut vars: BTreeMap<String, String> = process.into_iter().collect();
-        vars.extend(run_env.iter().cloned());
-        Self {
-            vars,
-            run: run_env.iter().map(|(name, _)| name.clone()).collect(),
-        }
+        Self::build(
+            process.into_iter().map(|(name, value)| (name, Some(value))),
+            run_env,
+        )
     }
 
     /// The environment a stage of a run from this process starts with:
     /// this process's environment, then `run_env`.
     pub fn of_process(run_env: &[(String, String)]) -> Self {
-        Self::new(
-            std::env::vars_os().map(|(name, value)| {
-                (
-                    name.to_string_lossy().into_owned(),
-                    value.to_string_lossy().into_owned(),
-                )
+        Self::of_os(std::env::vars_os(), run_env)
+    }
+
+    /// [`Self::new`] from a process environment that may not be UTF-8: a
+    /// value that is not is left out and its name is unknown; a name that
+    /// is not is left out (no `$NAME` spells it).
+    pub fn of_os(
+        process: impl IntoIterator<Item = (OsString, OsString)>,
+        run_env: &[(String, String)],
+    ) -> Self {
+        Self::build(
+            process.into_iter().filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                Some((name, value.into_string().ok()))
             }),
             run_env,
         )
+    }
+
+    /// `process` (a value `None` when it is not UTF-8), the engine's own
+    /// variables left out as unknown, then `run_env`, which wins.
+    fn build(
+        process: impl Iterator<Item = (String, Option<String>)>,
+        run_env: &[(String, String)],
+    ) -> Self {
+        let mut vars = BTreeMap::new();
+        let mut not_utf8 = BTreeSet::new();
+        for (name, value) in process {
+            match value {
+                Some(value) => {
+                    vars.insert(name, value);
+                }
+                None => {
+                    not_utf8.insert(name);
+                }
+            }
+        }
+        let mut unknown = not_utf8.clone();
+        for name in crate::commands::stage::ENGINE_ENV {
+            vars.remove(*name);
+            unknown.insert((*name).to_string());
+        }
+        let run: BTreeSet<String> = run_env.iter().map(|(name, _)| name.clone()).collect();
+        for (name, value) in run_env {
+            vars.insert(name.clone(), value.clone());
+            unknown.remove(name);
+            not_utf8.remove(name);
+        }
+        Self {
+            vars,
+            run,
+            unknown,
+            not_utf8,
+        }
     }
 
     /// Every variable a stage that is not a command node starts with.
@@ -66,11 +130,23 @@ impl StageEnv {
         self.vars.get(name)
     }
 
-    /// The environment the command node `node` (an object with a `shell`
-    /// or an `argv`) starts with: the base variables of the launching
-    /// process, its `env_pass` names, its literal `env`, then the run-facts
-    /// variables, as `commands::stage` builds it. Nothing else of the
-    /// launching process reaches it.
+    /// The names whose value a stage starts with the judge does not know
+    /// (module docs): a reference to one is unjudgeable.
+    pub fn unknown(&self) -> &BTreeSet<String> {
+        &self.unknown
+    }
+
+    /// The names of the launching process whose value is not UTF-8.
+    pub fn not_utf8(&self) -> &BTreeSet<String> {
+        &self.not_utf8
+    }
+
+    /// The environment the command node `node` (an object with a `shell`,
+    /// an `argv`, or a node stage's `run`: [`is_command`]) starts with: the
+    /// base variables of the launching process, its `env_pass` names, its
+    /// literal `env`, then the run-facts variables, as `commands::stage`
+    /// builds it. Nothing else of the launching process reaches it, and
+    /// what the engine sets after the node's own is left out (unknown).
     pub fn command(&self, node: &Map<String, Value>) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         let mut pass = |name: &str| {
@@ -93,6 +169,14 @@ impl StageEnv {
                 }
             }
         }
+        for name in crate::commands::stage::ENGINE_ENV {
+            env.remove(*name);
+        }
+        if is_node_args(node) {
+            for name in crate::commands::node::stage::NODE_ENV {
+                env.remove(*name);
+            }
+        }
         for name in &self.run {
             if let Some(value) = self.vars.get(name) {
                 env.insert(name.clone(), value.clone());
@@ -106,16 +190,29 @@ impl StageEnv {
 /// that knows none).
 impl From<BTreeMap<String, String>> for StageEnv {
     fn from(vars: BTreeMap<String, String>) -> Self {
-        Self {
-            vars,
-            run: BTreeSet::new(),
-        }
+        Self::new(vars, &[])
     }
 }
 
-/// Whether `object` is a command node's: it holds a `shell` or an `argv`.
+/// Whether `object` is a command node's: it holds a `shell` or an `argv`,
+/// or it is a `node` or `node_gpu` stage's args, whose `run` is an argv.
 pub(crate) fn is_command(object: &Map<String, Value>) -> bool {
-    object.contains_key("shell") || object.contains_key("argv")
+    object.contains_key("shell") || object.contains_key("argv") || is_node_args(object)
+}
+
+/// Whether `object` is a `node` or `node_gpu` stage's args (`NodeArgs`):
+/// an `id`, a `code` snapshot and a `run` list. Its `run` is an argv, which
+/// the stage runs with a command node's environment.
+pub(crate) fn is_node_args(object: &Map<String, Value>) -> bool {
+    object.get("run").is_some_and(Value::is_array)
+        && object.get("id").is_some_and(Value::is_string)
+        && object.get("code").is_some_and(Value::is_string)
+}
+
+/// Whether the member `key` of `object` is a command's argv: an `argv`, or
+/// a node stage's `run` ([`is_node_args`]).
+pub(crate) fn is_argv(object: &Map<String, Value>, key: &str) -> bool {
+    key == "argv" || (key == "run" && is_node_args(object))
 }
 
 #[cfg(test)]
@@ -153,5 +250,43 @@ mod tests {
                 ("Y".to_string(), "cu".to_string()),
             ])
         );
+    }
+
+    /// AL-E1, AL-E2: what the engine sets after a command's own variables
+    /// (and a node stage on its program) is left out of the command's
+    /// environment and of the stage environment, and is unknown; a run
+    /// fact keeps its value.
+    #[test]
+    fn what_the_engine_sets_is_unknown() {
+        let env = StageEnv::new(
+            [
+                ("BLUT_CHECKPOINT_DIR".to_string(), "/srv/pub".to_string()),
+                ("CUDA_VISIBLE_DEVICES".to_string(), "0".to_string()),
+                ("BLUT_OUT_DIR".to_string(), "/srv/pub".to_string()),
+                ("PATH".to_string(), "/bin".to_string()),
+            ],
+            &[("BLUT_SEED".to_string(), "7".to_string())],
+        );
+        assert_eq!(env.get("BLUT_CHECKPOINT_DIR"), None);
+        assert!(env.unknown().contains("BLUT_CHECKPOINT_DIR"));
+        assert!(env.unknown().contains("CUDA_VISIBLE_DEVICES"));
+        assert!(!env.unknown().contains("BLUT_SEED"));
+        let command = json!({
+            "argv": ["x"],
+            "env": {"BLUT_PARENT_LEASE": "/srv/pub", "OK": "1"},
+            "env_pass": ["BLUT_CHECKPOINT_DIR", "BLUT_OUT_DIR"],
+        });
+        let command = env.command(command.as_object().unwrap());
+        assert_eq!(
+            command.keys().collect::<Vec<_>>(),
+            ["BLUT_OUT_DIR", "BLUT_SEED", "OK", "PATH"]
+        );
+        let node = json!({
+            "v": 1, "id": "cb:n", "code": "c", "run": ["python", "t.py"],
+            "env_pass": ["BLUT_OUT_DIR"],
+        });
+        assert!(is_command(node.as_object().unwrap()));
+        let node = env.command(node.as_object().unwrap());
+        assert_eq!(node.keys().collect::<Vec<_>>(), ["BLUT_SEED"]);
     }
 }

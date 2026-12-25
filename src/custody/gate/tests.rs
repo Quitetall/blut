@@ -292,6 +292,7 @@ fn a_resume_is_the_stricter_verdict() {
         &Tenant::default(),
         &plan(vec![args.clone()]),
         &[],
+        LaunchInputs::default(),
     )
     .unwrap();
     assert_eq!(verdict, Verdict::Open);
@@ -304,6 +305,7 @@ fn a_resume_is_the_stricter_verdict() {
         &Tenant::default(),
         &plan(vec![args.clone()]),
         &[],
+        LaunchInputs::default(),
     )
     .unwrap();
     assert!(matches!(verdict, Verdict::Restricted(_)));
@@ -330,6 +332,7 @@ fn a_resume_is_the_stricter_verdict() {
         &Tenant::default(),
         &plan(vec![args]),
         &[],
+        LaunchInputs::default(),
     )
     .unwrap();
     assert!(matches!(
@@ -733,6 +736,7 @@ fn a_tightening_the_log_cannot_record_stops_the_run() {
         &Tenant::default(),
         &plan(vec![json!({ "lr": 1 })]),
         &[],
+        LaunchInputs::default(),
     )
     .unwrap_err()
     .to_string();
@@ -1157,6 +1161,7 @@ fn a_resume_judges_what_the_job_recorded_again() {
             &Tenant::default(),
             &plan(vec![node.clone()]),
             &[],
+            LaunchInputs::default(),
         )
         .unwrap()
     };
@@ -1212,5 +1217,161 @@ fn a_restriction_that_commits_while_a_node_is_judged_is_seen_before_it_starts() 
                 if reasons.iter().any(|reason| reason.origin == Some(Origin::LaunchOptions))
         )),
         "{log:?}"
+    );
+}
+
+/// AL-L10: a resume judged what the job recorded with the record's bases
+/// as well as its own, but its gates kept only the resume's bases: once the
+/// registry moved, a node gate judged everything again where the resume
+/// runs only, so a relative path the launch resolved in its own folder
+/// (here a node's `cwd`), restricted while the resumed run ran, was not
+/// found and the job stayed Open. The gates judge what the job recorded
+/// with the record's bases too.
+#[test]
+fn a_resumed_run_judges_what_the_job_recorded_with_the_records_bases() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().canonicalize().unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir_all(first.join("site")).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(first.join("site/rec.edf"), b"eeg").unwrap();
+    let judge = RuleJudge::new();
+    let launched_plan = plan(vec![json!({
+        "cwd": first.display().to_string(),
+        "data": "site/rec.edf",
+    })]);
+    let (_, launched_run) = launched(
+        judge.clone(),
+        &root,
+        "moved",
+        LaunchInputs::of_plan(&launched_plan),
+        Some(&launched_plan),
+    );
+    assert!(launched_run.is_open());
+    // Resumed with its nodes in another folder.
+    let node = json!({ "cwd": second.display().to_string(), "lr": 1 });
+    let (verdict, run) = RunCustody::resume_by(
+        judge.clone(),
+        "moved",
+        &root.join("moved"),
+        &Tenant::default(),
+        &plan(vec![node.clone()]),
+        &[],
+        LaunchInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(verdict, Verdict::Open);
+    // The launch's folder is restricted while the resumed run runs.
+    judge.restrict(first.join("site").display().to_string());
+    judge.bump_epoch();
+    assert_eq!(run.gate_node("0", &node).unwrap(), None);
+    assert!(!run.is_open());
+    assert!(
+        log(&run, &root)
+            .iter()
+            .any(|entry| matches!(entry, LogEntry::Tightened { .. })),
+        "the gate tightened the job"
+    );
+}
+
+/// AL-L11: a resume judged the environment values the job recorded by
+/// name, as the stage environment holds them now, and never compared them
+/// with the digests recorded: a variable unset or changed since meant the
+/// value the job was judged with (and the reads it named) was not judged
+/// again, and the resume could be Open. A value the stage environment does
+/// not hold now with its recorded digest makes the resume Restricted
+/// (`drifted`, naming the variable).
+#[test]
+fn a_resume_whose_recorded_environment_value_drifted_is_restricted() {
+    let td = tempfile::tempdir().unwrap();
+    let judge = RuleJudge::new();
+    let node = json!({ "env_pass": ["L11_DATA"] });
+    let launch_plan = plan(vec![node.clone()]);
+    let env = |value: &str| vec![("L11_DATA".to_string(), value.to_string())];
+    let judged = JudgedLaunch::judge_by(
+        judge.clone(),
+        "drift",
+        &td.path().join("drift"),
+        &Tenant::default(),
+        LaunchInputs::of_plan(&launch_plan),
+        Some(&launch_plan),
+        &env("/srv/l11/a"),
+    );
+    assert_eq!(judged.verdict(), &Verdict::Open);
+    judged
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap();
+    let resume = |run_env: &[(String, String)]| {
+        RunCustody::resume_by(
+            judge.clone(),
+            "drift",
+            &td.path().join("drift"),
+            &Tenant::default(),
+            &plan(vec![node.clone()]),
+            run_env,
+            LaunchInputs::default(),
+        )
+        .unwrap()
+        .0
+    };
+    let drifted = |verdict: &Verdict| {
+        verdict.reasons().iter().any(|reason| {
+            reason.code == ReasonCode::Drifted
+                && reason.origin
+                    == Some(Origin::Env {
+                        name: "L11_DATA".into(),
+                    })
+        })
+    };
+    // The same value: Open.
+    assert_eq!(resume(&env("/srv/l11/a")), Verdict::Open);
+    // A changed value: the recorded one cannot be judged again.
+    let changed = resume(&env("/srv/l11/b"));
+    assert!(drifted(&changed), "{changed:?}");
+    // An unset one neither.
+    let unset = resume(&[]);
+    assert!(drifted(&unset), "{unset:?}");
+}
+
+/// G11: a resumed trial job is handed the trial's scratch again, so the
+/// trial's other jobs (the resume's `options`) are judged with it: one not
+/// Open makes the resume Restricted.
+#[test]
+fn a_resume_is_judged_with_what_it_is_handed_beside_its_plan() {
+    let td = tempfile::tempdir().unwrap();
+    let judge = RuleJudge::new();
+    let node = json!({ "lr": 1 });
+    launched(
+        judge.clone(),
+        td.path(),
+        "trial-job",
+        LaunchInputs::of_plan(&plan(vec![node.clone()])),
+        None,
+    );
+    judge.restrict("20270101-000000-000000001");
+    let resume = |trial_jobs: serde_json::Value| {
+        let mut options = LaunchInputs::default();
+        options.add_launch_options(json!({ "run_facts": { "trial_jobs": trial_jobs } }));
+        RunCustody::resume_by(
+            judge.clone(),
+            "trial-job",
+            &td.path().join("trial-job"),
+            &Tenant::default(),
+            &plan(vec![node.clone()]),
+            &[],
+            options,
+        )
+        .unwrap()
+        .0
+    };
+    assert_eq!(resume(json!(["20270101-000000-000000002"])), Verdict::Open);
+    let restricted = resume(json!(["20270101-000000-000000001"]));
+    assert!(
+        restricted
+            .reasons()
+            .iter()
+            .any(|reason| reason.origin == Some(Origin::LaunchOptions)),
+        "{restricted:?}"
     );
 }

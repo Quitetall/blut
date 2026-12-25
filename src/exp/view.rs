@@ -2057,6 +2057,13 @@ impl<'t, 'b> Typer<'t, 'b> {
     fn experiment(&self, name: &str) -> Option<Open<token::Experiment>> {
         self.boundary.admit_experiment(self.tenant, name)
     }
+
+    /// `text` as a name of grammar `G` (an arm, a model, a recipe, a metric,
+    /// a trial), when it holds no spelling of a record the boundary
+    /// withholds, as an experiment's name may not (G1).
+    pub(crate) fn name<G: blut_types::cloud::Grammar>(&self, text: &str) -> Option<Name<G>> {
+        self.boundary.admit_name(text)
+    }
 }
 
 /// The value of an `Option`, or, when there is none, `Ok(None)` from the
@@ -2092,7 +2099,7 @@ fn typed_summary(
             .values()
             .filter(|arm| {
                 !arm.revisions.is_empty()
-                    && Name::<blut_types::cloud::Ident>::parse(arm.name).is_some()
+                    && facts.name::<blut_types::cloud::Ident>(arm.name).is_some()
             })
             .map(|_| (Vec::new(), true)),
     )?;
@@ -2108,8 +2115,8 @@ fn typed_summary(
     Ok(Some(cloud::ExpSummary {
         experiment,
         tenant,
-        model: Name::parse(&d.model),
-        recipe: Name::parse(&d.recipe),
+        model: facts.name(&d.model),
+        recipe: facts.name(&d.recipe),
         declared_unix: shown!(facts.num(&[], d.at_unix)?),
         promotion: d.promotion.word(),
         level: d.metrics.stats.level.word(),
@@ -2161,7 +2168,7 @@ fn typed_champion(
     };
     if let Some(c) = shown_move {
         let about = [Subject::Hash(c.to.model_id.as_str())];
-        view.arm = c.to.arm.as_deref().and_then(Name::parse);
+        view.arm = c.to.arm.as_deref().and_then(|name| facts.name(name));
         view.seed = facts.opt(&about, c.to.seed)?;
         view.since_unix = facts.num(&about, c.at_unix)?;
         view.suite_hash = match c.pins.as_ref().map(|p| p.suite_hash.as_str()) {
@@ -2194,7 +2201,7 @@ fn typed_brief(
         .any(|&(at, c)| at > pos && c.verdict_id.as_deref() != Some(v.verdict_id.as_str()));
     Ok(Some(cloud::VerdictBrief {
         verdict_id: shown!(facts.digest(&champion, &v.verdict_id)?),
-        arm: shown!(Name::parse(&v.verdict.arm)),
+        arm: shown!(facts.name(&v.verdict.arm)),
         at_unix: shown!(facts.num(&champion, v.at_unix)?),
         level: v.verdict.level.word(),
         decision: v.verdict.decision.word(),
@@ -2227,7 +2234,7 @@ fn typed_board(
     }
     let mut policy = Vec::new();
     for m in &d.metrics.metrics {
-        let Some(metric) = Name::parse(&m.metric) else {
+        let Some(metric) = facts.name(&m.metric) else {
             continue;
         };
         policy.push(cloud::PolicyRow {
@@ -2257,7 +2264,7 @@ fn typed_arm(
     registry: &Registry,
 ) -> Result<Option<cloud::ArmRow<OpenIds>>> {
     let f = ctx.f;
-    let name = shown!(Name::parse(arm.name));
+    let name = shown!(facts.name(arm.name));
     let row = arm_row(ctx, arm, registry)?;
     let fp = row.config_fingerprint.as_str();
     let mut trials = Vec::new();
@@ -2315,7 +2322,7 @@ fn typed_trial(
             about.push(Subject::Hash(card.subject.model_id()));
             let scored = facts.digest(&about, id)?;
             let headline = match (&row.headline, &scored) {
-                (Some(h), Some(_)) => match Name::parse(&h.metric) {
+                (Some(h), Some(_)) => match facts.name(&h.metric) {
                     Some(metric) => Some(cloud::HeadlineMetric {
                         metric,
                         value: facts.opt(&about, h.value)?,
@@ -2329,7 +2336,7 @@ fn typed_trial(
         _ => (None, None),
     };
     Ok(Some(cloud::TrialRow {
-        trial_id: Name::parse(&row.trial_id),
+        trial_id: facts.name(&row.trial_id),
         seed: shown!(facts.num(&jobs, row.seed)?),
         seed_index: shown!(facts.num(&jobs, row.seed_index)?),
         revision: facts.opt(&jobs, row.revision)?,
@@ -2390,9 +2397,12 @@ fn typed_curves(facts: &Typer<'_, '_>, set: &CurveSet) -> Result<Option<cloud::C
     }
     Ok(Some(cloud::CurveSet {
         experiment: shown!(facts.experiment(&set.experiment)),
-        arm: shown!(Name::parse(&set.arm)),
-        champion_arm: set.champion_arm.as_deref().and_then(Name::parse),
-        metrics: set.metrics.iter().filter_map(|m| Name::parse(m)).collect(),
+        arm: shown!(facts.name(&set.arm)),
+        champion_arm: set
+            .champion_arm
+            .as_deref()
+            .and_then(|name| facts.name(name)),
+        metrics: set.metrics.iter().filter_map(|m| facts.name(m)).collect(),
         series,
     }))
 }
@@ -2410,13 +2420,13 @@ fn typed_series(
         ));
     }
     Ok(Some(cloud::CurveSeries {
-        arm: shown!(Name::parse(&s.arm)),
+        arm: shown!(facts.name(&s.arm)),
         side: s.side.word(),
-        trial_id: Name::parse(&s.trial_id),
+        trial_id: facts.name(&s.trial_id),
         seed: shown!(facts.num(&about, s.seed)?),
         job_id: shown!(facts.job(&s.job_id)?),
         node: shown!(facts.num(&about, s.node)?),
-        metric: shown!(Name::parse(&s.metric)),
+        metric: shown!(facts.name(&s.metric)),
         live: shown!(facts.num(&about, s.live)?),
         source: s.source.word(),
         total_points: shown!(facts.num(&about, s.total_points)?),
@@ -2465,7 +2475,7 @@ fn typed_diff(
         (champion_scorecard.is_some(), challenger_scorecard.is_some());
     let mut rows = Vec::new();
     for r in &diff.rows {
-        let Some(metric) = Name::parse(&r.metric) else {
+        let Some(metric) = facts.name(&r.metric) else {
             continue;
         };
         let champion = match champion_shown {
@@ -2492,7 +2502,7 @@ fn typed_diff(
     let both = champion_shown && challenger_shown;
     Ok(Some(cloud::ScorecardDiff {
         experiment: shown!(facts.experiment(&diff.experiment)),
-        arm: shown!(Name::parse(&diff.arm)),
+        arm: shown!(facts.name(&diff.arm)),
         champion_model,
         champion_scorecard,
         challenger_model,
@@ -2502,7 +2512,7 @@ fn typed_diff(
             true => diff
                 .mismatches
                 .iter()
-                .filter_map(|m| Name::parse(&m.key))
+                .filter_map(|m| facts.name(&m.key))
                 .collect(),
             false => Vec::new(),
         },
@@ -2575,7 +2585,7 @@ fn typed_change(
         cause: c.cause.word(),
         from,
         to,
-        arm: c.to.arm.as_deref().and_then(Name::parse),
+        arm: c.to.arm.as_deref().and_then(|name| facts.name(name)),
         verdict_id,
     }))
 }
@@ -3589,6 +3599,46 @@ mod tests {
         for amount in ["1234567", "7234567", left.as_str(), needs.as_str()] {
             assert!(!text.contains(amount), "{amount} in {text}");
         }
+    }
+
+    /// G1: an arm whose name holds the spelling of a record the boundary
+    /// withholds (`conv`, here a clinical record's name) is no name an
+    /// export shows, as an experiment so named is none: the board has no
+    /// row of it, no verdict, move, curve or trial names it, and its own
+    /// curves and diff are not shown. The other arms are shown as before.
+    #[test]
+    fn an_arm_named_like_a_withheld_record_is_not_shown() {
+        let open = ExportFixture::new(&[], &[]);
+        let fx = ExportFixture::new(&[], &[]);
+        fx.restrict("conv");
+        let board = board_of(&fx);
+        let arms: Vec<&str> = board["arms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["arm"].as_str())
+            .collect();
+        assert_eq!(arms, ["ctrl", "wide"], "{board}");
+        let open_board = board_of(&open);
+        assert_eq!(
+            arm_of(&board, "wide")["trials"],
+            arm_of(&open_board, "wide")["trials"]
+        );
+        let mut text = vec![
+            board.to_string(),
+            verdicts_of(&fx).to_string(),
+            list_of(&fx).to_string(),
+        ];
+        for arm in ["ctrl", "wide"] {
+            text.push(curves_of(&fx, arm).to_string());
+            text.push(diff_of(&fx, arm).to_string());
+        }
+        let text = text.concat();
+        assert!(!text.to_lowercase().contains("conv"), "{text}");
+        let none = fx.exported(|src, b| curves_export(src, "digits", "conv", None, &opts(), b));
+        assert!(none.is_none());
+        let none = fx.exported(|src, b| scorecard_diff_export(src, "digits", "conv", &opts(), b));
+        assert!(none.is_none());
     }
 
     /// G18: an export names roles, states and outcomes by code words, so a

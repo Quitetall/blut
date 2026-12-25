@@ -1186,10 +1186,12 @@ pub fn card(
         (Some(arm), Some(seed)) => card_experiment(&boundary, &f, &hash, &arm, seed)?,
         _ => None,
     };
+    // A pointer leaves as a name no withheld record's spelling is found in
+    // (G1): an alias is often an arm's.
     let pointers = mr::list_pointers(&registry, Some(t), Some(model))?
         .into_iter()
         .filter(|p| p.model_hash == hash)
-        .filter_map(|p| blut_types::cloud::Name::parse(&format!("model://{model}@{}", p.alias)))
+        .filter_map(|p| boundary.admit_name(&format!("model://{model}@{}", p.alias)))
         .collect();
     let origin = origin.as_ref().map(|o| (o.job_id.as_str(), t));
     let (card, _) =
@@ -1233,7 +1235,7 @@ fn find_exported<'a>(
 
 /// The experiment section of the card of `hash`, seed `seed` of `arm`, of
 /// what `boundary` admits: `None` when it does not admit the experiment or
-/// the arm is not a name.
+/// the arm is not a name it admits.
 fn card_experiment(
     boundary: &crate::export::ExportBoundary<'_>,
     f: &Folded<'_>,
@@ -1247,7 +1249,9 @@ fn card_experiment(
     let Some(experiment) = boundary.admit_experiment(&d.tenant, &d.experiment) else {
         return Ok(None);
     };
-    let Some(arm_name) = blut_types::cloud::Name::parse(arm) else {
+    // An arm whose name holds a withheld record's spelling is no name an
+    // export shows (G1), as such an experiment is none.
+    let Some(arm_name) = boundary.admit_name(arm) else {
         return Ok(None);
     };
     let facts = super::view::Typer::new(boundary, &d.tenant);

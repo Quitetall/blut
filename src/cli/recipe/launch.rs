@@ -470,8 +470,18 @@ pub(in crate::cli) fn judge_resume(
 ) -> Result<std::sync::Arc<crate::custody::gate::RunCustody>> {
     let run_env = crate::run_record::resume_env(job_id, job_dir)
         .with_context(|| format!("the run facts of {what}"))?;
+    // A trial's job is handed the trial's scratch again: the jobs it was
+    // handed to are judged with the resume, as at the launch (G11).
+    let trial_jobs = crate::run_record::resume_trial_jobs(job_id, job_dir)
+        .with_context(|| format!("the trial jobs of {what}"))?;
+    let mut options = crate::custody::LaunchInputs::default();
+    if !trial_jobs.is_empty() {
+        options.add_launch_options(serde_json::json!({
+            "run_facts": { "trial_jobs": trial_jobs }
+        }));
+    }
     let (verdict, run) =
-        crate::custody::gate::RunCustody::resume(job_id, job_dir, tenant, plan, &run_env)
+        crate::custody::gate::RunCustody::resume(job_id, job_dir, tenant, plan, &run_env, options)
             .map_err(|e| anyhow!("{what}: {e}"))?;
     crate::custody::gate::print_verdict(job_id, &verdict);
     crate::custody::gate::require_placeable(tenant, run.class(), launch_target, what)

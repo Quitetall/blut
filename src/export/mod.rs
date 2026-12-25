@@ -283,7 +283,9 @@ impl<'db> ExportBoundary<'db> {
     }
 
     /// Every spelling of every record the predicate withholds, to search a
-    /// name for ([`crate::custody::record_spellings`]).
+    /// name for ([`crate::custody::record_spellings`]). Each spelling is also
+    /// indexed lowercased, for a letter whose lower case the index does not
+    /// fold (the Kelvin sign's is `k`), as the arguments' index is.
     pub(crate) fn withheld_names(&self) -> Result<Rc<crate::custody::NameIndex>> {
         if let Some(names) = &self.memo.borrow().withheld_names {
             return Ok(Rc::clone(names));
@@ -291,7 +293,10 @@ impl<'db> ExportBoundary<'db> {
         let mut spellings = Vec::new();
         for id in self.withheld_record_ids()? {
             if let Some(spelled) = self.withheld_record_spellings(&id)? {
-                spellings.extend(spelled.into_iter().map(|spelling| (id.clone(), spelling)));
+                for spelling in spelled {
+                    spellings.push((id.clone(), spelling.to_lowercase()));
+                    spellings.push((id.clone(), spelling));
+                }
             }
         }
         let names = Rc::new(crate::custody::NameIndex::new(spellings));

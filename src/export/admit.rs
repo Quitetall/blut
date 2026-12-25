@@ -81,6 +81,26 @@ impl ExportBoundary<'_> {
         }
     }
 
+    /// `text` as a name of grammar `G` (an arm, a model, a pointer, a
+    /// metric, a recipe), when it matches the grammar and no spelling of a
+    /// record the boundary withholds is found in it, as a word and without
+    /// case: the rule [`Self::admit_experiment`] holds an experiment's name
+    /// to (§7.1, G1). A registry that cannot be read admits none.
+    pub fn admit_name<G: blut_types::cloud::Grammar>(
+        &self,
+        text: &str,
+    ) -> Option<blut_types::cloud::Name<G>> {
+        let name = blut_types::cloud::Name::<G>::parse(text)?;
+        match self.withheld_names() {
+            Ok(names) if names.find(text).is_empty() => Some(name),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!("withheld record names: {error}");
+                None
+            }
+        }
+    }
+
     /// The path `path`, canonical, when it is exactly the path of one or
     /// more registry records, every one of which an export may name, and
     /// nothing restricted lies at, inside or around it. Any other path is
