@@ -101,6 +101,10 @@ impl P2pServer {
         allow_legacy: bool,
     ) -> Result<Self, TrainError> {
         let server_config = Self::make_server_config(&keypair, allow_legacy)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the p2p QUIC listener, an EGRESS entry (export::surfaces)"
+        )]
         let endpoint = Endpoint::server(server_config, addr)
             .map_err(|e| TrainError::other(format!("bind QUIC endpoint: {e}")))?;
         // Background saves expect the directory; see `write_atomic`.

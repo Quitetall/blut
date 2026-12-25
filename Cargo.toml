@@ -228,6 +228,11 @@ opt-level = 3
 [profile.dev.package.blut-stats]
 opt-level = 3
 
+# The bundled SQLite, whose C is built at -O0 otherwise: parsing statements
+# was most of the export property test's time (tests/export_property.rs).
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

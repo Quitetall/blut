@@ -420,9 +420,14 @@ impl Http {
     fn new(server: &ServerUrl) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the ComfyUI client, an EGRESS entry (export::surfaces)"
+        )]
+        let client = Client::builder(TokioExecutor::new()).build(connector);
         Self {
             server: server.clone(),
-            client: Client::builder(TokioExecutor::new()).build(connector),
+            client,
         }
     }
 

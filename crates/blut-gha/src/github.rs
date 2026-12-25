@@ -129,6 +129,10 @@ pub struct ReqwestForge {
 impl ReqwestForge {
     /// A client for the API at `base`.
     pub fn new(base: &str) -> Result<Self, String> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the GitHub API client, an EGRESS entry (blut::export::surfaces)"
+        )]
         let client = reqwest::blocking::Client::builder()
             .user_agent(concat!("blut-gha/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))

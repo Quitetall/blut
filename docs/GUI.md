@@ -452,12 +452,17 @@ Byte-stability rules:
 2. Read the file through the workspace (a `.json` file only; `.star` is saved
    as JSON first) and refuse with 409 if it is no longer version `sha256`.
    Then judge the launch on the export boundary, as `POST /api/jobs` is
-   judged (docs/EXPORT_BOUNDARY.md, Launch custody): a PlanSpec that
-   carries a restriction marker or names restricted data anywhere, an
-   expansion template included, is refused with 403 ("this launch reads
-   restricted data; run it on this host's CLI"), a file that is not JSON
-   with 422, and stores the boundary cannot read with 503. Nothing is
-   copied or started.
+   judged (docs/EXPORT_BOUNDARY.md, Launch custody), with the workspace as
+   its base: a PlanSpec that carries a restriction marker or names
+   restricted data anywhere, in any form, an expansion template included,
+   or that names what no store knows (a hash, a job, a `run://`,
+   `dataset://` or `model://` handle no store holds, a remote URL: unknown
+   is withheld), is refused with 403 ("this launch reads restricted data;
+   run it on this host's CLI"), a file that is not JSON with 422, and
+   stores the boundary cannot read with 503. Nothing is copied or started.
+   The export matrix drives this route and `POST /api/jobs` with every read
+   kind and form and an unknown reference
+   (`every_launch_surface_refuses_every_form_and_an_unknown_reference`).
 3. Copy the bytes that were compared to
    `<state dir>/runs/<launch_id>.planspec.json` (0600, in a 0700 dir). This is
    what runs, so the user can keep editing. A launch id is the start second

@@ -102,6 +102,10 @@ impl P2pClient {
         } else {
             (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the p2p QUIC client, an EGRESS entry (export::surfaces)"
+        )]
         let mut endpoint = Endpoint::client(bind)
             .map_err(|e| TrainError::other(format!("create client endpoint: {e}")))?;
         endpoint.set_default_client_config(client_config);

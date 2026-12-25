@@ -562,6 +562,23 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("collect run inputs: {e}")))
     }
 
+    /// The edges `job_id` recorded, each `(input, output)`, sorted: what an
+    /// export's run diff draws its input hashes from, an edge at a time
+    /// (docs/EXPORT_BOUNDARY.md §8).
+    pub(crate) fn edges_of_run(&self, job_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT input_hash, output_hash FROM lineage_edges
+                 WHERE job_id = ?1 ORDER BY input_hash, output_hash",
+            )
+            .map_err(|e| TrainError::other(format!("prepare run edges: {e}")))?;
+        stmt.query_map(params![job_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| TrainError::other(format!("query run edges: {e}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| TrainError::other(format!("collect run edges: {e}")))
+    }
+
     /// Number of indexed runs (for `reindex` reporting + tests).
     pub fn run_count(&self) -> Result<i64> {
         self.conn

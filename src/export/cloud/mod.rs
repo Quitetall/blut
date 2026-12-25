@@ -89,12 +89,6 @@ pub trait Judge {
     fn content_ids_of(&self, record: &DatasetRecord) -> Result<Vec<String>>;
     /// The job directory of `job`, when it has one here.
     fn job_dir(&self, job: &str) -> Option<PathBuf>;
-    /// Whether `prefix` (lowercase hex) begins a hash any store holds,
-    /// admitted or not: the index's content ids and digests
-    /// (`LineageDb::names_hash_prefix`), the registry's records and pins,
-    /// and the model registry's checkpoints. A token that does is withheld
-    /// (§7.2).
-    fn names_a_hash(&self, prefix: &str) -> Result<bool>;
 }
 
 /// The job `job`, when an export may name it and its run is not hidden
@@ -175,20 +169,6 @@ impl Judge for ExportBoundary<'_> {
 
     fn job_dir(&self, job: &str) -> Option<PathBuf> {
         ExportBoundary::job_dir(self, job)
-    }
-
-    fn names_a_hash(&self, prefix: &str) -> Result<bool> {
-        if self.lineage.names_hash_prefix(prefix).map_err(refused)? {
-            return Ok(true);
-        }
-        let begins = |hash: &str| super::judge::normal_hash(hash).starts_with(prefix);
-        Ok(self
-            .registry
-            .records
-            .iter()
-            .any(|r| begins(&r.record.sha256))
-            || self.registry.pinned().any(begins)
-            || self.models.hashes().any(begins))
     }
 }
 

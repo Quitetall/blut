@@ -164,6 +164,10 @@ impl NotifySink for HttpSink {
         if !endpoint.starts_with("https://") {
             return Err("HTTP notification endpoint must use https".to_string());
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Slack and ntfy posts, an EGRESS entry (export::surfaces)"
+        )]
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
@@ -232,6 +236,10 @@ impl NotifySink for SmtpSink {
         let message = builder
             .body(body)
             .map_err(|_| "build SMTP notification".to_string())?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the SMTP sink, an EGRESS entry (export::surfaces)"
+        )]
         let mut transport = SmtpTransport::relay(&self.server)
             .map_err(|_| "build TLS SMTP transport".to_string())?;
         if let Some(port) = self.port {

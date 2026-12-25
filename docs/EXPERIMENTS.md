@@ -1148,7 +1148,11 @@ error that names them.
 
 Each function has an export form (`list_export`, `board_export`,
 `curves_export`, `scorecard_diff_export`, `verdicts_export`) that also takes
-the export boundary (docs/EXPORT_BOUNDARY.md), as the web pages do. Within an
+the export boundary (docs/EXPORT_BOUNDARY.md §7.4) and returns the view's
+typed cloud form (`blut_types::cloud::experiment`: `ExpList`, `ExpBoard`,
+`CurveSet`, `ScorecardDiff`, `VerdictHistory`), built from admitted ids,
+words and measures only and emitted through the Gatekeeper. An experiment
+the boundary leaves out is not counted: the list has no withheld count. Within an
 open experiment it leaves out, before anything is drawn, a trial any of whose
 jobs the boundary withholds (no row, and no part of an arm's state, the
 budget or the live count; another revision's trial of the same id is judged
@@ -1924,12 +1928,17 @@ snapshot's tree, the interpreter and one shell line that loads the model with
 its recorded loader and no BLUT. Until SA-snapshot lands, the tree and the
 interpreter are reported as unavailable and the line holds `<code>`.
 
-`exp card` is `LineageDb::model_card` of the checkpoint, through the job of its
-origin (`model_origins.job_id`), with `CardExperiment`: arm, seed, its
-scorecard on the declared suite and the verdicts on its arm. The section
-changes `card_hash`; `pointers` (every alias on the checkpoint) does not. A
-checkpoint with no arm and seed gets no section, and a restricted tenant's
-card is never exported. `blut lineage card` is unchanged.
+`exp card` is an export (`export::surfaces::CLI_COMMANDS`): the lineage
+card's typed form of the checkpoint (`export::cloud::Card`, built of what the
+export boundary admits by the lineage card's builder and hashed once, as it
+is printed), through the job of its origin (`model_origins.job_id`) when the
+boundary admits it, with `CardExperiment`: arm, seed, its scorecard on the
+declared suite and the verdicts on its arm, less any the experiment's export
+leaves out. The section changes `card_hash`; `pointers` (every alias on the
+checkpoint) does not. A checkpoint with no arm and seed gets no section, an
+experiment the boundary withholds reads as no experiment, and a checkpoint
+it withholds as an alias that points at nothing. `blut lineage card` is
+unchanged.
 
 ### EX-trial: trial plans
 
@@ -2070,11 +2079,14 @@ Leptos page would not ship; the 0.5 GUI can read the same JSON.
 Every route takes `format=json` (the default) or `format=html`, and `tenant=T`
 to keep one tenant; the curves route also takes `metric=M`.
 
-**Custody.** Each route reads with `ViewOptions::export()` on a blocking thread.
-An experiment whose tenant is restricted or does not parse reads as absent: it
-gets the same 404 body as an experiment that does not exist, and the list leaves
-it out (counting it in `withheld_restricted`). A `tenant=` that is restricted or
-does not parse gets that 404 too. Experiment and arm names must pass
+**Custody.** Each route serves only its view's typed export form (above,
+docs/EXPORT_BOUNDARY.md §7.4). Until the routes are wired to those forms,
+every `/api/exp` route answers `503 export refused`, the one fixed text, in
+JSON and HTML alike: nothing of an experiment leaves. Once wired, an
+experiment whose tenant is restricted or does not parse, or that the
+boundary leaves out, reads as absent, with the same 404 body as one that
+does not exist, and the list does not count it. A `tenant=` that is
+restricted or does not parse gets that 404 too. Experiment and arm names must pass
 `is_valid_exp_name`, else 400; an unknown `format` or an empty, control-character
 or over-long `metric` is a 400 as well. There is no write route: any other
 method gets 405, and promote, reject and cancel stay `blut exp` verbs (a later

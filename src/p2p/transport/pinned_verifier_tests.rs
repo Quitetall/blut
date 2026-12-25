@@ -193,6 +193,7 @@ async fn a_stalled_handshake_does_not_block_other_peers_joining_the_mesh() {
         std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .unwrap();
+    #[expect(clippy::disallowed_methods, reason = "a loopback endpoint of the test")]
     let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(cfg);
     let _stalled = endpoint

@@ -59,6 +59,10 @@ impl MlflowSink {
         default_experiment: impl Into<String>,
     ) -> Result<Self, String> {
         let boundary = boundary_of(url);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the MLflow REST client, an EGRESS entry (blut::export::surfaces)"
+        )]
         let mut builder = Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))

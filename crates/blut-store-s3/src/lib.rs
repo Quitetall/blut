@@ -122,6 +122,10 @@ fn build_s3_client(
     location: &S3Location,
     env: &AwsEnv,
 ) -> anyhow::Result<Arc<dyn object_store::ObjectStore>> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the S3 store backend, an EGRESS entry (blut::export::surfaces)"
+    )]
     let mut builder = AmazonS3Builder::new();
     for (name, value) in env.iter() {
         if let Ok(key) = name.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
