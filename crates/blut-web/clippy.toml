@@ -27,6 +27,7 @@ disallowed-methods = [
     { path = "blut::jobs::list_jobs", reason = "local-only: every tenant's jobs; admit each (crate::admitted_jobs)" },
     { path = "blut::jobs::read_status", reason = "local-only job reader; an export draws ExportLine from an admitted job" },
     { path = "blut::jobs::read_status_lines", reason = "local-only job reader; an export draws ExportLine from an admitted job" },
+    { path = "blut::jobs::open_progress", reason = "reads any job's status lines; ask it only of an admitted job (crate::admitted_jobs)" },
     { path = "blut::jobs::tail_log", reason = "local-only job reader: a log is never exported" },
     { path = "blut::jobs::read_spec", reason = "local-only job reader: a spec is never exported" },
     { path = "blut::jobs::read_tenant", reason = "one tenant source of several; ask blut::export::ExportBoundary::admit_job" },

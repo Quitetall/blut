@@ -63,6 +63,25 @@ pub fn custody_allows_off_box(tenant: &Tenant, data: DataClass) -> bool {
     !tenant.is_restricted() && data != DataClass::Restricted
 }
 
+/// Whether a status or telemetry line says it carries restricted data: a
+/// `data_class`, on the line itself or on the trainer update a
+/// `stage_step` line forwards (its `update`), that is not a string or that
+/// [`DataClass::from_marker`] reads as Restricted. Such a line is withheld
+/// whole from every export, and no number an export shows is drawn from it
+/// (docs/EXPORT_BOUNDARY.md §9): not a line's fields, nor a job's last step
+/// and loss, nor a node's observed usage.
+pub fn line_marked_restricted(line: &serde_json::Value) -> bool {
+    let marked = |value: &serde_json::Value| {
+        value.get("data_class").is_some_and(|class| {
+            class
+                .as_str()
+                .map(DataClass::from_marker)
+                .is_none_or(|class| class == DataClass::Restricted)
+        })
+    };
+    marked(line) || line.get("update").is_some_and(marked)
+}
+
 /// The file a job directory records its owning tenant in (ADR 0096).
 pub const TENANT_MARKER: &str = "tenant";
 

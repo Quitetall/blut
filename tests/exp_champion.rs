@@ -1270,6 +1270,65 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
     assert_eq!(printed["experiment"]["arm"], json!("conv"));
 }
 
+/// G1: an arm whose name holds the spelling of a record the export boundary
+/// withholds (`conv`, here a clinical record's name) is no name a card
+/// shows, as an experiment so named is none: the card has no experiment
+/// section, and no pointer (`model://digits@arm.conv`) names it. Before the
+/// record is registered, both are shown.
+#[test]
+fn a_card_names_no_arm_or_pointer_spelling_a_withheld_record() {
+    let sb = Sandbox::new();
+    sb.append(declared(PromotionPolicy::Approve, SUITE));
+    let (a, b) = (h('a'), h('b'));
+    let a_card = bootstrap_base(&sb, &a);
+    arm(&sb, "conv", false, None);
+    let b_card = trained(&sb, "conv", 7, 0, &b);
+    verdict(
+        &sb,
+        "conv",
+        (&a, &a_card),
+        &b_card,
+        Decision::Promote,
+        VerdictAction::AwaitingApproval,
+    );
+    lineage_artifact(&sb, "job-conv-s7", &b);
+    indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+    // The job's own id (`job-conv-s7`) is an admitted job, not a name.
+    let named = |card: &blut::export::cloud::Card| {
+        card.pointers.iter().any(|p| p.as_str().contains("conv"))
+            || card
+                .experiment
+                .as_ref()
+                .is_some_and(|section| section.arm.as_str() == "conv")
+    };
+    let open = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+    assert!(open.experiment.is_some());
+    assert!(named(&open));
+
+    let conn =
+        blut::datasets_db::open_at(&blut::datasets_db::registry_location().unwrap()).unwrap();
+    blut::datasets_db::add(
+        &conn,
+        &blut::datasets_db::DatasetRecord {
+            id: "id-conv".into(),
+            name: "conv".into(),
+            kind: "jsonl".into(),
+            source_path: sb.dir.path().join("conv.jsonl"),
+            sha256: "ab".repeat(32),
+            n_examples: 1,
+            n_tokens: None,
+            created_at: 1,
+            metadata: Some(r#"{"clinical":true}"#.into()),
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+    assert!(card.verify());
+    assert!(card.experiment.is_none());
+    assert!(!named(&card), "{:?}", card.pointers);
+}
+
 /// A card's experiment section leaves out what an export of the experiment
 /// leaves out for a job it was drawn from: a scorecard of the checkpoint
 /// that a job the export boundary withholds measured, and a verdict computed

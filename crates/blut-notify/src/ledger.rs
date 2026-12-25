@@ -61,14 +61,15 @@ pub fn ledger_custody(value: &Value) -> (Tenant, DataClass) {
 
 /// What an off-box sink is told of one ledger line
 /// (docs/EXPORT_BOUNDARY.md §8): the experiment's tenant, the event kind,
-/// the arm as a `Name`, and a trial's job as a [`SidecarJob`]. Hashes,
-/// models, ids, verdicts, reasons and hypotheses never leave.
+/// and a trial's job as a [`SidecarJob`]. Hashes, models, ids, verdicts,
+/// reasons and hypotheses never leave, and nor does a name: an arm,
+/// experiment or model is a name the user chose, and this sidecar cannot ask
+/// the registry whether it spells a record the boundary withholds, as the
+/// engine's exports do before they show one (G1).
 #[derive(Clone, Debug, Serialize, Classified)]
 pub struct LedgerNotice {
     tenant: Name<Ident>,
     kind: Word,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    arm: Option<Name<Ident>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job: Option<SidecarJob>,
 }
@@ -353,8 +354,13 @@ impl Backing {
 /// on, in its tenant: a trial's job, a scorecard's evaluation job and
 /// trained run, a tracker link's run, a preflight's jobs, and every job
 /// behind a verdict, a champion move or an arm disposition that rests on a
-/// verdict, as `backing` finds them. Anything else is held whole. An arm
-/// that is not a `Name` is left out.
+/// verdict, as `backing` finds them. Anything else is held whole.
+///
+/// A trial queued, approved or refused names no job, and the jobs its trial
+/// starts later may be withheld: its notice beside the notices of the
+/// trials started would count the trials that ran on withheld data, which
+/// every export leaves out (§8). It is held (G3); a trial's notices are its
+/// start and end, each with its admitted job.
 pub fn ledger_notice(
     value: &Value,
     admit: &mut dyn FnMut(&str) -> Option<SidecarJob>,
@@ -370,50 +376,40 @@ pub fn ledger_notice(
     let record = ExpRecord::deserialize(value).ok()?;
     let (written, experiment) = (record.tenant(), record.experiment().unwrap_or_default());
     let mut job_of = |id: &str| admit(id).filter(|job| job.tenant() == &tenant);
-    let (kind, arm, job) = match &record {
-        ExpRecord::ExperimentDeclared(_) => (blut_types::word!("experiment_declared"), None, None),
-        ExpRecord::ModelClaimed(_) => (blut_types::word!("model_claimed"), None, None),
-        ExpRecord::ArmCreated(r) => (blut_types::word!("arm_created"), Some(&r.arm), None),
+    let (kind, job) = match &record {
+        ExpRecord::ExperimentDeclared(_) => (blut_types::word!("experiment_declared"), None),
+        ExpRecord::ModelClaimed(_) => (blut_types::word!("model_claimed"), None),
+        ExpRecord::ArmCreated(_) => (blut_types::word!("arm_created"), None),
         ExpRecord::ArmDisposition(r) => {
             // A person's act stands on nothing; one that rests on a verdict
             // stands on what that verdict does.
             if !r.reference.is_empty() {
                 backing.verdict_by_id(written, experiment, &r.reference, &mut job_of)?;
             }
-            (blut_types::word!("arm_disposition"), Some(&r.arm), None)
+            (blut_types::word!("arm_disposition"), None)
         }
-        ExpRecord::TrialQueued(r) => (blut_types::word!("trial_queued"), Some(&r.arm), None),
-        ExpRecord::TrialApproved(_) => (blut_types::word!("trial_approved"), None, None),
-        ExpRecord::TrialRefused(_) => (blut_types::word!("trial_refused"), None, None),
-        ExpRecord::TrialStarted(r) => (
-            blut_types::word!("trial_started"),
-            None,
-            Some(job_of(&r.job_id)?),
-        ),
-        ExpRecord::TrialEnded(r) => (
-            blut_types::word!("trial_ended"),
-            None,
-            Some(job_of(&r.job_id)?),
-        ),
+        // No job to judge, and its trial's jobs may be withheld (G3).
+        ExpRecord::TrialQueued(_) | ExpRecord::TrialApproved(_) | ExpRecord::TrialRefused(_) => {
+            return None;
+        }
+        ExpRecord::TrialStarted(r) => {
+            (blut_types::word!("trial_started"), Some(job_of(&r.job_id)?))
+        }
+        ExpRecord::TrialEnded(r) => (blut_types::word!("trial_ended"), Some(job_of(&r.job_id)?)),
         ExpRecord::ScorecardRecorded(r) => {
             job_of(&r.scorecard.provenance.eval_job_id)?;
-            let arm = match &r.scorecard.subject {
-                ScoredSubject::Champion { .. } => None,
-                ScoredSubject::Trial { arm, run_uid, .. } => {
+            match &r.scorecard.subject {
+                ScoredSubject::Champion { .. } => {}
+                ScoredSubject::Trial { run_uid, .. } => {
                     job_of(run_uid)?;
-                    Some(arm)
                 }
                 _ => return None,
-            };
-            (blut_types::word!("scorecard_recorded"), arm, None)
+            }
+            (blut_types::word!("scorecard_recorded"), None)
         }
         ExpRecord::VerdictRecorded(r) => {
             backing.verdict_recorded(r, &mut job_of)?;
-            (
-                blut_types::word!("verdict_recorded"),
-                Some(&r.verdict.arm),
-                None,
-            )
+            (blut_types::word!("verdict_recorded"), None)
         }
         ExpRecord::ChampionChanged(r) => {
             // A move rests on the verdict behind it, and goes only between
@@ -432,35 +428,24 @@ pub fn ledger_notice(
             {
                 return None;
             }
-            (
-                blut_types::word!("champion_changed"),
-                r.to.arm.as_ref(),
-                None,
-            )
+            (blut_types::word!("champion_changed"), None)
         }
-        ExpRecord::ExperimentState(r) => {
-            (blut_types::word!("experiment_state"), r.arm.as_ref(), None)
-        }
+        ExpRecord::ExperimentState(_) => (blut_types::word!("experiment_state"), None),
         ExpRecord::TrackerLinked(r) => {
             job_of(&r.root_run_uid)?;
-            (blut_types::word!("tracker_linked"), None, None)
+            (blut_types::word!("tracker_linked"), None)
         }
         ExpRecord::PreflightRecorded(r) => {
             for id in &r.record.job_ids {
                 job_of(id)?;
             }
-            (
-                blut_types::word!("preflight_recorded"),
-                Some(&r.record.arm),
-                None,
-            )
+            (blut_types::word!("preflight_recorded"), None)
         }
         _ => return None,
     };
     Some(LedgerNotice {
         tenant: Name::parse(&tenant.to_string())?,
         kind,
-        arm: arm.and_then(|arm| Name::parse(arm)),
         job,
     })
 }
@@ -765,9 +750,9 @@ mod tests {
         );
     }
 
-    /// A ledger line leaves an off-box sink as its tenant, kind and arm, and
-    /// a trial's job only when `of_record` admits it. No hash, model, id,
-    /// verdict or reason leaves.
+    /// A ledger line leaves an off-box sink as its tenant and kind, and a
+    /// trial's job only when `of_record` admits it. No hash, model, id,
+    /// verdict, reason or name leaves.
     #[test]
     fn exp_ledger_lines_carry_no_hash() {
         use crate::fixture::{JOB, World};
@@ -984,14 +969,15 @@ mod tests {
         };
 
         // Every job behind it admitted: the verdict, its move and an arm
-        // disposition that rests on it leave, as tenant, kind and arm.
+        // disposition that rests on it leave, as tenant and kind (no arm,
+        // G1).
         assert_eq!(
             notice(verdict("v-1", &["c-champion"], &["c-trial"], &[1, 2]).into()).as_deref(),
-            Some(r#"{"tenant":"research/dev","kind":"verdict_recorded","arm":"warmup"}"#)
+            Some(r#"{"tenant":"research/dev","kind":"verdict_recorded"}"#)
         );
         assert_eq!(
             notice(moved(Some("v-1"), "m-9").into()).as_deref(),
-            Some(r#"{"tenant":"research/dev","kind":"champion_changed","arm":"warmup"}"#)
+            Some(r#"{"tenant":"research/dev","kind":"champion_changed"}"#)
         );
         let disposed = |reference: &str| {
             ArmDisposition::new(
@@ -1007,7 +993,7 @@ mod tests {
         };
         assert_eq!(
             notice(disposed("v-1").into()).as_deref(),
-            Some(r#"{"tenant":"research/dev","kind":"arm_disposition","arm":"warmup"}"#)
+            Some(r#"{"tenant":"research/dev","kind":"arm_disposition"}"#)
         );
         // An arm disposition that rests on no verdict is a person's act.
         assert!(notice(disposed("").into()).is_some());
@@ -1042,6 +1028,83 @@ mod tests {
         )))
         .unwrap();
         assert!(ledger_notice(&value, &mut admit, &elsewhere).is_none());
+    }
+
+    /// G1: no notice names an arm. An arm is a name the user chose, and
+    /// this sidecar cannot ask whether it spells a withheld record (here
+    /// `ward7`, a clinical ward): an arm's disposition, a move to its
+    /// checkpoint and the experiment's state leave as tenant and kind. G3:
+    /// a trial queued, approved or refused names no job, and the trial's
+    /// started job may be withheld, so none of the three leaves; the
+    /// trial's start does, with its admitted job, and its start with a
+    /// withheld job does not.
+    #[test]
+    fn no_notice_names_an_arm_or_a_trial_with_no_job() {
+        use crate::fixture::{JOB, World};
+        use blut_types::experiment::{
+            ArmDisposition, ArmState, TrialApproved, TrialPurpose, TrialQueued, TrialRefusal,
+            TrialRefused, TrialRole, TrialStarted, trial_id,
+        };
+        use blut_types::trust::VerdictWord;
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        let withheld = "20261224-120000-000000002";
+        w.v2_job(withheld, "research/dev", VerdictWord::Restricted);
+        let mut custodian = crate::custody::Custodian::new(Some(w.data()));
+        let jobs = w.jobs();
+        let mut admit = |id: &str| custodian.admit(&jobs, id);
+        let backing = Backing::default();
+        let mut notice = |record: ExpRecord| {
+            let value = serde_json::to_value(record).unwrap();
+            ledger_notice(&value, &mut admit, &backing)
+                .map(|notice| blut_types::cloud::gatekeeper::to_string(&notice).unwrap())
+        };
+        let (tenant, exp, arm) = ("research/dev", "lr-sweep", "ward7_holdout");
+        let trial = trial_id(exp, arm, 1);
+        for record in [
+            ExpRecord::from(TrialQueued::new(
+                tenant,
+                exp,
+                1,
+                arm,
+                1,
+                0,
+                TrialPurpose::Challenger,
+            )),
+            ExpRecord::from(TrialApproved::new(tenant, exp, 2, trial.clone(), "me")),
+            ExpRecord::from(TrialRefused::new(
+                tenant,
+                exp,
+                3,
+                trial.clone(),
+                TrialRefusal::Deadline,
+            )),
+        ] {
+            assert_eq!(notice(record.clone()), None, "{record:?}");
+        }
+        let started = |job: &str| {
+            ExpRecord::from(TrialStarted::new(
+                tenant,
+                exp,
+                4,
+                trial.clone(),
+                TrialRole::Train,
+                1,
+                job,
+            ))
+        };
+        assert_eq!(
+            notice(started(JOB)),
+            Some(format!(
+                r#"{{"tenant":"research/dev","kind":"trial_started","job":"{JOB}"}}"#
+            ))
+        );
+        assert_eq!(notice(started(withheld)), None);
+        let disposed = ArmDisposition::new(tenant, exp, 5, arm, ArmState::Rejected, "why", "me");
+        assert_eq!(
+            notice(disposed.into()).as_deref(),
+            Some(r#"{"tenant":"research/dev","kind":"arm_disposition"}"#)
+        );
     }
 
     /// The ledger of AL-S3's tests: experiment `lr-sweep` of `research/dev`,
@@ -1188,8 +1251,7 @@ mod tests {
         }
     }
 
-    const VERDICT_LEAVES: &str =
-        r#"{"tenant":"research/dev","kind":"verdict_recorded","arm":"warmup"}"#;
+    const VERDICT_LEAVES: &str = r#"{"tenant":"research/dev","kind":"verdict_recorded"}"#;
 
     /// AL-S3: a line the backing cannot read as a record this build knows
     /// may be the job of a trial behind a verdict, so it holds every verdict

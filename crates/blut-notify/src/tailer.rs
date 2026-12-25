@@ -1353,7 +1353,7 @@ mod tests {
         assert_eq!(
             rig.remote(),
             [Seen::OffBox(
-                r#"{"rule":"verdict_recorded","event":{"ledger":{"tenant":"research/dev","kind":"verdict_recorded","arm":"warmup"}}}"#
+                r#"{"rule":"verdict_recorded","event":{"ledger":{"tenant":"research/dev","kind":"verdict_recorded"}}}"#
                     .into()
             )]
         );

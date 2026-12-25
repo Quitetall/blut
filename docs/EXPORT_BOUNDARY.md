@@ -1176,7 +1176,7 @@ Every value that leaves the box has one of these types, from
 | `SidecarJob` | A job id | Only `JobCustody::of_record` (§9) |
 | `Word` | A code literal or an enum variant | `word!("…")`, or `Word::of::<L: Literal>()`: a `const`, which no run-time text can become, leaked or not |
 | `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds, and a record's name, version, kind, modality and dtype, as an admitted row recorded them (`cloud::vocab::Recorded`); configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
-| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer (`model://<name>@<alias>`), metric name, parameter key (O10), a licence's name and its source (`<record>/<source id>`) | Grammar check |
+| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer (`model://<name>@<alias>`), metric name, parameter key (O10), a licence's name and its source (`<record>/<source id>`). An engine export shows a name a user or a trainer chose (an experiment, arm, model, pointer, recipe, trial or metric) only when no spelling of a record the boundary withholds is found in it, as a word and without case (`ExportBoundary::admit_name`, `admit_experiment`; G1) | Grammar check, and the withheld spellings for a chosen name |
 | `Measure<T>` | A number of one admitted row | `Admitted<R>::measure(fn(&R) -> T)` |
 | `Agg<T>` | A count, sum, max or rank over admitted rows | `Agg::sum/count/max/rank(&[Admitted<R>], fn(&R) -> T)` |
 | `Digest` | A hash over emitted content, or an admitted row's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<R: Fingerprinted>::digest()`, the one fingerprint the row's type declares |
@@ -1252,9 +1252,12 @@ The routes and commands that export enforce them too:
   would otherwise say whether some withheld hash begins with it, and an
   operator who can start an Open launch could read prefixes of withheld
   hashes off a trace, one token at a time (§15).
-- **An object key** leaves as a parameter key (`Name<Ident>`). A key that is
-  no parameter key, or that matches what a token is withheld for, is left
-  out with its value.
+- **An object key** leaves as a parameter key (`Name<Ident>`), and only when
+  the launch judge classed it a token (its leaf at `<member>~key`, §5.2). A
+  key it found a read in, a key it classed as text, a key it did not class,
+  a key that is no parameter key, and a key that matches what a token is
+  withheld for are left out with their values (G7): the same text as a
+  value would leave as `withheld` or `text`, never as itself.
 - **Multi-word text** becomes the fixed word `text`.
 - **A read** becomes the admitted `Open<…>`. A read that is content-open but
   not name-open (D3) becomes `withheld`.
@@ -1343,7 +1346,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | CLI `dataset catalog search --cloud` | Admitted records, each with every field of its catalog entry, `clinical: false` included. Consumers and `produced_by` are admitted |
 | Web `/api/models/{name}/{alias}` | `Model{tenant, hash}` for the pointer and for each history entry |
 | Web `/api/exp*` (list, board, runs, curves, scorecard, verdicts) | See the experiment rules below |
-| Web `/api/jobs` | Admitted jobs: id, state, last loss and step |
+| Web `/api/jobs` | Admitted jobs: id, state, last loss and step, drawn from no status line marked restricted (§9; `jobs::open_progress`, G2) |
 | Web `/api/jobs/{id}/status`, `/events` (SSE) | An admitted job. Lines go out as `ExportLine` (§9). SSE admits the job again for each batch |
 | Web `POST /api/jobs/{id}/cancel` | An admitted job. Fixed text |
 | Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority: the answer waits for its verdict (its `custody:` line or its exit, at most 45 s, past the judge's 30 s deadline). A refusal is 403 with fixed text; a CLI that has not said is 202 `judging`, never `started`. No CLI output is relayed |
@@ -1354,7 +1357,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged. A JSON document anywhere in them with a key twice in one object has no one reading (the judge's parser keeps the last value, the answer's bytes hold the first too), so it refuses the answer (403). The SHA-256 the route computed of a file it answers with (a `FileVersion`'s `sha256`) is not a leaf, since no store knows a workspace file's digest (D9); it is asked of the stores alone, and refuses the answer when they withhold it for anything but being unknown (a clinical file's bytes copied into the workspace) |
 | notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate marks the breach `admitted` (§5.4), then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
-| notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`, and a line naming a job that is not admitted is held. A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. What a verdict rests on is read from the whole ledger, and only from lines that are a kind this build knows at `blut.exp-ledger/v1`: any other line (a newer shape or schema, a later kind, a torn line) holds every verdict of the experiment it names, or of every experiment when it names none; a seed whose outcome says a job ran (anything but not admitted or refused) needs a recorded job of its trial; the verdict itself must be in the ledger read. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
+| notify: experiment ledger | The experiment's tenant is open. The event kind, and a trial's job only as a `SidecarJob`; a line naming a job that is not admitted is held. No name leaves: an arm, experiment or model is a name the user chose, and the sidecar cannot ask the registry whether it spells a withheld record (G1). A trial queued, approved or refused names no job while its trial's jobs may be withheld, so it is held: beside the trials started it would count those that ran on withheld data (G3). A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. What a verdict rests on is read from the whole ledger, and only from lines that are a kind this build knows at `blut.exp-ledger/v1`: any other line (a newer shape or schema, a later kind, a torn line) holds every verdict of the experiment it names, or of every experiment when it names none; a seed whose outcome says a job ran (anything but not admitted or refused) needs a recorded job of its trial; the verdict itself must be in the ledger read. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
 | track (MLflow) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
 | metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
@@ -1362,15 +1365,21 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 The webhook ingress (`POST /events/{trigger}`, `NoTenantData`) answers a
 request it has not verified against its trigger's own key with one answer,
 401 and fixed text, whether the trigger is configured, enabled, keyed or
-classified or not, and whatever header is missing or stale; a trigger with
-no key is verified against a throwaway one. Only a verified request may
-learn its trigger's configuration is broken (500).
+classified or not, whatever header is missing or stale, and whatever its
+body is; a trigger with no key is verified against a throwaway one. At most
+256 KiB of the body is read, and a longer body is never verified. The body
+is parsed only once the signature over its raw bytes verifies, so only a
+verified request may learn that its body is no JSON object (400), or that
+its trigger's configuration is broken (500) (LG-2.5).
 
 The experiment routes use the engine's export forms (`exp::view::*_export`),
 whose types are in `blut_types::cloud::experiment`:
 
 - A trial any of whose jobs is not admitted is left out before any row,
   count or sum is drawn.
+- An arm whose name holds a withheld record's spelling is not shown (G1),
+  nor any verdict, curve or diff of it; a move to its checkpoint shows no
+  arm. A model, recipe, trial or metric name that holds one is left out.
 - A scorecard is shown only when it names its producing job, and that job
   (any role, champion-eval included) and its checkpoint are admitted. A
   scorecard with no producer is withheld.
@@ -1399,6 +1408,10 @@ Until those forms and the lineage builders are wired into blut-web, its
 `/api/exp*` and `/api/lineage/*` routes answer only the one fixed refusal
 (503), for open data too, and the export matrix holds them to reaching no
 store (`REFUSING_EXPORTS`).
+
+A node's observed usage (its CPU, memory and GPU memory) is drawn from no
+line marked restricted, nor from a `stage_step` forwarding an update marked
+so (G2); the local view reads the same sample.
 
 A queue hold is `{kind, resource Label, current, limit, unit}`. A number
 leaves only when the hold's maker stated it is this host's own
@@ -1445,6 +1458,14 @@ validation, or one that does not cover the job (it was launched, or its
 dependency tightened, since the last sweep). Local sinks still get
 them. A job held only by the validation (its record and log are Open) runs
 the sweep from the sidecar, as below. The `custody` word marker is ignored.
+
+A line of an admitted job may still say it carries restricted data: a
+`data_class` that is not a string or that reads Restricted, on the line or
+on the trainer update a `stage_step` line forwards as it was written
+(`trust::line_marked_restricted`). Such a line leaves in no form:
+`ExportLine::of` refuses it, whoever relays it (the web's status and event
+stream, blut-notify), and no number an export shows is drawn from it (a
+job's last step and loss, a node's observed usage; G2).
 
 **The sweep.** `custody::sweep` makes revocation reach the sidecars. It runs:
 
