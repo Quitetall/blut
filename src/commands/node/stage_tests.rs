@@ -926,3 +926,100 @@ async fn restricted_data_stays_here_and_an_ssh_launch_is_refused() {
         other => panic!("an ssh launch must be refused: {other:?}"),
     }
 }
+
+/// G12: a node that leaves out an argument its declaration gives a default
+/// is handed that default on its command line (`{args}`), read from the
+/// code snapshot's `blut-cookbook.toml` (or an arm's recorded declaration)
+/// as the stage starts. Cookbook lowering writes defaults into the node's
+/// args, but a hand-written plan need not, and neither source is a launch
+/// input: the default was never judged, and a job reading a clinical
+/// folder through it ran Open. The defaults the node is handed are judged
+/// before the command starts, and one not Open tightens the job.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_default_the_declaration_fills_in_is_judged_before_the_command_starts() {
+    let mut env = Env::new();
+    let dir = env.kit.folder("g12");
+    write(
+        &dir,
+        "blut-cookbook.toml",
+        r#"schema = "blut.cookbook/v0.1"
+name = "g12"
+
+[[node]]
+id = "train"
+run = ["sh", "run.sh", "{out}", "{args}"]
+[node.args]
+data = "/g12-ward/rec.edf"
+lr = 0.5
+[node.out]
+result = { kind = "g12.result", path = "." }
+"#,
+    );
+    write(&dir, "run.sh", "echo ok > \"$1/done.txt\"\n");
+    let code = take(&dir, &CodeRules::default()).unwrap().id;
+    env.install("g12", &dir, &code);
+    let args = NodeArgs::new("g12.train", &code)
+        .with_run(
+            ["sh", "run.sh", "{out}", "{args}"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .with_args(args_of(json!({ "lr": 0.5 })))
+        .with_outputs(outputs(&[(
+            "result",
+            OutputDecl::new("g12.result").with_path(Some(".".into())),
+        )]));
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    judge.restrict("/g12-ward");
+    let mut ctx = env.ctx(1);
+    let run = crate::custody::gate::testing::open_run(judge.clone(), &env.root(), "job-1");
+    ctx.custody = crate::framework::stage::LaunchCustody::recorded(run.clone());
+    assert!(run.is_open());
+    run_with(&ctx, &args, no_helper)
+        .await
+        .expect("the node runs, Restricted");
+    assert!(
+        ctx.stage_dir.join("out/done.txt").is_file(),
+        "the command ran"
+    );
+    assert!(!run.is_open(), "the default named a clinical folder");
+    let log = crate::custody::record::read_log(&env.root().join("job-1")).unwrap();
+    assert!(
+        log.iter().any(|entry| matches!(
+            entry,
+            crate::custody::LogEntry::Tightened {
+                cause: crate::custody::Cause::Node { node },
+                ..
+            } if node == "g12.train"
+        )),
+        "{log:?}"
+    );
+    assert!(
+        judge
+            .judged()
+            .iter()
+            .any(|(_, value)| value.to_string().contains("/g12-ward/rec.edf")),
+        "the default was judged"
+    );
+
+    // A stage another host sent here (a cloud worker's) runs under the
+    // class it was given, with no record here to tighten: a default not
+    // Open by this host's stores refuses it before the command starts.
+    let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+    let given = env.ctx(1);
+    assert!(given.custody.run().is_none());
+    let refused = run_with(&given, &args, no_helper)
+        .await
+        .expect_err("a default not Open here refuses the node");
+    assert!(
+        refused
+            .to_string()
+            .contains("not Open by this host's stores"),
+        "{refused}"
+    );
+    assert!(
+        !given.stage_dir.join("out/done.txt").exists(),
+        "the command did not run"
+    );
+}

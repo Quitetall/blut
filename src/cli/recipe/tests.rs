@@ -1006,6 +1006,54 @@ mod launch_custody_input_tests {
         assert!(judged(&plain, Some("lr-sweep")).is_empty());
     }
 
+    /// G11: every job of a trial is handed one scratch directory
+    /// (`BLUT_TRIAL_DIR`) that no argument names, so the judge never saw
+    /// it: a Restricted train job's features left there were read by the
+    /// trial's Open champion-eval job. A trial job's launch options name
+    /// the trial's earlier jobs, each judged as a job: one not Open makes
+    /// the launch Restricted, and an Open one is a grant, through which a
+    /// later revocation reaches it.
+    #[test]
+    fn a_trial_job_is_judged_with_the_jobs_its_scratch_was_handed_to() {
+        const EARLIER: &str = "20270101-000000-000000001";
+        let open = plan(vec![serde_json::json!({ "lr": 1 })], Vec::new());
+        let judged = |trial_jobs: Vec<String>| {
+            let judge = RuleJudge::new();
+            judge.restrict(EARLIER);
+            let launch = crate::cli::launch_options::LaunchOptions::default().with_run_facts(
+                crate::run_facts::RunFacts {
+                    experiment: Some("digits".into()),
+                    trial_id: Some("digits.conv.s3".into()),
+                    trial_jobs,
+                    ..Default::default()
+                },
+            );
+            let inputs = plan_launch_inputs(&open, None, &launch, None).unwrap();
+            let td = tempfile::tempdir().unwrap();
+            let judged = JudgedLaunch::judge_by(
+                judge,
+                "job",
+                &td.path().join("job"),
+                &crate::tenant::Tenant::default(),
+                inputs,
+                Some(&open),
+                &[],
+            );
+            match judged.verdict() {
+                Verdict::Open => Vec::new(),
+                Verdict::Restricted(reasons) => reasons
+                    .iter()
+                    .filter_map(|r| r.origin.clone())
+                    .collect::<Vec<_>>(),
+            }
+        };
+        assert_eq!(
+            judged(vec![EARLIER.to_string()]),
+            vec![Origin::LaunchOptions]
+        );
+        assert!(judged(Vec::new()).is_empty());
+    }
+
     /// E10, X22: a `.star` recipe's args may be `{}` while the nodes its
     /// code builds read a clinical path; the launch judged the recipe args
     /// only. Every argument a stage is given is judged, each node's with

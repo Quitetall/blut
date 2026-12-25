@@ -96,7 +96,7 @@ compile until it is judged.
 | `HpoChoice{dim, i}` | For each value of each choice dimension, the base args with that one choice applied (`hpo::apply_overlay`). A continuous dimension gives numbers |
 | `HpoSpace` | The raw search-space JSON |
 | `Overlay{name}` | Each launch overlay that reaches stage args (default needs, PBT base) |
-| `LaunchOptions` | `--after` jobs, project, class, deadline, control-policy args |
+| `LaunchOptions` | `--after` jobs, project, class, deadline, control-policy args; a trial job's experiment, arm and trial, and the trial's other jobs started before it (`run_facts.trial_jobs`), since every job of a trial is handed one scratch directory (`BLUT_TRIAL_DIR`) that no argument names: each is judged as a job, so one not Open makes the launch Restricted and an Open one is a grant a later revocation reaches it through. A resume of a trial job is judged with the trial's jobs as they are then |
 | `Cluster` | A k8s launch: either the named recipe compiled locally in judge mode, or the file's text, its parsed JSON and `--args` |
 | `Env{name}` | The value of each `env_pass` name of each command node, and of each name in the owner's `judged_env` list |
 | `Config{path}` | The leaves of a config file a read names (§3.3) |
@@ -595,7 +595,10 @@ says.
 **What is written.** `custody::record_launch` is the only writer of
 `custody.json`, `custody-inputs.json`, the `tenant` marker and the `custody`
 word. Before it returns, it also writes the record's rows into the lineage
-index (§5.6), so the sweep finds the job while it runs (§9).
+index (§5.6), so the sweep finds the job while it runs (§9). The `tenant`
+marker is written before those rows: a sweep that finds the job in the index
+finds its tenant too, and never revokes an Open launch for a marker not yet
+written.
 `run_record::start_run` takes the `CustodyReceipt` that `record_launch`
 returns, so no run start is recorded without a custody record. If any of
 these writes fails, the launch is refused.
@@ -656,7 +659,14 @@ the launch is Restricted, so it is refused.
     as they are now.
 
   A delta or a re-judgement that is not Open tightens the job the same way
-  (`Tightened{node}`). Each tightening (and a restricted resume) runs a
+  (`Tightened{node}`). A cookbook node (`node`, `node_gpu`) whose args
+  leave out an argument its declaration gives a default (the code
+  snapshot's `blut-cookbook.toml`, or an arm's recorded declaration) is
+  handed that default on its command line; neither source is a launch
+  input, so the stage puts the defaults it fills in through this gate before
+  its command starts. A stage another host sent here under the class it was
+  given (a cloud worker's) has no record here to tighten: a default not Open
+  by this host's stores refuses it, as its args would (§4.3). Each tightening (and a restricted resume) runs a
   quick sweep (§9), so the jobs that rest on the tightened one are re-judged
   and the sidecars hold them until they are. A node placed on an SSH host or a peer whose job
   tightened while it waited is placed again, and so stays on this machine;
@@ -685,9 +695,14 @@ the launch is Restricted, so it is refused.
   (`custody-inputs.json` and every runtime addition, §5.2) is judged again,
   with the resume's bases and with the record's, its environment values by
   name from the stage environment as it is now; a record whose inputs cannot
-  be read resumes Restricted. The resume's verdict is the stricter of these,
-  the effective custody the stricter of it and the record's, and the resumed
-  run's gates start from all of it (§4.2). A job without a v2 record stays
+  be read resumes Restricted. An environment value is recorded only as its
+  digest, so one the stage environment no longer holds with that digest
+  (unset or changed since) cannot be judged again, and the resume is
+  Restricted (`drifted`, naming the variable). The resume's verdict is the
+  stricter of these, the effective custody the stricter of it and the
+  record's, and the resumed run's gates start from all of it (§4.2): when
+  the registry moves, they judge what the job recorded with the record's
+  bases too, as the resume did. A job without a v2 record stays
   withheld (§12).
 - **Remote nodes.** `node-exec` and SSH workers receive the submitting
   job's record digest and effective custody. They refuse anything that is
@@ -703,9 +718,11 @@ the launch is Restricted, so it is refused.
   worker's bases. Anything not Open by the worker's stores is refused there
   (a mesh worker answers `stays-local`), and nothing of it runs. Cloud workers receive
   the effective custody (the job's class at dispatch) and refuse anything
-  that is not Open; carrying the record digest to them needs a field on
-  `ExecutionRequest` and `CloudJob`, so they write no `custody.remote.json`
-  yet. A worker's stage directory is not a job directory: no export reads
+  that is not Open, and a `blut cloud worker` judges the job by its own
+  stores the same way before it makes a stage directory: anything not Open
+  there fails, and nothing of it runs or is uploaded. Carrying the record
+  digest to them needs a field on `ExecutionRequest` and `CloudJob`, so they
+  write no `custody.remote.json` yet. A worker's stage directory is not a job directory: no export reads
   it, and it is removed when the stage ends.
 
 ## 5. Records

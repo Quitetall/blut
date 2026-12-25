@@ -228,6 +228,23 @@ pub(crate) fn resume_env(job_id: &str, job_dir: &Path) -> Result<Vec<(String, St
     Ok(facts.env(job_id, job_dir, attempt))
 }
 
+/// The other jobs of the trial job `job_id` (in `job_dir`) belongs to, by
+/// its `trial.json`, that the experiment ledger records as started: each was
+/// handed the scratch its resume is handed again (`BLUT_TRIAL_DIR`), so the
+/// resume is judged with them (G11). None for a job of no trial.
+pub(crate) fn resume_trial_jobs(job_id: &str, job_dir: &Path) -> Result<Vec<String>> {
+    let Some(marker) = crate::exp::marker::read_trial_marker(job_dir)? else {
+        return Ok(Vec::new());
+    };
+    let read = crate::exp::ledger::ExpLedger::at(crate::paths::exp_ledger_path()?).read()?;
+    Ok(crate::run_facts::trial_jobs(
+        &read,
+        &marker.exp,
+        &marker.trial_id,
+        job_id,
+    ))
+}
+
 /// The next resume's attempt number and run facts: the trial's, from its
 /// `trial.json`, with that attempt.
 fn resume_facts(job_dir: &Path) -> Result<(u32, RunFacts)> {

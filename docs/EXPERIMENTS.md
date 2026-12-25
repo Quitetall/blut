@@ -574,7 +574,7 @@ n-th attempt of a `plan resume`. A trial's attempt is a new job, so its number i
 | `BLUT_RUN_UID` | the run in the run ledger |
 | `BLUT_JOB_ID`, `BLUT_JOB_DIR` | the job; unchanged by a resume |
 | `BLUT_EXPERIMENT`, `BLUT_ARM`, `BLUT_SEED`, `BLUT_TRIAL` | when the run belongs to one |
-| `BLUT_TRIAL_DIR` | scratch that the trial's jobs share |
+| `BLUT_TRIAL_DIR` | scratch that the trial's jobs share; each job is judged with the trial's jobs before it, so one that is not Open makes the later ones Restricted (docs/EXPORT_BOUNDARY.md §3.1) |
 | `BLUT_SMOKE` | `1` in a preflight's smoke run, which belongs to no trial |
 
 The launch sets them from EX-launch on.
