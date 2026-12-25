@@ -996,6 +996,7 @@ impl Sandbox {
                 code_identity: crate::ssh::protocol::identity_hex(
                     crate::framework::code_identity::current_digest(),
                 ),
+                judge: crate::custody::gate::testing::RuleJudge::new(),
             },
         )
     }

@@ -24,7 +24,12 @@
 //!   sink is local unless it has a `server_url` or a `space_id`. The child's
 //!   environment never carries `TRACKIO_SPACE_ID` or `TRACKIO_SERVER_URL`
 //!   from the sidecar's, and `WANDB_MODE` is always `offline`, so a local sink
-//!   cannot be sent off-box by the environment.
+//!   cannot be sent off-box by the environment. An off-box sink keeps its
+//!   records (and W&B's offline folders, unless `dir` names another place)
+//!   under `<state>/bridge/<sink>/off-box`, apart from what the same sink
+//!   held while it was local, which had no off-box filter: a sink moved off
+//!   the box mirrors each run afresh, and `wandb sync` uploads only the
+//!   folders the off-box bridge wrote (R1.5).
 //!
 //! W&B: the run id is `blut-<root run uid>` (the job id), so a resumed attempt
 //! continues the same run; `wandb.init(project, entity, id, name, group =
@@ -117,7 +122,14 @@ pub struct BridgeSpec {
 impl BridgeSpec {
     /// The bridge spec of a `wandb` or `trackio` sink.
     pub fn of(spec: &SinkSpec, state_dir: &Path) -> Result<Self, String> {
-        let floor_dir = |name: &str| state_dir.join("bridge").join(name);
+        // What a sink held while local never meets what it sends off-box.
+        let floor_dir = |name: &str, boundary: Boundary| {
+            let dir = state_dir.join("bridge").join(name);
+            match boundary {
+                Boundary::Local => dir,
+                Boundary::OffBox => dir.join("off-box"),
+            }
+        };
         match spec {
             SinkSpec::Wandb {
                 name,
@@ -129,7 +141,12 @@ impl BridgeSpec {
                 api_key,
                 timeout_secs,
             } => {
-                let floor_dir = floor_dir(name);
+                let boundary = if *sync == WandbSync::OnFinish {
+                    Boundary::OffBox
+                } else {
+                    Boundary::Local
+                };
+                let floor_dir = floor_dir(name, boundary);
                 let dir = dir.clone().unwrap_or_else(|| floor_dir.clone());
                 let dir_text = dir.to_string_lossy().into_owned();
                 Ok(Self {
@@ -155,11 +172,7 @@ impl BridgeSpec {
                         .map(|k| ("WANDB_API_KEY".to_string(), k.clone()))
                         .collect(),
                     floor_dir,
-                    boundary: if *sync == WandbSync::OnFinish {
-                        Boundary::OffBox
-                    } else {
-                        Boundary::Local
-                    },
+                    boundary,
                     timeout: Duration::from_secs(*timeout_secs),
                 })
             }
@@ -182,6 +195,11 @@ impl BridgeSpec {
                 if let Some(t) = token {
                     secrets.push(("HF_TOKEN".to_string(), t.clone()));
                 }
+                let boundary = if server_url.is_some() || space_id.is_some() {
+                    Boundary::OffBox
+                } else {
+                    Boundary::Local
+                };
                 if let Some(t) = write_token {
                     secrets.push(("BLUT_TRACKIO_WRITE_TOKEN".to_string(), t.clone()));
                 }
@@ -196,12 +214,8 @@ impl BridgeSpec {
                     }),
                     env,
                     secrets,
-                    floor_dir: floor_dir(name),
-                    boundary: if server_url.is_some() || space_id.is_some() {
-                        Boundary::OffBox
-                    } else {
-                        Boundary::Local
-                    },
+                    floor_dir: floor_dir(name, boundary),
+                    boundary,
                     timeout: Duration::from_secs(*timeout_secs),
                 })
             }

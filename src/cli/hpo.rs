@@ -33,6 +33,7 @@ fn hpo_inputs(
         plan,
         Some(marker),
         &super::launch_options::LaunchOptions::default(),
+        None,
     )?;
     let overlays: Vec<_> = trials.iter().map(|trial| trial.overlay.clone()).collect();
     inputs.add_hpo(base, space, &overlays)?;

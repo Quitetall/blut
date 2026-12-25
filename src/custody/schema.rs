@@ -10,7 +10,11 @@
 //!   and the triggers that bump a store's restriction epoch and write a
 //!   change row on every insert, update and delete of a table the
 //!   predicate reads, whoever writes it. [`restriction_epoch`] is unknown
-//!   (`None`) while any of them is missing.
+//!   (`None`) while any of them is missing. Each store also holds the
+//!   generation nonce its custody tables were created with
+//!   ([`store_generation`]), and [`change_history`] digests its change rows
+//!   up to an epoch: a store replaced in place, or restored from a backup,
+//!   shows in one or the other (§5.7).
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
@@ -188,13 +192,18 @@ pub(crate) fn leave_pending(conn: &Connection, job: &str, effective: VerdictWord
     .map_err(|e| TrainError::other(format!("leave {job} pending: {e}")))
 }
 
-/// The epoch and change tables every registry store carries.
+/// The epoch, generation and change tables every registry store carries.
 const EPOCH: &str = "
 CREATE TABLE IF NOT EXISTS blut_restriction_epoch (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     epoch INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO blut_restriction_epoch (id, epoch) VALUES (1, 0);
+CREATE TABLE IF NOT EXISTS blut_store_generation (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    nonce TEXT NOT NULL
+);
+INSERT OR IGNORE INTO blut_store_generation (id, nonce) VALUES (1, lower(hex(randomblob(16))));
 CREATE TABLE IF NOT EXISTS blut_registry_changes (
     epoch  INTEGER NOT NULL,
     tbl    TEXT NOT NULL,
@@ -388,6 +397,64 @@ pub fn restriction_epoch(conn: &Connection, store: Store) -> Result<Option<u64>>
         .optional()
         .map_err(|e| TrainError::other(format!("read restriction epoch: {e}")))?;
     Ok(epoch.and_then(|epoch| u64::try_from(epoch).ok()))
+}
+
+/// The generation nonce the store's custody tables were created with:
+/// another file in its place, even one at a later epoch, has another.
+/// `None` for a store an older binary installed.
+pub fn store_generation(conn: &Connection) -> Result<Option<String>> {
+    let fail = |e: rusqlite::Error| TrainError::other(format!("read store generation: {e}"));
+    let present = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blut_store_generation'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(fail)?
+        .is_some();
+    if !present {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT nonce FROM blut_store_generation WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(fail)
+}
+
+/// A digest of the store's change rows up to `epoch`, in a fixed order:
+/// equal only while the store holds the history a validation at `epoch`
+/// covered. A store restored from a backup of itself, then written to
+/// until its epoch is back, holds another.
+pub fn change_history(conn: &Connection, epoch: u64) -> Result<String> {
+    use sha2::Digest as _;
+    let fail = |e: rusqlite::Error| TrainError::other(format!("read registry changes: {e}"));
+    let through = i64::try_from(epoch).map_err(|_| TrainError::other("epoch out of range"))?;
+    let mut statement = conn
+        .prepare(
+            "SELECT epoch, tbl, row, sha256, path, name FROM blut_registry_changes \
+             WHERE epoch <= ?1 ORDER BY epoch, tbl, row, sha256, path, name",
+        )
+        .map_err(fail)?;
+    let mut rows = statement.query(params![through]).map_err(fail)?;
+    let mut digest = sha2::Sha256::new();
+    while let Some(row) = rows.next().map_err(fail)? {
+        digest.update(row.get::<_, i64>(0).map_err(fail)?.to_le_bytes());
+        for column in 1..6 {
+            match row.get::<_, Option<String>>(column).map_err(fail)? {
+                None => digest.update([0u8]),
+                Some(text) => {
+                    digest.update([1u8]);
+                    digest.update((text.len() as u64).to_le_bytes());
+                    digest.update(text.as_bytes());
+                }
+            }
+        }
+    }
+    Ok(faster_hex::hex_string(&digest.finalize()))
 }
 
 /// One change row: what a watched table's write touched.

@@ -300,6 +300,7 @@ impl ExportBoundary<'_> {
                     ));
                 }
                 self.tenant_rule(job, Some(&record.tenant), run.as_ref(), &mut out)?;
+                self.env_rule(dir, record, &mut out);
                 out.extend(self.revalidate(job, &record.grants, &record.reads)?);
                 match crate::custody::sweep::runtime_reads(dir) {
                     Ok(reads) => out.extend(self.runtime_reads_fail(job, &reads)?),
@@ -820,6 +821,59 @@ impl ExportBoundary<'_> {
         dirs.sort();
         self.memo.borrow_mut().job_dirs = Some(dirs.clone());
         Ok(dirs)
+    }
+
+    /// §6.2 item 7: each variable of the launch's stage environment
+    /// (`base.env_names`) now on the owner's `judged_env` list had its value
+    /// judged, at launch or by a runtime gate. A stage may read one it was
+    /// not handed by name, and only its digest is kept, so a value never
+    /// judged cannot be judged now.
+    fn env_rule(&self, dir: &Path, record: &CustodyRecordV2, out: &mut Vec<Withholding>) {
+        let held: Vec<&String> = record
+            .base
+            .env_names
+            .iter()
+            .filter(|name| self.registry.judged_env.contains(*name))
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        let judged = crate::custody::record::read_inputs(dir, record).and_then(|inputs| {
+            let runtime = crate::custody::record::read_runtime_inputs(dir)?;
+            Ok(inputs
+                .inputs
+                .into_iter()
+                .chain(runtime.into_iter().flat_map(|(_, _, file)| file.inputs))
+                .filter_map(|entry| match entry.origin {
+                    crate::custody::Origin::Env { name } => Some(name),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<String>>())
+        });
+        let judged = match judged {
+            Ok(judged) => judged,
+            Err(error) => {
+                tracing::debug!("custody inputs of {}: {error}", record.job_id);
+                out.push(why(
+                    ReasonCode::Store,
+                    "/base/env_names",
+                    "its custody inputs cannot be read to tell which variables it judged",
+                ));
+                return;
+            }
+        };
+        for name in held {
+            if !judged.contains(name) {
+                out.push(why(
+                    ReasonCode::Unjudgeable,
+                    "/base/env_names",
+                    format!(
+                        "its stage environment held {name}, which the owner now judges, and its \
+                         launch never judged its value"
+                    ),
+                ));
+            }
+        }
     }
 
     /// §6.2 item 6 (J6): every edge input the run recorded is content-open,

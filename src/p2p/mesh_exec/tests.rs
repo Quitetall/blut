@@ -18,6 +18,7 @@ use super::wire::{
     RefusalCode, StageDispatch, StageRefusal, StageReply, StageRequest, open_stage_stream,
     read_msg, write_msg,
 };
+use crate::custody::gate::testing::RuleJudge;
 use crate::error::TrainError;
 use crate::framework::artifact::{Artifact, ArtifactContentId, ContentHash, InvocationKey};
 use crate::framework::artifact_store::{ArtifactRole, capture};
@@ -155,6 +156,16 @@ async fn worker(code: &CodeIdentity, accept: &KeyPair) -> Worker {
 /// A worker whose registry holds `accept` at `trust` (a cluster member
 /// at `Registered` sees its full advert).
 async fn worker_with(code: &CodeIdentity, accept: &KeyPair, trust: Option<TrustLevel>) -> Worker {
+    worker_judged_by(code, accept, trust, RuleJudge::new()).await
+}
+
+/// [`worker_with`], judging the work it gets by `judge`.
+async fn worker_judged_by(
+    code: &CodeIdentity,
+    accept: &KeyPair,
+    trust: Option<TrustLevel>,
+    judge: Arc<RuleJudge>,
+) -> Worker {
     let dir = tempfile::tempdir().unwrap();
     let key = Arc::new(KeyPair::generate());
     let mut peers = PeerRegistry::load(&dir.path().join("peers.json")).unwrap();
@@ -192,7 +203,8 @@ async fn worker_with(code: &CodeIdentity, accept: &KeyPair, trust: Option<TrustL
             dir.path().join("work"),
         )
         .accept_from(accept.verifying)
-        .with_code_identity(code.clone()),
+        .with_code_identity(code.clone())
+        .with_judge(judge),
     ));
     let addr = node.local_addr().unwrap();
     Worker {
@@ -1082,6 +1094,57 @@ async fn a_worker_refuses_unknown_local_only_unaccepted_and_forged_work() {
     assert_eq!(
         refusal(raw_run(&stranger, &w, &theirs).await).code,
         RefusalCode::NotAccepted
+    );
+}
+
+/// R1.2: a worker checked only the data class the coordinator declared;
+/// nothing judged what the work names against this host's own stores, so
+/// a path open on the coordinator that is restricted here was read and
+/// its output sent back. The worker judges it, and refuses it unless Open.
+#[tokio::test]
+async fn a_worker_judges_the_work_against_its_own_stores() {
+    let code = identity("1");
+    let sub_key = Arc::new(KeyPair::generate());
+    let judge = RuleJudge::new();
+    judge.restrict("/r12-ward");
+    let w = worker_judged_by(&code, &sub_key, None, judge.clone()).await;
+    let s = submitter(sub_key.clone(), &[&w]).await;
+    let restricted = sign_dispatch(
+        &sub_key,
+        &code,
+        manifest(
+            &s,
+            SMOKE_STAGE,
+            serde_json::json!({ "data": "/r12-ward/rec.edf" }),
+        ),
+    );
+    let refused = refusal(raw_run(&s, &w, &restricted).await);
+    assert_eq!(refused.code, RefusalCode::StaysLocal, "{refused:?}");
+    assert!(
+        refused.message.contains("this worker's own stores"),
+        "{}",
+        refused.message
+    );
+    // Work that names nothing restricted here gets past the judge (and
+    // fails later, on the input it does not have).
+    let open = sign_dispatch(
+        &sub_key,
+        &code,
+        manifest(&s, SMOKE_STAGE, serde_json::json!({})),
+    );
+    assert!(!matches!(
+        raw_run(&s, &w, &open).await,
+        StageReply::Refused(StageRefusal {
+            code: RefusalCode::StaysLocal,
+            ..
+        })
+    ));
+    assert!(
+        judge
+            .judged()
+            .iter()
+            .any(|(origin, _)| matches!(origin, crate::custody::Origin::Node { .. })),
+        "the work was judged here"
     );
 }
 

@@ -200,6 +200,23 @@ impl Sandbox {
         assert_eq!(jobs.len(), 1, "{jobs:?}");
         jobs.into_iter().next().unwrap()
     }
+
+    /// Run `f` with the state variables pointing at `side`'s directories,
+    /// then at the submitter's again.
+    fn on_side<T>(&self, side: &str, f: impl FnOnce() -> T) -> T {
+        let point = |side: &str| {
+            let root = self.side(side);
+            for var in STATE_VARS {
+                // SAFETY: TEST_LOCK, held by the sandbox, serializes every
+                // env mutation in this binary.
+                unsafe { std::env::set_var(var, root.join(var.to_ascii_lowercase())) };
+            }
+        };
+        point(side);
+        let out = f();
+        point("local");
+        out
+    }
 }
 
 impl Drop for Sandbox {
@@ -270,6 +287,12 @@ async fn a_node_launched_on_an_ssh_host_runs_there_and_reports_its_host() {
         sandbox.path(),
         &[file.parent().unwrap(), support::custody::checkout()],
     );
+    // The remote host judges the node by its own stores (R1.2,
+    // docs/EXPORT_BOUNDARY.md §4.3): the work directory its command writes
+    // in is declared open there too.
+    sandbox.on_side("remote", || {
+        support::custody::declare_open_roots(sandbox.path(), &[file.parent().unwrap()]);
+    });
     let result = run_file(&file, &[]).await;
     let job = sandbox.job();
     assert!(

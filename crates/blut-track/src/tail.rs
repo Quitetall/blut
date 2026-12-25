@@ -289,7 +289,8 @@ impl Poller {
         );
         if off_box
             && !custody.allows_off_box()
-            && !crate::sinks::custody::validation_fresh(&self.paths.data_dir)
+            && (custody.awaits_sweep()
+                || !crate::sinks::custody::validation_fresh(&self.paths.data_dir))
         {
             self.sweeper.run(Instant::now());
         }
@@ -322,6 +323,22 @@ impl Poller {
             return Err(Abort::Refused);
         }
         state.entry(root, sink_name).refused = None;
+        // An entry written on the other side of the boundary is started
+        // again: the bridge's records for this side are another set, and a
+        // run mirrored locally had no off-box filter.
+        let entry = state.entry(root, sink_name);
+        if entry.off_box != Some(off_box) {
+            if entry.off_box.is_some() || entry.external_id.is_some() {
+                *entry = crate::state::Entry {
+                    root_run_uid: root.to_string(),
+                    sink: sink_name.to_string(),
+                    ..crate::state::Entry::default()
+                };
+                self.known.remove(&k);
+            }
+            entry.off_box = Some(off_box);
+            state.save(&self.state_dir).map_err(Abort::Error)?;
+        }
         let tenant = canonical_tenant(&run.tenant);
         let sink = self
             .sinks

@@ -104,12 +104,14 @@ enum Reach {
 
 /// From which line of one file off-box sinks are owed what follows.
 ///
-/// A line held from an off-box sink while the sweep's validation is stale
-/// may be held only for that, which `of_record` does not say. So it is not
+/// A line held from an off-box sink while the sweep's validation is stale,
+/// or while its job awaits a sweep (`RecordCustody::awaits_sweep`: one
+/// launched since the last sweep), may be held only for that. So it is not
 /// dropped: off-box sinks are owed it and every later line of its file, in
 /// order, until a poll finds the validation fresh. That poll reads them
-/// again for off-box sinks only, and judges each one anew; a line held
-/// under a fresh validation is held for good.
+/// again for off-box sinks only, and judges each one anew (a job still
+/// awaiting a sweep owes them again); a line held under a fresh validation
+/// that covers its job is held for good.
 struct Owing {
     /// The start of the first owed line; `None` while nothing is owed.
     from: Option<u64>,
@@ -139,13 +141,15 @@ impl Owing {
     }
 
     /// The line at `start` was `held` from an off-box sink: while the
-    /// validation is stale, off-box sinks are owed it and what follows.
-    fn held(&mut self, held: bool, start: u64, custodian: &Custodian) {
+    /// validation is stale, or its job `awaits` a sweep, off-box sinks are
+    /// owed it and what follows.
+    fn held(&mut self, held: bool, start: u64, awaits: bool, custodian: &Custodian) {
         if held
             && self.from.is_none()
-            && *self
-                .stale
-                .get_or_insert_with(|| !custodian.validation_fresh())
+            && (awaits
+                || *self
+                    .stale
+                    .get_or_insert_with(|| !custodian.validation_fresh()))
         {
             self.from = Some(start);
         }
@@ -394,7 +398,7 @@ impl Notifier {
                         reach,
                         &mut report,
                     )?;
-                    owing.held(held, line.start, &self.custodian);
+                    owing.held(held, line.start, custody.awaits_sweep(), &self.custodian);
                 }
                 owing.settle(&lines.key, &mut self.cursors);
             }
@@ -435,7 +439,7 @@ impl Notifier {
                     reach,
                     &mut report,
                 )?;
-                owing.held(held, line.start, &self.custodian);
+                owing.held(held, line.start, false, &self.custodian);
             }
             owing.settle(&lines.key, &mut self.cursors);
         }
@@ -495,7 +499,7 @@ impl Notifier {
                     reach,
                     &mut report,
                 )?;
-                owing.held(held, line.start, &self.custodian);
+                owing.held(held, line.start, false, &self.custodian);
             }
             owing.settle(&lines.key, &mut self.cursors);
         }
@@ -1214,6 +1218,36 @@ mod tests {
         rig.poll(&w);
         assert_eq!(rig.remote(), [sent(1), sent(2), sent(3)]);
         assert_eq!(rig.local().len(), 1);
+    }
+
+    /// A line of a job no sweep covered yet (launched since the last one) is
+    /// held from off-box sinks under a fresh validation, and only for that:
+    /// it is owed to them, not dropped, and leaves once a sweep covers the
+    /// job (R1.9).
+    #[test]
+    fn a_line_of_a_job_no_sweep_covered_is_owed_until_one_does() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        w.uncover(JOB);
+        let status = w.job(JOB).join("status.jsonl");
+        append(&status, r#"{"kind":"stage_failed","node_idx":1}"#);
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        assert_eq!(rig.poll(&w).custody_refused, 1);
+        assert!(rig.remote().is_empty());
+        assert_eq!(rig.local().len(), 1);
+        // Still not covered: still owed, and local sinks do not get it again.
+        rig.poll(&w);
+        assert!(rig.remote().is_empty());
+        assert_eq!(rig.local().len(), 1);
+        w.cover(JOB);
+        rig.poll(&w);
+        assert_eq!(
+            rig.remote(),
+            [Seen::OffBox(format!(
+                r#"{{"rule":"failed","event":{{"status":{{"job":"{JOB}","kind":"stage_failed","node":1}}}}}}"#
+            ))]
+        );
+        assert_eq!(rig.local().len(), 1, "local sinks had it already");
     }
 
     /// The tailer finds what a verdict rests on in the whole ledger: a

@@ -2542,7 +2542,10 @@ pipe or does not answer within `timeout_secs` is killed and started again, and
 the request is tried once more. An error reply names the operation and an
 exception's class, never a request value or an exception message.
 
-**Records.** The bridge keeps one record per run in `<state>/bridge/<sink>/`:
+**Records.** The bridge keeps one record per run in `<state>/bridge/<sink>/`
+(`<state>/bridge/<sink>/off-box/` while the sink is off-box, so nothing the
+sink held while local, which had no off-box filter, reaches it once it moves
+off the box; the sidecar then mirrors each run afresh, through the filter):
 how it was opened, the `blut.seq` of the last whole line sent, the latest step
 per key, the last `seq` logged per key and the param keys. It is rewritten
 after each library `log` call and before each reply. `floor` answers from it,
@@ -2568,8 +2571,9 @@ values go to `run.summary`. Closing sets `summary["blut/outcome"]` and calls
 `finish(exit_code = 0 or 1)`. The sink is local; with `sync = "on-finish"` the
 bridge runs `python -m wandb sync <run folders>` after each `finish`, and the
 sink is off-box. Each process that opens a run writes its own
-`offline-run-<time>-<id>` folder, so `on-finish` syncs every folder of that
-run (and only those).
+`offline-run-<time>-<id>` folder, and the bridge records it in the run's
+record, so `on-finish` syncs every folder the off-box bridge wrote for that
+run (and only those: not a folder the same sink wrote while it was local).
 
 **Trackio.** `trackio.init(project, name = root run uid, group, config,
 resume = "allow")`, deferred to the first metric value so that params are in

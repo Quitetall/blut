@@ -56,6 +56,9 @@ pub struct MeshStageWorker {
     running: AtomicU32,
     memory_gib: u32,
     admission: WorkerAdmission,
+    /// The judge of this host's own stores; `None` asks
+    /// [`launch_judge`](crate::custody::gate::launch_judge) at each stage.
+    judge: Option<Arc<dyn crate::custody::gate::LaunchJudge>>,
 }
 
 impl MeshStageWorker {
@@ -92,7 +95,15 @@ impl MeshStageWorker {
             .map(|admission| admission.snapshot().mem_total_gb.max(0.0) as u32)
             .unwrap_or(0),
             admission: WorkerAdmission::new(),
+            judge: None,
         }
+    }
+
+    /// Judge each stage's work by `judge` instead of the judge of this
+    /// host's stores (tests).
+    pub fn with_judge(mut self, judge: Arc<dyn crate::custody::gate::LaunchJudge>) -> Self {
+        self.judge = Some(judge);
+        self
     }
 
     /// Run stages for the submitter holding `key`.
@@ -367,6 +378,53 @@ impl MeshStageWorker {
             }
         };
         let manifest = dispatch.manifest;
+        // The coordinator judged the work by its own stores. What it names
+        // is judged by this host's (docs/EXPORT_BOUNDARY.md §4.3, §14): a
+        // path open there may name what is restricted here, and restricted
+        // data never leaves the host that holds it.
+        let verdict = {
+            let judge = self
+                .judge
+                .clone()
+                .unwrap_or_else(crate::custody::gate::launch_judge);
+            let stage_name = manifest.stage_name.clone();
+            let args = manifest.args.clone();
+            let scope = crate::custody::JobScope {
+                job_id: manifest.task_id.clone(),
+                job_dir: self.work_root.join(&manifest.task_id),
+            };
+            tokio::task::spawn_blocking(move || {
+                crate::custody::gate::judge_remote_node(
+                    &*judge,
+                    &stage_name,
+                    &args,
+                    &crate::tenant::Tenant::default(),
+                    &scope,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                crate::custody::Verdict::Restricted(vec![crate::custody::Reason {
+                    code: crate::custody::ReasonCode::Unjudgeable,
+                    origin: None,
+                    pointer: String::new(),
+                }])
+            })
+        };
+        if verdict != crate::custody::Verdict::Open {
+            let refusal = refuse(StageRefusal::new(
+                RefusalCode::StaysLocal,
+                format!(
+                    "stage '{}' is not Open by this worker's own stores ({}), and restricted \
+                     data never leaves the host that holds it",
+                    manifest.stage_name,
+                    verdict.stderr_line(&manifest.task_id)
+                ),
+            ));
+            let _ = write_msg(&mut send, &StageReply::Refused(refusal)).await;
+            let _ = send.finish();
+            return None;
+        }
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             let refusal = refuse(StageRefusal::new(
                 RefusalCode::Busy,

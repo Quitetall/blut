@@ -15,6 +15,8 @@ use crate::custody::{
 };
 use crate::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, RunRow};
 
+mod repair;
+
 /// A 64-hex hash of `c` repeated.
 fn h(c: char) -> String {
     c.to_string().repeat(64)

@@ -4,14 +4,15 @@
 //! on any scalar or string leaf that is not inside a class.
 //!
 //! `#[derive(Classified)]` checks types at compile time; the Gatekeeper
-//! checks values at run time, in tests and debug builds, so a hand-written
+//! checks values at run time, in every build, so a hand-written
 //! `Serialize` impl that writes a naked string is caught too. What it lets
 //! through outside a class carries no data: structure (sequences, maps,
 //! structs), field names (code), enum variant names (code literals), `null`
 //! and unit. A map key is a leaf like any other.
 //!
 //! The emitters ([`to_string`], [`to_string_pretty`], [`to_value`]) check
-//! every value in debug builds before they serialize it.
+//! every value before they serialize it, release builds included: a check
+//! that only a debug build ran let a release build emit what it refuses.
 
 use serde::ser::{self, Serialize};
 
@@ -58,7 +59,7 @@ pub fn check<T: Serialize + ?Sized>(value: &T) -> Result<(), NakedLeaf> {
 /// Why an emitter refused.
 #[derive(Debug)]
 pub enum EmitError {
-    /// The Gatekeeper found a naked leaf (debug builds).
+    /// The Gatekeeper found a naked leaf.
     Naked(NakedLeaf),
     /// serde_json failed.
     Json(serde_json::Error),
@@ -76,25 +77,22 @@ impl std::fmt::Display for EmitError {
 impl std::error::Error for EmitError {}
 
 fn gate<T: Classified + ?Sized>(value: &T) -> Result<(), EmitError> {
-    if cfg!(debug_assertions) {
-        check(value).map_err(EmitError::Naked)?;
-    }
-    Ok(())
+    check(value).map_err(EmitError::Naked)
 }
 
-/// The JSON of `value`, checked by the Gatekeeper in debug builds.
+/// The JSON of `value`, checked by the Gatekeeper.
 pub fn to_string<T: Classified + ?Sized>(value: &T) -> Result<String, EmitError> {
     gate(value)?;
     serde_json::to_string(value).map_err(EmitError::Json)
 }
 
-/// The pretty JSON of `value`, checked by the Gatekeeper in debug builds.
+/// The pretty JSON of `value`, checked by the Gatekeeper.
 pub fn to_string_pretty<T: Classified + ?Sized>(value: &T) -> Result<String, EmitError> {
     gate(value)?;
     serde_json::to_string_pretty(value).map_err(EmitError::Json)
 }
 
-/// `value` as a JSON value, checked by the Gatekeeper in debug builds.
+/// `value` as a JSON value, checked by the Gatekeeper.
 pub fn to_value<T: Classified + ?Sized>(value: &T) -> Result<serde_json::Value, EmitError> {
     gate(value)?;
     serde_json::to_value(value).map_err(EmitError::Json)

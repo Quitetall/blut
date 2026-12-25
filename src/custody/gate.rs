@@ -53,10 +53,18 @@ pub trait LaunchJudge: Send + Sync + std::fmt::Debug {
     /// values are judged as sources.
     fn judged_env(&self) -> Result<Vec<String>>;
 
-    /// The dataset registry's restriction epoch now; 0 when unknown. Read
-    /// it before judging: a record names the epoch its judgement saw at
-    /// most.
+    /// The restriction epoch of the stores the judge reads now: the sum of
+    /// the dataset registry's and the model registry's, so a write to
+    /// either moves it; each counts 0 when unknown. Read it before judging:
+    /// a record names the epoch its judgement saw at most.
     fn restriction_epoch(&self) -> u64;
+
+    /// A runtime gate tightened job `job` (§4.2, §9): what rests on it is
+    /// re-judged, and the sidecars hold until it has been. Nothing by
+    /// default: a test's judge reads no stores.
+    fn tightened(&self, job: &str) {
+        let _ = job;
+    }
 }
 
 /// The judge over this host's stores, read-only.
@@ -131,14 +139,28 @@ impl LaunchJudge for StoreJudge {
     }
 
     fn restriction_epoch(&self) -> u64 {
-        self.registry()
+        let registry = self
+            .registry()
             .ok()
             .flatten()
             .and_then(|conn| {
                 super::schema::restriction_epoch(&conn, super::schema::Store::Registry).ok()
             })
             .flatten()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let models = crate::model_registry::open_read_only(&self.stores.models)
+            .ok()
+            .flatten()
+            .and_then(|conn| {
+                super::schema::restriction_epoch(&conn, super::schema::Store::Models).ok()
+            })
+            .flatten()
+            .unwrap_or(0);
+        registry.saturating_add(models)
+    }
+
+    fn tightened(&self, job: &str) {
+        super::sweep::after_tightening(&self.stores, job);
     }
 }
 
@@ -294,6 +316,50 @@ fn add_env(
     }
     inputs.add_env(names, |name| env.get(name).cloned());
     listed.map(|_| ())
+}
+
+/// Judge a node another host asked this one to run (§4.3, §14) by this
+/// host's stores and filesystem: its `args` (origin [`Origin::Node`],
+/// `node` its stage), and the values of this host's stage environment it
+/// is handed by name (its `env_pass` names and this host's `judged_env`
+/// list), resolved against this host's bases in `scope`. The origin judged
+/// it by its own stores; a path or a variable open there may name what is
+/// restricted here. A `judged_env` list that cannot be read makes it
+/// Restricted (`store`).
+pub fn judge_remote_node(
+    judge: &dyn LaunchJudge,
+    node: &str,
+    args: &serde_json::Value,
+    tenant: &Tenant,
+    scope: &JobScope,
+) -> Verdict {
+    let env = stage_env(&[]);
+    let base = launch_base(None, &env);
+    let mut inputs = LaunchInputs::default();
+    inputs.push(
+        Origin::Node {
+            id: node.to_string(),
+        },
+        args.clone(),
+    );
+    let listed = add_env(&mut inputs, node_env_pass(args), judge, &env);
+    let judgement = judge.judge(
+        &JudgeBase {
+            launch: &base,
+            env: &env,
+            scope,
+            bounds: Bounds::DEFAULT,
+        },
+        &inputs,
+        tenant,
+    );
+    match listed {
+        Ok(()) => judgement.verdict,
+        Err(error) => {
+            tracing::warn!("custody: this host's judged_env list cannot be read: {error}");
+            with_reason(&judgement.verdict, ReasonCode::Store)
+        }
+    }
 }
 
 /// The `env_pass` names of a node's `args`: a command node is handed their
@@ -847,6 +913,9 @@ impl RunCustody {
                      Nothing ran"
                 ))
             })?;
+            if entry.tightens() {
+                judge.tightened(job_id);
+            }
             (verdict, recorded)
         } else {
             // No record to judge against (legacy, §12): withheld, and
@@ -1007,6 +1076,7 @@ impl RunCustody {
         tracing::warn!(
             "custody: job {job_id} tightened to restricted; nothing more of it leaves this machine"
         );
+        self.judge.tightened(job_id);
         Ok(())
     }
 
@@ -1488,6 +1558,7 @@ pub(crate) mod testing {
     #[derive(Debug)]
     pub(crate) struct RuleJudge {
         restricted: Mutex<Vec<String>>,
+        judged_env: Mutex<Vec<String>>,
         seen: Mutex<Vec<LaunchInputs>>,
         envs: Mutex<Vec<BTreeMap<String, String>>>,
         epoch: AtomicU64,
@@ -1499,6 +1570,7 @@ pub(crate) mod testing {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 restricted: Mutex::default(),
+                judged_env: Mutex::default(),
                 seen: Mutex::default(),
                 envs: Mutex::default(),
                 epoch: AtomicU64::new(1),
@@ -1517,6 +1589,11 @@ pub(crate) mod testing {
         /// whose canonical form does, Restricted from now on.
         pub(crate) fn restrict(&self, prefix: impl Into<String>) {
             self.restricted.lock().unwrap().push(prefix.into());
+        }
+
+        /// Put `name` on the owner's `judged_env` list.
+        pub(crate) fn judge_env(&self, name: impl Into<String>) {
+            self.judged_env.lock().unwrap().push(name.into());
         }
 
         /// A registry change: the restriction epoch moves on.
@@ -1620,7 +1697,7 @@ pub(crate) mod testing {
         }
 
         fn judged_env(&self) -> Result<Vec<String>> {
-            Ok(Vec::new())
+            Ok(self.judged_env.lock().unwrap().clone())
         }
 
         fn restriction_epoch(&self) -> u64 {

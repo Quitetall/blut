@@ -304,7 +304,9 @@ impl LaunchOptions {
     /// What of these options a stage or the queue is handed, which the
     /// launch's custody judges (docs/EXPORT_BOUNDARY.md §3.1,
     /// `LaunchOptions`): the ticket's project, supersede key and `--after`
-    /// jobs, the class, the pools and the deadline. Null when none is set.
+    /// jobs, the class, the pools, the deadline, and the experiment, arm
+    /// and trial its run facts name (the ledgers and exports carry them).
+    /// Null when none is set.
     pub(crate) fn judged(&self) -> serde_json::Value {
         let mut judged = serde_json::Map::new();
         if let Ok(meta) = serde_json::to_value(&self.ticket_meta)
@@ -323,6 +325,21 @@ impl LaunchOptions {
                 "deadline_secs".into(),
                 serde_json::json!(deadline.as_secs()),
             );
+        }
+        if let Some(facts) = &self.run_facts {
+            let mut named = serde_json::Map::new();
+            for (key, value) in [
+                ("experiment", &facts.experiment),
+                ("arm", &facts.arm),
+                ("trial_id", &facts.trial_id),
+            ] {
+                if let Some(value) = value {
+                    named.insert(key.into(), serde_json::json!(value));
+                }
+            }
+            if !named.is_empty() {
+                judged.insert("run_facts".into(), serde_json::Value::Object(named));
+            }
         }
         if judged.is_empty() {
             serde_json::Value::Null

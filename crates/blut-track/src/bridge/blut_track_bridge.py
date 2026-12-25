@@ -296,7 +296,7 @@ class Bridge:
         record["closed"] = True
         self.records.save(external_id, record)
         if self.kind == "wandb" and self.settings.get("sync") == "on-finish":
-            self._wandb_sync(run_dir, external_id)
+            self._wandb_sync(run_dir, record)
         return {}
 
     def close_all(self):
@@ -376,7 +376,23 @@ class Bridge:
         except Exception as exc:  # noqa: BLE001 - never echo its message
             raise BridgeError("%s.init failed: %s" % (self.kind, type(exc).__name__)) from None
         self.runs[external_id] = handle
+        if self.kind == "wandb":
+            self._own_folder(external_id, record, handle)
         return handle
+
+    def _own_folder(self, external_id, record, handle):
+        """Record the offline folder this init wrote in the run's record: the
+        folders a sync may upload are the ones this bridge's records name, so
+        a folder another bridge wrote (the same sink while it was local) never
+        leaves."""
+        files = getattr(handle, "dir", None)
+        if not isinstance(files, str) or not files:
+            return
+        folder = os.path.basename(os.path.dirname(files.rstrip("/")))
+        folders = record.setdefault("folders", [])
+        if folder and folder not in folders:
+            folders.append(folder)
+            self.records.save(external_id, record)
 
     def _call(self, what, fn, *args, **kwargs):
         try:
@@ -431,17 +447,20 @@ class Bridge:
             self._call("finish", finish)
         return run_dir
 
-    def _wandb_sync(self, run_dir, external_id):
-        """Upload every offline folder of the run: each process that opened it
-        (a restarted bridge, a new sidecar, a resumed attempt) wrote its own
-        ``offline-run-<time>-<id>`` folder. ``wandb sync`` skips the ones it
-        already uploaded."""
+    def _wandb_sync(self, run_dir, record):
+        """Upload every offline folder this bridge's record names for the
+        run: each process that opened it (a restarted bridge, a new sidecar,
+        a resumed attempt) wrote its own ``offline-run-<time>-<id>`` folder,
+        and recorded it. A folder of the same id the record does not name
+        (the same sink's, while it was local) is never uploaded. ``wandb
+        sync`` skips the ones it already uploaded."""
         if not run_dir or not os.path.isdir(run_dir):
             raise BridgeError("wandb sync: the offline run directory is missing")
         base = os.path.dirname(run_dir)
-        own = re.compile(r"^offline-run-[0-9]{8}_[0-9]{6}-" + re.escape(external_id) + r"(-[0-9]+)?$")
         folders = sorted(
-            os.path.join(base, name) for name in os.listdir(base) if own.match(name)
+            os.path.join(base, name)
+            for name in record.get("folders", [])
+            if os.path.isdir(os.path.join(base, name))
         )
         if not folders:
             raise BridgeError("wandb sync: the offline run directory is missing")

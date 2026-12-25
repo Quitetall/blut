@@ -14,6 +14,9 @@ use std::path::Path;
 pub mod token;
 
 use self::token::{Admitted, Open};
+
+/// The longest experiment name an export names, in bytes: a label word's.
+pub const EXPERIMENT_NAME_MAX: usize = 64;
 use super::snapshot::canonical;
 use super::{ExportBoundary, Subject, judge};
 use crate::datasets_db::DatasetRecord;
@@ -55,9 +58,27 @@ impl ExportBoundary<'_> {
     }
 
     /// The experiment `name` declared under `tenant`, when an export may
-    /// name its tenant.
+    /// name its tenant and the name is a word that names nothing withheld
+    /// (§7.1): an experiment name as `--experiment` takes it, at most
+    /// `EXPERIMENT_NAME_MAX` bytes, not id-shaped (no withheld job's id or
+    /// hash hides in it), and no spelling of a withheld record found in it.
+    /// A registry that cannot be read admits none.
     pub fn admit_experiment(&self, tenant: &str, name: &str) -> Option<Open<token::Experiment>> {
-        judge::tenant_label_internal(tenant).then(|| Open::mint(name.to_string()))
+        let word = judge::tenant_label_internal(tenant)
+            && name.len() <= EXPERIMENT_NAME_MAX
+            && crate::experiment_registry::is_safe_experiment_name(name)
+            && !blut_types::cloud::id_shaped(name);
+        if !word {
+            return None;
+        }
+        match self.withheld_names() {
+            Ok(names) if names.find(name).is_empty() => Some(Open::mint(name.to_string())),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!("withheld record names: {error}");
+                None
+            }
+        }
     }
 
     /// The path `path`, canonical, when it is exactly the path of one or

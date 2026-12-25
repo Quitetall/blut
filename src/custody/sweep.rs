@@ -18,21 +18,26 @@
 //!    through the records a change re-judges (those at, inside or around a
 //!    changed path, or of changed bytes), through the artifacts that hold
 //!    changed bytes and the jobs that consume them, by a record name newly
-//!    withheld that their custody inputs spell, and transitively through
-//!    every job revoked, tightened or left pending (its grants, its
-//!    outputs, the records in its directory). A change it cannot map (a
-//!    binding, a table it does not know) makes the sweep full;
+//!    withheld that their custody inputs spell, by a name newly on the
+//!    owner's `judged_env` list that their launch environment held, and
+//!    transitively through every job revoked, tightened or left pending
+//!    (its grants, its outputs, the records in its directory). Every Open
+//!    job the last validation did not cover (launched since) is re-judged
+//!    too. A change it cannot map (a binding, a table it does not know)
+//!    makes the sweep full;
 //! 3. re-judges each with the allow predicate, and appends `Revoked` to the
 //!    log of each that is no longer allowed;
-//! 4. writes `custody-validated.json` last, by atomic rename.
+//! 4. writes `custody-validated.json` last, by atomic rename, naming the
+//!    Open jobs it covered: the sidecars admit no other.
 //!
 //! A crash before step 4 leaves the validation stale, so the sidecars hold.
 //! A job the mirror stops holding Open (a revocation, a rejudge, an ingest
 //! of a tightened log) stays pending in the index until a sweep has
 //! re-judged what rests on it, so a crash between a job and its dependents
 //! leaves them for the next sweep (`LineageDb::custody_pending`).
-//! A full sweep (no validation yet, an epoch that went back, `blut export
-//! sweep` without `--quick`) re-judges every Open job.
+//! A full sweep (no validation yet, an epoch that went back, a store
+//! replaced or restored in place, `blut export sweep` without `--quick`)
+//! re-judges every Open job.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -73,11 +78,14 @@ pub struct Swept {
     pub validated: bool,
 }
 
-/// The epochs a sweep read, and the change rows since the last validation.
+/// The epochs a sweep read, the change rows since the last validation, the
+/// jobs that validation covered, and the Open jobs this sweep covers.
 struct Delta {
     epochs: Vec<StoreEpoch>,
     changes: Vec<(Store, Change)>,
     full: bool,
+    covered_before: BTreeSet<String>,
+    jobs: Vec<String>,
 }
 
 /// Run the sweep over `stores` (module docs).
@@ -89,7 +97,7 @@ pub fn sweep(stores: &Stores, mode: Mode) -> Result<Swept> {
             return Ok(swept);
         };
         if fingerprints(stores) == before {
-            write_validated(stores, delta.epochs, before)?;
+            write_validated(stores, delta.epochs, before, delta.jobs)?;
             swept.validated = true;
             return Ok(swept);
         }
@@ -167,6 +175,9 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
     } else {
         reach.jobs(&lineage)?
     };
+    // Every Open job no validation covered yet (launched since the last
+    // one): the sidecars admit it only once a sweep has judged it.
+    pending.extend(open.difference(&delta.covered_before).cloned());
     // Runtime additions that cannot be read withhold the job (§6.2).
     pending.extend(runtime.unreadable.iter().cloned());
     // A record name an Open job's inputs spell, newly withheld (§9 step 2):
@@ -179,6 +190,16 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
         reach.records.iter().cloned().collect()
     };
     name_check(stores, &lineage, &boundary, &open, &candidates, &mut named)?;
+    // A name newly on the owner's `judged_env` list (§5.5): every Open job
+    // whose launch environment held it, unjudged, is re-judged.
+    env_check(
+        stores,
+        &boundary,
+        &open,
+        &delta.changes,
+        &mut pending,
+        &mut named,
+    );
     pending.extend(named.keys().cloned());
     drop(boundary);
     let mut revoked: BTreeSet<String> = BTreeSet::new();
@@ -223,14 +244,16 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
     }
     // Every job made Restricted here, and every one left pending, has had
     // what rests on it re-judged.
+    delta.jobs = open.difference(&revoked).cloned().collect();
     let settled: Vec<String> = left.into_iter().chain(revoked).collect();
     lineage.settle_custody_pending(&settled)?;
     Ok(Some(delta))
 }
 
-/// The change tables whose rows [`Reach::changes`] maps to the jobs they
-/// affect. A row of any other (a binding in `dataset_refs`, a model
-/// pointer, a table a newer binary added) makes the sweep full.
+/// The change tables whose rows [`Reach::changes`] (and, for
+/// `judged_env`, [`env_check`]) maps to the jobs they affect. A row of any
+/// other (a binding in `dataset_refs`, a model pointer, a table a newer
+/// binary added) makes the sweep full.
 const MAPPED_TABLES: [&str; 4] = ["datasets", "open_roots", "judged_env", "models"];
 
 /// The reads the runtime additions of each Open job name (§5.2): what the
@@ -537,13 +560,23 @@ fn name_check(
 }
 
 /// Step 1: each store's epoch now, and the change rows since the last
-/// validation. `None` when a store's epoch is unknown.
+/// validation. `None` when a store's epoch is unknown. The sweep is full
+/// when there is no validation, or when a store is not the one it
+/// validated: its epoch went back, its generation differs (another file in
+/// its place), or its change rows up to the validated epoch do (a backup
+/// restored), since its change rows after that epoch then miss what
+/// changed.
 fn read_delta(stores: &Stores, mode: Mode) -> Result<Option<Delta>> {
     let previous = read_validated(&stores.data);
     let mut delta = Delta {
         epochs: Vec::new(),
         changes: Vec::new(),
         full: mode == Mode::Full || previous.is_none(),
+        covered_before: previous
+            .as_ref()
+            .map(|v| v.jobs.iter().cloned().collect())
+            .unwrap_or_default(),
+        jobs: Vec::new(),
     };
     for (path, store) in [
         (&stores.datasets, Store::Registry),
@@ -553,10 +586,10 @@ fn read_delta(stores: &Stores, mode: Mode) -> Result<Option<Delta>> {
             Store::Registry => crate::datasets_db::open_read_only_at(path)?,
             Store::Models => crate::model_registry::open_read_only(path)?,
         };
-        let epoch = match conn {
-            None => 0,
+        let (epoch, generation) = match &conn {
+            None => (0, None),
             Some(conn) => {
-                let Some(epoch) = super::schema::restriction_epoch(&conn, store)? else {
+                let Some(epoch) = super::schema::restriction_epoch(conn, store)? else {
                     tracing::warn!(
                         "custody sweep: {} has no restriction epoch (run `blut export \
                          migrate`); the sidecars hold",
@@ -564,30 +597,94 @@ fn read_delta(stores: &Stores, mode: Mode) -> Result<Option<Delta>> {
                     );
                     return Ok(None);
                 };
-                let before = previous
-                    .as_ref()
-                    .and_then(|v| v.epochs.iter().find(|e| e.path == *path).map(|e| e.epoch));
-                match before {
-                    Some(before) if before <= epoch => {
-                        if !delta.full {
-                            delta.changes.extend(
-                                super::schema::changes_since(&conn, before)?
-                                    .into_iter()
-                                    .map(|change| (store, change)),
-                            );
-                        }
-                    }
-                    _ => delta.full = true,
-                }
-                epoch
+                (epoch, super::schema::store_generation(conn)?)
             }
         };
+        let history = |through: u64| -> Result<Option<String>> {
+            conn.as_ref()
+                .map(|conn| super::schema::change_history(conn, through))
+                .transpose()
+        };
+        let before = previous
+            .as_ref()
+            .and_then(|v| v.epochs.iter().find(|e| e.path == *path));
+        let same = match before {
+            Some(before) => {
+                before.epoch <= epoch
+                    && before.generation == generation
+                    && before.history == history(before.epoch)?
+            }
+            None => false,
+        };
+        match (before, &conn) {
+            (Some(before), Some(conn)) if same => delta.changes.extend(
+                super::schema::changes_since(conn, before.epoch)?
+                    .into_iter()
+                    .map(|change| (store, change)),
+            ),
+            _ if same => {}
+            _ => delta.full = true,
+        }
         delta.epochs.push(StoreEpoch {
             path: path.clone(),
             epoch,
+            generation,
+            history: history(epoch)?,
         });
     }
     Ok(Some(delta))
+}
+
+/// The `judged_env` rule of step 2 (§5.5): a name newly on the owner's
+/// list, by `changes`, re-judges every Open job whose launch environment
+/// held it (`base.env_names`): the predicate withholds one whose launch
+/// did not judge its value. A job whose directory is pruned keeps no
+/// launch environment, so it cannot be checked: it is withheld. A name
+/// taken off the list loosens nothing, and reaches no job.
+fn env_check(
+    stores: &Stores,
+    boundary: &ExportBoundary<'_>,
+    open: &BTreeSet<String>,
+    changes: &[(Store, Change)],
+    pending: &mut BTreeSet<String>,
+    named: &mut BTreeMap<String, Vec<Withholding>>,
+) {
+    let judged = boundary.judged_env();
+    let added: BTreeSet<&str> = changes
+        .iter()
+        .filter(|(_, change)| change.table == "judged_env")
+        .filter_map(|(_, change)| change.name.as_deref())
+        .filter(|name| judged.contains(*name))
+        .collect();
+    if added.is_empty() {
+        return;
+    }
+    for job in open {
+        let dir = stores.jobs.join(job);
+        if !(crate::export::looks_like_job_id(job) && dir.is_dir()) {
+            named.entry(job.clone()).or_insert_with(|| {
+                vec![Withholding {
+                    code: super::ReasonCode::Unjudgeable,
+                    pointer: "/base/env_names".into(),
+                    detail: "the owner now judges a variable, and its directory is pruned: \
+                             whether its launch environment held it cannot be checked"
+                        .into(),
+                }]
+            });
+            continue;
+        }
+        match super::record::read_record(&dir) {
+            Ok(Some(record))
+                if !record
+                    .base
+                    .env_names
+                    .iter()
+                    .any(|name| added.contains(name.as_str())) => {}
+            _ => {
+                pending.insert(job.clone());
+            }
+        }
+    }
 }
 
 /// Every string the custody inputs of the job in `dir` hold, its runtime
@@ -747,18 +844,30 @@ fn read_validated(data: &Path) -> Option<CustodyValidated> {
         .filter(|v| v.schema == CUSTODY_VALIDATED_SCHEMA)
 }
 
-/// Step 4: write `custody-validated.json` by atomic rename.
+/// Step 4: write `custody-validated.json` by atomic rename, covering
+/// `jobs`.
 fn write_validated(
     stores: &Stores,
     epochs: Vec<StoreEpoch>,
     files: Vec<FileFingerprint>,
+    mut jobs: Vec<String>,
 ) -> Result<()> {
-    let validated = CustodyValidated {
-        schema: CUSTODY_VALIDATED_SCHEMA.to_string(),
-        epochs,
-        files,
-        validated_unix: now_unix(),
-    };
+    jobs.sort();
+    jobs.dedup();
+    store_validated(
+        stores,
+        &CustodyValidated {
+            schema: CUSTODY_VALIDATED_SCHEMA.to_string(),
+            epochs,
+            files,
+            jobs,
+            validated_unix: now_unix(),
+        },
+    )
+}
+
+/// Write `validated` as `custody-validated.json`, by atomic rename.
+fn store_validated(stores: &Stores, validated: &CustodyValidated) -> Result<()> {
     std::fs::create_dir_all(&stores.data).map_err(|source| TrainError::Io {
         path: stores.data.clone(),
         source,
@@ -767,10 +876,33 @@ fn write_validated(
     let tmp = stores
         .data
         .join(format!(".{CUSTODY_VALIDATED}.{}.tmp", std::process::id()));
-    let body = serde_json::to_vec_pretty(&validated)?;
+    let body = serde_json::to_vec_pretty(validated)?;
     std::fs::write(&tmp, body)
         .and_then(|()| std::fs::rename(&tmp, &path))
         .map_err(|source| TrainError::Io { path, source })
+}
+
+/// After a runtime gate tightened a job (§4.2, §9): what rests on it may
+/// rest on restricted data now, and no store file changed to tell the
+/// sidecars. The validation is made stale first (it keeps its epochs and
+/// jobs, and names no store file, so every sidecar holds), then a quick
+/// sweep re-judges what rests on the job and validates again. A sweep that
+/// fails is logged: the sidecars hold until one validates.
+pub(crate) fn after_tightening(stores: &Stores, job: &str) {
+    if let Some(mut validated) = read_validated(&stores.data)
+        && !validated.files.is_empty()
+    {
+        validated.files.clear();
+        if let Err(error) = store_validated(stores, &validated) {
+            tracing::warn!("custody: mark the validation stale after {job} tightened: {error}");
+        }
+    }
+    if let Err(error) = sweep(stores, Mode::Quick) {
+        tracing::warn!(
+            "custody sweep after {job} tightened: {error}; the sidecars hold until `blut export \
+             sweep` validates the stores"
+        );
+    }
 }
 
 /// After a registry or model-registry write blut makes on `conn` (§9: in

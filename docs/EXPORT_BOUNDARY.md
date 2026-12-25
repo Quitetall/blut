@@ -340,7 +340,10 @@ value.
    in a base or in the directory a path reached (`../open/ic?`), is an
    existing read (`ic?`, `i??` and `???` read `icu`), in any field; a
    directory that cannot be listed in full, and `.?` (which matches `..`),
-   are unresolvable. A question in prose that matches
+   are unresolvable. An entry whose name is not UTF-8 is an entry: a glob
+   matches it counting each invalid byte, or each invalid sequence, as one
+   character, and a name a stage may add a suffix to reaches it as it
+   reaches any other (R1.1). A question in prose that matches
    nothing (`is it ready?`) names nothing.
 7. **Config files.** An existing read named `.json`, `.yaml`, `.yml` or
    `.toml`, by the name the leaf spells it with (a symlink's name) or else by
@@ -606,7 +609,8 @@ the launch is Restricted, so it is refused.
   its task begins and again just before each attempt starts: after the cache
   lookup, the pause gate, a host's hold, admission and any retry's wait, any
   of which can last hours. Each time:
-  - the registry's restriction epoch is read before the node is judged.
+  - the restriction epoch (the dataset and model registries', §5.5) is read
+    before the node is judged.
     When it moved since the job was last judged, everything judged so far
     is judged again (launch options, the HPO space, marker and environment
     values included, not only node args). When it moved while the node was
@@ -623,7 +627,9 @@ the launch is Restricted, so it is refused.
     as they are now.
 
   A delta or a re-judgement that is not Open tightens the job the same way
-  (`Tightened{node}`). A node placed on an SSH host or a peer whose job
+  (`Tightened{node}`). Each tightening (and a restricted resume) runs a
+  quick sweep (§9), so the jobs that rest on the tightened one are re-judged
+  and the sidecars hold them until they are. A node placed on an SSH host or a peer whose job
   tightened while it waited is placed again, and so stays on this machine;
   the request an SSH host gets carries the custody and record digest as they
   are just before it is sent. Under a launcher that runs the plan off the box
@@ -658,7 +664,15 @@ the launch is Restricted, so it is refused.
   job's record digest and effective custody. They refuse anything that is
   not Open, or that names no record. Each writes `custody.remote.json`, which
   points at the origin's record. A peer's own exports withhold that work,
-  because the peer cannot judge the origin's registry. Cloud workers receive
+  because the peer cannot judge the origin's registry. The origin judged
+  the node by its own stores; a path or variable open there may name what is
+  restricted on the worker. So an SSH host and a P2P mesh worker also judge
+  the node by their own stores before it runs
+  (`custody::gate::judge_remote_node`): its args, with origin `Node{id}`, and
+  the values of the worker's own stage environment it is handed (its
+  `env_pass` names and the worker's `judged_env` list), resolved against the
+  worker's bases. Anything not Open by the worker's stores is refused there
+  (a mesh worker answers `stays-local`), and nothing of it runs. Cloud workers receive
   the effective custody (the job's class at dispatch) and refuse anything
   that is not Open; carrying the record digest to them needs a field on
   `ExecutionRequest` and `CloudJob`, so they write no `custody.remote.json`
@@ -735,7 +749,7 @@ The log is append-only. Its entries:
 | `Tightened{cause, reasons}` (cause: `spawn{seq}` or `node{node}`) | The spawn gate and the node-start gate |
 | `Revoked{epoch, reasons}` | The sweep (§9), and a launch whose restriction epoch moved before its record was in the index (§4.1) |
 | `Resumed{seq, verdict, reasons}` | `plan resume` |
-| `Rejudged{verdict, judge, by, reasons}` | The owner, with `blut export rejudge` only |
+| `Rejudged{verdict, judge, by, covers, reasons}` | The owner, with `blut export rejudge` only. `covers` is how many log entries it judged (the log's length when it read it) |
 | `Attested{note, by}` | The owner, with `blut export attest` only, local CLI only, never the web |
 
 Each entry also carries `at_unix`. A log line that does not parse fails the
@@ -762,7 +776,12 @@ Neither ever loosens `marker`, `tenant`, `restricted-record` or
 that gives no reasons (what it could not name may be any of those). So a
 `Rejudged{open}` clears the tightenings before it only when every reason the
 record and the log hold so far is given and of a loosenable kind, and an
-`Attested` never undoes a tightening. Whether a cause still holds, and whether
+`Attested` never undoes a tightening. A `Rejudged{open}` clears only the
+tightenings among the first `covers` entries of the log: a tightening a
+runtime gate appended while the rejudge judged stands, wherever it lands
+relative to the `Rejudged` line. A `Rejudged` line without `covers` (written
+before it existed) does not parse, so its job reads Restricted until the
+owner rejudges it again. Whether a cause still holds, and whether
 every read keeps its stat identity, is checked by `blut export rejudge` before
 it writes the entry: every read the record and the runtime additions name is
 revalidated (§6.2), and a runtime addition that cannot be read refuses the
@@ -770,7 +789,7 @@ rejudge. The command does not rerun the launch judge yet (the record keeps an
 environment value only as its digest, so a leaf that expanded one cannot be
 re-derived): it runs a records-only judge that re-derives nothing. That judge
 cannot tell a cause is gone, so it keeps the record's reasons and those of
-every tightening since the last `Rejudged{open}`, and holds a record below the
+every tightening the last `Rejudged{open}` did not cover, and holds a record below the
 judge floor Restricted: it never loosens.
 
 **The judge floor.** `MIN_ACCEPTED_JUDGE` lives in `blut_types::trust`, so the
@@ -812,6 +831,14 @@ These live in the dataset registry database. They are created with
   new name. Triggers fire for every writer of the database, not only blut. A
   missing trigger makes the epoch unknown (`custody::schema::restriction_epoch`
   answers none), and the sidecars then hold (§9).
+- **`blut_store_generation(id = 1, nonce)`.** A random nonce written once,
+  when the epoch tables are created, in each registry. A store replaced in
+  place by another database carries another nonce, and the sweep that sees
+  it is full (§9).
+- **The restriction epoch a launch records** is the sum of the dataset
+  registry's and the model registry's epochs (each 0 when unknown), so a
+  write to either moves it (§4.2) and a record judged before the write
+  settles again.
 - **`dataset_stat(sha256, dev, ino, size, mtime_ns)`.** The stat cache for
   file records (§3.4).
 
@@ -853,11 +880,16 @@ opens the index, but nothing reads them.
 
 The sweep (§9) writes this file last, by atomic rename. It holds:
 
-- the epoch it validated of each store, by path (`epochs`);
+- the epoch it validated of each store, by path, with the store's generation
+  and the digest of its change rows up to that epoch (`epochs`), so the next
+  sweep tells a store replaced in place, or restored from a backup, from the
+  one it validated (§9);
 - the stat fingerprint (device, inode, size, mtime) of each registry and
   model-registry database file and its `-wal`, by path (`files`); a `-wal`
   that did not exist is recorded as `null`, and must still not exist;
-- the time (`validated_unix`), under `"schema":"blut.custody-validated/v1"`.
+- the Open jobs it covered, sorted (`jobs`): a sidecar admits only these;
+- the time (`validated_unix`), under `"schema":"blut.custody-validated/v2"`.
+  A v1 file is stale.
 
 ## 6. The allow predicate
 
@@ -1050,8 +1082,9 @@ Three mechanisms enforce these types:
   field without a class, and every serde attribute that routes a value
   through a function or type of its own (`with`, `serialize_with`, `getter`,
   `into`, `remote`). Every emitter is generic over `T: Classified`.
-- In tests and debug builds, the `Gatekeeper` serializer fails on any scalar
-  or string leaf that is not inside a class.
+- In every build, release included, the `Gatekeeper` serializer fails on
+  any scalar or string leaf that is not inside a class: every emitter checks
+  the value before it serializes it.
 - What visibility cannot hold across crates, the source guard holds to listed
   files (§15): `Admitted::admitted_by_the_boundary` is public in blut-types
   only because the engine is another crate.
@@ -1263,27 +1296,40 @@ it revoked for. A job may leave the box only when all of these hold:
 - its effective custody is Open, the judge floor included (§5.3), and the
   log, which must parse, holds no `Tightened`, `Revoked` or
   `Resumed{restricted}`;
-- `custody-validated.json` reads and names at least one store file;
+- `custody-validated.json` reads, names at least one store file, and names
+  this job among the jobs the sweep that wrote it covered;
 - the current stat fingerprints of the registry and model-registry files it
   names (each `-wal` included) equal the ones it recorded.
 
 Anything else holds the job's lines on the box: a missing record, an
-unreadable one, a legacy job, a record below the judge floor or a stale
-validation. Local sinks still get
-them. The `custody` word marker is ignored.
+unreadable one, a legacy job, a record below the judge floor, a stale
+validation, or one that does not cover the job (it was launched, or its
+dependency tightened, since the last sweep). Local sinks still get
+them. A job held only by the validation (its record and log are Open) runs
+the sweep from the sidecar, as below. The `custody` word marker is ignored.
 
 **The sweep.** `custody::sweep` makes revocation reach the sidecars. It runs:
 
 - in the same command as every registry or model-registry write blut makes;
-- on every `blut schedule daemon` tick;
-- as a quick check at every launch;
+- after a runtime gate tightens a job (`RunCustody::tighten`, or a restricted
+  resume), quick, so what rests on the job is re-judged; the validation is
+  made stale first, so the sidecars hold until a sweep completes;
 - on `blut lineage reindex` and `blut export sweep`;
 - from a held sidecar, which may run `blut export sweep --quick` at most once
   per poll interval (O14).
 
+No sweep runs on a daemon tick or at launch: a job launched since the last
+sweep is not covered by its validation, and is held until a sweep (one a
+sidecar runs) re-judges it.
+
 Each run of the sweep:
 
-1. Reads the epoch and the change rows written since the last validation.
+1. Reads the epoch and the change rows written since the last validation,
+   when each store is the one it validated: the store's generation (a nonce
+   its schema writes once, in `blut_store_generation`) is the one recorded,
+   its epoch did not go back, and the digest of its change rows up to the
+   recorded epoch is the recorded one. A store replaced in place, or
+   restored from a backup, fails one of these, and the sweep is full.
 2. Finds the Open jobs those changes affect:
    - by path, with a prefix query on `custody_reads`;
    - by record id, SHA-256 or job, through `custody_grants`;
@@ -1308,7 +1354,14 @@ Each run of the sweep:
    - through every job revoked, every job the mirror holds Open whose log a
      runtime gate tightened, and every job `custody_pending` holds: the jobs
      granted or reading it (at launch or at runtime), its outputs, and the
-     records in its directory.
+     records in its directory;
+   - every Open job the last validation did not cover (launched since);
+   - by environment: a name added to `judged_env` reaches every Open job
+     whose stage environment (`base.env_names`) held it. A job directory
+     whose record cannot be read is re-judged; a pruned job, whose launch
+     environment cannot be judged now, is revoked (`unjudgeable`). The
+     predicate withholds a job whose stage environment held a `judged_env`
+     name whose value no launch or runtime gate judged (§6.2).
 
    A change it cannot map to jobs (a binding in `dataset_refs`, a table it
    does not know) makes the sweep full.
@@ -1316,7 +1369,8 @@ Each run of the sweep:
    Open; a tightened job is restricted in the mirror. Then it clears from
    `custody_pending` every job it made Restricted or found pending, now that
    what rests on each has been re-judged.
-4. Writes `custody-validated.json` last.
+4. Writes `custody-validated.json` last, naming the Open jobs it covered
+   (every Open job in the mirror, less those it revoked).
 
 A crash part-way leaves the validation stale, so the sidecars hold, and
 leaves every job it made Restricted pending, so the next sweep reaches its
@@ -1602,8 +1656,17 @@ These risks remain:
     `src/export/token.rs`; `serialize_class` and `ClassTag` appear only in
     the class files and there; a manual `impl Classified` or
     `impl AdmittedJob` only in `cloud/classes.rs` and there; an
-    `impl Vocabulary` only in `src/export/cloud/vocab.rs`. A file that needs
-    one adds itself to the list, where review sees it.
+    `impl Vocabulary` only in `src/export/cloud/vocab.rs`; an `impl Grammar`
+    (what a `Name<G>` admits) only in the files that list grammars
+    (`cloud/classes.rs`, `cloud/experiment.rs`, `src/export/cloud/card.rs`,
+    `src/export/cloud/diff.rs`, `crates/blut-web/src/lib.rs`,
+    `crates/blut-web/src/gui/run/mod.rs`). A file that needs one adds itself
+    to the list, where review sees it.
+  - A hand-written `impl Serialize` for a type that is `Classified` (by
+    derive or by hand, in the same crate) appears only in `cloud/classes.rs`
+    and `src/export/token.rs`
+    (`a_class_is_serialized_by_hand_only_with_the_classes`): such an impl
+    would bypass the derive's field check.
   - No engine source but `custody::markers` spells a class key, so the
     registry and partitions cannot keep a copy of the classifier; each
     caller answers the whole marker table as it does.

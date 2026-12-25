@@ -74,6 +74,8 @@ pub(super) struct RegistrySnapshot {
     /// when they exist, and URL prefixes.
     pub(super) roots: Vec<PathBuf>,
     pub(super) urls: Vec<String>,
+    /// The owner's `judged_env` list (§5.5).
+    pub(super) judged_env: BTreeSet<String>,
     /// The stat identity each file record's bytes were registered with.
     stat: HashMap<String, StatIdentity>,
 }
@@ -109,6 +111,18 @@ impl RegistrySnapshot {
                     "path" => snap.roots.push(canonical(Path::new(&value))),
                     _ => snap.urls.push(value),
                 }
+            }
+        }
+        if table_exists(&conn, "judged_env")? {
+            let mut stmt = conn
+                .prepare("SELECT name FROM judged_env")
+                .map_err(|e| TrainError::other(format!("judged_env prepare: {e}")))?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| TrainError::other(format!("judged_env query: {e}")))?;
+            for name in names {
+                snap.judged_env
+                    .insert(name.map_err(|e| TrainError::other(format!("judged_env row: {e}")))?);
             }
         }
         if table_exists(&conn, "dataset_stat")? {

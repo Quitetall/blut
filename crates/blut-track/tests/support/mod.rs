@@ -399,7 +399,8 @@ pub struct Fixture {
     pub started: i64,
 }
 
-/// Write the sweep's validation of `<data>/datasets.db` as it is now.
+/// Write the sweep's validation of `<data>/datasets.db` as it is now,
+/// covering the jobs the last one covered.
 pub fn validate(data: &Path) {
     use blut_track::sinks::custody::stat;
     use blut_types::trust::{
@@ -410,16 +411,24 @@ pub fn validate(data: &Path) {
     let StatRead::Found(identity) = stat(&registry) else {
         panic!("the registry stats");
     };
+    let jobs = std::fs::read_to_string(data.join(CUSTODY_VALIDATED))
+        .ok()
+        .and_then(|text| serde_json::from_str::<CustodyValidated>(&text).ok())
+        .map(|validated| validated.jobs)
+        .unwrap_or_default();
     let validated = CustodyValidated {
         schema: CUSTODY_VALIDATED_SCHEMA.into(),
         epochs: vec![StoreEpoch {
             path: registry.clone(),
             epoch: 1,
+            generation: None,
+            history: None,
         }],
         files: vec![FileFingerprint {
             path: registry,
             stat: Some(identity),
         }],
+        jobs,
         validated_unix: 1,
     };
     std::fs::write(
@@ -427,6 +436,20 @@ pub fn validate(data: &Path) {
         serde_json::to_vec(&validated).unwrap(),
     )
     .unwrap();
+}
+
+/// Cover `job` in `<data>`'s validation, as a sweep that judged it would.
+pub fn cover(data: &Path, job: &str) {
+    use blut_types::trust::{CUSTODY_VALIDATED, CustodyValidated};
+    let path = data.join(CUSTODY_VALIDATED);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut validated: CustodyValidated = serde_json::from_str(&text).unwrap();
+    validated.jobs.push(job.to_string());
+    validated.jobs.sort();
+    validated.jobs.dedup();
+    std::fs::write(&path, serde_json::to_vec(&validated).unwrap()).unwrap();
 }
 
 pub fn now_unix() -> i64 {
@@ -581,6 +604,7 @@ impl Fixture {
         .unwrap();
         std::fs::write(dir.join(TENANT_MARKER), tenant).unwrap();
         std::fs::write(dir.join(CUSTODY_MARKER), CUSTODY_WORD_V2).unwrap();
+        cover(&self.data, job);
     }
 
     pub fn resumed(&self, job: &str, attempt: u32) -> Value {
