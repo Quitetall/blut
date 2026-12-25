@@ -197,8 +197,10 @@ restarted bridge, a new `blut-track`, a resumed attempt) writes its own
 `<dir>/wandb/offline-run-<time>-blut-<job id>` folder; upload them all with
 `wandb sync <dir>/wandb/offline-run-*-blut-<job id>*`, or set
 `sync = "on-finish"` to have `blut-track` run `wandb sync` over every folder of
-the run when it closes it. With `on-finish` the sink counts as off this
-machine.
+the run the off-box bridge wrote when it closes it. With `on-finish` the sink
+counts as off this machine, and keeps its records (and, unless `dir` is set,
+its folders) under `<state>/bridge/<sink>/off-box/`: a folder the sink wrote
+before `on-finish` was set is never uploaded.
 
 **Trackio** runs are named by the job id and opened with `resume = "allow"`,
 so a resumed attempt continues the same run. Each metric line is logged at
@@ -215,7 +217,8 @@ local sink stays local.
 
 **Crashes.** A child that exits or stops answering (`timeout_secs`, default
 120) is started again and the request retried once. The bridge records, per
-run, what it has logged (`<state>/bridge/<sink>/<run id>.json`) before it
+run, what it has logged (`<state>/bridge/<sink>/<run id>.json`, or under
+`off-box/` for an off-box sink) before it
 answers, so neither a new child nor a new `blut-track` logs a value twice.
 The libraries' own output goes to `<state>/bridge/<sink>/bridge.log`.
 
