@@ -184,9 +184,9 @@ fn r3_al_r2_script_variables_are_not_read_from_the_environment() {
         &w,
         &launch,
         &[
-            json!({"shell": "python train.py --out $OUT/model.bin"}),
-            json!({"shell": "export CUDA_VISIBLE_DEVICES=0 && python train.py --out $OUT/model.bin"}),
-            json!({"shell": "python train.py lr=0.1 --out $OUT/model.bin"}),
+            json!({"shell": "python train.py --out $OUT/model.bin", "env_pass": ["OUT"]}),
+            json!({"shell": "export CUDA_VISIBLE_DEVICES=0 && python train.py --out $OUT/model.bin", "env_pass": ["OUT"]}),
+            json!({"shell": "python train.py lr=0.1 --out $OUT/model.bin", "env_pass": ["OUT"]}),
         ],
     );
 }

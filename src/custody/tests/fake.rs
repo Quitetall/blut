@@ -197,6 +197,16 @@ impl Authorities for Fake {
             .collect())
     }
 
+    fn jobs_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        self.check()?;
+        Ok(self
+            .jobs
+            .keys()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
     fn names_in(&self, text: &str) -> Result<Vec<NameMatch>> {
         self.check()?;
         Ok(self.names.find(text))

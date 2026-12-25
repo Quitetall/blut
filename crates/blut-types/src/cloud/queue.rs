@@ -13,8 +13,10 @@
 //! - A hold leaves as `{kind, resource, current, cmp, limit, unit}`, never
 //!   its rule or reason text. A number leaves only when the hold's maker
 //!   stated it is this host's own ([`HoldNumbers`], AL-W1): its reading
-//!   for a probe of the whole host (free memory, load), its limit for such
-//!   a rule's and for a capacity or presence cap. A reading that sums live
+//!   for a probe of the whole host (free memory, load), and its limit for
+//!   such a rule's. A capacity or presence cap is the host's configuration,
+//!   but beside the use of the jobs shown it counts the use of the jobs
+//!   withheld, so it does not leave (R2.7). A reading that sums live
 //!   leases, a fair share, a count of processes or of queued work, one
 //!   process's use and a command's output count other jobs, and a hold
 //!   that states nothing (an older writer's) shows neither number. A hold
@@ -22,8 +24,9 @@
 //!   keeps its kind) shows neither, whatever it states (AL-W2). A
 //!   dependency hold names the job it waits for only as an admitted id;
 //!   otherwise it reads [`Template::EARLIER_JOB`].
-//! - A pool leaves as its configured name, its capacity (a host fact) and
-//!   `used`, the slots granted to the nodes of the jobs shown (O6).
+//! - A pool leaves as its configured name and `used`, the slots granted to
+//!   the nodes of the jobs shown (O6). Its capacity does not leave: beside
+//!   `used` and a pool hold it counts the slots withheld jobs hold (R2.7).
 //!
 //! Nothing counts what was left out: no partial flag, no withheld count, no
 //! rank that counts a node not shown, and no estimate. A finish time is
@@ -311,9 +314,11 @@ impl<J: AdmittedJob> CloudHold<J> {
         } else {
             hold.numbers
         };
+        // A cap (`HoldNumbers::Cap`) is the host's configuration, but beside
+        // the use of the jobs shown it counts the use of those withheld
+        // (R2.7): only a sensor's numbers leave.
         let reading = numbers == HoldNumbers::Sensor;
-        let own_limit = matches!(numbers, HoldNumbers::Sensor | HoldNumbers::Cap);
-        let limit_shown = hold.limit.filter(|_| own_limit);
+        let limit_shown = hold.limit.filter(|_| reading);
         Self {
             kind: hold_kind_word(hold.kind),
             resource: Label::lookup(resources, &hold.resource),
@@ -330,24 +335,21 @@ impl<J: AdmittedJob> CloudHold<J> {
     }
 }
 
-/// One configured pool.
+/// One configured pool. Its capacity does not leave: beside `used` and a
+/// pool hold it would count the slots withheld jobs hold (R2.7).
 #[derive(Debug, Serialize, crate::cloud::Classified)]
 pub struct CloudPool {
     /// Its configured name.
     pub name: Label<Pools>,
-    /// Its slots: a fact of this host's configuration.
-    pub capacity: Measure<u32>,
     /// The slots granted to the nodes of the jobs shown (O6).
     pub used: Agg<u64>,
 }
 
 impl CloudPool {
-    /// The pool `name` of `capacity` slots, whose shown use is `grants`.
-    pub fn of<R: GrantRow>(name: Label<Pools>, capacity: u32, grants: &[Admitted<R>]) -> Self {
+    /// The pool `name`, whose shown use is `grants`.
+    pub fn of<R: GrantRow>(name: Label<Pools>, grants: &[Admitted<R>]) -> Self {
         Self {
             name,
-            // A host fact, not a row: the broker configuration's slots.
-            capacity: Measure::of_line(capacity),
             used: Agg::sum(grants, slots::<R>),
         }
     }
@@ -549,7 +551,7 @@ mod tests {
         let hold: CloudHold<SidecarJob> = CloudHold::of(&admitted(Hold(ram)), &resources, None);
         assert_eq!(
             gatekeeper::to_string(&hold).unwrap(),
-            r#"{"kind":"capacity","resource":"ram","cmp":"<","limit":50.0,"unit":"%"}"#
+            r#"{"kind":"capacity","resource":"ram","unit":"%"}"#
         );
         let disk = HoldReason::new("disk", HoldKind::Ambient)
             .with_resource("disk_free_gib:/srv/clinical/ward7")
@@ -583,8 +585,9 @@ mod tests {
     /// cap: every live job's, withheld ones included) never leaves, nor
     /// does a remote host's hold relabelled `host`, whose kind and numbers
     /// are another layer's (a fair share). This host's own sensor reading
-    /// leaves with its limit; a capacity or presence cap leaves its limit,
-    /// a fact of this host's configuration.
+    /// leaves with its limit. R2.7: a capacity or presence cap's limit, a
+    /// fact of this host's configuration, does not leave either: beside the
+    /// use of the jobs shown it counts the use of those withheld.
     #[test]
     fn lease_sums_and_relabelled_holds_leave_no_reading() {
         let resources = Resources::default();
@@ -600,10 +603,7 @@ mod tests {
             .with_unit("")
             .with_reason("needs 1")
             .with_numbers(HoldNumbers::Cap);
-        assert_eq!(
-            typed(gpu),
-            r#"{"kind":"capacity","resource":"gpu","cmp":"<=","limit":2.0}"#
-        );
+        assert_eq!(typed(gpu), r#"{"kind":"capacity","resource":"gpu"}"#);
         let presence = HoldReason::new("presence.gpu", HoldKind::Presence)
             .with_resource("gpu")
             .with_current(3.0)
@@ -611,10 +611,7 @@ mod tests {
             .with_unit("")
             .with_reason("needs 2; present (live): the desk profile caps batch")
             .with_numbers(HoldNumbers::Cap);
-        assert_eq!(
-            typed(presence),
-            r#"{"kind":"presence","resource":"gpu","cmp":"<=","limit":4.0}"#
-        );
+        assert_eq!(typed(presence), r#"{"kind":"presence","resource":"gpu"}"#);
         let mut remote = HoldReason::new("fair.cap", HoldKind::Host)
             .with_resource("gpu")
             .with_current(75.0)
@@ -639,12 +636,38 @@ mod tests {
         );
     }
 
+    /// R2.7: a viewer who saw a pool's capacity, the slots the jobs shown
+    /// hold and a node held for the pool counted the slots withheld jobs
+    /// hold, and a capacity cap's limit beside the jobs shown did the same
+    /// for a resource. Neither the capacity nor a cap's limit leaves.
+    #[test]
+    fn a_cap_and_a_pool_capacity_count_no_withheld_use() {
+        let resources = Resources::default();
+        for kind in [HoldKind::Capacity, HoldKind::Presence, HoldKind::Pool] {
+            let cap = HoldReason::new("cap", kind)
+                .with_resource("gpu")
+                .with_current(2.0)
+                .with_limit("<=", 2.0)
+                .with_numbers(HoldNumbers::Cap);
+            let hold: CloudHold<SidecarJob> = CloudHold::of(&admitted(Hold(cap)), &resources, None);
+            let json = gatekeeper::to_string(&hold).unwrap();
+            assert!(!json.contains("limit") && !json.contains("2.0"), "{json}");
+        }
+        let pools = Pools::of(["licence".to_string()]);
+        let grants = [admitted(Grant(1))];
+        let pool = CloudPool::of(Label::lookup(&pools, "licence").unwrap(), &grants);
+        assert_eq!(
+            gatekeeper::to_string(&pool).unwrap(),
+            r#"{"name":"licence","used":1}"#
+        );
+    }
+
     /// AL-W1, AL-W2 (structural): a number leaves only when the hold's
     /// maker stated it is this host's own ([`HoldNumbers`]); the kind is no
     /// guide. An ambient hold that states nothing (an older writer's, a
     /// rule over one process's GPU memory or a process count, a command's
-    /// output) shows neither number; a cap shows its limit and never its
-    /// lease sum; a presence hold over a desktop sensor shows both; and a
+    /// output) shows neither number; a cap shows neither its limit nor its
+    /// lease sum (R2.7); a presence hold over a desktop sensor shows both; and a
     /// hold another host took (a p2p worker's, which keeps its kind) shows
     /// neither, whatever it states.
     #[test]
@@ -671,10 +694,7 @@ mod tests {
             .with_current(7.0)
             .with_limit("<=", 8.0)
             .with_numbers(HoldNumbers::Cap);
-        assert_eq!(
-            typed(lease_sum),
-            r#"{"kind":"capacity","resource":"cpu","cmp":"<=","limit":8.0}"#
-        );
+        assert_eq!(typed(lease_sum), r#"{"kind":"capacity","resource":"cpu"}"#);
         let unstated_cap = HoldReason::new("executor", HoldKind::Capacity)
             .with_resource("gpu")
             .with_current(0.0)
@@ -772,7 +792,7 @@ mod tests {
         );
         let pools = Pools::of(["licence".to_string()]);
         let grants = [admitted(Grant(1)), admitted(Grant(2))];
-        let pool = CloudPool::of(Label::lookup(&pools, "licence").unwrap(), 4, &grants);
+        let pool = CloudPool::of(Label::lookup(&pools, "licence").unwrap(), &grants);
         let queue = QueueCloud::new(vec![cloud_job], vec![pool]);
         let json = gatekeeper::to_string(&queue).unwrap();
         assert!(
@@ -782,7 +802,7 @@ mod tests {
         assert!(json.contains(r#""stage":"train""#), "{json}");
         assert!(json.contains(r#""position":1"#), "{json}");
         assert!(
-            json.contains(r#""pools":[{"name":"licence","capacity":4,"used":3}]"#),
+            json.contains(r#""pools":[{"name":"licence","used":3}]"#),
             "{json}"
         );
         assert!(

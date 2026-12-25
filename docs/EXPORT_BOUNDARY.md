@@ -129,9 +129,17 @@ run is handed (`BLUT_JOB_ID`, `BLUT_JOB_DIR`, `BLUT_RUN_UID`,
 `BLUT_TRIAL_DIR` and the rest of `RunFacts::env`), which win, as they do
 when a stage starts. The launch, each node-start gate and a resume judge
 with it: `$NAME` expands from it, and an `env_pass` or `judged_env` value is
-the value it holds. The record keeps the names of these variables and a
-digest of their values, never the values themselves, and the inputs keep an
-`Env` value only as its digest (§5.2).
+the value it holds. A command node (an object with a `shell` or an `argv`)
+starts with less, and every leaf inside it is read with what it starts
+with (`custody::env::StageEnv::command`, as `commands::stage` builds it):
+the base variables of the launching process (`PATH`, `HOME`, `USER`,
+`LANG`, `TMPDIR`; on Windows `SYSTEMROOT`, `COMSPEC` and `PATHEXT` too),
+its `env_pass` names, its literal `env`, then the run-facts variables. A
+variable of the launching process that the node is not handed is unset in
+it (`cat i${TERM}cu` reads `icu` there, not `i<TERM>cu`). The record keeps
+the names of these variables and a digest of their values, never the
+values themselves, and the inputs keep an `Env` value only as its digest
+(§5.2).
 
 Under Open custody, the executor refuses to start a stage process in a working
 directory that is not one of these bases.
@@ -150,10 +158,11 @@ is a leaf, and every form of a leaf must pass. The forms are:
   command node. An unbalanced quote in a shell script makes it unjudgeable;
   anywhere else the open quote runs to the end of the leaf (what a shell
   that reads line by line runs before it fails);
-- the leaf with `$NAME` and `${NAME}` expanded from the stage environment. An
-  unset variable expands to empty (in a shell script it is unjudgeable,
-  below). Any other `$` form (`$(`, a backquote, `${NAME:-x}`) makes the leaf
-  unjudgeable. A URL a form names that an expansion put environment text
+- the leaf with `$NAME` and `${NAME}` expanded from the environment its
+  reader starts with (§3.2: the stage environment, or a command node's
+  own). An unset variable expands to empty (in a shell script, and in any
+  leaf of a command node, it is unjudgeable, below). Any other `$` form
+  (`$(`, a backquote, `${NAME:-x}`) makes the leaf unjudgeable. A URL a form names that an expansion put environment text
   into is recorded as `sha256:<hex>` of its text, so no environment value
   reaches the record (§5.2);
 - the leaf with a leading `~` or `~user` expanded.
@@ -161,14 +170,20 @@ is a leaf, and every form of a leaf must pass. The forms are:
 Forms compose, up to 16 per leaf.
 
 A **shell script** is a command node's `shell` field, and each entry of an
-`argv` that runs a shell: one of whose words names, by its file name, `sh`,
-`bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash`, `yash`, `fish`, `csh`, `tcsh`,
-`busybox`, `ssh`, `su`, `sudo`, `watch` or `flock`; and any `argv` entry that
-holds a command list a program could hand to a shell (a `;`, `&`, `|`, line
-break, backquote or `$(`: `sbatch --wrap 'cd x; cat y'`). Any other `argv`
-entry is exec'd as it is: it is shell-unquoted, and may hold shell operators,
-but the script rules (the unbalanced quote and the script grammar below) do
-not apply to it.
+`argv` that runs a shell: one of whose words names, by its file name, a
+shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash`, `yash`, `fish`,
+`csh`, `tcsh`, `rbash`, `posh`, `pdksh`, `oksh`, `loksh`, `busybox`,
+`elvish`, `nu`, `xonsh`, `pwsh`, `powershell`, `cmd`, `cmd.exe`) or a
+program that runs a command line it is given, or splits and expands one
+(`ssh`, `mosh`, `rsh`, `su`, `sudo`, `doas`, `runuser`, `sg`, `machinectl`,
+`watch`, `flock`, `env` (`env -S`), `script`, `sbatch` (`--wrap`), `bsub`,
+`qsub`, `tmux`, `screen`, `byobu`, `nix-shell` (`--run`), `parallel`,
+`npx`, `npm`, `devbox`, `watchexec`, `entr`, `nodemon`); and any `argv`
+entry that holds a command list a program could hand to a shell (a `;`,
+`&`, `|`, line break, backquote or `$(`: `sbatch --wrap 'cd x; cat y'`).
+Any other `argv` entry is exec'd as it is: it is shell-unquoted, and may
+hold shell operators, but the script rules (the unbalanced quote and the
+script grammar below) do not apply to it.
 
 **The script grammar.** A shell script is judged only when every form of it
 parses into a narrow grammar (`custody::shell::script`). The grammar is an
@@ -227,14 +242,18 @@ word, so a name bound in one entry and read in another is seen
 (`env D=… sh -c 'cat $D'`).
 
 **A script's variables.** A `$NAME` or `${NAME}` a script reads, at any
-depth of quoting, must be one the stage environment holds, must not be one
-the shell sets itself (`$_`, `$REPLY`, `$OPTARG`, `$MAPFILE`, `$PWD`,
-`$OLDPWD`, every `BASH…`, …), and must not be spelled anywhere in the
-launch's inputs other than as a reference: not in an assignment, not as a
-binder's word (`for D in`, `read D`, `env D=…` in another `argv` entry), not
-as a key of a node's `env`. The script's value is then not the
-environment's. An `env_pass` entry may name it: it passes the environment's
-value.
+depth of quoting, must be one the environment its command node starts with
+holds (§3.2), must not be one the shell sets itself (`$_`, `$REPLY`,
+`$OPTARG`, `$MAPFILE`, `$PWD`, `$OLDPWD`, every `BASH…`, …), and must not
+be spelled anywhere in the launch's inputs other than as a reference: not
+in an assignment, not as a binder's word (`for D in`, `read D`, `env D=…`
+in another `argv` entry), not as a key of a node's `env`. The script's
+value is then not the environment's. An `env_pass` entry may name it: it
+passes the environment's value. The same holds for a `$NAME` or `${NAME}`
+in any other leaf of a command node (an `argv` entry exec'd as it is, a
+key or value beside it): the program it is handed to may expand it itself
+(`env -S`, `os.path.expandvars`), with the node's environment, so the
+judge cannot know it reads the value the judge expands.
 
 **Spans.** In each form the judge finds every span that names something:
 
@@ -262,12 +281,19 @@ value.
 3. **Identifiers.**
    - Every 25-character window shaped as a job id (`YYYYMMDD-HHMMSS-NNNNNNNNN`),
      at any offset, is a run read.
+   - Every other run shaped as the start of a job id through its minutes at
+     least (`YYYYMMDD-HHMM`, 13 to 24 characters), at any offset, is a read
+     of each job the job store holds that it begins. When it begins none,
+     it is inert. The CLI resolves a job prefix no shorter
+     (`jobs::is_job_id_prefix`: `blut logs`, `blut runs`, `blut cancel`,
+     `blut queue`), so every prefix it resolves is a read here.
    - Every 64-character window of a hex run 64 or more characters long is a
      hash read.
    - A hex run of 12 to 63 characters is a read of each hash that one of its
      12-character windows begins and that the lineage index, the dataset
      registry or the model registry knows. When it begins none, it is inert,
-     so a git SHA is inert.
+     so a git SHA is inert. The CLI resolves a hash prefix no shorter
+     (`lineage::HASH_PREFIX_MIN`: `blut artifact inspect`).
 4. **Filesystem walks.** The filesystem, not a delimiter grammar, decides
    where a path ends.
    - **Starts.**
@@ -306,10 +332,12 @@ value.
      matched nothing is an absent span only when its word goes on past a
      `/`; otherwise its word is a token (item 6). A dangling symlink is an
      absent span at its target.
-   - **Prefixes.** At an absent span, each entry of `A` is an existing read
-     when it is a strict prefix of the rest's first name (a path glued to
-     more text), or when that name begins it up to a character other than a
-     letter or a digit (a path cut short at a delimiter).
+   - **Prefixes.** At an absent span, and at a token (item 6) under each
+     base, each entry of `A` is an existing read when it is a strict prefix
+     of the rest's first name (a path glued to more text), or when that name
+     begins it up to a character other than a letter or a digit (a path cut
+     short at a delimiter: `tuh`, `--subject tuh` and `--corpus=tuh` read
+     `tuh_eeg`, as `./tuh` does).
    - **Large directories.** A directory of up to 65,536 entries is listed
      once and cached; one that answers to a name in another case is matched
      without case. Larger directories are probed with `lstat` on each
@@ -333,6 +361,7 @@ value.
    refuse, a job directory that is not Open) or cannot be read, the leaf
    is restricted with their reason, as a write target there would be;
    when they answer only that the path is not open, the word is inert.
+   It has the prefix reads of item 4 under each base all the same.
    The stores, not the disk, decide what a relative name reaches: a
    folder a restricted record was registered in names it after the
    folder is gone. A word that ends in `?` (after its other trailing
@@ -801,9 +830,23 @@ accepted judge follows it; the latest `Rejudged` entry's judge stands, and an
 ### 5.4 The `custody` word marker
 
 The one-word `custody` file now holds `v2`. `DataClass::from_marker` reads
-any word other than `public` or `internal` as Restricted. So a sidecar or tool
-that still reads the word sees every v2 job as Restricted and stays silent.
+any word other than `public` or `internal` as Restricted. So a tool that
+still reads the word sees every v2 job as Restricted and stays silent.
 Current readers ignore the word and read `custody.json`.
+
+The sidecars published as 0.4.0-alpha.1 do not read the word, and they are
+not silent (R2.10). blut-notify 0.4.0-alpha.1 classes a job's status lines
+by its `tenant` marker and a line's own `data_class` alone
+(`tailer.rs` `read_tenant`), and a ledger line by its `tenant` and
+`data_class` fields (`ledger::ledger_custody`); blut-track 0.4.0-alpha.1
+classes a run by its tenant (`Custody::of_tenant`). Each relays a job of an
+open tenant whatever its `custody.json` says. No change to what a v2 job
+writes can silence them without silencing the current readers too (every
+line marked `restricted`) or changing the `tenant` marker every reader
+shares. So a 0.4.0-alpha.1 sidecar must not run against stores a current
+`blut` writes: upgrade the sidecars with the engine, or stop them first.
+Whether a later release breaks the old readers on purpose is owner decision
+O15 (§13.2).
 
 `sla.jsonl` keeps older readers silent the same way. `sla::judge_breaches`
 writes every breach as `data_class: Restricted`, and marks one whose job the
@@ -829,12 +872,17 @@ These live in the dataset registry database. They are created with
   own epoch and change tables, with the same triggers on `models`. Triggers
   are named `blut_epoch_v<N>_<table>_{ai,au,ad}`, so a changed body takes a
   new name. Triggers fire for every writer of the database, not only blut. A
-  missing trigger makes the epoch unknown (`custody::schema::restriction_epoch`
-  answers none), and the sidecars then hold (§9).
-- **`blut_store_generation(id = 1, nonce)`.** A random nonce written once,
-  when the epoch tables are created, in each registry. A store replaced in
-  place by another database carries another nonce, and the sweep that sees
-  it is full (§9).
+  missing trigger, or one whose SQL is not this build's, makes the epoch
+  unknown (`custody::schema::restriction_epoch` answers none), and the
+  sidecars then hold (§9). A table rebuild drops the triggers on it, and a
+  write made then is recorded nowhere: the next open for writing that finds
+  a trigger missing or changed puts it back and rotates the store's
+  generation, in one transaction, so the next sweep is full.
+- **`blut_store_generation(id = 1, nonce)`.** A random nonce written when
+  the epoch tables are created, in each registry, and again whenever a
+  missing or changed trigger is put back. A store replaced in place by
+  another database carries another nonce, and the sweep that sees it is
+  full (§9).
 - **The restriction epoch a launch records** is the sum of the dataset
   registry's and the model registry's epochs (each 0 when unknown), so a
   write to either moves it (§4.2) and a record judged before the write
@@ -885,8 +933,11 @@ The sweep (§9) writes this file last, by atomic rename. It holds:
   sweep tells a store replaced in place, or restored from a backup, from the
   one it validated (§9);
 - the stat fingerprint (device, inode, size, mtime) of each registry and
-  model-registry database file and its `-wal`, by path (`files`); a `-wal`
-  that did not exist is recorded as `null`, and must still not exist;
+  model-registry database file and its `-wal`, by path (`files`); a file
+  that did not exist, or was empty, is recorded as `null`, and must still
+  not exist or be empty. An empty `-wal` holds no frames, so it reads as
+  none: an open that writes nothing (a read-only open makes one, a
+  read-write close removes it) leaves the validation fresh (R2.12);
 - the Open jobs it covered, sorted (`jobs`): a sidecar admits only these;
 - the time (`validated_unix`), under `"schema":"blut.custody-validated/v2"`.
   A v1 file is stale.
@@ -1161,8 +1212,11 @@ Aggregates are computed only over admitted rows (`Agg`). Nothing carries a
 count, flag or total of withheld rows: no `partial`, `withheld_*`, `hidden_*`
 or `legacy_used`. A queue position ranks a node among the nodes shown. A
 pool's `used` counts the grants of shown jobs only (O6). Capacity is a host
-fact; the use a capacity or presence hold reads is not, since it sums every
-live lease. No queue estimate leaves: a finish time is simulated over every
+fact, but it does not leave: a pool's capacity beside its `used` and a node
+held for the pool, or a capacity or presence cap beside the use of the jobs
+shown, counts the use of the jobs withheld (R2.7). The use a capacity or
+presence hold reads does not leave either, since it sums every live lease.
+No queue estimate leaves: a finish time is simulated over every
 live job, and a duration is drawn from every past run of the workload.
 
 ### 7.5 Cards
@@ -1219,7 +1273,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `/api/jobs/{id}/status`, `/events` (SSE) | An admitted job. Lines go out as `ExportLine` (§9). SSE admits the job again for each batch |
 | Web `POST /api/jobs/{id}/cancel` | An admitted job. Fixed text |
 | Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority: the answer waits for its verdict (its `custody:` line or its exit, at most 45 s, past the judge's 30 s deadline). A refusal is 403 with fixed text; a CLI that has not said is 202 `judging`, never `started`. No CLI output is relayed |
-| Web `/api/queue` (JSON and text) | Admitted jobs, with typed holds and ranks among shown nodes. Pools show capacity, and `used` over shown jobs only. The text frame is drawn from the cloud type |
+| Web `/api/queue` (JSON and text) | Admitted jobs, with typed holds and ranks among shown nodes. Pools show their name and `used` over shown jobs only, never their capacity (R2.7). The text frame is drawn from the cloud type |
 | Web `/api/cost` | Rows of admitted jobs in open tenants. A row whose run id is not a job id is dropped. Totals and the forecast are `Agg` |
 | Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. A PlanSpec with a key twice in one object has no one reading, and is refused (403) before anything is copied or started. 403 or 422 with fixed text; the answer waits for the CLI's verdict as `POST /api/jobs` does, and a dry run the CLI refuses (exit 77) is 403 too |
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
@@ -1230,6 +1284,13 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | track (MLflow) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
 | metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
+
+The webhook ingress (`POST /events/{trigger}`, `NoTenantData`) answers a
+request it has not verified against its trigger's own key with one answer,
+401 and fixed text, whether the trigger is configured, enabled, keyed or
+classified or not, and whatever header is missing or stale; a trigger with
+no key is verified against a throwaway one. Only a verified request may
+learn its trigger's configuration is broken (500).
 
 The experiment routes use the engine's export forms (`exp::view::*_export`),
 whose types are in `blut_types::cloud::experiment`:
@@ -1269,9 +1330,11 @@ A queue hold is `{kind, resource Label, current, limit, unit}`. A number
 leaves only when the hold's maker stated it is this host's own
 (`HoldReason::numbers`, set where the hold is made; the default states
 none): `current` for a probe of the whole host (free memory or disk, load, a
-GPU's memory in use, the host's pressure, the owner's session), `limit` for
-such a rule's (whose credits are such probes too) and for the cap of a
-capacity or presence hold. A reading that sums live leases, a fair share, a
+GPU's memory in use, the host's pressure, the owner's session), and `limit`
+for such a rule's (whose credits are such probes too). The cap of a
+capacity or presence hold (`HoldNumbers::Cap`) states the host's
+configuration, but beside the use of the jobs shown it counts the use of
+those withheld, so neither of its numbers leaves (R2.7). A reading that sums live leases, a fair share, a
 count of processes or queued work, one process's GPU memory, a cgroup's
 pressure and a command's output state nothing, and neither number leaves.
 A hold another host took (a `host` hold, relabelled, or a p2p worker's,
@@ -1299,7 +1362,8 @@ it revoked for. A job may leave the box only when all of these hold:
 - `custody-validated.json` reads, names at least one store file, and names
   this job among the jobs the sweep that wrote it covered;
 - the current stat fingerprints of the registry and model-registry files it
-  names (each `-wal` included) equal the ones it recorded.
+  names (each `-wal` included) equal the ones it recorded, a file recorded
+  as `null` being missing or empty.
 
 Anything else holds the job's lines on the box: a missing record, an
 unreadable one, a legacy job, a record below the judge floor, a stale
@@ -1316,7 +1380,12 @@ the sweep from the sidecar, as below. The `custody` word marker is ignored.
   made stale first, so the sidecars hold until a sweep completes;
 - on `blut lineage reindex` and `blut export sweep`;
 - from a held sidecar, which may run `blut export sweep --quick` at most once
-  per poll interval (O14).
+  per poll interval (O14). A sweep that cannot start, exits with an error
+  or is killed at its 30 s timeout is reported on the sidecar's stderr with
+  the last line the CLI wrote there, and the jobs stay held. At startup
+  each sidecar runs `<cli> export sweep --help` and says so when it fails
+  (an older `blut` on the `PATH`): no job leaves until a CLI that has the
+  command validates the stores.
 
 No sweep runs on a daemon tick or at launch: a job launched since the last
 sweep is not covered by its validation, and is held until a sweep (one a
@@ -1370,7 +1439,14 @@ Each run of the sweep:
    `custody_pending` every job it made Restricted or found pending, now that
    what rests on each has been re-judged.
 4. Writes `custody-validated.json` last, naming the Open jobs it covered
-   (every Open job in the mirror, less those it revoked).
+   (every Open job in the mirror, less those it revoked), unless a runtime
+   tightening was counted since it began. A tightening marks the
+   validation stale under `.custody-validated.lock` and counts itself in
+   `custody-tightenings`; the sweep reads the count first and writes under
+   the same lock only while it holds, so a sweep that judged a job resting
+   on the tightened one before the tightening cannot write the stale mark
+   away. It passes again instead (at most three passes, as when a store
+   changes under it).
 
 A crash part-way leaves the validation stale, so the sidecars hold, and
 leaves every job it made Restricted pending, so the next sweep reaches its
@@ -1527,6 +1603,9 @@ Ways back, all of them local owner acts:
 | O12 | Drift at a spawn or at node start tightens the job (rather than dropping the spawn) | Yes |
 | O13 | Config files named in args (JSON, YAML, TOML) are parsed and judged | Yes |
 | O14 | A held sidecar may run `blut export sweep --quick` | Yes |
+| O15 | The 0.4.0-alpha.1 sidecars are not broken on purpose: they must be upgraded with the engine or stopped (§5.4, R2.10) | Yes |
+| O16 | A remote launch whose words name withheld data is refused with the one `LAUNCH_REFUSED` answer, though the refusal tells its caller that a word names withheld data (§14, R2.5) | Yes |
+| O17 | The quick sweep keeps no index between runs: each pass reads every Open job's record, log and runtime additions, and a chain of revocations re-reads them per round; a sweep the timeout kills is reported and its jobs stay held (R2.11, R2.13) | Yes |
 
 ## 14. Not judged
 
@@ -1549,6 +1628,10 @@ These risks remain:
 - **Attested legacy jobs.** Their reads were never judged; the attestation is
   the owner's word.
 - **Peer hosts** cannot judge another host's registry.
+- **Launch refusals.** A caller of a remote launch (`POST /api/jobs`, the
+  `POST /api/plan/run`) learns from the `LAUNCH_REFUSED` answer that a word it
+  sent names withheld data: a free word may spell a withheld record's name,
+  so a launch token can probe names one launch at a time (O16, R2.5).
 - **Timing and resource side channels.**
 
 ## 15. Guards and tests

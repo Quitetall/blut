@@ -504,6 +504,13 @@ impl crate::custody::Authorities for KnownStores {
     fn hashes_known_with_prefix(&self, _: &str) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
+    fn jobs_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok([Self::WITHHELD_JOB]
+            .into_iter()
+            .filter(|id| id.starts_with(prefix))
+            .map(str::to_string)
+            .collect())
+    }
     fn names_in(&self, text: &str) -> Result<Vec<crate::custody::NameMatch>> {
         let lower = text.to_ascii_lowercase();
         Ok([Self::RESTRICTED, Self::OPEN]
@@ -550,6 +557,9 @@ impl crate::custody::Authorities for NoStores {
     fn hashes_known_with_prefix(&self, _: &str) -> Result<Vec<String>> {
         Err(TrainError::other("unreadable"))
     }
+    fn jobs_with_prefix(&self, _: &str) -> Result<Vec<String>> {
+        Err(TrainError::other("unreadable"))
+    }
     fn names_in(&self, _: &str) -> Result<Vec<crate::custody::NameMatch>> {
         Err(TrainError::other("unreadable"))
     }
@@ -574,7 +584,7 @@ fn the_judge_asks_the_stores_about_every_bare_word() {
         env_digest: String::new(),
         host_id: "test".into(),
     };
-    let env = BTreeMap::new();
+    let env = crate::custody::StageEnv::default();
     let scope = JobScope {
         job_id: "judged".into(),
         job_dir: td.path().join("judged"),

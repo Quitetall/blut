@@ -347,6 +347,14 @@ impl Store {
 
 /// Create `store`'s custody tables and triggers on `conn`, and the tables
 /// the triggers watch when they are missing (each by its owner's DDL).
+///
+/// A store installed before whose triggers are missing or not this build's
+/// (a table rebuild drops the triggers on it) may have been written to
+/// while nothing recorded the write: no epoch moved, no change row. Its
+/// triggers are put back and its generation rotated in one transaction, so
+/// every validation of it is stale and the next sweep is full (§9, R2.9);
+/// a reader sees either the store without them (no epoch: it holds) or
+/// the store with them and a new generation.
 pub fn install(conn: &Connection, store: Store) -> Result<()> {
     let ddl = |sql: &str| {
         conn.execute_batch(sql)
@@ -360,33 +368,86 @@ pub fn install(conn: &Connection, store: Store) -> Result<()> {
         }
         Store::Models => ddl(crate::model_registry::CREATE_SCHEMA)?,
     }
+    let installed_before = in_schema(conn, "table", "blut_restriction_epoch")?;
     ddl(EPOCH)?;
-    for (_, sql) in store.triggers() {
-        ddl(&sql)?;
+    if !installed_before {
+        for (_, sql) in store.triggers() {
+            ddl(&sql)?;
+        }
+        return Ok(());
     }
-    Ok(())
+    if triggers_hold(conn, store)? {
+        return Ok(());
+    }
+    ddl("BEGIN IMMEDIATE")?;
+    let repaired = (|| {
+        for (name, sql) in store.triggers() {
+            if trigger_sql(conn, &name)?.as_deref() != Some(stored_form(&sql).as_str()) {
+                ddl(&format!("DROP TRIGGER IF EXISTS {name}"))?;
+                ddl(&sql)?;
+            }
+        }
+        ddl("UPDATE blut_store_generation SET nonce = lower(hex(randomblob(16))) WHERE id = 1")
+    })();
+    match repaired {
+        Ok(()) => ddl("COMMIT"),
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
 }
 
-/// `store`'s restriction epoch: `None` (unknown) when its epoch table or
-/// any of its triggers is missing, so a reader holds (§9).
-pub fn restriction_epoch(conn: &Connection, store: Store) -> Result<Option<u64>> {
-    let present = |kind: &str, name: &str| -> Result<bool> {
-        conn.query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2",
-            params![kind, name],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|found| found.is_some())
-        .map_err(|e| TrainError::other(format!("read custody schema: {e}")))
-    };
-    if !present("table", "blut_restriction_epoch")? {
-        return Ok(None);
-    }
-    for (name, _) in store.triggers() {
-        if !present("trigger", &name)? {
-            return Ok(None);
+/// Whether `sqlite_master` holds an entry of `kind` named `name`.
+fn in_schema(conn: &Connection, kind: &str, name: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2",
+        params![kind, name],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(|e| TrainError::other(format!("read custody schema: {e}")))
+}
+
+/// The SQL `sqlite_master` holds for the trigger `name`, if any.
+fn trigger_sql(conn: &Connection, name: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+        params![name],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(|e| TrainError::other(format!("read custody schema: {e}")))
+}
+
+/// The text SQLite keeps of a `CREATE TRIGGER IF NOT EXISTS` statement: the
+/// statement without its `IF NOT EXISTS` and its closing `;`.
+fn stored_form(sql: &str) -> String {
+    sql.replacen("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
+        .trim_end()
+        .trim_end_matches(';')
+        .to_string()
+}
+
+/// Whether every trigger `store` must carry is present, as this build
+/// writes it.
+fn triggers_hold(conn: &Connection, store: Store) -> Result<bool> {
+    for (name, sql) in store.triggers() {
+        if trigger_sql(conn, &name)?.as_deref() != Some(stored_form(&sql).as_str()) {
+            return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+/// `store`'s restriction epoch: `None` (unknown) when its epoch table is
+/// missing, or any of its triggers is missing or not as this build writes
+/// it, so a reader holds (§9).
+pub fn restriction_epoch(conn: &Connection, store: Store) -> Result<Option<u64>> {
+    if !in_schema(conn, "table", "blut_restriction_epoch")? || !triggers_hold(conn, store)? {
+        return Ok(None);
     }
     let epoch: Option<i64> = conn
         .query_row(

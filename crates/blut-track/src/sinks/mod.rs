@@ -383,17 +383,25 @@ pub mod custody {
                 .iter()
                 .all(|file| match (stat(&file.path), file.stat) {
                     (StatRead::Found(now), Some(then)) => now == then,
+                    // Missing or empty when validated (an empty `-wal`
+                    // holds no frames).
+                    (StatRead::Found(now), None) => now.size == 0,
                     (StatRead::Missing, None) => true,
                     _ => false,
                 })
     }
 
-    /// `<cli> export sweep --quick`, at most once per `interval` (O14).
+    /// `<cli> export sweep --quick`, at most once per `interval` (O14). A
+    /// sweep that cannot start, fails or is killed at its timeout is
+    /// reported on stderr, and kept as [`Sweeper::last_failure`]: the jobs
+    /// it would have validated stay held (R2.11).
     #[derive(Clone, Debug)]
     pub struct Sweeper {
         cli: PathBuf,
         interval: Duration,
+        timeout: Duration,
         last: Option<Instant>,
+        failure: Option<String>,
     }
 
     impl Sweeper {
@@ -402,8 +410,16 @@ pub mod custody {
             Self {
                 cli: cli.into(),
                 interval,
+                timeout: SWEEP_TIMEOUT,
                 last: None,
+                failure: None,
             }
+        }
+
+        /// The same sweeper, waiting at most `timeout` for a sweep.
+        pub fn timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = timeout;
+            self
         }
 
         /// Whether a sweep may run at `now`.
@@ -412,44 +428,107 @@ pub mod custody {
                 .is_none_or(|last| now.saturating_duration_since(last) >= self.interval)
         }
 
+        /// Why the last sweep did not complete: `None` when it did, or
+        /// none ran.
+        pub fn last_failure(&self) -> Option<&str> {
+            self.failure.as_deref()
+        }
+
+        /// Whether the CLI runs `export sweep` at all (an older `blut` on
+        /// the `PATH` has none): `<cli> export sweep --help` succeeds
+        /// within the timeout. What to tell the owner when it does not.
+        pub fn check(&self) -> Result<(), String> {
+            match run(&self.cli, &["export", "sweep", "--help"], self.timeout) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(format!(
+                    "`{} export sweep` does not run ({error}): every job stays held from \
+                     off-box sinks until a CLI that has it validates the stores (name one \
+                     with the sidecar's CLI option)",
+                    self.cli.display()
+                )),
+            }
+        }
+
         /// Run the sweep when it is due at `now`, and wait for it at most
-        /// [`SWEEP_TIMEOUT`]. Whether it ran.
+        /// the timeout ([`SWEEP_TIMEOUT`] unless set). Whether it ran.
         pub fn run(&mut self, now: Instant) -> bool {
             if !self.due(now) {
                 return false;
             }
             self.last = Some(now);
-            let mut command = std::process::Command::new(&self.cli);
-            command
-                .args(["export", "sweep", "--quick"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            // ETXTBSY: a program just written (an update in progress) is
-            // briefly busy; try a few times.
-            let mut tries = 0;
-            let mut child = loop {
-                match command.spawn() {
-                    Ok(child) => break child,
-                    Err(error) if error.raw_os_error() == Some(26) && tries < 10 => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => return true,
+            self.failure = run(&self.cli, &["export", "sweep", "--quick"], self.timeout).err();
+            if let Some(failure) = &self.failure {
+                eprintln!(
+                    "custody: `{} export sweep --quick` {failure}; the held jobs stay held",
+                    self.cli.display()
+                );
+            }
+            true
+        }
+    }
+
+    /// Run `cli args`, waiting at most `timeout`: why it did not succeed.
+    /// Its stderr's last line says why it failed.
+    fn run(cli: &Path, args: &[&str], timeout: Duration) -> Result<(), String> {
+        use std::io::Read as _;
+        let mut command = std::process::Command::new(cli);
+        command
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        // ETXTBSY: a program just written (an update in progress) is
+        // briefly busy; try a few times.
+        let mut tries = 0;
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error) if error.raw_os_error() == Some(26) && tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-            };
-            let deadline = Instant::now() + SWEEP_TIMEOUT;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return true,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return true;
-                    }
+                Err(error) => return Err(format!("could not start: {error}")),
+            }
+        };
+        // Drained as it is written, so a chatty child cannot fill the pipe.
+        let stderr = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            })
+        });
+        let last_line = |stderr: Option<std::thread::JoinHandle<String>>| {
+            stderr
+                .and_then(|reader| reader.join().ok())
+                .and_then(|text| {
+                    text.lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .map(|line| line.chars().take(200).collect::<String>())
+                .unwrap_or_default()
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(format!("failed ({status}): {}", last_line(stderr)));
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("was killed after {}s", timeout.as_secs_f32()));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("could not be waited for: {error}"));
                 }
             }
         }
@@ -1009,6 +1088,51 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R2.11: the sidecar ran `blut export sweep --quick` with its stdout
+    /// and stderr discarded and its exit ignored, so a CLI without the
+    /// command (the `blut` on the `PATH` predates it), a sweep that failed
+    /// and one killed at its timeout went unseen while every job stayed
+    /// held. Each is reported, and kept as the last failure; a CLI without
+    /// `export sweep` is found at startup.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sweep_is_reported_in_track() {
+        use crate::sinks::custody::Sweeper;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let old = script(
+            "old-blut",
+            "echo \"error: unrecognized subcommand 'export'\" >&2; exit 2",
+        );
+        let mut sweeper = Sweeper::new(&old, Duration::ZERO);
+        assert!(sweeper.check().is_err());
+        assert!(sweeper.run(Instant::now()));
+        let failure = sweeper.last_failure().unwrap_or_default().to_string();
+        assert!(failure.contains("unrecognized subcommand"), "{failure}");
+        let slow = script("slow-blut", "exec sleep 5");
+        let mut sweeper = Sweeper::new(&slow, Duration::ZERO).timeout(Duration::from_millis(200));
+        assert!(sweeper.run(Instant::now()));
+        let failure = sweeper.last_failure().unwrap_or_default().to_string();
+        assert!(failure.contains("killed"), "{failure}");
+        let mut sweeper = Sweeper::new(dir.path().join("absent"), Duration::ZERO);
+        assert!(sweeper.check().is_err());
+        assert!(sweeper.run(Instant::now()));
+        let failure = sweeper.last_failure().unwrap_or_default().to_string();
+        assert!(failure.contains("could not start"), "{failure}");
+        let good = script("blut", "exit 0");
+        let mut sweeper = Sweeper::new(&good, Duration::ZERO);
+        assert!(sweeper.check().is_ok());
+        assert!(sweeper.run(Instant::now()));
+        assert_eq!(sweeper.last_failure(), None);
+    }
 
     #[test]
     fn loopback_is_local_and_everything_else_is_not() {

@@ -631,7 +631,9 @@ pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictW
 }
 
 /// The stat fingerprint of one store file, by path (§5.7). `stat` is
-/// `None` for a file that did not exist (a `-wal` between checkpoints).
+/// `None` for a file that did not exist or was empty (a `-wal` between
+/// checkpoints, or one a read-only open made), which matches a file that
+/// is missing or empty now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileFingerprint {
@@ -896,6 +898,9 @@ impl JobCustody {
                         .iter()
                         .all(|file| match (stat(&file.path), file.stat) {
                             (StatRead::Found(now), Some(then)) => now == then,
+                            // None: missing or empty when validated (an
+                            // empty `-wal` holds no frames).
+                            (StatRead::Found(now), None) => now.size == 0,
                             (StatRead::Missing, None) => true,
                             _ => false,
                         });

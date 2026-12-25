@@ -177,7 +177,7 @@ fn select_jobs(all_jobs: Vec<JobSummary>, opts: &SnapshotOptions) -> Result<Vec<
                 if exact {
                     j.id == *query
                 } else {
-                    !query.is_empty() && j.id.starts_with(query.as_str())
+                    jobs::is_job_id_prefix(query) && j.id.starts_with(query.as_str())
                 }
             })
             .collect();

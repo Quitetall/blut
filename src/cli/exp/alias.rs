@@ -579,6 +579,5 @@ pub(crate) async fn run_card(_reg: &Catalog, args: CardArgs) -> Result<()> {
     if args.json {
         return crate::cli::json_out::emit_export(blut_types::word!("blut.model-card/v1"), &card);
     }
-    crate::cli::json_out::print_cloud(card.render());
-    Ok(())
+    crate::cli::json_out::print_cloud(card.render())
 }

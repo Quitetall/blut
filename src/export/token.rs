@@ -784,4 +784,35 @@ mod tests {
             "the scan reached the Gatekeeper"
         );
     }
+
+    /// R2.8: the web's rendered answers ran the Gatekeeper only under
+    /// `cfg!(debug_assertions)`, and the CLI's never did, so a release
+    /// build printed or served a naked leaf a renderer drew. Both check
+    /// every build: a value with a naked leaf renders nothing, and neither
+    /// source asks which build it is.
+    #[test]
+    fn a_rendered_answer_is_checked_in_every_build() {
+        #[derive(serde::Serialize)]
+        struct Naked {
+            name: String,
+        }
+        impl blut_types::cloud::Classified for Naked {}
+        let naked = Naked {
+            name: "Ward 7 ICU".into(),
+        };
+        let rendered = crate::export::cloud::Rendered::of(&naked, |n| n.name.clone());
+        assert!(
+            matches!(
+                rendered,
+                Err(blut_types::cloud::gatekeeper::EmitError::Naked(_))
+            ),
+            "{rendered:?}"
+        );
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in ["crates/blut-web/src/stamp.rs", "src/export/cloud/mod.rs"] {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap();
+            assert!(!text.contains("debug_assertions"), "{rel}");
+            assert!(text.contains("gatekeeper::check(value)"), "{rel}");
+        }
+    }
 }

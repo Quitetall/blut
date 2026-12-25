@@ -20,6 +20,7 @@
 
 pub mod attest;
 mod config_files;
+pub mod env;
 mod forms;
 pub mod gate;
 pub mod inputs;
@@ -48,6 +49,7 @@ pub use blut_types::trust::{
     StoreEpoch, VerdictWord, effective,
 };
 
+pub use env::StageEnv;
 pub use judge::{Bounds, JudgeBase, judge_launch};
 pub use names::NameIndex;
 
@@ -262,6 +264,11 @@ pub trait Authorities {
     /// registry knows that begins with `prefix` (12 to 63 hex digits).
     fn hashes_known_with_prefix(&self, prefix: &str) -> crate::error::Result<Vec<String>>;
 
+    /// Every job id the job store holds that begins with `prefix` (the
+    /// start of a job id, `jobs::JOB_PREFIX_MIN` to 24 characters), as
+    /// `jobs::resolve_job_id` would resolve it (§3.3 item 3).
+    fn jobs_with_prefix(&self, prefix: &str) -> crate::error::Result<Vec<String>>;
+
     /// Every span of `text` that names a registry record, by each spelling
     /// [`record_spellings`] gives for it: its name, its name before `@`,
     /// its id, each source id it declares and the base name of its path,
@@ -406,6 +413,9 @@ mod tests {
             Err(crate::error::TrainError::other("no store"))
         }
         fn hashes_known_with_prefix(&self, _: &str) -> crate::error::Result<Vec<String>> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn jobs_with_prefix(&self, _: &str) -> crate::error::Result<Vec<String>> {
             Err(crate::error::TrainError::other("no store"))
         }
         fn names_in(&self, text: &str) -> crate::error::Result<Vec<NameMatch>> {

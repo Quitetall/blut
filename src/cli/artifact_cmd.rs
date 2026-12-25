@@ -41,9 +41,6 @@ pub(super) fn run_artifact_cmd(cmd: ArtifactCommand) -> Result<()> {
             Ok(())
         }
         ArtifactCommand::Inspect { hash, json } => {
-            if hash.len() < 4 {
-                return Err(anyhow!("hash prefix too short — give at least 4 hex chars"));
-            }
             let recs = lineage::find_by_hash_prefix(&hash).map_err(|e| anyhow!("{e}"))?;
             match inspect_target(&recs) {
                 InspectTarget::None => {

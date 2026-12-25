@@ -28,7 +28,10 @@
 //! 3. re-judges each with the allow predicate, and appends `Revoked` to the
 //!    log of each that is no longer allowed;
 //! 4. writes `custody-validated.json` last, by atomic rename, naming the
-//!    Open jobs it covered: the sidecars admit no other.
+//!    Open jobs it covered: the sidecars admit no other. It does not when a
+//!    runtime tightening marked the validation stale since it began (the
+//!    count in `custody-tightenings`, under `.custody-validated.lock`):
+//!    what it judged may predate the tightening, so it passes again.
 //!
 //! A crash before step 4 leaves the validation stale, so the sidecars hold.
 //! A job the mirror stops holding Open (a revocation, a rejudge, an ingest
@@ -51,6 +54,15 @@ use super::{LogEntry, Reason, VerdictWord};
 use crate::error::{Result, TrainError};
 use crate::export::{ExportBoundary, Stores, Withholding};
 use crate::lineage_db::LineageDb;
+
+/// `<data>/custody-tightenings`: how many runtime tightenings have marked
+/// the validation stale. A sweep validates only while it reads the count
+/// it began with.
+const TIGHTENINGS: &str = "custody-tightenings";
+
+/// `<data>/.custody-validated.lock`: held while a validation is written or
+/// marked stale.
+const VALIDATION_LOCK: &str = ".custody-validated.lock";
 
 /// How much a sweep re-judges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,14 +102,28 @@ struct Delta {
 
 /// Run the sweep over `stores` (module docs).
 pub fn sweep(stores: &Stores, mode: Mode) -> Result<Swept> {
+    sweep_with(stores, mode, &mut || {})
+}
+
+/// [`sweep`], running `meanwhile` after each pass re-judged the jobs and
+/// before it validates: where a test makes the stores or the logs change
+/// under it.
+pub(crate) fn sweep_with(
+    stores: &Stores,
+    mode: Mode,
+    meanwhile: &mut dyn FnMut(),
+) -> Result<Swept> {
     let mut swept = Swept::default();
     for _ in 0..3 {
         let before = fingerprints(stores);
+        let began = tightenings(&stores.data);
         let Some(delta) = revoke_affected(stores, mode, &mut swept)? else {
             return Ok(swept);
         };
-        if fingerprints(stores) == before {
-            write_validated(stores, delta.epochs, before, delta.jobs)?;
+        meanwhile();
+        if fingerprints(stores) == before
+            && write_validated(stores, began, delta.epochs, before, delta.jobs)?
+        {
             swept.validated = true;
             return Ok(swept);
         }
@@ -821,7 +847,9 @@ fn revoke(
 }
 
 /// The stat fingerprint of each registry and model-registry file, and of
-/// its `-wal` (§5.7): `None` for one that does not exist.
+/// its `-wal` (§5.7): `None` for one that does not exist or is empty (an
+/// empty `-wal` holds no frames: a read-only open makes one, and a
+/// read-write close that wrote nothing removes it).
 fn fingerprints(stores: &Stores) -> Vec<FileFingerprint> {
     let mut out = Vec::new();
     for db in [&stores.datasets, &stores.models] {
@@ -829,6 +857,7 @@ fn fingerprints(stores: &Stores) -> Vec<FileFingerprint> {
         for path in [db.clone(), wal] {
             let stat = std::fs::metadata(&path)
                 .ok()
+                .filter(|meta| meta.len() > 0)
                 .map(|meta| crate::datasets_db::stat_identity(&meta));
             out.push(FileFingerprint { path, stat });
         }
@@ -845,15 +874,23 @@ fn read_validated(data: &Path) -> Option<CustodyValidated> {
 }
 
 /// Step 4: write `custody-validated.json` by atomic rename, covering
-/// `jobs`.
+/// `jobs`, unless a job tightened since the sweep began (`began`, the count
+/// of tightenings it read first): what it judged may predate that
+/// tightening, which marked the validation stale and must stay so until a
+/// sweep that read it validates (R2.14). `false` when it did not write.
 fn write_validated(
     stores: &Stores,
+    began: u64,
     epochs: Vec<StoreEpoch>,
     files: Vec<FileFingerprint>,
     mut jobs: Vec<String>,
-) -> Result<()> {
+) -> Result<bool> {
     jobs.sort();
     jobs.dedup();
+    let _lock = validation_lock(stores)?;
+    if tightenings(&stores.data) != began {
+        return Ok(false);
+    }
     store_validated(
         stores,
         &CustodyValidated {
@@ -863,7 +900,33 @@ fn write_validated(
             jobs,
             validated_unix: now_unix(),
         },
-    )
+    )?;
+    Ok(true)
+}
+
+/// The count of runtime tightenings `<data>/custody-tightenings` holds: 0
+/// when there is none.
+fn tightenings(data: &Path) -> u64 {
+    std::fs::read_to_string(data.join(TIGHTENINGS))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Hold the lock a validation is written and marked stale under.
+fn validation_lock(stores: &Stores) -> Result<crate::fslock::Guard> {
+    std::fs::create_dir_all(&stores.data).map_err(|source| TrainError::Io {
+        path: stores.data.clone(),
+        source,
+    })?;
+    let path = stores.data.join(VALIDATION_LOCK);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .and_then(crate::fslock::lock_exclusive)
+        .map_err(|source| TrainError::Io { path, source })
 }
 
 /// Write `validated` as `custody-validated.json`, by atomic rename.
@@ -889,13 +952,8 @@ fn store_validated(stores: &Stores, validated: &CustodyValidated) -> Result<()> 
 /// sweep re-judges what rests on the job and validates again. A sweep that
 /// fails is logged: the sidecars hold until one validates.
 pub(crate) fn after_tightening(stores: &Stores, job: &str) {
-    if let Some(mut validated) = read_validated(&stores.data)
-        && !validated.files.is_empty()
-    {
-        validated.files.clear();
-        if let Err(error) = store_validated(stores, &validated) {
-            tracing::warn!("custody: mark the validation stale after {job} tightened: {error}");
-        }
+    if let Err(error) = mark_stale(stores) {
+        tracing::warn!("custody: mark the validation stale after {job} tightened: {error}");
     }
     if let Err(error) = sweep(stores, Mode::Quick) {
         tracing::warn!(
@@ -903,6 +961,28 @@ pub(crate) fn after_tightening(stores: &Stores, job: &str) {
              sweep` validates the stores"
         );
     }
+}
+
+/// Mark the validation stale after a runtime tightening: under the
+/// validation's lock, count the tightening, so a sweep that began before
+/// it does not validate (R2.14), and clear the validation's files, so
+/// every sidecar holds.
+pub(crate) fn mark_stale(stores: &Stores) -> Result<()> {
+    let _lock = validation_lock(stores)?;
+    let path = stores.data.join(TIGHTENINGS);
+    let tmp = stores
+        .data
+        .join(format!(".{TIGHTENINGS}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, (tightenings(&stores.data) + 1).to_string())
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|source| TrainError::Io { path, source })?;
+    if let Some(mut validated) = read_validated(&stores.data)
+        && !validated.files.is_empty()
+    {
+        validated.files.clear();
+        store_validated(stores, &validated)?;
+    }
+    Ok(())
 }
 
 /// After a registry or model-registry write blut makes on `conn` (§9: in
@@ -1032,6 +1112,7 @@ pub(crate) fn validation_is_fresh(stores: &Stores) -> bool {
         && validated.files.iter().all(|file| {
             let now: Option<super::StatIdentity> = std::fs::metadata(&file.path)
                 .ok()
+                .filter(|meta| meta.len() > 0)
                 .map(|meta| crate::datasets_db::stat_identity(&meta));
             now == file.stat
         })

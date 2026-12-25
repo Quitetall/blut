@@ -417,7 +417,8 @@ async fn the_queue_is_the_admitted_jobs_typed() {
 /// value. AL-W1, AL-W2: a number leaves only when its hold states it is
 /// this host's own: a rule over the largest GPU process (perhaps a withheld
 /// job's) states none and leaves neither, a capacity or presence cap
-/// leaves its limit but not its reading, a sum over every live lease, this
+/// leaves neither its reading, a sum over every live lease, nor its limit,
+/// which beside the jobs shown counts the withheld ones' use (R2.7), this
 /// host's free RAM leaves both, and a hold another host took (relabelled
 /// `host`, or a p2p worker's that keeps its kind) leaves neither, whatever
 /// it states.
@@ -436,8 +437,8 @@ async fn queue_holds_are_typed_and_name_no_rival_project() {
             {"kind": "queue", "resource": "gpu", "unit": "%"},
             {"kind": "dependency", "resource": "job", "waits": "waits for an earlier job"},
             {"kind": "dependency", "resource": "job", "after": JOB_B},
-            {"kind": "capacity", "resource": "gpu", "cmp": "<=", "limit": 2.0},
-            {"kind": "presence", "resource": "gpu", "cmp": "<=", "limit": 4.0},
+            {"kind": "capacity", "resource": "gpu"},
+            {"kind": "presence", "resource": "gpu"},
             {"kind": "host", "resource": "gpu", "unit": "%"},
             {"kind": "ambient", "resource": "ram", "current": 3.5, "cmp": ">=", "limit": 9.0, "unit": "G"},
             {"kind": "ambient", "resource": "ram", "unit": "G"},
@@ -463,7 +464,8 @@ async fn queue_holds_are_typed_and_name_no_rival_project() {
 
 /// G11: a pool's `used` counts the slots of the jobs shown, a position
 /// ranks among the waiting nodes shown, and no list says what was left
-/// out.
+/// out. R2.7: its capacity does not leave, since beside `used` and a pool
+/// hold it counts the slots withheld jobs hold.
 #[tokio::test]
 async fn pool_used_counts_shown_jobs_only() {
     let _sb = Sandbox::new();
@@ -480,7 +482,7 @@ async fn pool_used_counts_shown_jobs_only() {
     let served: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         served["pools"],
-        serde_json::json!([{"name": "licence", "capacity": 2, "used": 1}])
+        serde_json::json!([{"name": "licence", "used": 1}])
     );
     assert_eq!(node(&served, JOB_A, 1)["position"], 1, "{body}");
     assert_eq!(node(&served, JOB_C, 1)["position"], 2, "{body}");

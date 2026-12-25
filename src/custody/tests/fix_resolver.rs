@@ -177,7 +177,7 @@ fn al_r2_a_variable_the_launch_binds_is_not_the_environments() {
         &launch,
         &[
             json!({"shell": "python train.py --out $OUT/model.bin", "env_pass": ["OUT"]}),
-            json!({"shell": "python train.py --out $OUT/model.bin", "env": {"SEED": "1"}}),
+            json!({"shell": "python train.py --out $OUT/model.bin", "env": {"SEED": "1"}, "env_pass": ["OUT"]}),
         ],
     );
 }
@@ -292,7 +292,7 @@ fn al_r8_sourcing_behind_a_prefix_is_unjudgeable() {
     all_open(
         &w,
         &in_pub,
-        &[json!({"shell": "cat y.edf > $OUT/model.bin"})],
+        &[json!({"shell": "cat y.edf > $OUT/model.bin", "env_pass": ["OUT"]})],
     );
 }
 
@@ -375,12 +375,12 @@ fn al_r_design_scripts_outside_the_grammar_are_unjudgeable() {
         &w,
         &in_pub,
         &[
-            json!({"shell": "python train.py --out $OUT/model.bin"}),
-            json!({"shell": "export CUDA_VISIBLE_DEVICES=0 && python train.py --out $OUT/model.bin"}),
-            json!({"shell": "set -euo pipefail\ncat y.edf | tee $OUT/log.txt\necho \"done\" > $OUT/ok"}),
-            json!({"shell": "if test -f y.edf; then cat y.edf > $OUT/x; fi"}),
-            json!({"shell": "cat 'rec 1.edf' > \"$OUT/a b\" 2>&1"}),
-            json!({"argv": ["bash", "-c", "python train.py --out \"$OUT/model.bin\""]}),
+            json!({"shell": "python train.py --out $OUT/model.bin", "env_pass": ["OUT"]}),
+            json!({"shell": "export CUDA_VISIBLE_DEVICES=0 && python train.py --out $OUT/model.bin", "env_pass": ["OUT"]}),
+            json!({"shell": "set -euo pipefail\ncat y.edf | tee $OUT/log.txt\necho \"done\" > $OUT/ok", "env_pass": ["OUT"]}),
+            json!({"shell": "if test -f y.edf; then cat y.edf > $OUT/x; fi", "env_pass": ["OUT"]}),
+            json!({"shell": "cat 'rec 1.edf' > \"$OUT/a b\" 2>&1", "env_pass": ["OUT"]}),
+            json!({"argv": ["bash", "-c", "python train.py --out \"$OUT/model.bin\""], "env_pass": ["OUT"]}),
             json!({"argv": ["sh", "-c", "ls ."]}),
         ],
     );

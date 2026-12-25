@@ -78,8 +78,12 @@ fn export_text<T: blut_types::cloud::Classified>(
 /// Print `rendered`, the text of a typed export
 /// ([`crate::export::cloud::Rendered`]): the only printer of an export
 /// command's text.
-pub(crate) fn print_cloud(rendered: crate::export::cloud::Rendered) {
+pub(crate) fn print_cloud(
+    rendered: Result<crate::export::cloud::Rendered, blut_types::cloud::gatekeeper::EmitError>,
+) -> anyhow::Result<()> {
+    let rendered = rendered.map_err(|e| anyhow::anyhow!("export refused: {e}"))?;
     print!("{}", rendered.as_str());
+    Ok(())
 }
 
 /// Pretty-print `value`, a type that carries its own `schema` field, on

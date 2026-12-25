@@ -10,7 +10,8 @@
 //! - `findings`: one test per finding the resolver closes;
 //! - `properties`: the property tests;
 //! - `review`: one test per gap the resolver's adversarial review found;
-//! - `repair`: the tests of the first repair round (R1).
+//! - `repair`: the tests of the first repair round (R1);
+//! - `repair2`: the tests of the second repair round (R2).
 
 mod acceptance;
 mod fake;
@@ -18,5 +19,6 @@ mod findings;
 mod fix_resolver;
 mod properties;
 mod repair;
+mod repair2;
 mod review;
 mod world;

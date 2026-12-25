@@ -184,32 +184,52 @@ pub(super) fn file_urls(form: &str) -> (Vec<FilePath>, Vec<Finding>) {
     (paths, unjudgeable)
 }
 
-/// Every 25-byte window shaped as a job id (`YYYYMMDD-HHMMSS-NNNNNNNNN`), at
-/// any offset: a run read.
-pub(super) fn job_ids(form: &str) -> Vec<Finding> {
+/// The job ids a form names (§3.3 item 3), at any offset:
+///
+/// - each 25-byte window shaped as a job id (`YYYYMMDD-HHMMSS-NNNNNNNNN`)
+///   is a run read;
+/// - each other run shaped as the start of one, through its minutes at
+///   least (`YYYYMMDD-HHMM`, `jobs::JOB_PREFIX_MIN` bytes, up to 24), is a
+///   read of each job the store holds that it begins (`known(prefix)`), as
+///   `jobs::resolve_job_id` resolves it. One that begins none is inert.
+pub(super) fn job_ids(
+    form: &str,
+    mut known: impl FnMut(&str) -> Result<Vec<String>>,
+) -> Result<Vec<Finding>> {
+    use crate::jobs::{JOB_ID_LEN, JOB_PREFIX_MIN, job_id_byte};
     let bytes = form.as_bytes();
     let mut found = Vec::new();
-    for i in 0..bytes.len().saturating_sub(24) {
-        let window = &bytes[i..i + 25];
-        let shaped = window.iter().enumerate().all(|(j, b)| match j {
-            8 | 15 => *b == b'-',
-            _ => b.is_ascii_digit(),
-        });
-        if shaped {
+    for i in 0..bytes.len() {
+        let shaped = bytes[i..]
+            .iter()
+            .take(JOB_ID_LEN)
+            .enumerate()
+            .take_while(|(j, b)| job_id_byte(*j, **b))
+            .count();
+        if shaped == JOB_ID_LEN {
             found.push(Finding::reads(
-                i..i + 25,
+                i..i + JOB_ID_LEN,
                 vec![Read::Run {
-                    value: form[i..i + 25].to_string(),
+                    value: form[i..i + JOB_ID_LEN].to_string(),
                 }],
                 false,
             ));
+        } else if shaped >= JOB_PREFIX_MIN {
+            let reads: Vec<Read> = known(&form[i..i + shaped])?
+                .into_iter()
+                .map(|value| Read::Run { value })
+                .collect();
+            if !reads.is_empty() {
+                found.push(Finding::reads(i..i + shaped, reads, false));
+            }
         }
     }
-    found
+    Ok(found)
 }
 
-/// The shortest hex run that may name a known hash by its prefix.
-pub(super) const MIN_PREFIX: usize = 12;
+/// The shortest hex run that may name a known hash by its prefix: the
+/// shortest prefix the CLI resolves.
+pub(super) const MIN_PREFIX: usize = crate::framework::lineage::HASH_PREFIX_MIN;
 
 /// The length of a full hash.
 const HASH_LEN: usize = 64;
@@ -582,7 +602,7 @@ mod tests {
             format!("x.{job}"),
             format!("1{job}9"),
         ] {
-            let found = job_ids(&text);
+            let found = job_ids(&text, |_| Ok(Vec::new())).unwrap();
             assert!(
                 found.iter().any(|f| f.kind
                     == FindingKind::Reads {
@@ -592,7 +612,53 @@ mod tests {
                 "{text}: {found:?}"
             );
         }
-        assert!(job_ids("20270101-1200-000000042").is_empty());
+        assert!(
+            job_ids("20270101-1200-000000042", |_| Ok(Vec::new()))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// R2.3: a run shaped as the start of a job id through its minutes is
+    /// a read of each job it begins that the store holds, as the CLI
+    /// resolves it; a shorter run, and one that begins none, is inert.
+    #[test]
+    fn job_id_prefixes_read_the_jobs_they_begin() {
+        let job = "20270101-120000-000000042";
+        let names = |text: &str| -> Vec<(std::ops::Range<usize>, String)> {
+            job_ids(text, |prefix| {
+                Ok(if job.starts_with(prefix) {
+                    vec![job.to_string()]
+                } else {
+                    Vec::new()
+                })
+            })
+            .unwrap()
+            .into_iter()
+            .flat_map(|f| match f.kind {
+                FindingKind::Reads { reads, .. } => reads
+                    .into_iter()
+                    .map(|read| match read {
+                        Read::Run { value } => (f.span.clone(), value),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+        };
+        for prefix in [13, 14, 15, 16, 20, 24] {
+            let text = format!("blut logs {}", &job[..prefix]);
+            assert_eq!(names(&text), [(10..10 + prefix, job.to_string())], "{text}");
+        }
+        for text in [
+            "blut logs 20270101-120",
+            "x 20270101",
+            "20270101-1201",
+            "20270102-1200",
+        ] {
+            assert!(names(text).is_empty(), "{text}");
+        }
     }
 
     #[test]

@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::config_files::{self, Config, Format};
+use super::env::{StageEnv, is_command};
 use super::forms::{self, Expansion, Field, Form, FormError};
 use super::resolve::{Judged, Resolver};
 use super::spans::{self, Finding, FindingKind};
@@ -98,8 +99,9 @@ pub struct JudgeBase<'a> {
     /// GUI workspace and node working directories.
     pub launch: &'a LaunchBase,
     /// The stage environment, for `$NAME`: the launch environment plus the
-    /// run-facts variables. Never recorded.
-    pub env: &'a BTreeMap<String, String>,
+    /// run-facts variables; a command node's leaves read its own
+    /// ([`StageEnv::command`]). Never recorded.
+    pub env: &'a StageEnv,
     /// The job judged; its own directory is a base and is open to it.
     pub scope: &'a JobScope,
     pub bounds: Bounds,
@@ -148,7 +150,14 @@ struct Leaf<'v> {
     text: &'v str,
     /// What reads it: a shell script, an `argv` element, or anything else.
     field: Field,
+    /// The environment its reader starts with: [`STAGE_ENV`], or a
+    /// command node's ([`Judge::envs`]).
+    env: usize,
 }
+
+/// The id of the stage environment in [`Judge::envs`]: what a leaf outside
+/// a command node expands from.
+const STAGE_ENV: usize = 0;
 
 /// What judging one form found.
 #[derive(Clone, Debug, Default)]
@@ -169,11 +178,16 @@ struct PendingConfig {
     level: u32,
     origin: Origin,
     pointer: String,
+    /// The environment of the leaf that named it: what its reader has.
+    env: usize,
 }
 
 struct Judge<'a> {
     launch: &'a LaunchBase,
-    env: &'a BTreeMap<String, String>,
+    stage: &'a StageEnv,
+    /// Every environment a leaf's reader starts with: the stage
+    /// environment ([`STAGE_ENV`]), then each command node's (§3.2).
+    envs: Vec<BTreeMap<String, String>>,
     bounds: Bounds,
     tenant: &'a Tenant,
     resolver: Resolver<'a>,
@@ -186,21 +200,22 @@ struct Judge<'a> {
     leaves: BTreeMap<String, LeafClass>,
     string_bytes: usize,
     leaf_count: usize,
-    forms: HashMap<(String, Field), Result<Vec<Form>, FormError>>,
+    forms: HashMap<(String, Field, usize), Result<Vec<Form>, FormError>>,
     base_free: HashMap<String, Vec<Hit>>,
     relative: HashMap<(String, At), Vec<Hit>>,
     names: HashMap<String, Option<Vec<NameMatch>>>,
     base_sets: Vec<Vec<At>>,
     verdicts: HashMap<(String, usize, Field, bool), FormVerdict>,
     configs: VecDeque<PendingConfig>,
-    configs_seen: HashSet<(PathBuf, Format)>,
+    configs_seen: HashSet<(PathBuf, Format, usize)>,
     /// Directories the leaves of configs name that no base was.
     config_dirs: Vec<At>,
     /// Every name the inputs' leaves spell outside a `$NAME` reference.
     input_names: HashSet<String>,
     /// The names of this round: the inputs', and the configs' judged.
     spelled: HashSet<String>,
-    /// Each variable a script reads, with where it reads it.
+    /// Each variable a script, or any leaf of a command node, reads, with
+    /// where it reads it.
     script_reads: Vec<(String, Origin, String)>,
     /// The variables each script text reads; `None` outside the grammar.
     scripts: HashMap<String, Option<Vec<String>>>,
@@ -210,7 +225,8 @@ impl<'a> Judge<'a> {
     fn new(base: &JudgeBase<'a>, tenant: &'a Tenant, stores: &'a dyn Authorities) -> Self {
         Self {
             launch: base.launch,
-            env: base.env,
+            stage: base.env,
+            envs: vec![base.env.vars().clone()],
             bounds: base.bounds,
             tenant,
             resolver: Resolver::new(stores, base.scope, tenant),
@@ -260,7 +276,7 @@ impl<'a> Judge<'a> {
     fn run(&mut self, inputs: &LaunchInputs) -> Result<(), Halt> {
         let mut origins = Vec::with_capacity(inputs.values.len());
         for (index, (origin, value)) in inputs.values.iter().enumerate() {
-            let leaves = self.collect(value)?;
+            let leaves = self.collect(value, STAGE_ENV)?;
             self.input_names.extend(spelled_names(&leaves));
             origins.push((index, origin, value, leaves));
         }
@@ -353,11 +369,13 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// Every leaf of `value`, within the string, leaf and depth bounds.
-    fn collect<'v>(&mut self, value: &'v Value) -> Result<Vec<Leaf<'v>>, Halt> {
+    /// Every leaf of `value`, within the string, leaf and depth bounds,
+    /// read in the environment `env`; every leaf of a command node in the
+    /// command's own ([`StageEnv::command`]).
+    fn collect<'v>(&mut self, value: &'v Value, env: usize) -> Result<Vec<Leaf<'v>>, Halt> {
         let mut leaves = Vec::new();
-        let mut pending = vec![(value, String::new(), 0usize, Field::Plain)];
-        while let Some((value, pointer, depth, field)) = pending.pop() {
+        let mut pending = vec![(value, String::new(), 0usize, Field::Plain, env)];
+        while let Some((value, pointer, depth, field, env)) = pending.pop() {
             if depth > self.bounds.depth {
                 return Err(Halt);
             }
@@ -373,9 +391,11 @@ impl<'a> Judge<'a> {
                         pointer,
                         text,
                         field,
+                        env,
                     });
                 }
                 Value::Object(object) => {
+                    let env = self.env_of(object, env);
                     for (key, member) in object {
                         let member_pointer = format!("{pointer}/{}", escape(key));
                         self.count(key)?;
@@ -383,6 +403,7 @@ impl<'a> Judge<'a> {
                             pointer: key_pointer(&member_pointer),
                             text: key,
                             field: Field::Plain,
+                            env,
                         });
                         let field = match key.as_str() {
                             "shell" => Field::Script,
@@ -390,13 +411,13 @@ impl<'a> Judge<'a> {
                             "argv" => Field::Argv,
                             _ => Field::Plain,
                         };
-                        pending.push((member, member_pointer, depth + 1, field));
+                        pending.push((member, member_pointer, depth + 1, field, env));
                     }
                 }
                 Value::Array(values) => {
                     // A shell script's or an argv's entries are read as it is.
                     for (i, member) in values.iter().enumerate() {
-                        pending.push((member, format!("{pointer}/{i}"), depth + 1, field));
+                        pending.push((member, format!("{pointer}/{i}"), depth + 1, field, env));
                     }
                 }
                 Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -404,6 +425,22 @@ impl<'a> Judge<'a> {
         }
         leaves.sort_by(|a, b| a.pointer.cmp(&b.pointer));
         Ok(leaves)
+    }
+
+    /// The environment the leaves of `object` are read in: a command
+    /// node's own when it is one, else `outer`'s.
+    fn env_of(&mut self, object: &serde_json::Map<String, Value>, outer: usize) -> usize {
+        if !is_command(object) {
+            return outer;
+        }
+        let env = self.stage.command(object);
+        match self.envs.iter().position(|known| *known == env) {
+            Some(id) => id,
+            None => {
+                self.envs.push(env);
+                self.envs.len() - 1
+            }
+        }
     }
 
     fn count(&mut self, text: &str) -> Result<(), Halt> {
@@ -448,9 +485,10 @@ impl<'a> Judge<'a> {
         let set = self.base_set(bases);
         // An argv that runs a shell is read whole too, so a name bound in
         // one entry and read in another is seen (`env D=… sh -c '…$D'`).
-        for (pointer, entries) in shell_argvs(value) {
+        for (pointer, entries, node) in shell_argvs(value) {
             let text = shell::argv_script(entries);
-            let judged = self.script(&text, origin, &pointer);
+            let env = self.env_of(node, STAGE_ENV);
+            let judged = self.script(&text, env, origin, &pointer);
             if !judged {
                 self.reason(ReasonCode::Unjudgeable, Some(origin), &pointer);
             }
@@ -520,7 +558,7 @@ impl<'a> Judge<'a> {
     }
 
     fn forms_result(&mut self, leaf: &Leaf<'_>) -> Result<Vec<Form>, FormError> {
-        let key = (leaf.text.to_string(), leaf.field);
+        let key = (leaf.text.to_string(), leaf.field, leaf.env);
         if let Some(forms) = self.forms.get(&key) {
             return forms.clone();
         }
@@ -528,7 +566,7 @@ impl<'a> Judge<'a> {
             leaf.text,
             leaf.field,
             Expansion {
-                env: self.env,
+                env: &self.envs[leaf.env],
                 home: self.launch.home.as_deref(),
             },
             self.bounds.forms,
@@ -566,7 +604,17 @@ impl<'a> Judge<'a> {
         // variables the stage environment gives it.
         if leaf.field == Field::Script {
             for form in &forms {
-                if !self.script(&form.text, origin, &leaf.pointer) {
+                if !self.script(&form.text, leaf.env, origin, &leaf.pointer) {
+                    codes.push(ReasonCode::Unjudgeable);
+                }
+            }
+        } else if leaf.env != STAGE_ENV {
+            // Any other leaf of a command node is handed to a program that
+            // may expand a `$NAME` itself (`env -S`, `os.path.expandvars`):
+            // the variable must be one the node is handed, and one the
+            // launch binds nowhere (§3.3).
+            for form in &forms {
+                if !self.references(&form.text, leaf.env, origin, &leaf.pointer) {
                     codes.push(ReasonCode::Unjudgeable);
                 }
             }
@@ -586,13 +634,17 @@ impl<'a> Judge<'a> {
                 }
             }
             for (path, format) in verdict.files {
-                if !self.configs_seen.contains(&(path.clone(), format)) {
+                if !self
+                    .configs_seen
+                    .contains(&(path.clone(), format, leaf.env))
+                {
                     self.configs.push_back(PendingConfig {
                         path,
                         format,
                         level: level + 1,
                         origin: origin.clone(),
                         pointer: leaf.pointer.clone(),
+                        env: leaf.env,
                     });
                 }
             }
@@ -619,7 +671,7 @@ impl<'a> Judge<'a> {
         while let Some(pending) = self.configs.pop_front() {
             if !self
                 .configs_seen
-                .insert((pending.path.clone(), pending.format))
+                .insert((pending.path.clone(), pending.format, pending.env))
             {
                 continue;
             }
@@ -642,7 +694,7 @@ impl<'a> Judge<'a> {
                     let origin = Origin::Config {
                         path: pending.path.display().to_string(),
                     };
-                    let leaves = self.collect(&value)?;
+                    let leaves = self.collect(&value, pending.env)?;
                     self.spelled.extend(spelled_names(&leaves));
                     let folder = pending.path.parent().and_then(At::locate);
                     self.judge_origin(
@@ -661,10 +713,11 @@ impl<'a> Judge<'a> {
 
     /// Whether the script `text` (a form of a leaf at `pointer`, or an argv
     /// read whole) parses into the script grammar and reads only variables
-    /// the stage environment holds that the shell does not set itself. Each
-    /// variable it reads is kept, to be judged against what the launch
-    /// spells once every leaf is known ([`Self::judge_script_reads`]).
-    fn script(&mut self, text: &str, origin: &Origin, pointer: &str) -> bool {
+    /// the environment `env` of its reader holds that the shell does not
+    /// set itself. Each variable it reads is kept, to be judged against
+    /// what the launch spells once every leaf is known
+    /// ([`Self::judge_script_reads`]).
+    fn script(&mut self, text: &str, env: usize, origin: &Origin, pointer: &str) -> bool {
         let reads = self
             .scripts
             .entry(text.to_string())
@@ -675,7 +728,7 @@ impl<'a> Judge<'a> {
         };
         let mut judged = true;
         for name in reads {
-            if !self.env.contains_key(&name) || shell::sets_itself(&name) {
+            if !self.envs[env].contains_key(&name) || shell::sets_itself(&name) {
                 judged = false;
             } else {
                 self.script_reads
@@ -685,11 +738,32 @@ impl<'a> Judge<'a> {
         judged
     }
 
-    /// A variable a script reads that the launch spells anywhere but as a
-    /// reference may be bound there, so the script's value is not the
-    /// environment's: an assignment (`D=…`), a binder's word (`for D in`,
-    /// `env D=…`), a key of a node's `env` (§3.3). Only an `env_pass`
-    /// entry may name it ([`spelled_names`]).
+    /// Whether every `$NAME` and `${NAME}` the form `text` of a command
+    /// node's leaf at `pointer` holds is one the node's environment `env`
+    /// holds. Each is kept, as a script's are, to be judged against what
+    /// the launch spells ([`Self::judge_script_reads`]).
+    fn references(&mut self, text: &str, env: usize, origin: &Origin, pointer: &str) -> bool {
+        let Ok(names) = forms::references(text) else {
+            return false;
+        };
+        let mut judged = true;
+        for name in names {
+            if self.envs[env].contains_key(name) {
+                self.script_reads
+                    .push((name.to_string(), origin.clone(), pointer.to_string()));
+            } else {
+                judged = false;
+            }
+        }
+        judged
+    }
+
+    /// A variable a script, or any leaf of a command node, reads that the
+    /// launch spells anywhere but as a reference may be bound there, so the
+    /// value it is read with is not the environment's: an assignment
+    /// (`D=…`), a binder's word (`for D in`, `env D=…`), a key of a node's
+    /// `env` (§3.3). Only an `env_pass` entry may name it
+    /// ([`spelled_names`]).
     fn judge_script_reads(&mut self) {
         let unjudgeable: Vec<(Origin, String)> = self
             .script_reads
@@ -868,7 +942,11 @@ impl<'a> Judge<'a> {
             }
         }
         findings.extend(spans::urls(form, field));
-        findings.extend(spans::job_ids(form));
+        let resolver = &mut self.resolver;
+        match spans::job_ids(form, |prefix| resolver.known_jobs(prefix)) {
+            Ok(found) => findings.extend(found),
+            Err(_) => verdict.codes.push(ReasonCode::Store),
+        }
         let resolver = &mut self.resolver;
         match spans::hashes(form, |prefix| resolver.known_hashes(prefix)) {
             Ok(found) => findings.extend(found),
@@ -1097,9 +1175,9 @@ fn shell_env(value: &Value) -> Vec<String> {
     found
 }
 
-/// Every `argv` of `value` that runs a shell: its pointer and its string
-/// entries.
-fn shell_argvs(value: &Value) -> Vec<(String, Vec<&str>)> {
+/// Every `argv` of `value` that runs a shell: its pointer, its string
+/// entries and the command node that holds it.
+fn shell_argvs(value: &Value) -> Vec<(String, Vec<&str>, &serde_json::Map<String, Value>)> {
     let mut found = Vec::new();
     let mut pending = vec![(value, String::new())];
     while let Some((value, pointer)) = pending.pop() {
@@ -1114,6 +1192,7 @@ fn shell_argvs(value: &Value) -> Vec<(String, Vec<&str>)> {
                         found.push((
                             member_pointer.clone(),
                             entries.iter().filter_map(Value::as_str).collect(),
+                            object,
                         ));
                     }
                     pending.push((member, member_pointer));

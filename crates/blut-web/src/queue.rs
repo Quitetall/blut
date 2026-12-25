@@ -13,11 +13,13 @@
 //! - A job the boundary withholds is not in it, and `job=` never matches
 //!   one (no such job is a 404, a prefix of several admitted jobs a 400). A
 //!   hold leaves typed, never as its rule or reason text, with a reading
-//!   only when it is this host's own (a capacity or presence cap sums every
-//!   live lease, and a `host` hold is another host's); a dependency names
-//!   the job it waits for only when that job is admitted. A node's position
-//!   is its rank among the waiting nodes shown, and a pool's `used` counts
-//!   the slots granted to the running nodes of the jobs shown (O6). Nothing
+//!   and a limit only when they are a sensor's of this host (a capacity or
+//!   presence cap sums every live lease, its limit beside the jobs shown
+//!   counts the withheld ones' use, and a `host` hold is another host's); a
+//!   dependency names the job it waits for only when that job is admitted.
+//!   A node's position is its rank among the waiting nodes shown, and a
+//!   pool's `used` counts the slots granted to the running nodes of the
+//!   jobs shown (O6); its capacity does not leave (R2.7). Nothing
 //!   counts what was left out, and no estimate leaves (it is drawn from
 //!   every live job and every past run). An engine error is the one fixed
 //!   refusal.
@@ -261,7 +263,7 @@ fn read_cloud(
         .filter_map(|pool| {
             let name = Label::lookup(&pools, &pool.name)?;
             let used = grants.get(&pool.name).map_or(&[][..], Vec::as_slice);
-            Some(CloudPool::of(name, pool.capacity, used))
+            Some(CloudPool::of(name, used))
         })
         .collect();
     Ok(Ok(QueueCloud::new(jobs, pools_shown)))
@@ -350,16 +352,10 @@ fn frame(queue: &QueueCloud<Open<token::Job>>) -> String {
         let rows: Vec<Vec<String>> = queue
             .pools
             .iter()
-            .map(|pool| {
-                vec![
-                    pool.name.as_str().to_string(),
-                    pool.capacity.get().to_string(),
-                    pool.used.get().to_string(),
-                ]
-            })
+            .map(|pool| vec![pool.name.as_str().to_string(), pool.used.get().to_string()])
             .collect();
         out.push('\n');
-        out.push_str(&align(&["POOL", "SLOTS", "USED"], &rows));
+        out.push_str(&align(&["POOL", "USED"], &rows));
     }
     out.push('\n');
     out.push_str(blut::queue::render::FOOTER);

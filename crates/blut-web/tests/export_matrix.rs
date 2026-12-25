@@ -3576,7 +3576,7 @@ fn triplet_problems() -> Vec<String> {
     }
     // The open job's lease is live: Ø's queue counts its slot, and A and B,
     // whose restricted job holds the other, answer the same.
-    if !shown(r#"{"name":"licence","capacity":2,"used":1}"#) {
+    if !shown(r#"{"name":"licence","used":1}"#) {
         problems.push("world Ø's queue counts no slot of the pool".into());
     }
     let of_tokens: Vec<&Answer> = answers[0]
@@ -7140,6 +7140,76 @@ const FINDINGS: &[(&str, &[&str])] = &[
         "R1.11",
         &["a_new_judged_env_name_withholds_the_jobs_whose_environment_held_it"],
     ),
+    (
+        "R2.1",
+        &[
+            "a_command_node_expands_only_the_variables_it_is_handed",
+            "a_command_node_gets_only_what_it_is_passed",
+        ],
+    ),
+    (
+        "R2.2",
+        &["a_variable_a_command_node_binds_is_unjudgeable_in_any_field"],
+    ),
+    (
+        "R2.3",
+        &[
+            "a_job_or_hash_prefix_the_cli_resolves_is_a_read",
+            "job_id_prefixes_read_the_jobs_they_begin",
+            "a_job_prefix_shorter_than_the_minutes_names_no_job",
+        ],
+    ),
+    ("R2.4", &["a_token_reads_the_entries_it_cuts_short"]),
+    (
+        "R2.5",
+        &[
+            "O16: a remote launch naming withheld data is refused with the one fixed answer; the refusal tells its caller a word names withheld data",
+        ],
+    ),
+    (
+        "R2.6",
+        &["an_unverified_webhook_request_learns_nothing_of_the_configuration"],
+    ),
+    (
+        "R2.7",
+        &[
+            "a_cap_and_a_pool_capacity_count_no_withheld_use",
+            "pool_used_counts_shown_jobs_only",
+        ],
+    ),
+    ("R2.8", &["a_rendered_answer_is_checked_in_every_build"]),
+    (
+        "R2.9",
+        &["a_registry_write_its_triggers_missed_makes_the_next_sweep_full"],
+    ),
+    (
+        "R2.10",
+        &[
+            "O15: the 0.4.0-alpha.1 sidecars do not read custody.json; they are upgraded with the engine or stopped, not broken on purpose",
+        ],
+    ),
+    (
+        "R2.11",
+        &[
+            "a_failed_sweep_is_reported_in_notify",
+            "a_failed_sweep_is_reported_in_track",
+            "a_failed_sweep_is_reported_in_metrics",
+        ],
+    ),
+    (
+        "R2.12",
+        &["opens_that_write_nothing_leave_the_validation_fresh"],
+    ),
+    (
+        "R2.13",
+        &[
+            "O17: the quick sweep keeps no index between runs; a sweep the timeout kills is reported and its jobs stay held",
+        ],
+    ),
+    (
+        "R2.14",
+        &["a_sweep_that_began_before_a_tightening_does_not_validate"],
+    ),
 ];
 
 /// Every finding is in [`FINDINGS`], once, and every test it names exists:
@@ -7148,7 +7218,7 @@ const FINDINGS: &[(&str, &[&str])] = &[
 #[test]
 fn every_finding_names_a_test_that_exists() {
     let mut want: Vec<String> = Vec::new();
-    for (series, last) in [("E", 14), ("G", 21), ("X", 40), ("R1.", 11)] {
+    for (series, last) in [("E", 14), ("G", 21), ("X", 40), ("R1.", 11), ("R2.", 14)] {
         want.extend((1..=last).map(|n| format!("{series}{n}")));
     }
     let listed: Vec<&str> = FINDINGS.iter().map(|(id, _)| *id).collect();
@@ -7188,7 +7258,7 @@ fn every_finding_names_a_test_that_exists() {
     for (id, tests) in FINDINGS {
         assert!(!tests.is_empty(), "{id}: name a test or a decision");
         for test in *tests {
-            if test.starts_with("O6:") || test.starts_with("O9:") {
+            if decision(test) {
                 continue;
             }
             if !defined(test) {
@@ -7197,13 +7267,22 @@ fn every_finding_names_a_test_that_exists() {
         }
     }
     assert!(missing.is_empty(), "no such test: {missing:?}");
-    // Only G3 and G11 wait on a decision.
+    // Only these wait on a decision (docs/EXPORT_BOUNDARY.md §13.2).
     let waiting: Vec<&str> = FINDINGS
         .iter()
-        .filter(|(_, tests)| tests.iter().any(|t| t.starts_with('O')))
+        .filter(|(_, tests)| tests.iter().any(|t| decision(t)))
         .map(|(id, _)| *id)
         .collect();
-    assert_eq!(waiting, ["G3", "G11"]);
+    assert_eq!(waiting, ["G3", "G11", "R2.5", "R2.10", "R2.13"]);
+}
+
+/// Whether a closure entry is an owner decision of §13.2 (`O<n>: ...`)
+/// rather than a test's name.
+fn decision(entry: &str) -> bool {
+    entry
+        .strip_prefix('O')
+        .and_then(|rest| rest.split_once(": "))
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Every `.rs` file under `dir`, build output and version control left out.

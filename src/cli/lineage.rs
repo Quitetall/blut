@@ -176,7 +176,7 @@ pub(super) fn run_lineage_graph(hash: &str, json: bool) -> Result<()> {
     if json {
         json_out::emit_export(blut_types::word!("blut.lineage-graph/v1"), &graph)?;
     } else {
-        json_out::print_cloud(graph.to_dot());
+        json_out::print_cloud(graph.to_dot())?;
     }
     Ok(())
 }
@@ -191,7 +191,7 @@ pub(super) fn run_lineage_card(hash: &str, json: bool) -> Result<()> {
     if json {
         json_out::emit_export(blut_types::word!("blut.model-card/v1"), &card)?;
     } else {
-        json_out::print_cloud(card.render());
+        json_out::print_cloud(card.render())?;
     }
     Ok(())
 }
@@ -385,7 +385,7 @@ pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
     if json {
         json_out::emit_export(blut_types::word!("blut.lineage-trace/v1"), &trace)?;
     } else {
-        json_out::print_cloud(trace.render());
+        json_out::print_cloud(trace.render())?;
     }
     Ok(())
 }
