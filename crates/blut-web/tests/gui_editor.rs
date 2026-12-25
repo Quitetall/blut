@@ -1365,8 +1365,8 @@ async fn a_parse_message_is_cut_in_every_answer() {
     assert!(cut(saved["diagnostics"][0]["message"].as_str().unwrap()));
 
     // A request body that does not parse, and an edit in one (half the
-    // length, as edits are at most a file's length together).
-    let half = "\u{7f}".repeat(MAX_FILE / 2);
+    // length the edits may take together).
+    let half = "\u{7f}".repeat(blut_web::gui::editor::ops::MAX_EDIT_BYTES / 2);
     for body in [
         json!({"text": "{}", "ops": text}),
         json!({"text": "{}", "ops": [{"op": "remove_node", "index": half}]}),
@@ -1898,6 +1898,193 @@ async fn bodies_are_read_a_few_at_a_time_and_within_a_deadline() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{why}");
+}
+
+/// A request whose body has stopped arriving, sent as the page sends one
+/// but for the body: `head` and then nothing, or `head` and then a byte
+/// every `every`, for ever.
+fn trickling(
+    uri: &str,
+    bearer: &str,
+    head: &'static [u8],
+    every: Option<std::time::Duration>,
+) -> Request<Body> {
+    let stream = async_stream::stream! {
+        yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(head));
+        loop {
+            match every {
+                Some(every) => {
+                    tokio::time::sleep(every).await;
+                    yield Ok(axum::body::Bytes::from_static(b" "));
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+    };
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("host", HOST)
+        .header("origin", "http://127.0.0.1:7838")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// A body is read only while its request holds an intake slot: with every
+/// slot taken, a request is refused at once, before it reads a byte, not
+/// after its body's deadline. Before this test, the slot could be taken
+/// after the read and every test still passed.
+#[tokio::test]
+async fn a_body_is_read_only_while_its_request_holds_an_intake_slot() {
+    use blut_web::gui::editor::slots::CONCURRENT_INTAKE;
+    let fx = Fx::new();
+    // A stalled body would hold its slot this long, past the 5 s this test
+    // waits for an answer.
+    let deadline = std::time::Duration::from_secs(20);
+    let (app, capacity) = fx.app_with(|gui| {
+        gui.editor.body_timeout = deadline;
+        gui.editor.body_grace = deadline;
+    });
+    let held: Vec<_> = (0..CONCURRENT_INTAKE)
+        .map(|_| capacity.intake.take().unwrap())
+        .collect();
+    for uri in [
+        "/api/plan/apply",
+        "/api/plan/file",
+        "/api/plan/check",
+        "/api/plan/star",
+    ] {
+        let mut req = trickling(uri, HEX, b"{\"text\":", None);
+        if uri == "/api/plan/file" {
+            *req.method_mut() = axum::http::Method::PUT;
+        }
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), app.clone().oneshot(req))
+            .await
+            .unwrap_or_else(|_| panic!("{uri}: the request read its body with no slot"))
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert!(started.elapsed() < deadline / 4, "{uri}");
+    }
+    drop(held);
+}
+
+/// One principal reads at most half the intake slots' bodies at once, so a
+/// client that holds its bodies open (a viewer's token, or the page's)
+/// cannot keep every other one from the editor. Before, any admitted token
+/// could hold all 8 with a byte of body each, renewed every 30 s, and every
+/// apply, save, check and star from anyone was refused (503).
+#[tokio::test]
+async fn one_principal_holds_at_most_half_the_intake_slots() {
+    use blut_web::gui::editor::slots::{CONCURRENT_INTAKE, INTAKE_PER_PRINCIPAL};
+    assert_eq!(INTAKE_PER_PRINCIPAL, CONCURRENT_INTAKE / 2);
+    let fx = Fx::new().with_store();
+    let (app, capacity) =
+        fx.app_with(|gui| gui.editor.body_timeout = std::time::Duration::from_secs(20));
+    let stalled: Vec<_> = (0..INTAKE_PER_PRINCIPAL)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.oneshot(trickling("/api/plan/apply", VIEWER, b"{\"text\":", None))
+                    .await
+            })
+        })
+        .collect();
+    for _ in 0..200 {
+        if capacity.intake.free() == CONCURRENT_INTAKE - INTAKE_PER_PRINCIPAL {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        capacity.intake.free(),
+        CONCURRENT_INTAKE - INTAKE_PER_PRINCIPAL
+    );
+    let body = json!({"text": "{\"name\":\"p\",\"nodes\":[]}", "ops": []}).to_string();
+    // The same principal: refused at once.
+    let (status, why) = send(
+        app.clone(),
+        "POST",
+        "/api/plan/apply",
+        Some(body.clone()),
+        Some(VIEWER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
+    assert!(why["error"].as_str().unwrap().contains("at once"), "{why}");
+    // Another principal, and the page's own token: served.
+    for bearer in [Some(OPERATOR), None] {
+        let (status, why) = send(
+            app.clone(),
+            "POST",
+            "/api/plan/apply",
+            Some(body.clone()),
+            bearer,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{bearer:?}: {why}");
+    }
+    for task in stalled {
+        task.abort();
+    }
+    for _ in 0..200 {
+        if capacity.intake.free() == CONCURRENT_INTAKE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(capacity.intake.free(), CONCURRENT_INTAKE);
+    // Freed, the viewer is served again.
+    let (status, why) = send(
+        app.clone(),
+        "POST",
+        "/api/plan/apply",
+        Some(body),
+        Some(VIEWER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{why}");
+}
+
+/// A body must keep arriving: after a grace period, at a minimum rate, so
+/// holding an intake slot costs a client bandwidth, not a byte now and
+/// then. Before, a byte every few seconds held a slot for the whole 30 s.
+#[tokio::test]
+async fn a_body_that_trickles_is_refused_once_it_falls_below_the_minimum_rate() {
+    use blut_web::gui::editor::slots::{BODY_GRACE, CONCURRENT_INTAKE};
+    let fx = Fx::new();
+    let deadline = std::time::Duration::from_secs(30);
+    let (app, capacity) = fx.app_with(|gui| gui.editor.body_timeout = deadline);
+    let req = trickling(
+        "/api/plan/apply",
+        HEX,
+        b"{\"text\":",
+        Some(std::time::Duration::from_millis(100)),
+    );
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(2 * deadline, app.clone().oneshot(req))
+        .await
+        .unwrap()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(took >= BODY_GRACE, "{took:?}");
+    assert!(
+        took < BODY_GRACE + std::time::Duration::from_secs(3),
+        "{took:?}"
+    );
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let why: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        why["error"].as_str().unwrap().contains("bytes a second"),
+        "{why}"
+    );
+    assert_eq!(capacity.intake.free(), CONCURRENT_INTAKE);
 }
 
 /// Many star requests at once run at most [`CONCURRENT_TOOLS`] `blut-dsl`

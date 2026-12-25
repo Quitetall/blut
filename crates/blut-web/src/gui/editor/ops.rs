@@ -21,7 +21,7 @@ use blut::framework::plan_spec::{PlanSpec, SpecNode};
 use serde::{Deserialize, Serialize};
 
 use super::structure::{MAX_DIAGNOSTICS, capped};
-use crate::gui::types::{Diagnostic, MAX_FILE_BYTES};
+use crate::gui::types::Diagnostic;
 
 /// The most edits one `POST /api/plan/apply` carries; more is refused
 /// (413). The page sends one for each gesture. An edit can cost time in
@@ -31,13 +31,15 @@ use crate::gui::types::{Diagnostic, MAX_FILE_BYTES};
 pub const MAX_OPS: usize = 64;
 
 /// The most bytes of JSON one `POST /api/plan/apply`'s edits take together;
-/// more is refused (413) before any is parsed. An edit's text is about what
-/// it puts in the plan (a node and its args, as the page shows them), and a
-/// plan the editor shows is at most [`MAX_FILE_BYTES`], so this is room for
-/// any edit the page makes. It bounds what parsing the edits costs as the
-/// file limit bounds the buffer's parse: a `serde_json` value of nested
-/// arrays takes about 60 times their text.
-pub const MAX_EDIT_BYTES: usize = MAX_FILE_BYTES;
+/// more is refused (413) before any is parsed. An edit is one gesture on
+/// the canvas (a node and its args, a rename, an edge), so this is room for
+/// any edit the page makes; a node larger than this is edited in the raw
+/// view, which saves the file whole. It bounds what parsing the edits
+/// costs beside the buffer's parse
+/// ([`MAX_FILE_BYTES`](crate::gui::types::MAX_FILE_BYTES)): a `serde_json`
+/// value of nested objects takes about 120 times their text, so the edits
+/// of one request take at most about 30 MiB as values.
+pub const MAX_EDIT_BYTES: usize = 256 * 1024;
 
 /// One graph edit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,9 +90,13 @@ pub struct Applied {
 
 /// Apply `ops` to `spec`, in order. See the module documentation. The notes
 /// and the problems are each [`capped`] at [`MAX_DIAGNOSTICS`].
-pub fn apply(mut spec: PlanSpec, ops: &[EditOp]) -> Result<Applied, Vec<Diagnostic>> {
+///
+/// The edits are taken, not borrowed: a node an edit adds or sets is moved
+/// into the plan, so a request's edits are never held twice.
+pub fn apply(mut spec: PlanSpec, ops: Vec<EditOp>) -> Result<Applied, Vec<Diagnostic>> {
     let mut notes = Vec::new();
-    for (i, op) in ops.iter().enumerate() {
+    for (i, op) in ops.into_iter().enumerate() {
+        let name = op.name();
         match apply_one(&mut spec, op) {
             Ok(mut more) => {
                 // One past the cap is enough for `capped` to say so.
@@ -102,7 +108,7 @@ pub fn apply(mut spec: PlanSpec, ops: &[EditOp]) -> Result<Applied, Vec<Diagnost
                     problems
                         .into_iter()
                         .map(|mut d| {
-                            d.message = format!("edit {i} ({}): {}", op.name(), d.message);
+                            d.message = format!("edit {i} ({name}): {}", d.message);
                             d
                         })
                         .collect(),
@@ -141,11 +147,11 @@ fn edge_index(index: u32, n: usize) -> Result<usize, Diagnostic> {
     }
 }
 
-fn apply_one(spec: &mut PlanSpec, op: &EditOp) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
+fn apply_one(spec: &mut PlanSpec, op: EditOp) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
     let n = spec.nodes.len();
     match op {
         EditOp::SetName { name } => {
-            spec.name.clone_from(name);
+            spec.name = name;
         }
         EditOp::AddNode { node } => {
             if n >= u32::MAX as usize {
@@ -153,44 +159,44 @@ fn apply_one(spec: &mut PlanSpec, op: &EditOp) -> Result<Vec<Diagnostic>, Vec<Di
                     "the plan has as many nodes as it can",
                 )]);
             }
-            spec.nodes.push(node.clone());
+            spec.nodes.push(node);
         }
         EditOp::SetNode { index, node } => {
-            let i = node_index(*index, n).map_err(|d| vec![d])?;
-            spec.nodes[i] = node.clone();
+            let i = node_index(index, n).map_err(|d| vec![d])?;
+            spec.nodes[i] = node;
         }
-        EditOp::RemoveNode { index } => return remove_node(spec, *index),
+        EditOp::RemoveNode { index } => return remove_node(spec, index),
         EditOp::AddEdge { from, to } => {
-            let mut problems: Vec<Diagnostic> = [*from, *to]
+            let mut problems: Vec<Diagnostic> = [from, to]
                 .into_iter()
                 .filter_map(|end| node_index(end, n).err())
                 .collect();
             if from == to && problems.is_empty() {
                 problems.push(
                     Diagnostic::error(format!("an edge cannot lead from node {from} to itself"))
-                        .at_node(u64::from(*from)),
+                        .at_node(u64::from(from)),
                 );
             }
             if !problems.is_empty() {
                 return Err(problems);
             }
-            spec.edges.push((*from, *to));
+            spec.edges.push((from, to));
         }
         EditOp::RemoveEdge { index } => {
-            let k = edge_index(*index, spec.edges.len()).map_err(|d| vec![d])?;
+            let k = edge_index(index, spec.edges.len()).map_err(|d| vec![d])?;
             spec.edges.remove(k);
         }
         EditOp::MoveEdge { index, position } => {
             let len = spec.edges.len();
-            let problems: Vec<Diagnostic> = [*index, *position]
+            let problems: Vec<Diagnostic> = [index, position]
                 .into_iter()
                 .filter_map(|k| edge_index(k, len).err())
                 .collect();
             if !problems.is_empty() {
                 return Err(problems);
             }
-            let edge = spec.edges.remove(*index as usize);
-            spec.edges.insert(*position as usize, edge);
+            let edge = spec.edges.remove(index as usize);
+            spec.edges.insert(position as usize, edge);
         }
     }
     Ok(Vec::new())
@@ -344,7 +350,7 @@ mod tests {
             template: plan(1, &[]),
             label: None,
         }];
-        let out = apply(p, &[EditOp::RemoveNode { index: 1 }]).unwrap();
+        let out = apply(p, vec![EditOp::RemoveNode { index: 1 }]).unwrap();
         assert_eq!(stages(&out.spec), ["s0", "s2", "s3", "s4"]);
         // (0,1) and (1,2) went with node 1; the rest shifted down past it,
         // in their old order.
@@ -378,7 +384,7 @@ mod tests {
             };
             3000
         ];
-        let out = apply(p, &[EditOp::RemoveNode { index: 0 }]).unwrap();
+        let out = apply(p, vec![EditOp::RemoveNode { index: 0 }]).unwrap();
         assert!(out.spec.edges.is_empty() && out.spec.condition_gates.is_empty());
         assert_eq!(out.notes.len(), MAX_DIAGNOSTICS + 1);
         assert!(
@@ -396,7 +402,7 @@ mod tests {
                 label: None,
             })
             .collect();
-        let why = apply(p, &[EditOp::RemoveNode { index: 0 }]).unwrap_err();
+        let why = apply(p, vec![EditOp::RemoveNode { index: 0 }]).unwrap_err();
         assert_eq!(why.len(), MAX_DIAGNOSTICS + 1);
         assert!(why[MAX_DIAGNOSTICS].message.starts_with("only the first"));
     }
@@ -409,13 +415,13 @@ mod tests {
             template: plan(1, &[]),
             label: Some("fan".into()),
         }];
-        let why = apply(p.clone(), &[EditOp::RemoveNode { index: 0 }]).unwrap_err();
+        let why = apply(p.clone(), vec![EditOp::RemoveNode { index: 0 }]).unwrap_err();
         assert_eq!(why.len(), 1);
         assert_eq!(why[0].node, Some(0));
         assert_eq!(why[0].field.as_deref(), Some("expansions[0].parent"));
         assert!(why[0].message.contains("'fan'"), "{}", why[0].message);
         // Node 1 is no parent.
-        apply(p, &[EditOp::RemoveNode { index: 1 }]).unwrap();
+        apply(p, vec![EditOp::RemoveNode { index: 1 }]).unwrap();
     }
 
     #[test]
@@ -423,7 +429,7 @@ mod tests {
         let p = plan(4, &[(0, 3), (1, 3), (2, 3)]);
         let up = apply(
             p.clone(),
-            &[EditOp::MoveEdge {
+            vec![EditOp::MoveEdge {
                 index: 2,
                 position: 0,
             }],
@@ -432,7 +438,7 @@ mod tests {
         assert_eq!(up.spec.edges, [(2, 3), (0, 3), (1, 3)]);
         let down = apply(
             p.clone(),
-            &[EditOp::MoveEdge {
+            vec![EditOp::MoveEdge {
                 index: 0,
                 position: 2,
             }],
@@ -441,7 +447,7 @@ mod tests {
         assert_eq!(down.spec.edges, [(1, 3), (2, 3), (0, 3)]);
         let same = apply(
             p.clone(),
-            &[EditOp::MoveEdge {
+            vec![EditOp::MoveEdge {
                 index: 1,
                 position: 1,
             }],
@@ -450,7 +456,7 @@ mod tests {
         assert_eq!(same.spec.edges, p.edges);
         let why = apply(
             p,
-            &[EditOp::MoveEdge {
+            vec![EditOp::MoveEdge {
                 index: 3,
                 position: 9,
             }],
@@ -464,7 +470,7 @@ mod tests {
         let p = plan(1, &[]);
         let out = apply(
             p.clone(),
-            &[
+            vec![
                 EditOp::SetName {
                     name: "renamed".into(),
                 },
@@ -488,7 +494,7 @@ mod tests {
         // edit, and the first two are not kept (the caller still has `p`).
         let why = apply(
             p,
-            &[
+            vec![
                 EditOp::SetName { name: "x".into() },
                 EditOp::AddEdge { from: 0, to: 0 },
             ],
@@ -508,9 +514,9 @@ mod tests {
             EditOp::RemoveNode { index: 7 },
             EditOp::RemoveEdge { index: 1 },
         ] {
-            assert!(apply(p.clone(), std::slice::from_ref(&e)).is_err(), "{e:?}");
+            assert!(apply(p.clone(), vec![e.clone()]).is_err(), "{e:?}");
         }
-        let why = apply(p, &[EditOp::AddEdge { from: 5, to: 6 }]).unwrap_err();
+        let why = apply(p, vec![EditOp::AddEdge { from: 5, to: 6 }]).unwrap_err();
         assert_eq!(why.len(), 2, "both ends are named: {why:?}");
     }
 }

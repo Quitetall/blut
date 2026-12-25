@@ -145,8 +145,9 @@ their own rules unchanged.
      engine's rlimit containment rung, and with `MALLOC_ARENA_MAX=2` and
      `TOKIO_WORKER_THREADS=2`, because glibc and tokio reserve address
      space per core (the CLI reserved about 2 GiB on 32 cores, 14 MiB of
-     it resident). An `apply` carries at most 64 edits, of at most 2 MiB
-     of JSON together, and `star` at most 64 KiB of `args` (one argument
+     it resident). An `apply` carries at most 64 edits, of at most 256 KiB
+     of JSON together (an edit is one gesture; a larger node is edited in
+     the raw view), and `star` at most 64 KiB of `args` (one argument
      of `blut-dsl`'s command line, which Linux caps at 128 KiB); more is
      a 413. At most 4 tools run at once, and at most 4 plans are parsed,
      checked, edited and rendered in process at once, on the blocking
@@ -154,15 +155,20 @@ their own rules unchanged.
      the launch and for each status, and a ComfyUI import or export is
      parsed, converted and rendered in one (§5), its body read in an
      intake slot first. A request's body is read first, as
-     bytes and at most the body limit, in one of 8 intake slots and
-     within 30 s (408 after), so slow clients hold at most 8 bodies and
-     no other slot. It is parsed, and a script read, only once the
+     bytes and at most the body limit, in one of 8 intake slots, at most
+     4 of them one token's (the page's launch token is one), within 30 s
+     and, after its first 5 s, at no less than 64 KiB a second (408
+     otherwise). So slow clients hold at most 8 bodies and no other slot,
+     one client at most 4 of them, and a body that stalls holds its slot
+     5 s. It is parsed, and a script read, only once the
      request holds its slot, and a request that finds no free slot is
      refused (503) then, having cost about its body; a run's status the
      page asks for again. Parsing is what costs: a `serde_json` value of
-     nested arrays takes about 60 times their text, so a slot's parse
-     can take about 60 times the body limit, some 250 MiB, and the 4
-     about 1 GiB. What is only passed on is never parsed: `apply` counts
+     nested objects takes about 120 times their text (of nested arrays,
+     about 60), so a slot's parse can take about 120 times what it
+     parses: some 240 MiB for a 2 MiB buffer, 30 MiB for the edits, and
+     the 4 slots about 1.1 GiB. An edit's node is moved into the plan,
+     not copied. What is only passed on is never parsed: `apply` counts
      and measures its edits on the text sent, keeping none past the
      64th, and checks the buffer's size before it parses an edit, and
      `star` hands a script's `args` to `blut-dsl` as the text sent.
@@ -218,8 +224,9 @@ their own rules unchanged.
    with `BLUT_` or `LAMU_`):
    - **Search lists** (`PATH`, `PYTHONPATH`, `PYTHONHOME`, glibc's
      `GCONV_PATH` and `LOCPATH`, `PERL5LIB`, `PERLLIB`, `RUBYLIB`,
-     `NODE_PATH`, and `LD_LIBRARY_PATH`, which the dynamic loader splits at
-     `;` as well as `:`) keep the entries that are absolute and lead to a
+     `NODE_PATH`, kubectl's `KUBECONFIG`, a list of files, and
+     `LD_LIBRARY_PATH`, which the dynamic loader splits at `;` as well as
+     `:`) keep the entries that are absolute and lead to a
      directory that exists outside the workspace. Each is passed as the
      canonical path it led to at start-up, the one that was checked: a
      symlink on the way (`/srv/ws/tools`, a link to a vendored toolchain)
@@ -254,8 +261,10 @@ their own rules unchanged.
      PyTorch, Triton, CUDA and Numba load compiled code from
      (`TORCHINDUCTOR_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`,
      `TRITON_CACHE_DIR`, `TRITON_HOME`, `CUDA_CACHE_PATH`,
-     `NUMBA_CACHE_DIR`, and `TMPDIR`, under which TorchInductor keeps its
-     by default), Hugging Face's and Torch Hub's remote code (`HF_HOME`,
+     `NUMBA_CACHE_DIR`, `TRITON_OVERRIDE_DIR` and the tools Triton runs,
+     `TRITON_<TOOL>_PATH`, and `TMPDIR`, `TEMP` and `TMP`, the
+     temporary directory Python takes and TorchInductor keeps its cache
+     under by default), Hugging Face's and Torch Hub's remote code (`HF_HOME`,
      `HF_MODULES_CACHE`, `TORCH_HOME`), OpenSSL's `OPENSSL_CONF`,
      `OPENSSL_MODULES` and `OPENSSL_ENGINES`, and glibc's `GETCONF_DIR`
      and `LD_ORIGIN_PATH`. A bare program name is looked up
@@ -270,8 +279,10 @@ their own rules unchanged.
      place must neither contain the workspace nor lead into it: BLUT's
      data root its code store and installed cookbooks (`code/`,
      `cookbooks.json`), `BLUT_HOME` its `blut/` with the containment
-     script, `TRITON_HOME` its `.triton`, and `TMPDIR` a TorchInductor
-     cache (`torchinductor_*`) in it, since a workspace in the temporary
+     script, `TRITON_HOME` its `.triton`, a llama.cpp checkout its
+     `build/bin`, and `TMPDIR`, `TEMP` and `TMP` a TorchInductor cache
+     (`torchinductor_*`, any user's) in it, which must neither hold the
+     workspace nor be a link into it, since a workspace in the temporary
      directory is common. A `BASH_ENV` with a `$` or a backtick,
      which bash expands first, cannot be checked. When BLUT's own fails this, blut-web refuses
      to start, before it binds, as it refuses a `--cli` in the workspace:
@@ -301,26 +312,37 @@ their own rules unchanged.
      absolute is not passed: the specification, and BLUT, ignore such a
      value.
    - **The places programs find code in by default**, while the variable
-     that would name another is unset: under the home directory, Python's
-     user site (`~/.local/lib`, unless `PYTHONUSERBASE`), Git's
-     `~/.gitconfig` and the XDG configuration's `git/` (unless
-     `GIT_CONFIG_GLOBAL`), ssh's `~/.ssh`, `~/.cargo`, `~/.rustup`,
-     Triton's `~/.triton`, CUDA's `~/.nv`, BLUT's default interpreter
+     that would name another is not passed (unset, or set but removed by
+     the rules above, which leaves a program to its default): under the
+     home directory, Python's user site (`~/.local/lib`, unless
+     `PYTHONUSERBASE`), Git's `~/.gitconfig` and the XDG configuration's
+     `git/` (unless `GIT_CONFIG_GLOBAL`), ssh's `~/.ssh`, kubectl's
+     `~/.kube` (unless `KUBECONFIG`), `~/.cargo`, `~/.rustup`, Triton's
+     `~/.triton`, CUDA's `~/.nv`, BLUT's default interpreter
      `~/local-llm/.venv/bin/python` and its venv (unless
-     `BLUT_TRAIN_PYTHON`), BLUT's llama.cpp checkout `~/llama.cpp`
-     (unless `BLUT_LLAMACPP_DIR`) and `~/.local/share/lamu` (managed venv,
-     trainer scripts, pre-0.4 data root); the XDG base directories
-     themselves, Hugging Face's, Torch Hub's and PyTorch's extensions'
-     homes in the cache, BLUT's code store and installed cookbooks under
-     the data directory's `blut/train-data/` (unless `BLUT_TRAIN_DATA_DIR`,
+     `BLUT_TRAIN_PYTHON`), BLUT's llama.cpp checkout `~/llama.cpp` and
+     the tools it runs from its `build/bin` (unless `BLUT_LLAMACPP_DIR`)
+     and `~/.local/share/lamu`, with the managed venv's interpreter
+     `train-venv/bin/python` (unless `BLUT_TRAIN_PYTHON`) and the trainer
+     script `python/trainer.py` (unless `BLUT_TRAINER_PY`) in it; the XDG
+     base directories themselves, Hugging Face's, Torch Hub's and
+     PyTorch's extensions' homes in the cache, BLUT's code store and
+     installed cookbooks under the data directory's `blut/train-data/`,
+     and before 0.4 its `lamu/train-data/` (unless `BLUT_TRAIN_DATA_DIR`,
      `BLUT_CODE_DIR` or `BLUT_COOKBOOKS_FILE`), and the cache's `blut/`
      where BLUT writes and runs its containment script (unless
-     `BLUT_HOME` or `BLUT_RUN_CONTAINED`). Each is taken under the home
-     directory a program gets (with `HOME` unset or empty, the user
-     database's) and under the XDG base directories passed. While `TMPDIR`
-     is not passed, `/tmp` too must not lead into the workspace, and the
-     workspace must not lie in a TorchInductor cache there (unless
-     `TORCHINDUCTOR_CACHE_DIR`). None of these may lead into the workspace
+     `BLUT_HOME` or `BLUT_RUN_CONTAINED`). A file BLUT runs is checked on
+     its own, since a link there can lead elsewhere than its directory.
+     Each is taken under the home directory a program gets (with `HOME`
+     unset or empty, the user database's) and under the XDG base
+     directories passed; ssh's `~/.ssh` under the user database's home
+     directory too, where OpenSSH reads it whatever `HOME` says. The
+     temporary directories programs fall back to (`/tmp`, `/var/tmp`,
+     `/usr/tmp`: Python takes them when `TMPDIR`, `TEMP` and `TMP` name
+     no usable directory) must not lead into the workspace whatever those
+     say, and, unless `TORCHINDUCTOR_CACHE_DIR`, the workspace must not
+     lie in a TorchInductor cache there, nor may any user's cache there be
+     a link into it. None of these may lead into the workspace
      or contain it, and blut-web refuses to start when one does:
      `--workspace ~/local-llm` with `BLUT_TRAIN_PYTHON` unset, say, which
      names the same interpreter `BLUT_TRAIN_PYTHON` would, or
@@ -352,8 +374,11 @@ their own rules unchanged.
      own relative value is refused and any other is not passed. An empty
      value is not passed, and a URL is passed as it is.
    - **Command lines** (BLUT's variables ending in `_CMD`:
-     `BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`, and Git's
-     `GIT_SSH_COMMAND`, which it runs through the shell) are passed only to
+     `BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`, Git's `GIT_SSH_COMMAND`,
+     which it runs through the shell, the compilers a build runs, `CC` and
+     `CXX`, and Git's configuration from the environment,
+     `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` and
+     `GIT_CONFIG_PARAMETERS`, which can name a program Git runs) are passed only to
      a program that runs in the directory blut-web was started in. A run
      gets none: a governed promotion it reaches is refused as not
      configured.
@@ -365,7 +390,13 @@ their own rules unchanged.
    the workspace when it is the workspace's directory under any name: by
    device and inode on Unix, so a spelling that differs only in case on a
    case-insensitive file system (macOS's APFS, an ext4 `casefold`
-   directory) or a path through a bind mount counts. A stage BLUT runs in
+   directory) or a path through a bind mount of the workspace counts. So
+   does a mount point that shows a directory or file in the workspace
+   elsewhere (a bind mount of `/srv/ws/venv` onto `/opt/venv`), read from
+   `/proc/self/mountinfo` on Linux, without which blut-web refuses to
+   start; elsewhere such a mount is not found. The same test judges a list
+   entry, the directory blut-web was started in, `--cli` and `--dsl`, and
+   the state dir. A stage BLUT runs in
    a systemd unit (the default containment on Linux) gets this environment
    too: the unit starts from the user manager's environment, so the engine
    unsets each variable there that the run does not have, and a variable

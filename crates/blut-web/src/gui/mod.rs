@@ -133,7 +133,9 @@ impl GuiState {
         let state_dir = private_dir(&state_dir)
             .and_then(|()| state_dir.canonicalize())
             .map_err(|e| format!("state dir {}: {e}", state_dir.display()))?;
-        if state_dir.starts_with(workspace.root()) {
+        // By identity, not by name: the workspace, or a directory in it,
+        // mounted elsewhere is the workspace.
+        if crate::program::leads_in(&state_dir, workspace.root()) {
             return Err(format!(
                 "the state dir {} is inside the workspace; keep the audit log out of it",
                 state_dir.display()

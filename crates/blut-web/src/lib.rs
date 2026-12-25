@@ -882,11 +882,44 @@ struct RunRequest {
     args: Option<serde_json::Value>,
 }
 
+/// The launch `body` asks for, judged as axum's `Json` judges one: refused
+/// (415) unless it is sent as JSON, (400) when it is not JSON, and (422)
+/// when it is not a launch, with serde's message cut short. Called only for
+/// a principal that may launch: a `serde_json` value takes 60 to 120 times
+/// its text, so no one else makes the bridge parse a body.
+fn launch_request(headers: &HeaderMap, body: &[u8]) -> Result<RunRequest, Response> {
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|m| m.trim().to_ascii_lowercase())
+        .is_some_and(|m| {
+            m == "application/json" || (m.starts_with("application/") && m.ends_with("+json"))
+        });
+    if !json {
+        return Err(err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send the launch as application/json",
+        ));
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        let status = match e.classify() {
+            serde_json::error::Category::Data => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        err(
+            status,
+            format!("bad launch request: {}", gui::types::bounded(&e)),
+        )
+    })
+}
+
 async fn run_recipe(
     State(state): State<AppState>,
     axum::Extension(MaybePrincipal(principal)): axum::Extension<MaybePrincipal>,
     axum::Extension(bridge): axum::Extension<Bridge>,
-    Json(req): Json<RunRequest>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(deny) = enforce_bridge(
         &state,
@@ -896,6 +929,11 @@ async fn run_recipe(
     ) {
         return deny;
     }
+    let req = match launch_request(&headers, &body) {
+        Ok(req) => req,
+        Err(refused) => return refused,
+    };
+    drop(body);
     if !valid_name(&req.recipe) {
         return err(StatusCode::BAD_REQUEST, "invalid recipe name");
     }
@@ -1453,6 +1491,70 @@ tenant = "shared"
                 .unwrap();
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "name {bad:?}");
         }
+    }
+
+    /// A launch is authorized before its body is parsed: a principal that
+    /// may not run anything is refused (403) whatever it sends, so it cannot
+    /// make the bridge parse a body (a `serde_json` value takes 60 to 120
+    /// times its text). Before, the body was parsed first, and a body that
+    /// was not a launch was a 400 or 422 for anyone.
+    #[tokio::test]
+    async fn a_launch_is_authorized_before_its_body_is_parsed() {
+        let (store, op, view) = two_role_store();
+        let td = tempfile::tempdir().unwrap();
+        for (tokens, bearer) in [(Some(store), Some(view)), (None, None)] {
+            let mut st = state(tokens);
+            st.audit_path = td.path().join("audit.jsonl");
+            let app = build_router(st);
+            for body in [
+                "not json",
+                r#"{"recipe": 7}"#,
+                r#"{"recipe":"x","args":[[[[]]]]}"#,
+            ] {
+                let mut req = Request::post("/api/jobs").header("content-type", "application/json");
+                if let Some(bearer) = bearer {
+                    req = req.header("authorization", format!("Bearer {bearer}"));
+                }
+                let res = app
+                    .clone()
+                    .oneshot(req.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::FORBIDDEN, "{bearer:?}: {body}");
+            }
+        }
+        // An operator's body that is not a launch is still refused as one.
+        let (store, _, _) = two_role_store();
+        let mut st = state(Some(store));
+        st.audit_path = td.path().join("audit.jsonl");
+        let app = build_router(st);
+        for (body, status) in [
+            ("not json", StatusCode::BAD_REQUEST),
+            (r#"{"recipe": 7}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/jobs")
+                        .header("authorization", format!("Bearer {op}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status, "{body}");
+        }
+        let res = app
+            .oneshot(
+                Request::post("/api/jobs")
+                    .header("authorization", format!("Bearer {op}"))
+                    .body(Body::from(r#"{"recipe":"x"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     #[tokio::test]
