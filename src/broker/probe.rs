@@ -212,8 +212,12 @@ pub const BUSCTL_ENV: &str = "BLUT_BUSCTL";
 /// Names the program run instead of `xprop` (a test seam, PT-GAME).
 pub const XPROP_ENV: &str = "BLUT_XPROP";
 /// Names the directory read instead of `/proc` by the process and foreign
-/// GPU readings (a test seam, PT-GAME).
+/// GPU readings (a test seam, PT-GAME), and for `self/cgroup` by the CPU pin
+/// (PT-PIN).
 pub const PROC_ROOT_ENV: &str = "BLUT_PROC_ROOT";
+/// Names the directory read instead of `/sys` by the CPU pin's E-core
+/// detection (a test seam, PT-PIN); `blut host show` reads it for its probe.
+pub const SYSFS_ROOT_ENV: &str = "BLUT_SYSFS_ROOT";
 
 /// The test seams in force: where the PSI and logind readers look instead
 /// of the host. Read only by [`seams`].
@@ -238,6 +242,9 @@ pub struct Seams {
     /// `$BLUT_PROC_ROOT`: read instead of `/proc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_root: Option<std::path::PathBuf>,
+    /// `$BLUT_SYSFS_ROOT`: read instead of `/sys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sysfs_root: Option<std::path::PathBuf>,
 }
 
 impl Seams {
@@ -254,6 +261,7 @@ impl Seams {
             busctl: var(BUSCTL_ENV),
             xprop: var(XPROP_ENV),
             proc_root: var(PROC_ROOT_ENV),
+            sysfs_root: var(SYSFS_ROOT_ENV),
         };
         (seams != Self::default()).then_some(seams)
     }
@@ -283,9 +291,10 @@ pub fn allow_seams() -> SeamScope {
 }
 
 /// The one reader of `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE`,
-/// `$BLUT_LOGINCTL`, `$BLUT_BUSCTL`, `$BLUT_XPROP` and `$BLUT_PROC_ROOT`. `None` unless a [`SeamScope`] is alive (or in this
-/// crate's unit tests) and at least one of them is set, so inside a launch
-/// the readers always read the host.
+/// `$BLUT_LOGINCTL`, `$BLUT_BUSCTL`, `$BLUT_XPROP`, `$BLUT_PROC_ROOT` and
+/// (outside `blut host show`'s probe) `$BLUT_SYSFS_ROOT`. `None` unless a
+/// [`SeamScope`] is alive (or in this crate's unit tests) and at least one
+/// of them is set, so inside a launch the readers always read the host.
 pub fn seams() -> Option<Seams> {
     let allowed = cfg!(test) || SEAM_SCOPES.load(std::sync::atomic::Ordering::SeqCst) > 0;
     if allowed { Seams::from_env() } else { None }

@@ -186,7 +186,10 @@ then says whether it still parses.
 
 `blut doctor` checks, in order: that `broker.toml` parses; on Linux, that the
 systemd user manager answers, that the slices `[queue.slices]` maps exist, and,
-with `[presence]` set, that `blut-presence.timer` is installed and enabled;
+with `[presence]` set, that `blut-presence.timer` is installed and enabled
+and that a profile's CPU pin can hold (`presence.cpuset`, a warning when the
+host shows no efficiency cores for `cpuset = "auto"` or the user manager
+lacks the cpuset controller; docs/HOST_SCHEDULING.md PT-PIN);
 that this machine has a node identity and a calibrated speed; that the binary
 was built from its source tree's commit and is the `blut` on `PATH`; that no
 store was left behind by `$BLUT_TRAIN_DATA_DIR`, and that none is still at

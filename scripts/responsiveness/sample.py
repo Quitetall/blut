@@ -185,6 +185,23 @@ def parse_memory_limit(text: str):
         raise InputError(f"not a memory limit: {text!r}") from None
 
 
+def parse_cpu_list(text: str) -> int:
+    """How many CPUs a kernel CPU list (``"0-3,8,10-11"``) names."""
+    n = 0
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        lo, sep, hi = part.partition("-")
+        try:
+            a, b = int(lo), int(hi) if sep else int(lo)
+        except ValueError:
+            raise InputError(f"not a CPU list: {text!r}") from None
+        if b < a:
+            raise InputError(f"not a CPU list: {text!r}")
+        n += b - a + 1
+    return n
+
+
 def effective_limits(root: str, rel: str) -> dict:
     """The tightest CPU and memory limits on ``rel`` and its ancestors up to
     ``root`` (the user manager): the caps the kernel enforces on everything
@@ -193,8 +210,22 @@ def effective_limits(root: str, rel: str) -> dict:
     ``cpu_max_cores`` from ``cpu.max``; ``memory_high_bytes`` and
     ``memory_max_bytes``; None when nothing on the path limits it. A file
     that does not parse is skipped: the sampler never fails on one cgroup.
+    ``cpus_allowed`` is how many CPUs ``rel``'s ``cpuset.cpus.effective``
+    names (a PT-PIN ``AllowedCPUs=`` on it or an ancestor), when fewer than
+    the user manager's own; None when nothing pins it, or the cpuset
+    controller is not there to read.
     """
-    out = {"cpu_max_cores": None, "memory_high_bytes": None, "memory_max_bytes": None}
+    out = {"cpu_max_cores": None, "memory_high_bytes": None, "memory_max_bytes": None, "cpus_allowed": None}
+    counts = []
+    for base in (os.path.join(root, *[p for p in rel.split("/") if p]), root):
+        text = read_text(os.path.join(base, "cpuset.cpus.effective"))
+        try:
+            counts.append(parse_cpu_list(text) if text is not None else None)
+        except InputError:
+            counts.append(None)
+    own, manager = counts
+    if own is not None and manager is not None and own < manager:
+        out["cpus_allowed"] = own
     parts = [p for p in rel.split("/") if p]
     for depth in range(len(parts), -1, -1):
         base = os.path.join(root, *parts[:depth])

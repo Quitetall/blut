@@ -205,7 +205,8 @@ the ledger's records.
 `$BLUT_SYSFS_ROOT`, `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE`,
 `$BLUT_LOGINCTL`, and PT-GAME's `$BLUT_BUSCTL`, `$BLUT_XPROP` and
 `$BLUT_PROC_ROOT` are honoured only by the read-only CLI entries (`queue
-rules`, `queue tick`, `host show`, `host presence show`) and in `cfg(test)`,
+rules`, `queue tick`, `host show`, `host presence show`, and `doctor`'s
+`presence.cpuset`) and in `cfg(test)`,
 never inside a launch or its in-process ticker. Nothing derived from a seam is
 written to the shared `readings.json`. A `loginctl` stand-in may name an
 absolute path as a session's `TTY`, which is read as it is, so a test sets a
@@ -1031,6 +1032,7 @@ classes = ["ci", "batch"]
 cpu = "10-40%"              # or "40%", or a number of CPUs (cpu = 4)
 ram = "6G"
 io = 50                     # IOWeight, 1 to 10000
+cpuset = "auto"             # PT-PIN: the efficiency cores (the default here), "off", or "16-31"
 gpu = false                 # admission: no GPU work while present (true: no cap)
 
 [presence.profiles.away]    # no caps: everything lifted while away
@@ -1043,6 +1045,7 @@ gpu = false                 # admission: no GPU work while present (true: no cap
 | `cpu = 4` | `CPUQuota=400%` |
 | `ram = "6G"` | `MemoryHigh=` seven eighths of it, then `MemoryMax=6G` |
 | `io = 50` | `IOWeight=50` |
+| `cpuset = "auto"`, `"16-31"`, `"off"` | `AllowedCPUs=` the efficiency cores, the list, or none (PT-PIN, below) |
 | `gpu = false`, `true`, `N` | none: an admission cap of 0, none, or N devices |
 
 **The floor is best effort.** cgroup v2 has no CPU floor. The floor `f` of
@@ -1057,7 +1060,9 @@ share what the slice gets.
 above 100%, a floor above the ceiling, a string without `%`, a number of CPUs
 of 0 or less, a `ram` that is not a size above 0, an `io` outside 1 to 10000,
 a `gpu` that is not a boolean or a count, `cpu` or `ram` in a per-class
-sub-cap (only `gpu` is per class), and a `slice` that is not a slice name.
+sub-cap (only `gpu` is per class), a `slice` that is not a slice name, and a
+`cpuset` that is not `"auto"`, `"off"` or a CPU list, names a CPU above 8191,
+or stands in a profile that caps nothing else.
 
 **The slice.** `[presence] slice` when set. Otherwise the capped classes'
 `[queue.slices]` targets must share a parent: one slice (`ci.slice` for both)
@@ -1134,9 +1139,10 @@ reconciles the live slices, not a state file:
    runtime control directory), the previous target first, it lifts each one
    no other ticking BLUT holds. A previous target it cannot clear keeps the
    tick from capping the new one until a later tick.
-1. It reads `systemctl --user show` of the slice (`CPUQuotaPerSecUSec`,
-   `CPUWeight`, `IOWeight`, `MemoryHigh`, `MemoryMax`, `MemoryCurrent`,
-   `DropInPaths`, `NeedDaemonReload`) and BLUT's drop-ins on it.
+1. It reads `systemctl --user show` of the slice (`AllowedCPUs`,
+   `CPUQuotaPerSecUSec`, `CPUWeight`, `IOWeight`, `MemoryHigh`, `MemoryMax`,
+   `MemoryCurrent`, `DropInPaths`, `NeedDaemonReload`) and BLUT's drop-ins on
+   it; a profile with a `cpuset` also reads the host's CPUs (PT-PIN).
 2. It writes the drop-in of each property the profile wants that is
    missing or different, and removes each BLUT drop-in the profile does not
    want. Raising or removing a `ram` cap changes `MemoryHigh` and
@@ -1189,8 +1195,8 @@ the CPU-pressure thaws (away, calm) leave it alone.
 admission state directory) reports the last tick: the profile and slice,
 `properties` (BLUT's drop-ins and their values), `pending_memory_max`,
 `memory_current`, `live` (the capped properties as `systemctl show` printed
-them), `foreign`, `others`, `reload_pending`, the errors, the time and
-`lease_until_unix_ms`. `presence_caps`
+them), `foreign`, `others`, `reload_pending`, `cpuset` (PT-PIN), the errors,
+the time and `lease_until_unix_ms`. `presence_caps`
 in `events.jsonl` when a drop-in was written or removed (`profile`, `slice`,
 `from`, `to`, `changes`, `pending_memory_max`). `presence_freeze` carries
 `resource` (`cpu` or `memory`). `blut queue tick --json` has a
@@ -1199,7 +1205,7 @@ in `events.jsonl` when a drop-in was written or removed (`profile`, `slice`,
 one removed, `daemon-reload`; on `--dry-run` what it would do, having read
 the slice and changed nothing), `set` (the writes of `changes`, the field
 0.4 named its `set-property` calls), `pending_memory_max`, `memory_current`,
-`live`, `foreign`, `others`, `reload_pending`, `errors`).
+`live`, `foreign`, `others`, `reload_pending`, `cpuset`, `errors`).
 
 **`blut host show`** prints a Participation section (and `--json` a
 `participation` object) while `[presence]` is configured, caps are applied,
@@ -1208,7 +1214,8 @@ force and its state and source, the slice, what the profile wants, what is
 applied and by which profile, what the slice showed (`in force`), a pending
 reload or `MemoryMax`, `foreign` drop-ins, `others` (each BLUT drop-in this
 state directory does not hold: another ticking BLUT's, or a leftover the
-next tick lifts) and the last errors. It reads files only.
+next tick lifts), the CPU pin (PT-PIN) and the last errors. It reads files
+only.
 
 **Tests.** tests/participation_caps.rs drives `blut queue tick` and `blut
 host show` with `$XDG_RUNTIME_DIR` in a temp dir and a `$BLUT_SYSTEMCTL`
@@ -1219,6 +1226,93 @@ and `show`. The unit tests in `broker::presence_caps` run `converge` and
 `tick_caps` against a fake manager over temp control directories. The
 user's systemd manager is never called.
 <!-- PT-CAP:end -->
+
+<!-- PT-PIN:begin -->
+### PT-PIN: off the desktop's cores while the owner is there
+
+Decided in docs/PARTICIPATION.md (P13, owner 2026-12-24): while the owner is
+present, BLUT's slice runs on the efficiency cores only, so builds and the
+like slow down instead of sharing the cores the desktop uses; away gives
+every core back. It is one more PT-CAP property, `AllowedCPUs=` (cgroup
+`cpuset.cpus`), on the same slice, as BLUT's drop-in
+`40-blut-participation-AllowedCPUs.conf`, so it has PT-CAP's whole life:
+written and lifted at the tick's one reload, removed when the profile in
+force does not want it (away, `[presence]` off, a profile without it), held
+under the lease, and lifted by any BLUT's tick when the BLUT that set it
+stopped ticking or its state is gone. Nothing outlives a reboot. A crash
+leaves the pin only until the next tick of any BLUT on the host.
+
+**Key.** `cpuset` in a profile:
+
+| Value | `AllowedCPUs=` |
+|---|---|
+| `"auto"` | the efficiency cores this host reports (below) |
+| `"16-31"`, `"0,2,16-31"` | that CPU list (kernel syntax; written back canonical) |
+| `"off"` | none: the slice runs on every CPU |
+
+The default is `"auto"` in every profile but `away` that caps the slice
+(`cpu`, `ram` or `io`), so the owner's decision holds without a new key;
+`away`'s default is no pin, and a profile that caps only `gpu` has none (it
+holds no slice). `cpuset` alone, in a profile that caps nothing else, is
+refused: the pin needs the slice the other caps name. CPUQuota is still a
+fraction of the machine's CPUs: `cpu = "40%"` of 32 is 12.8 CPUs, run on the
+16 efficiency cores.
+
+**The efficiency cores** are read each tick from the kernel, never assumed:
+`/sys/devices/cpu_atom/cpus` (the hybrid Intel PMU's E-cores, `16-31` on an
+i9-14900K), less the CPUs not in `/sys/devices/system/cpu/online`, provided
+`/sys/devices/cpu_core/cpus` lists the performance cores. Without
+`cpu_atom` (not a hybrid CPU), with no online E-core, or with no
+`cpu_core` (every CPU an E-core, nothing left for the desktop), `"auto"`
+pins nothing and says why. A CPU list is the fallback for such hosts (or for
+AMD parts with dense cores, which the kernel does not mark): it is written
+as given, and refused at the tick (no pin, a note) only when it names no
+online CPU.
+
+**Delegation.** systemd enforces `AllowedCPUs=` on a user slice only when
+the user manager has the cpuset controller: `cpuset` in
+`/sys/fs/cgroup/<manager>/cgroup.controllers`, where `<manager>` is the
+`user@<uid>.service` cgroup from `/proc/self/cgroup`. systemd's own
+`user@.service` delegates `pids memory cpu` only (systemd 262.3); some
+distributions add `cpuset` (this desktop's CachyOS ships
+`/usr/lib/systemd/system/user@.service.d/delegate.conf` with `Delegate=cpu
+cpuset io memory pids`, from `cachyos-settings`). Without it, the pin is not
+written (an existing one is lifted), the other caps are, and the tick
+reports it as a note, not an error: `participation.json` and `blut queue tick
+--json` carry `cpuset.controller = "not-delegated"` and the note, the tick
+logs it once at warn, `blut host show` warns (`participation.cpuset`), and
+`blut doctor` warns (`presence.cpuset`) with the fix:
+
+```sh
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' |
+  sudo tee /etc/systemd/system/user@.service.d/cpuset.conf
+sudo systemctl daemon-reload   # then log out and in again
+```
+
+When the files cannot be read (no `/proc/self/cgroup`, a process not under a
+user manager), whether it holds is unknown: the pin is written and the note
+says so.
+
+**Reported.** `participation.json` and the tick's `participation` object
+carry `cpuset`: `wanted` (`auto` or the list), `cpus` (the `AllowedCPUs=`
+written, absent when none), `controller` (`delegated`, `not-delegated`,
+`unknown`), and `note` (why there is no pin, or why it may not hold).
+`live.AllowedCPUs` is what the slice shows (systemd prints ranges apart by
+spaces: `16-23 28`); it is in force when it names the same CPUs. `blut host
+show` prints `cpuset   CPUs 16-31 (cpuset = "auto")`, or `no pin` and the
+note.
+
+**Tests.** The unit tests in `broker::presence_caps` read a fake `/sys`,
+`/proc/self/cgroup` and cgroup tree from temp dirs. tests/participation_caps.rs
+sets `$BLUT_SYSFS_ROOT`, `$BLUT_PROC_ROOT` and `$BLUT_CGROUP_ROOT` to an
+i9-14900K's files with and without `cpuset` delegated, and `AllowedCPUs` in
+the `systemctl` stand-in, which models the manager; its other tests, and
+tests/presence_triggers.rs, point `$BLUT_SYSFS_ROOT` at an empty `/sys`, so
+the default `"auto"` pins nothing whatever CPU runs them. The pin only reads
+the host's `/sys`, `/proc` and cgroup files; the user's slices are never
+touched.
+<!-- PT-PIN:end -->
 
 <!-- PT-GAME:begin -->
 ### PT-GAME: interactive triggers

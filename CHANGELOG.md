@@ -125,6 +125,26 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **While the owner is there, BLUT keeps off the desktop's cores
+  (docs/HOST_SCHEDULING.md PT-PIN, docs/PARTICIPATION.md P13).** A presence
+  profile gains `cpuset`: `"auto"`, a CPU list (`"16-31"`) or `"off"`. The
+  presence tick sets it as `AllowedCPUs=` on BLUT's slice, as one more of
+  BLUT's participation drop-ins (`40-blut-participation-AllowedCPUs.conf`),
+  so it is lifted the same way: on `away`, with `[presence]` off, and by any
+  BLUT's tick after the BLUT that set it stopped ticking. `"auto"` is the
+  host's efficiency cores, read each tick from `/sys/devices/cpu_atom/cpus`
+  (less offline CPUs, and only while `/sys/devices/cpu_core/cpus` lists
+  performance cores); a host without them gets no pin and a note saying
+  why. When the user manager lacks the cpuset controller (no `cpuset` in its
+  `cgroup.controllers`; stock systemd 262 delegates `pids memory cpu` only),
+  `AllowedCPUs=` would not be enforced: nothing is pinned, the other caps
+  apply, and `blut host show` (`participation.cpuset`) and `blut doctor`
+  (`presence.cpuset`, with the `Delegate=` drop-in to add) warn.
+  `participation.json`, `blut queue tick --json` and `blut host show --json`
+  report `cpuset` (`wanted`, `cpus`, `controller`, `note`). The bake-off's
+  `run.sh` treats `AllowedCPUs` as a cap (lifted between arms, refused in a
+  foreign drop-in), `sample.py` records `limits.cpus_allowed`, and
+  `participation.py` fails an `away` run with a pin in force.
 - **The GPU handoff in the cockpit and the tray (docs/HOST_SCHEDULING.md,
   PT-GPU-UI).** `blut tui` gains `U`, the GPU handoff view: who has the GPU
   and why, each GPU job's state, release, last checkpoint, next checkpoint
@@ -370,6 +390,12 @@ release has had.
   schedule that also runs arm W (trace13), each job's `blut run` gets the
   pools the S5 shim would take for its wrapper (`--pool`), so both arms run
   under the same slot limits; the candidate broker's `heavy-wd` is 4.
+- **A presence profile that caps BLUT's slice now also pins it to the
+  efficiency cores** (PT-PIN): `cpuset = "auto"` is the default of every
+  profile but `away` that sets `cpu`, `ram` or `io`, so an existing
+  `present` or `game` profile pins on a hybrid Intel host whose user manager
+  has the cpuset controller. Write `cpuset = "off"` in the profile to keep
+  the old behaviour. `SliceCaps` gains `cpuset` (it is `#[non_exhaustive]`).
 - **Docs: the status documents describe the state after 0.4.0-alpha.1.**
   ROADMAP.md names 0.4.0-alpha.1 as the latest release, marks what landed
   since as unreleased, and lists what is still owed (a real second machine,
