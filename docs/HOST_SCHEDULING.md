@@ -2601,7 +2601,7 @@ that sets `HEAVY_CLASS=batch` is batch.
 |---|---|---|---|
 | `heavy-4tb` | 4 | `4tb-slot1..4` | every 4tb call |
 | `heavy-4tb-default` | 2 | none | 4tb calls with `HEAVY_SLOTS` unset or 2, so they stay at 2 while HPR (`HEAVY_SLOTS=4`) may use 4 (owner decision 2026-11-13) |
-| `heavy-wd` | 8 | `wd-slot1..8` | `HEAVY_POOL=wd` (priority-build) |
+| `heavy-wd` | 4 | `wd-slot1..4` | `HEAVY_POOL=wd` (priority-build) |
 | `heavy-oneoff` | 2 | `oneoff-slot1..2` | `oneoff` |
 
 The legacy files live in `${XDG_RUNTIME_DIR:-/tmp}/heavy`, the old script's

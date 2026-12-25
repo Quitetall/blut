@@ -455,7 +455,7 @@ mod linux {
         let argv = sb.stub_argv().expect("blut ran");
         assert_eq!(&argv[..3], ["run", "--class", "ci"], "{argv:?}");
         assert_eq!(needs(&argv), "pool=heavy-4tb:1,pool=heavy-4tb-default:1");
-        assert_eq!(flag_values(&argv, "--wait"), ["3600s"]);
+        assert_eq!(flag_values(&argv, "--wait"), ["10800s"]);
         assert_eq!(flag_values(&argv, "--retain"), ["2d"]);
         assert_eq!(flag_values(&argv, "--log-max-bytes"), ["16M"]);
         assert!(argv.iter().any(|a| a == "--attach"));
@@ -504,27 +504,27 @@ mod linux {
         let default = "pool=heavy-4tb:1,pool=heavy-4tb-default:1";
         // (vars, --needs, --class, --wait)
         let cases: &[(Vars, &str, &str, &str)] = &[
-            (&[("HEAVY_CLASS", "batch")], default, "batch", "3600s"),
+            (&[("HEAVY_CLASS", "batch")], default, "batch", "10800s"),
             (
                 &[("HEAVY_POOL", "wd"), ("HEAVY_WAIT", "5")],
                 "pool=heavy-wd:1",
                 "ci",
                 "5s",
             ),
-            (&[("HEAVY_SLOTS", "4")], "pool=heavy-4tb:1", "ci", "3600s"),
-            (&[("HEAVY_SLOTS", "3")], "pool=heavy-4tb:1", "ci", "3600s"),
-            (&[("HEAVY_SLOTS", "2")], default, "ci", "3600s"),
+            (&[("HEAVY_SLOTS", "4")], "pool=heavy-4tb:1", "ci", "10800s"),
+            (&[("HEAVY_SLOTS", "3")], "pool=heavy-4tb:1", "ci", "10800s"),
+            (&[("HEAVY_SLOTS", "2")], default, "ci", "10800s"),
             (
                 &[("HEAVY_POOL", "oneoff")],
                 "pool=heavy-oneoff:1",
                 "ci",
-                "3600s",
+                "10800s",
             ),
             (
                 &[("HEAVY_SLOTS_NEEDED", "3")],
                 "pool=heavy-4tb:3",
                 "ci",
-                "3600s",
+                "10800s",
             ),
             (
                 &[
@@ -534,7 +534,7 @@ mod linux {
                 ],
                 "pool=heavy-wd:1",
                 "ci",
-                "3600s",
+                "10800s",
             ),
         ];
         for (vars, want_needs, class, wait) in cases {
@@ -597,10 +597,10 @@ mod linux {
         assert_eq!(code, 0, "{out}");
         assert_legacy(&sb, "oneoff HEAVY_SLOTS=1", &out);
         assert!(out.contains("oneoff slot 1 of 1"), "{out}");
-        let vars = [("HEAVY_POOL", "wd"), ("HEAVY_SLOTS", "7")];
+        let vars = [("HEAVY_POOL", "wd"), ("HEAVY_SLOTS", "3")];
         let (code, out) = sb.run("heavy", &vars, &args);
         assert_eq!(code, 0, "{out}");
-        assert_legacy(&sb, "wd HEAVY_SLOTS=7", &out);
+        assert_legacy(&sb, "wd HEAVY_SLOTS=3", &out);
         // No held marker outside a blut node.
         assert!(!sb.runtime().join("heavy/held").exists());
     }

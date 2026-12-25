@@ -3,16 +3,16 @@
 # heavy: run a heavy job (cargo build/test, bulk copy, corpus pass) in a slot, so only a few run at once.
 # With blut on PATH and a broker.toml defining the heavy-* pools, the slot is a blut queue lease
 # (`blut run --class ${HEAVY_CLASS:-ci}`); otherwise, or with HEAVY_LEGACY=1, the flock body runs.
-# Pools: 4tb (default) HEAVY_SLOTS (2); wd HEAVY_SLOTS (8); oneoff HEAVY_SLOTS (2), via `oneoff`.
+# Pools: 4tb (default) HEAVY_SLOTS (2); wd HEAVY_SLOTS (4; 8 until 2026-12-21); oneoff HEAVY_SLOTS (2), via `oneoff`.
 # HEAVY_SLOTS_NEEDED=N takes N slots through blut. Details: blut's docs/HOST_SCHEDULING.md, S5-shims.
-# Usage: [HEAVY_POOL=wd] heavy CMD [ARGS...]     HEAVY_WAIT seconds to wait for a slot (default 3600)
+# Usage: [HEAVY_POOL=wd] heavy CMD [ARGS...]     HEAVY_WAIT seconds to wait for a slot (default 10800)
 POOL=${HEAVY_POOL:-4tb}
 case "$POOL" in
   wd|oneoff|4tb) N=${HEAVY_SLOTS:-2} ;;
   *) echo "heavy: unknown HEAVY_POOL '$POOL' (use 4tb, wd or oneoff)" >&2; exit 2 ;;
 esac
-[ "$POOL" = wd ] && N=${HEAVY_SLOTS:-8}
-W=${HEAVY_WAIT:-3600}
+[ "$POOL" = wd ] && N=${HEAVY_SLOTS:-4}
+W=${HEAVY_WAIT:-10800}
 DIR=${XDG_RUNTIME_DIR:-/tmp}/heavy
 mkdir -p "$DIR" || exit 1
 # One-shot builds do not benefit from the incremental cache, and sccache cannot share it.
@@ -92,7 +92,7 @@ finish() {
 # ── Which path ─────────────────────────────────────────────────────────────
 # The pool's own default slot count.
 case "$POOL" in
-  wd) DEFAULT_SLOTS=8 ;;
+  wd) DEFAULT_SLOTS=4 ;;
   *) DEFAULT_SLOTS=2 ;;
 esac
 
