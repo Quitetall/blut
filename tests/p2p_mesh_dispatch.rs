@@ -390,6 +390,20 @@ impl Home {
         self.dir.join("jobs")
     }
 
+    /// Declare each of `dirs` an open root of this process's stores, as the
+    /// owner does (`blut export open-root add`, docs/EXPORT_BOUNDARY.md
+    /// §3.4). The submitter judges the run by its stores, and a worker
+    /// judges each stage it is sent by its own (§4.3): a path outside an
+    /// open root keeps the run home and the stage off the worker.
+    fn open_roots(&self, dirs: &[&Path]) {
+        for (i, dir) in dirs.iter().enumerate() {
+            let dir = dir.to_str().unwrap();
+            let argv = ["export", "open-root", "add", dir, "--note", "test fixture"];
+            let mut add = self.spawn("1", &argv, &format!("open-root-{i}.log"));
+            assert!(add.wait(Duration::from_secs(60)), "{}", add.log());
+        }
+    }
+
     fn spawn(&self, version: &str, argv: &[&str], log: &str) -> Node {
         let spec = ChildSpec {
             version: version.into(),
@@ -489,6 +503,7 @@ struct Worker {
 impl Worker {
     fn start(root: &Path, name: &str, version: &str, submitter: Option<&Home>) -> Self {
         let home = Home::new(root, name);
+        home.open_roots(&[&Run::io(root)]);
         let accept = submitter.map(|s| faster_hex::hex_string(s.key.verifying.as_bytes()));
         let mut argv = vec!["p2p", "node", "--listen", "127.0.0.1:0", "--no-gossip"];
         if let Some(accept) = &accept {
@@ -523,16 +538,28 @@ struct Run {
 impl Run {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(Self::io(root.path())).unwrap();
         let submitter = Home::new(root.path(), "submitter");
+        // The run is launched from this checkout, whose project label the
+        // judge resolves under it.
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
+        submitter.open_roots(&[&Self::io(root.path()), checkout]);
         Self { root, submitter }
     }
 
+    /// The folder the trace and the report lie in: an open root of every
+    /// process's stores. The root holds each process's jobs and data, so it
+    /// cannot be one.
+    fn io(root: &Path) -> PathBuf {
+        root.join("io")
+    }
+
     fn trace(&self) -> PathBuf {
-        self.root.path().join("trace.txt")
+        Self::io(self.root.path()).join("trace.txt")
     }
 
     fn report(&self) -> PathBuf {
-        self.root.path().join("report.json")
+        Self::io(self.root.path()).join("report.json")
     }
 
     fn trace_lines(&self) -> Vec<String> {

@@ -56,6 +56,8 @@ use blut_types::envelope::ResourceEnvelope;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+mod support;
+
 /// Bound on anything a test waits for.
 const HANG_GUARD: Duration = Duration::from_secs(120);
 
@@ -71,8 +73,23 @@ fn scratch() -> &'static Path {
     ROOT.get_or_init(|| tempfile::tempdir().unwrap()).path()
 }
 
+/// The folder the probe stage's paths lie in. A worker judges a stage's
+/// args by its own stores (docs/EXPORT_BOUNDARY.md §4.3), and a path
+/// outside an open root keeps the stage off it, so [`env`] declares this
+/// folder an open root of the scratch stores (§3.4). The scratch root
+/// itself holds the jobs and data directories and cannot be one.
+fn io() -> &'static Path {
+    static IO: OnceLock<PathBuf> = OnceLock::new();
+    IO.get_or_init(|| {
+        let io = scratch().join("io");
+        std::fs::create_dir_all(&io).unwrap();
+        io
+    })
+}
+
 /// Take the environment lock, pointing blut's state, config, data and jobs
-/// at scratch directories and `broker.toml` at a file that does not exist.
+/// at scratch directories and `broker.toml` at a file that does not exist,
+/// with [`io`] an open root of those stores.
 fn env() -> MutexGuard<'static, ()> {
     let guard = ENV.lock().unwrap_or_else(|p| p.into_inner());
     let root = scratch();
@@ -97,6 +114,8 @@ fn env() -> MutexGuard<'static, ()> {
     }
     // SAFETY: as above.
     unsafe { std::env::remove_var("BLUT_ADMISSION_READINGS") };
+    static OPEN: std::sync::Once = std::sync::Once::new();
+    OPEN.call_once(|| support::custody::declare_open_roots(scratch(), &[io()]));
     guard
 }
 
@@ -522,7 +541,7 @@ impl Submitter {
 fn probe_args(fake: &Fake) -> ProbeArgs {
     ProbeArgs {
         lease_marker: fake.lease_marker.display().to_string(),
-        report: scratch()
+        report: io()
             .join(format!("report-{}.json", uuid::Uuid::new_v4()))
             .display()
             .to_string(),
@@ -569,7 +588,7 @@ fn ordered_keys() -> (Arc<KeyPair>, Arc<KeyPair>) {
 fn a_held_stage_comes_back_with_its_reasons_and_runs_nowhere() {
     run(async {
         let sub_key = Arc::new(KeyPair::generate());
-        let fake = Fake::new(u32::MAX, scratch());
+        let fake = Fake::new(u32::MAX, io());
         let w = stage_worker(Arc::new(KeyPair::generate()), &sub_key, &fake).await;
         let s = submitter(sub_key, &[&w]).await;
         let args = probe_args(&fake);
@@ -604,7 +623,7 @@ fn a_held_stage_comes_back_with_its_reasons_and_runs_nowhere() {
 fn an_admitted_stage_runs_holding_its_lease_on_the_granted_gpu() {
     run(async {
         let sub_key = Arc::new(KeyPair::generate());
-        let fake = Fake::new(0, scratch());
+        let fake = Fake::new(0, io());
         let w = stage_worker(Arc::new(KeyPair::generate()), &sub_key, &fake).await;
         let s = submitter(sub_key.clone(), &[&w]).await;
         let args = probe_args(&fake);
@@ -663,7 +682,7 @@ fn the_submitters_class_travels_with_the_stage_capped_at_the_workers() {
         ];
         for (own, asked, runs_as) in cases {
             let sub_key = Arc::new(KeyPair::generate());
-            let fake = Fake::new(0, scratch());
+            let fake = Fake::new(0, io());
             let layer: Arc<dyn HostAdmission> = fake.clone();
             let w = worker(
                 Arc::new(KeyPair::generate()),
@@ -698,8 +717,8 @@ fn a_held_stage_is_placed_on_a_worker_that_admits_it() {
     run(async {
         let sub_key = Arc::new(KeyPair::generate());
         let (first, second) = ordered_keys();
-        let holding = Fake::new(u32::MAX, scratch());
-        let admitting = Fake::new(0, scratch());
+        let holding = Fake::new(u32::MAX, io());
+        let admitting = Fake::new(0, io());
         let held_worker = stage_worker(first, &sub_key, &holding).await;
         let layer: Arc<dyn HostAdmission> = admitting.clone();
         let free_worker = worker(
@@ -749,7 +768,7 @@ fn a_held_stage_is_placed_on_a_worker_that_admits_it() {
 fn a_held_stage_waits_for_its_worker_and_runs_when_admitted() {
     run(async {
         let sub_key = Arc::new(KeyPair::generate());
-        let fake = Fake::new(2, scratch());
+        let fake = Fake::new(2, io());
         let w = stage_worker(Arc::new(KeyPair::generate()), &sub_key, &fake).await;
         let s = submitter(sub_key, &[&w]).await;
         let args = probe_args(&fake);
@@ -776,7 +795,7 @@ fn a_held_stage_waits_for_its_worker_and_runs_when_admitted() {
 fn the_task_runner_fails_a_held_task_and_runs_an_admitted_one() {
     run(async {
         let sub_key = Arc::new(KeyPair::generate());
-        let fake = Fake::new(1, scratch());
+        let fake = Fake::new(1, io());
         let layer: Arc<dyn HostAdmission> = fake.clone();
         let w = worker(
             Arc::new(KeyPair::generate()),
@@ -876,10 +895,10 @@ fn a_worker_obeys_the_rules_and_ledger_of_its_hosts_broker_toml() {
         let w = worker(Arc::new(KeyPair::generate()), &sub_key, |w| w, |r| r).await;
         let s = submitter(sub_key, &[&w]).await;
         let adapter = s.adapter(Duration::from_secs(2));
-        let marker = dir.path().join("no-lease-marker");
+        let marker = io().join("no-lease-marker");
         let args = ProbeArgs {
             lease_marker: marker.display().to_string(),
-            report: dir.path().join("held.json").display().to_string(),
+            report: io().join("held.json").display().to_string(),
         };
 
         let ExecutionResult::Failed(failure) = s.run(&adapter, &args).await else {
@@ -898,7 +917,7 @@ fn a_worker_obeys_the_rules_and_ledger_of_its_hosts_broker_toml() {
         std::fs::write(&readings, r#"{"gpu_largest_proc_mib": 1000}"#).unwrap();
         let args = ProbeArgs {
             lease_marker: marker.display().to_string(),
-            report: dir.path().join("admitted.json").display().to_string(),
+            report: io().join("admitted.json").display().to_string(),
         };
         let out = succeeded(s.run(&adapter, &args).await);
         assert_eq!(out, "HELD OR NOT");
