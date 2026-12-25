@@ -95,9 +95,11 @@ impl RuntimeInputs {
 /// 1. the job directory, mode 0700;
 /// 2. `custody-inputs.json`, canonical JSON, created once, mode 0400;
 /// 3. `custody.json`, holding the inputs' digest, created once, mode 0400;
-/// 4. the record's rows in the lineage index `index` (§5.6), so the sweep
+/// 4. the `tenant` marker, atomically, so a sweep that finds the job in the
+///    index finds its tenant too (G17);
+/// 5. the record's rows in the lineage index `index` (§5.6), so the sweep
 ///    sees the job while it runs;
-/// 5. the `tenant` marker and the `custody` word `v2`, each atomically.
+/// 6. the `custody` word `v2`, atomically.
 ///
 /// An environment value (`Origin::Env`) is stored as its digest, and a URL
 /// it names as `sha256:<hex>` of the URL's text, in its leaf's class and
@@ -152,11 +154,14 @@ pub fn record_launch(
     let record_bytes = canonical_bytes(&record)?;
     create_once(&job_dir.join(CUSTODY_RECORD), &record_bytes)?;
     let record_digest = sha256_hex(&record_bytes);
-    index.mirror_custody(&record, &record_digest, record.verdict)?;
+    // The tenant marker before the mirror (G17): once the record is in the
+    // index a sweep may judge the job, and one that found no marker would
+    // revoke it for its `tenant`, a reason no owner act loosens.
     replace(
         &job_dir.join(blut_types::trust::TENANT_MARKER),
         launch.tenant.to_string().as_bytes(),
     )?;
+    index.mirror_custody(&record, &record_digest, record.verdict)?;
     replace(
         &job_dir.join(blut_types::trust::CUSTODY_MARKER),
         CUSTODY_WORD_V2.as_bytes(),
@@ -217,7 +222,7 @@ fn stored_inputs(
             InputEntry {
                 origin: origin.clone(),
                 value: serde_json::Value::Null,
-                digest: Some(sha256_hex(&canonical_bytes(value)?)),
+                digest: Some(env_digest(value)?),
             }
         } else {
             InputEntry {
@@ -442,6 +447,13 @@ fn parse_inputs(path: &Path, bytes: &[u8]) -> Result<InputsFile> {
         )));
     }
     Ok(file)
+}
+
+/// The digest an environment value is recorded as (`InputEntry::digest`):
+/// the SHA-256 of its canonical JSON, hex. What a resume compares the value
+/// it is handed now against (§4.3).
+pub(crate) fn env_digest(value: &serde_json::Value) -> Result<String> {
+    Ok(sha256_hex(&canonical_bytes(value)?))
 }
 
 /// `value` as canonical JSON: every object's keys sorted, no whitespace.
@@ -757,6 +769,35 @@ mod tests {
         let silent = judgement(Verdict::Restricted(vec![]));
         assert!(record_launch(&dir, &launch(&tenant, &base, &inputs, &silent), &index).is_err());
         assert!(!dir.join(CUSTODY_INPUTS).exists());
+    }
+
+    /// G17: the record reached the lineage index, where a sweep finds the
+    /// job, before its tenant marker was written. A sweep that judged it in
+    /// between found no marker and revoked it for its `tenant`, a reason no
+    /// owner act loosens: an Open launch became Restricted for good. The
+    /// marker is written first, so a launch whose mirror fails (here, an
+    /// index opened read-only) already has it.
+    #[test]
+    fn the_tenant_marker_is_written_before_the_index_mirror() {
+        let root = tempfile::tempdir().unwrap();
+        drop(index(root.path()));
+        let read_only = LineageDb::open_read_only_at(root.path().join("lineage.db"))
+            .unwrap()
+            .unwrap();
+        let dir = root.path().join(JOB);
+        let tenant = Tenant::parse("research/dev").unwrap();
+        let base = LaunchBase::default();
+        let inputs = inputs();
+        let open = judgement(Verdict::Open);
+        assert!(
+            record_launch(&dir, &launch(&tenant, &base, &inputs, &open), &read_only).is_err(),
+            "an index opened read-only cannot take the mirror"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(blut_types::trust::TENANT_MARKER)).unwrap(),
+            "research/dev",
+            "the tenant marker is in place before the record reaches the index"
+        );
     }
 
     /// The sweep finds the Open jobs a registry change affects by a prefix

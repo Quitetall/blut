@@ -337,6 +337,11 @@ impl LaunchOptions {
                     named.insert(key.into(), serde_json::json!(value));
                 }
             }
+            // The trial's earlier jobs, which were handed the scratch this
+            // run is (`BLUT_TRIAL_DIR`, G11): each is judged as a job.
+            if !facts.trial_jobs.is_empty() {
+                named.insert("trial_jobs".into(), serde_json::json!(facts.trial_jobs));
+            }
             if !named.is_empty() {
                 judged.insert("run_facts".into(), serde_json::Value::Object(named));
             }

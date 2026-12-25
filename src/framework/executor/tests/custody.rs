@@ -669,3 +669,103 @@ async fn an_off_box_launcher_sends_no_node_of_a_job_that_tightened() {
         assert!(run.is_open());
     }
 }
+
+/// A dispatch policy that takes the seeded test stage, and as it is first
+/// asked to place a node, tightens the run (as another node's gate, a spawn
+/// or a sweep would while the node waits to start).
+#[cfg(feature = "p2p")]
+struct TightensAsItPlaces {
+    run: Arc<crate::custody::gate::RunCustody>,
+    asked: AtomicU32,
+}
+
+#[cfg(feature = "p2p")]
+impl crate::p2p::dispatch::DispatchPolicy for TightensAsItPlaces {
+    fn is_dispatchable(&self, stage_name: &str) -> bool {
+        stage_name == "seeded_dispatchable"
+    }
+    fn classify_stage(
+        &self,
+        _stage_name: &str,
+        _args: &serde_json::Value,
+    ) -> crate::p2p::trust::DataClass {
+        crate::p2p::trust::DataClass::Public
+    }
+    fn select_peer(
+        &self,
+        _stage_name: &str,
+        _resources: &crate::p2p::task::ResourceRequest,
+        _data_class: crate::p2p::trust::DataClass,
+        _peers: &[crate::p2p::peer::PeerInfo],
+    ) -> Option<crate::p2p::peer::PeerId> {
+        unimplemented!("not exercised by the executor dispatch path")
+    }
+    fn verify_result(
+        &self,
+        _result: &crate::p2p::task::TaskResult,
+        _expected: Option<crate::framework::ArtifactContentId>,
+        _peer_pubkey: &ed25519_dalek::VerifyingKey,
+    ) -> crate::p2p::dispatch::DispatchVerdict {
+        unimplemented!("not exercised by the executor dispatch path")
+    }
+    fn remote_class(
+        &self,
+        stage: &dyn crate::framework::stage::StageDyn,
+        args: &serde_json::Value,
+    ) -> Option<crate::p2p::trust::DataClass> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.run
+                .tighten(
+                    crate::custody::Cause::Node {
+                        node: "other".into(),
+                    },
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        stage
+            .placement_erased(args)
+            .remote_class()
+            .map(crate::p2p::trust::DataClass::from)
+    }
+}
+
+/// AL-L3: a node was placed on a peer while its job was Open, and the job
+/// tightened while the node waited to start (another node's gate, a spawn, a
+/// sweep): the node was sent all the same, since placement was not asked
+/// again. The node-start gate places it again when the job no longer runs
+/// Open, and a tightened job's node runs here.
+#[cfg(feature = "p2p")]
+#[tokio::test]
+async fn a_node_placed_off_box_is_placed_again_when_its_job_tightens_before_it_starts() {
+    use super::lifecycle::{CanonicalAdapterOutcome, MockExecutionAdapter};
+    use super::seeded::SeededDispatchable;
+    let td = tempfile::tempdir().unwrap();
+    let _stores = Stores::under(td.path());
+    let run = open_run(td.path(), "placed");
+    let submits = Arc::new(AtomicU32::new(0));
+    let ctx = ExecCtx::new(td.path().join("placed"))
+        .with_run_custody(run.clone())
+        .with_execution_adapter(
+            Arc::new(TightensAsItPlaces {
+                run: run.clone(),
+                asked: AtomicU32::new(0),
+            }),
+            Arc::new(MockExecutionAdapter {
+                outcome: CanonicalAdapterOutcome::Succeeded(Counter { n: 42 }),
+                submit_count: submits.clone(),
+            }),
+        );
+    let plan = Plan::<(), LamuTrainerBackend>::new("custody_placed", serde_json::json!({}))
+        .start(SeededDispatchable, EmptyArgs)
+        .finish()
+        .into_compiled();
+    let result = tokio::time::timeout(crate::TEST_HANG_GUARD, execute_plan(plan, ctx))
+        .await
+        .expect("the run ends")
+        .unwrap();
+    let out: Counter = result.final_output.unwrap().into_typed().unwrap();
+    assert!(!run.is_open(), "the job tightened as the node was placed");
+    assert_eq!(submits.load(Ordering::SeqCst), 0, "the node was sent");
+    assert_eq!(out.n, 1000, "the node ran here");
+}
