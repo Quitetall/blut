@@ -560,9 +560,21 @@ pub fn scan_artifacts(job_id: &str) -> Result<Vec<ArtifactRecord>> {
     Ok(out)
 }
 
+/// The fewest hex digits of a content hash that name it by prefix. The
+/// launch judge reads a hex run this long or longer as a read of each hash
+/// it begins (docs/EXPORT_BOUNDARY.md §3.3 item 3), so nothing shorter may
+/// resolve.
+pub const HASH_PREFIX_MIN: usize = 12;
+
 /// Find artifacts whose content hash starts with `prefix` across ALL
-/// jobs (single-box scale — a directory scan is cheap).
+/// jobs (single-box scale — a directory scan is cheap). A prefix shorter
+/// than [`HASH_PREFIX_MIN`] hex digits, or not hex, is refused.
 pub fn find_by_hash_prefix(prefix: &str) -> Result<Vec<ArtifactRecord>> {
+    if prefix.len() < HASH_PREFIX_MIN || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::error::TrainError::other(format!(
+            "a content hash prefix is {HASH_PREFIX_MIN} hex digits or more"
+        )));
+    }
     // `to_hex()` is lowercase; normalize the query so an uppercase prefix
     // still matches.
     let prefix = prefix.to_lowercase();

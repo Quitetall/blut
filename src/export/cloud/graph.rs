@@ -65,7 +65,9 @@ impl Graph {
     }
 
     /// A Graphviz DOT drawing, deterministic, the root highlighted.
-    pub fn to_dot(&self) -> Rendered {
+    pub fn to_dot(
+        &self,
+    ) -> std::result::Result<Rendered, blut_types::cloud::gatekeeper::EmitError> {
         Rendered::of(self, dot)
     }
 }

@@ -251,7 +251,7 @@ fn trace_and_graph_cut_at_the_first_withheld_hop_with_no_placeholder() {
     assert_eq!(hashes, [leaf.as_str()]);
     assert!(cut.edges.is_empty());
     let json = to_value(&cut).unwrap().to_string();
-    let dot = cut.to_dot();
+    let dot = cut.to_dot().unwrap();
     for text in [json.as_str(), dot.as_str()] {
         assert!(!text.contains(&mid) && !text.contains(&src), "{text}");
         assert!(!text.contains("withheld"), "no placeholder: {text}");

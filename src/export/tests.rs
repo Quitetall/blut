@@ -16,6 +16,7 @@ use crate::custody::{
 use crate::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, RunRow};
 
 mod repair;
+mod repair2;
 
 /// A 64-hex hash of `c` repeated.
 fn h(c: char) -> String {
@@ -1773,7 +1774,7 @@ fn launch_restricted(w: &World, b: &ExportBoundary<'_>, args: serde_json::Value)
         env_digest: String::new(),
         host_id: "test".into(),
     };
-    let env = std::collections::BTreeMap::new();
+    let env = crate::custody::StageEnv::default();
     let scope = w.scope(&job(999));
     let base = crate::custody::judge::JudgeBase {
         launch: &launch,
@@ -1968,7 +1969,9 @@ fn the_launch_judge_leaves_no_path_a_delimiter_cut_short() {
         format!("--data={}", open.join("x.txt").display()),
         format!("-i{}", open.join("x.txt").display()),
         "https://open.example/a".to_string(),
-        "train the model".to_string(),
+        // Prose that begins no entry of the working directory (`train`
+        // would read `train-jobs`, the job store beside it: R2.4).
+        "fit the model".to_string(),
     ];
     for leaf in &controls {
         assert!(

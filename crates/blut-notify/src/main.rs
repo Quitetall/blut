@@ -102,11 +102,15 @@ fn main() -> Result<()> {
         let cursor = cli
             .cursor
             .unwrap_or_else(|| state_file("notify-cursors.json"));
+        let sweeper = Sweeper::new(cli.cli, interval);
+        if let Err(warning) = sweeper.check() {
+            eprintln!("blut-notify: {warning}");
+        }
         let mut notifier = blut_notify::tailer::Notifier::open(config, cursor)
             .map_err(|error| anyhow!(error))?
             .include_error_text(cli.include_error_text)
             .ledger(Some(ledger))
-            .custodian(Custodian::new(Some(data_dir)).sweeper(Sweeper::new(cli.cli, interval)));
+            .custodian(Custodian::new(Some(data_dir)).sweeper(sweeper));
         loop {
             let report = notifier
                 .run_once(&jobs_dir, &sla)

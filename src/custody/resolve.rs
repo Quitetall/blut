@@ -81,6 +81,8 @@ pub(super) struct Resolver<'a> {
     tenant: &'a Tenant,
     answers: HashMap<Read, Judged>,
     prefixes: HashMap<String, crate::error::Result<Vec<String>>>,
+    /// The jobs each job-id prefix begins, as the job store answered.
+    job_prefixes: HashMap<String, crate::error::Result<Vec<String>>>,
     /// The reads behind symlinks inside directory reads, in order found.
     linked: Vec<Read>,
 }
@@ -93,6 +95,7 @@ impl<'a> Resolver<'a> {
             tenant,
             answers: HashMap::new(),
             prefixes: HashMap::new(),
+            job_prefixes: HashMap::new(),
             linked: Vec::new(),
         }
     }
@@ -122,6 +125,20 @@ impl<'a> Resolver<'a> {
             .or_insert_with(|| stores.hashes_known_with_prefix(prefix))
         {
             Ok(hashes) => Ok(hashes.clone()),
+            Err(error) => Err(crate::error::TrainError::other(error.to_string())),
+        }
+    }
+
+    /// The jobs the job store holds whose id begins with `prefix`,
+    /// memoized.
+    pub fn known_jobs(&mut self, prefix: &str) -> crate::error::Result<Vec<String>> {
+        let stores = self.stores;
+        match self
+            .job_prefixes
+            .entry(prefix.to_string())
+            .or_insert_with(|| stores.jobs_with_prefix(prefix))
+        {
+            Ok(jobs) => Ok(jobs.clone()),
             Err(error) => Err(crate::error::TrainError::other(error.to_string())),
         }
     }

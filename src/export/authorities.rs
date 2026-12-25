@@ -438,6 +438,38 @@ impl Authorities for ExportBoundary<'_> {
         Ok(out)
     }
 
+    fn jobs_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entries = match std::fs::read_dir(&self.jobs_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(crate::error::TrainError::other(format!(
+                    "list {}: {error}",
+                    self.jobs_dir.display()
+                )));
+            }
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                crate::error::TrainError::other(format!(
+                    "list {}: {error}",
+                    self.jobs_dir.display()
+                ))
+            })?;
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(prefix)
+            {
+                out.push(name.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     fn names_in(&self, text: &str) -> Result<Vec<NameMatch>> {
         Ok(self
             .registry

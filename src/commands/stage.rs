@@ -70,12 +70,14 @@ use crate::framework::resource::Resource;
 use crate::framework::stage::{ErasedArtifact, Stage, StageContext, StageExecutionBoundary};
 use crate::framework::upstream::Upstream;
 
-/// Variables passed from the launching process to every command.
+/// Variables passed from the launching process to every command (the
+/// launch judge reads a command node's text with them, `custody::env`).
 #[cfg(not(windows))]
-const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "TMPDIR"];
-/// Variables passed from the launching process to every command.
+pub(crate) const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "TMPDIR"];
+/// Variables passed from the launching process to every command (the
+/// launch judge reads a command node's text with them, `custody::env`).
 #[cfg(windows)]
-const BASE_ENV: &[&str] = &[
+pub(crate) const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",

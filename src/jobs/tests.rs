@@ -384,8 +384,26 @@ fn resolve_job_id_by_prefix() {
             resolve_job_id("20260510-1100").unwrap(),
             "20260510-110000-000000002"
         );
-        assert!(resolve_job_id("20260510").is_err()); // ambiguous
+        assert!(resolve_job_id("20260510-1").is_err()); // too short
         assert!(resolve_job_id("nope").is_err()); // no match
+    });
+}
+
+/// R2.3: a prefix shorter than `YYYYMMDD-HHMM` names no job, even one
+/// it begins alone, since the launch judge reads no shorter text as a job
+/// (docs/EXPORT_BOUNDARY.md §3.3 item 3); a 13-character prefix and the
+/// whole id do.
+#[test]
+fn a_job_prefix_shorter_than_the_minutes_names_no_job() {
+    with_jobs_dir(|| {
+        let id = "20260510-100000-000000001";
+        write_state(id, JobState::Done).unwrap();
+        for short in ["2026", "20260510", "20260510-100", "c0ffee"] {
+            assert!(resolve_job_id(short).is_err(), "{short}");
+        }
+        assert_eq!(resolve_job_id("20260510-1000").unwrap(), id);
+        assert_eq!(resolve_job_id("20260510-100000-00000000").unwrap(), id);
+        assert_eq!(resolve_job_id(id).unwrap(), id);
     });
 }
 

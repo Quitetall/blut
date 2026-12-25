@@ -249,7 +249,7 @@ fn now_unix_ms() -> u64 {
 }
 
 /// The job `query` names among the live ones: its id, or a prefix of
-/// exactly one id.
+/// exactly one id, through its minutes at least (`jobs::is_job_id_prefix`).
 fn select(jobs: Vec<JobEstimate>, query: &str) -> anyhow::Result<Vec<JobEstimate>> {
     let exact = jobs.iter().any(|j| j.job_id == query);
     let matches: Vec<JobEstimate> = jobs
@@ -258,7 +258,7 @@ fn select(jobs: Vec<JobEstimate>, query: &str) -> anyhow::Result<Vec<JobEstimate
             if exact {
                 j.job_id == query
             } else {
-                !query.is_empty() && j.job_id.starts_with(query)
+                crate::jobs::is_job_id_prefix(query) && j.job_id.starts_with(query)
             }
         })
         .collect();
@@ -463,20 +463,30 @@ mod tests {
         );
     }
 
+    /// A job is its id, or a prefix through the minutes of exactly one id
+    /// (R2.3: nothing shorter, which the launch judge reads as no job).
     #[test]
     fn a_job_is_selected_by_id_or_unique_prefix() {
-        let jobs = || vec![job("20261201-1"), job("20261201-2"), job("2026")];
+        let jobs = || {
+            vec![
+                job("20261201-100000-000000001"),
+                job("20261201-100000-000000002"),
+                job("20261201-110000-000000003"),
+            ]
+        };
         assert_eq!(
-            select(jobs(), "2026").unwrap()[0].job_id,
-            "2026",
+            select(jobs(), "20261201-100000-000000001").unwrap()[0].job_id,
+            "20261201-100000-000000001",
             "an exact id wins"
         );
         assert_eq!(
-            select(jobs(), "20261201-2").unwrap()[0].job_id,
-            "20261201-2"
+            select(jobs(), "20261201-1100").unwrap()[0].job_id,
+            "20261201-110000-000000003"
         );
-        let ambiguous = select(jobs(), "20261201").unwrap_err().to_string();
+        let ambiguous = select(jobs(), "20261201-1000").unwrap_err().to_string();
         assert!(ambiguous.contains("ambiguous (2 matches)"), "{ambiguous}");
+        let short = select(jobs(), "20261201-11").unwrap_err().to_string();
+        assert!(short.contains("no live job matches"), "{short}");
         let missing = select(jobs(), "nope").unwrap_err().to_string();
         assert!(missing.contains("no live job matches 'nope'"), "{missing}");
     }

@@ -540,8 +540,8 @@ pub enum HoldKind {
 
 /// Which of a hold's numbers are facts of the host that made it, stated
 /// where the hold is made (docs/EXPORT_BOUNDARY.md §8): an export shows a
-/// hold's reading or limit only when this says the number is the host's
-/// own. The default states none, so a hold whose maker said nothing (an
+/// hold's reading or limit only when this says the number is a sensor's of
+/// the host. The default states none, so a hold whose maker said nothing (an
 /// older writer, a new layer) shows neither.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -553,6 +553,8 @@ pub enum HoldNumbers {
     #[default]
     Unstated,
     /// The limit is the host's configured cap; the reading sums leases.
+    /// Neither leaves: beside the use of the jobs shown, the cap counts the
+    /// use of those withheld (docs/EXPORT_BOUNDARY.md §8, R2.7).
     Cap,
     /// The reading is a probe of the whole host (its free memory, its load,
     /// a GPU's memory in use), and the limit is the rule's, drawn from

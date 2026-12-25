@@ -40,7 +40,7 @@ fn run_catalog_search_cloud(query: &str, json: bool) -> Result<()> {
         json_out::emit_export(blut_types::word!("blut.catalog-search/v1"), &hits)?;
     } else {
         // The query is not echoed: it is the reader's text, not the export's.
-        json_out::print_cloud(crate::export::cloud::Rendered::of(&hits, render_cloud_hits));
+        json_out::print_cloud(crate::export::cloud::Rendered::of(&hits, render_cloud_hits))?;
     }
     Ok(())
 }

@@ -1355,8 +1355,8 @@ fn a_card_shows_no_scorecard_or_verdict_a_withheld_job_measured() {
         } else {
             assert_eq!(scorecard, Some(hex(&b_card)), "{tenant}");
             assert_eq!(ids, [hex(&first.verdict_id)], "{tenant}");
-            let printed =
-                blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().as_str();
+            let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap()
+                + card.render().unwrap().as_str();
             assert!(
                 !printed.contains(&hex(&again))
                     && !printed.contains(&hex(&second))
@@ -1456,7 +1456,8 @@ fn a_card_shows_only_the_verdicts_an_export_of_the_experiment_shows() {
         .map(|v| v.verdict_id.as_str().to_string())
         .collect();
     assert_eq!(verdicts, [hex(&shown.verdict_id)]);
-    let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().as_str();
+    let printed =
+        blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().unwrap().as_str();
     for id in &ids {
         assert!(!printed.contains(&hex(id)), "{id} in {printed}");
     }
@@ -1549,7 +1550,8 @@ fn a_card_keeps_no_withheld_record_under_the_id_of_a_shown_one() {
         [(hex(&shown.verdict_id), "reported".to_string())],
         "{verdicts:?}"
     );
-    let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().as_str();
+    let printed =
+        blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().unwrap().as_str();
     assert!(!printed.contains("promote"), "{printed}");
 }
 
@@ -1627,8 +1629,8 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
 
         let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
         assert!(card.verify(), "{case}");
-        let printed =
-            blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().as_str();
+        let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap()
+            + card.render().unwrap().as_str();
         if shown {
             assert_eq!(
                 card.job_id.as_ref().map(|j| j.as_str()),

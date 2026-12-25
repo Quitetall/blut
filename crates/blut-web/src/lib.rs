@@ -215,6 +215,10 @@ async fn verdict_line(log: &Path) -> Option<CliVerdict> {
     })
 }
 
+/// The one answer a webhook request gets until its signature verifies
+/// against its trigger's key: it names nothing of the configuration.
+const WEBHOOK_REFUSED: &str = "webhook request refused";
+
 /// The refusal of a launch that is not Open: it names nothing.
 pub(crate) const LAUNCH_REFUSED: Template =
     blut_types::template!("this launch reads restricted data; run it on this host's CLI");
@@ -1028,15 +1032,55 @@ pub(crate) async fn webhook_event(
         Ok(v) if v.is_object() => v,
         _ => return err(StatusCode::BAD_REQUEST, "event body must be a JSON object"),
     };
-    let Some(binding) = state.triggers.binding(&trigger) else {
-        return err(StatusCode::NOT_FOUND, "webhook trigger is not configured");
+    // Until the signature verifies, every answer is the same one: whether
+    // the trigger is configured, enabled, classified or keyed, and how far a
+    // request got, is the owner's configuration, which an unsigned request
+    // may not probe (R2.6). A trigger with no key is verified against a
+    // throwaway one, so the time taken says no more.
+    let refused = || err(StatusCode::UNAUTHORIZED, WEBHOOK_REFUSED);
+    let timestamp = headers
+        .get("x-blut-timestamp")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let mut presented = [0_u8; 32];
+    let signed = headers
+        .get("x-blut-signature")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("sha256="))
+        .is_some_and(|hex| {
+            hex.len() == 64 && faster_hex::hex_decode(hex.as_bytes(), &mut presented).is_ok()
+        });
+    let binding = state.triggers.binding(&trigger);
+    use blut::secrets::{EnvResolver, ResolveCtx, SecretResolver as _};
+    let secret = binding
+        .and_then(|binding| binding.webhook_secret.as_ref())
+        .and_then(|secret_ref| EnvResolver.resolve(secret_ref, ResolveCtx::remote()).ok());
+    use hmac::{Hmac, Mac as _};
+    let key: &[u8] = secret
+        .as_ref()
+        .map_or(b"blut.webhook.unkeyed", |secret| secret.expose().as_bytes());
+    let verified = match Hmac::<sha2::Sha256>::new_from_slice(key) {
+        Ok(mut mac) => {
+            mac.update(timestamp.unwrap_or_default().to_string().as_bytes());
+            mac.update(b".");
+            mac.update(&body);
+            mac.verify_slice(&presented).is_ok()
+        }
+        Err(_) => false,
     };
-    let Some(secret_ref) = binding.webhook_secret.as_ref() else {
-        return err(
-            StatusCode::NOT_FOUND,
-            "webhook ingress is disabled for trigger",
-        );
+    let (Some(binding), Some(_), Some(timestamp), true, true) =
+        (binding, secret.as_ref(), timestamp, signed, verified)
+    else {
+        return refused();
     };
+    if now.abs_diff(timestamp) > state.triggers.webhook_max_skew_secs {
+        return refused();
+    }
+    // Signed with the trigger's own key: its configuration may be named.
     let Some(tenant) = blut::tenant::Tenant::parse(&binding.tenant) else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1048,66 +1092,6 @@ pub(crate) async fn webhook_event(
             StatusCode::INTERNAL_SERVER_ERROR,
             "restricted trigger must be classified Restricted",
         );
-    }
-
-    let timestamp = match headers
-        .get("x-blut-timestamp")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<i64>().ok())
-    {
-        Some(value) => value,
-        None => {
-            return err(
-                StatusCode::UNAUTHORIZED,
-                "missing or invalid webhook timestamp",
-            );
-        }
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
-    if now.abs_diff(timestamp) > state.triggers.webhook_max_skew_secs {
-        return err(
-            StatusCode::UNAUTHORIZED,
-            "webhook timestamp is outside the replay window",
-        );
-    }
-    let presented_hex = match headers
-        .get("x-blut-signature")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("sha256="))
-    {
-        Some(value) if value.len() == 64 => value,
-        _ => {
-            return err(
-                StatusCode::UNAUTHORIZED,
-                "missing or invalid webhook signature",
-            );
-        }
-    };
-    let mut presented = [0_u8; 32];
-    if faster_hex::hex_decode(presented_hex.as_bytes(), &mut presented).is_err() {
-        return err(
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid webhook signature",
-        );
-    }
-    use blut::secrets::{EnvResolver, ResolveCtx, SecretResolver as _};
-    let secret = match EnvResolver.resolve(secret_ref, ResolveCtx::remote()) {
-        Ok(secret) => secret,
-        Err(_) => return err(StatusCode::UNAUTHORIZED, "webhook credential unavailable"),
-    };
-    use hmac::{Hmac, Mac as _};
-    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(secret.expose().as_bytes()) {
-        Ok(mac) => mac,
-        Err(_) => return err(StatusCode::UNAUTHORIZED, "webhook credential unavailable"),
-    };
-    mac.update(timestamp.to_string().as_bytes());
-    mac.update(b".");
-    mac.update(&body);
-    if mac.verify_slice(&presented).is_err() {
-        return err(StatusCode::UNAUTHORIZED, "webhook signature mismatch");
     }
 
     let dir = binding
@@ -1550,6 +1534,101 @@ mod tests {
             cli: PathBuf::from("blut"),
             audit_path: std::env::temp_dir().join("blut-web-test-audit.jsonl"),
             triggers: Arc::new(blut::trigger::TriggerConfig::default()),
+        }
+    }
+
+    /// R2.6: before the signature was checked, a webhook request learned
+    /// the owner's configuration from the answer: 404 for a trigger not
+    /// configured or not enabled, 500 for one with a bad tenant or a
+    /// restricted one misclassified, 401 for one whose key is missing.
+    /// Until a request verifies against its trigger's key, every trigger,
+    /// and none, answers the same bytes.
+    #[tokio::test]
+    async fn an_unverified_webhook_request_learns_nothing_of_the_configuration() {
+        let config = blut::trigger::TriggerConfig::parse(
+            r#"
+[[trigger]]
+name = "off.v1"
+plan = "p"
+tenant = "shared"
+
+[[trigger]]
+name = "unkeyed.v1"
+plan = "p"
+tenant = "shared"
+webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
+
+[[trigger]]
+name = "badtenant.v1"
+plan = "p"
+tenant = "Not a tenant!"
+webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
+
+[[trigger]]
+name = "misclassed.v1"
+plan = "p"
+tenant = "clinical"
+data_class = "Internal"
+webhook_secret = { name = "BLUT_R26_NEVER_SET_KEY" }
+"#,
+        )
+        .unwrap();
+        let mut app_state = state(None);
+        app_state.triggers = Arc::new(config);
+        let app = build_router(app_state);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut answers = Vec::new();
+        for trigger in [
+            "absent.v1",
+            "off.v1",
+            "unkeyed.v1",
+            "badtenant.v1",
+            "misclassed.v1",
+        ] {
+            for (timestamp, signature) in [
+                (None, None),
+                (Some(now.to_string()), None),
+                (
+                    Some(now.to_string()),
+                    Some(format!("sha256={}", "0".repeat(64))),
+                ),
+                (
+                    Some("1".to_string()),
+                    Some(format!("sha256={}", "0".repeat(64))),
+                ),
+            ] {
+                let mut request = Request::post(format!("/events/{trigger}"))
+                    .header("content-type", "application/json");
+                if let Some(timestamp) = &timestamp {
+                    request = request.header("x-blut-timestamp", timestamp);
+                }
+                if let Some(signature) = &signature {
+                    request = request.header("x-blut-signature", signature);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from(r#"{"kind":"x"}"#)).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                answers.push((trigger, status, body));
+            }
+        }
+        let (_, status, body) = answers[0].clone();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(&body[..], br#"{"error":"webhook request refused"}"#);
+        for (trigger, other_status, other_body) in &answers {
+            assert_eq!(
+                (*other_status, other_body),
+                (status, &body),
+                "{trigger} answered differently"
+            );
         }
     }
 

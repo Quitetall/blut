@@ -19,7 +19,7 @@
 //! The judge is a [`LaunchJudge`]: over this host's stores
 //! ([`StoreJudge`]), or a test's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,7 @@ use super::judge::{Bounds, JudgeBase};
 use super::record::{self, RuntimeInputs};
 use super::{
     Cause, CustodyReceipt, JobScope, Judgement, LaunchBase, LaunchInputs, LogEntry, Origin, Read,
-    Reason, ReasonCode, Verdict, VerdictWord,
+    Reason, ReasonCode, StageEnv, Verdict, VerdictWord,
 };
 use crate::error::{Result, TrainError};
 use crate::framework::plan::CompiledPlan;
@@ -256,31 +256,23 @@ fn process_cwd() -> PathBuf {
 /// The stage environment of a run from this process (§3.2): this
 /// process's environment, then the run-facts variables `run_env` every
 /// process of the run is given (`BLUT_JOB_DIR`, `BLUT_TRIAL_DIR`, ...),
-/// which win, as they do when a stage starts.
-pub fn stage_env(run_env: &[(String, String)]) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = std::env::vars_os()
-        .map(|(name, value)| {
-            (
-                name.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
-        })
-        .collect();
-    env.extend(run_env.iter().cloned());
-    env
+/// which win, as they do when a stage starts. A command node's leaves are
+/// read with its own ([`StageEnv::command`]).
+pub fn stage_env(run_env: &[(String, String)]) -> StageEnv {
+    StageEnv::of_process(run_env)
 }
 
 /// The bases of a launch from this process (§3.2): its working directory
 /// and home, and each node's working directory of `plan`, all canonical;
 /// the names of the stage environment `env` ([`stage_env`]) and a digest
 /// of their values, never the values.
-pub fn launch_base(plan: Option<&CompiledPlan>, env: &BTreeMap<String, String>) -> LaunchBase {
+pub fn launch_base(plan: Option<&CompiledPlan>, env: &StageEnv) -> LaunchBase {
     let cwd = process_cwd();
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|home| home.canonicalize().ok());
     let mut digest = Sha256::new();
-    for (name, value) in env {
+    for (name, value) in env.vars() {
         digest.update((name.len() as u64).to_le_bytes());
         digest.update(name.as_bytes());
         digest.update((value.len() as u64).to_le_bytes());
@@ -293,7 +285,7 @@ pub fn launch_base(plan: Option<&CompiledPlan>, env: &BTreeMap<String, String>) 
         cwd,
         home,
         workspace: None,
-        env_names: env.keys().cloned().collect(),
+        env_names: env.vars().keys().cloned().collect(),
         env_digest: faster_hex::hex_string(&digest.finalize()),
         host_id: crate::host_identity::hostname(),
     }
@@ -308,7 +300,7 @@ fn add_env(
     inputs: &mut LaunchInputs,
     mut names: BTreeSet<String>,
     judge: &dyn LaunchJudge,
-    env: &BTreeMap<String, String>,
+    env: &StageEnv,
 ) -> Result<()> {
     let listed = judge.judged_env();
     if let Ok(listed) = &listed {
@@ -1088,7 +1080,7 @@ impl RunCustody {
 
     /// Judge `inputs` with the record's bases, the stage environment `env`
     /// and the job's scope.
-    fn judge_in(&self, inputs: &LaunchInputs, env: &BTreeMap<String, String>) -> Judgement {
+    fn judge_in(&self, inputs: &LaunchInputs, env: &StageEnv) -> Judgement {
         self.judge.judge(
             &JudgeBase {
                 launch: &self.base,
@@ -1111,7 +1103,7 @@ impl RunCustody {
     /// the same once it is all judged, else it is all judged again. What is
     /// added Open joins what was judged so far when `keep`. A registry that
     /// keeps moving leaves the job unjudgeable.
-    fn settle(&self, added: &LaunchInputs, env: &BTreeMap<String, String>, keep: bool) -> Settled {
+    fn settle(&self, added: &LaunchInputs, env: &StageEnv, keep: bool) -> Settled {
         for _ in 0..SETTLE_ROUNDS {
             let epoch = self.judge.restriction_epoch();
             let (stale, generation) = {
@@ -1560,7 +1552,7 @@ pub(crate) mod testing {
         restricted: Mutex<Vec<String>>,
         judged_env: Mutex<Vec<String>>,
         seen: Mutex<Vec<LaunchInputs>>,
-        envs: Mutex<Vec<BTreeMap<String, String>>>,
+        envs: Mutex<Vec<StageEnv>>,
         epoch: AtomicU64,
         /// A restriction that commits as the next judgement ends.
         committing: Mutex<Option<String>>,
@@ -1612,7 +1604,7 @@ pub(crate) mod testing {
         }
 
         /// The stage environment of each judgement so far.
-        pub(crate) fn envs(&self) -> Vec<BTreeMap<String, String>> {
+        pub(crate) fn envs(&self) -> Vec<StageEnv> {
             self.envs.lock().unwrap().clone()
         }
     }

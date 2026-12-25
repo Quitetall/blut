@@ -15,7 +15,7 @@ use blut_types::trust::{CustodyFile, FileRead, JobCustody, StatRead};
 
 /// Whether the sidecars admit `job` off the box now:
 /// [`JobCustody::of_record`] over its files and the stores as they are.
-fn sidecar_admits(w: &World, job: &str) -> bool {
+pub(super) fn sidecar_admits(w: &World, job: &str) -> bool {
     let dir = w.job_dir(job);
     let mut read =
         |file: CustodyFile| FileRead::of(std::fs::read_to_string(file.path(&dir, &w.stores.data)));
@@ -28,7 +28,7 @@ fn sidecar_admits(w: &World, job: &str) -> bool {
 }
 
 /// Whether the log of `job` holds a `Revoked`.
-fn revoked(w: &World, job: &str) -> bool {
+pub(super) fn revoked(w: &World, job: &str) -> bool {
     read_log(&w.job_dir(job))
         .unwrap()
         .iter()
@@ -37,7 +37,7 @@ fn revoked(w: &World, job: &str) -> bool {
 
 /// A corpus record of the bytes `h('c')` in its own folder, and an Open job
 /// granted it.
-fn corpus_and_job(w: &World, job: &str) -> crate::datasets_db::DatasetRecord {
+pub(super) fn corpus_and_job(w: &World, job: &str) -> crate::datasets_db::DatasetRecord {
     let file = w.file("corpus/x.jsonl", "x");
     let corpus = w.record("corpus", &h('c'), file.parent().unwrap(), 1, None);
     w.launch(

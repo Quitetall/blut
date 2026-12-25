@@ -124,7 +124,9 @@ pub(crate) fn admitted_run<J: Judge>(judge: &J, job: &str) -> Result<Option<Run>
 
 impl Trace {
     /// The text `lineage trace` prints.
-    pub fn render(&self) -> Rendered {
+    pub fn render(
+        &self,
+    ) -> std::result::Result<Rendered, blut_types::cloud::gatekeeper::EmitError> {
         Rendered::of(self, text)
     }
 }

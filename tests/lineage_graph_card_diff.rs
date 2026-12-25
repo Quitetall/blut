@@ -307,7 +307,7 @@ fn clinical_node_never_in_exported_graph() {
     let Found::Shown(again) = boundary(&db, &td).graph(&leaf).unwrap() else {
         panic!("the research chain is exported");
     };
-    assert_eq!(g.to_dot(), again.to_dot());
+    assert_eq!(g.to_dot().unwrap(), again.to_dot().unwrap());
 }
 
 // ── The commands at the export boundary ─────────────────────────────

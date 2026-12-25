@@ -228,9 +228,7 @@ impl Rendered {
         render: fn(&T) -> String,
         media: Media,
     ) -> Result<Self, EmitError> {
-        if cfg!(debug_assertions) {
-            gatekeeper::check(value).map_err(EmitError::Naked)?;
-        }
+        gatekeeper::check(value).map_err(EmitError::Naked)?;
         Ok(Self {
             text: render(value),
             media,

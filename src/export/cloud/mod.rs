@@ -267,14 +267,21 @@ impl<T> Slot<T> {
 /// Text drawn from a classified value by a renderer that captures nothing
 /// (a function pointer): what the CLI prints for an export without
 /// `--json`, and the web's HTML (docs/EXPORT_BOUNDARY.md §7.1). The text
-/// holds the value's classes and the renderer's own literals only.
+/// holds the value's classes and the renderer's own literals only: the
+/// Gatekeeper checks the value first, in every build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered(String);
 
 impl Rendered {
-    /// `value`, rendered by `render`.
-    pub fn of<T: Classified + ?Sized>(value: &T, render: fn(&T) -> String) -> Self {
-        Self(render(value))
+    /// `value`, rendered by `render`, once the Gatekeeper finds every leaf
+    /// of it inside a class.
+    pub fn of<T: Classified + ?Sized>(
+        value: &T,
+        render: fn(&T) -> String,
+    ) -> std::result::Result<Self, blut_types::cloud::gatekeeper::EmitError> {
+        blut_types::cloud::gatekeeper::check(value)
+            .map_err(blut_types::cloud::gatekeeper::EmitError::Naked)?;
+        Ok(Self(render(value)))
     }
 
     /// The text.

@@ -302,9 +302,10 @@ impl World {
         bounds: Bounds,
     ) -> Judgement {
         let tenant = Tenant::parse("research/prod").expect("an open tenant");
+        let env = crate::custody::StageEnv::from(self.env.clone());
         let base = JudgeBase {
             launch,
-            env: &self.env,
+            env: &env,
             scope: &self.scope,
             bounds,
         };

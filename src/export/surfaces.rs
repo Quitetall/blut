@@ -770,17 +770,17 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
     ),
     (
         "crates/blut-metrics/src/lib.rs",
-        "Command::new(&self.cli)",
+        "Command::new(cli)",
         Local("this host's CLI, running the custody sweep"),
     ),
     (
         "crates/blut-notify/src/lib.rs",
-        "Command::new(&self.cli)",
+        "Command::new(cli)",
         Local("this host's CLI, running the custody sweep"),
     ),
     (
         "crates/blut-track/src/sinks/mod.rs",
-        "Command::new(&self.cli)",
+        "Command::new(cli)",
         Local("this host's CLI, running the custody sweep"),
     ),
     (

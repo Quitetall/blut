@@ -15,11 +15,12 @@
 //! A walk that ends on an entry is an existing read of it, and so is an
 //! entry the text leaves again by `/..`. One that stops inside a directory
 //! with text left in the word is an absent span `(directory, rest)`, a write
-//! target. Each entry of that directory is then an existing read too when it
-//! is a strict prefix of the rest's first name (the path glued to more text)
-//! or when that name is a prefix of it that ends where the entry's name has
-//! a character other than a letter or a digit (the path cut short at a
-//! delimiter). A loop, an error other than not-found (a directory that may
+//! target, or, from a base with nothing matched and no `/` left, a token.
+//! Each entry of that directory is then an existing read too when it is a
+//! strict prefix of the rest's first name (the path glued to more text) or
+//! when that name is a prefix of it that ends where the entry's name has a
+//! character other than a letter or a digit (the path cut short at a
+//! delimiter: `tuh` reads `tuh_eeg`). A loop, an error other than not-found (a directory that may
 //! be searched but not listed included), and anything under `/proc` or
 //! `/dev` is unresolvable.
 //!
@@ -383,26 +384,24 @@ impl Fs {
                 written.push('/');
             }
             written.push_str(rest);
-            match start {
-                Start::Relative if !matched && !rest.contains('/') => {
-                    out.push(Hit {
-                        span: cover..rest_end,
-                        kind: HitKind::Token {
-                            ancestor: at.real.clone(),
-                            rest: written,
-                        },
-                    });
-                    continue;
-                }
-                Start::Interior if !matched => continue,
-                Start::Absolute | Start::Home | Start::Relative | Start::Interior => {}
-            }
-            out.push(Hit {
-                span: cover..rest_end,
-                kind: HitKind::Absent {
+            let kind = match start {
+                // A word that names nothing from a base is a token; its
+                // prefix reads are an absent span's (§3.3 items 4, 6).
+                Start::Relative if !matched && !rest.contains('/') => HitKind::Token {
                     ancestor: at.real.clone(),
                     rest: written,
                 },
+                Start::Interior if !matched => continue,
+                Start::Absolute | Start::Home | Start::Relative | Start::Interior => {
+                    HitKind::Absent {
+                        ancestor: at.real.clone(),
+                        rest: written,
+                    }
+                }
+            };
+            out.push(Hit {
+                span: cover..rest_end,
+                kind,
             });
             if at.virt.is_empty() {
                 let first_end = rest.find('/').map_or(rest_end, |at| p + at);
@@ -1195,14 +1194,28 @@ mod tests {
         );
         // A word that names nothing is a token, which the stores judge.
         assert_eq!(
-            hits("adamw", base.clone(), Start::Relative)
+            hits("zeta", base.clone(), Start::Relative)
                 .iter()
                 .map(|h| &h.kind)
                 .collect::<Vec<_>>(),
             [&HitKind::Token {
                 ancestor: root.join("srv"),
-                rest: "adamw".into()
+                rest: "zeta".into()
             }]
+        );
+        // R2.4: a token has an absent span's prefix reads: the entries it
+        // is glued after (`a` in `adamw`) and the entries it cuts short at a
+        // delimiter (`EEG Exports` from `EEG`).
+        let found = hits("adamw", base.clone(), Start::Relative);
+        assert!(found.iter().any(|h| h.kind
+            == HitKind::Token {
+                ancestor: root.join("srv"),
+                rest: "adamw".into()
+            }));
+        assert_eq!(existing(&found), [root.join("srv/a")]);
+        assert_eq!(
+            existing(&hits("EEG", base.clone(), Start::Relative)),
+            [root.join("srv/EEG Exports")]
         );
         // `.` and `..` alone name the base and its parent.
         assert_eq!(

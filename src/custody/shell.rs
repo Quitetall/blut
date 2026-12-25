@@ -118,11 +118,65 @@ pub(super) fn redirect_prefix(word: &str) -> Option<usize> {
     Some(i)
 }
 
-/// The programs that hand their arguments to a shell: the shells, and
-/// `busybox`, `ssh`, `su`, `sudo`, `watch` and `flock`.
-const SHELL_RUNNERS: [&str; 17] = [
-    "sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "yash", "fish", "csh", "tcsh", "busybox",
-    "ssh", "su", "sudo", "watch", "flock",
+/// The programs that hand an argument to a shell, or expand `$NAME` in one
+/// themselves (§3.3): the shells, and the programs that run a command
+/// line they are given (`ssh h 'cmd'`, `sbatch --wrap 'cmd'`, `tmux new
+/// 'cmd'`, `nix-shell --run 'cmd'`, `runuser -c 'cmd'`, `parallel 'cmd'
+/// ::: x`, `npx -c 'cmd'`) or split and expand one (`env -S 'cmd ${X}'`).
+const SHELL_RUNNERS: [&str; 51] = [
+    // Shells.
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "mksh",
+    "ash",
+    "yash",
+    "fish",
+    "csh",
+    "tcsh",
+    "rbash",
+    "posh",
+    "pdksh",
+    "oksh",
+    "loksh",
+    "busybox",
+    "elvish",
+    "nu",
+    "xonsh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "cmd.exe",
+    // Programs that run a command line through a shell, or expand one.
+    "ssh",
+    "mosh",
+    "rsh",
+    "su",
+    "sudo",
+    "doas",
+    "runuser",
+    "sg",
+    "machinectl",
+    "watch",
+    "flock",
+    "env",
+    "script",
+    "sbatch",
+    "bsub",
+    "qsub",
+    "tmux",
+    "screen",
+    "byobu",
+    "nix-shell",
+    "parallel",
+    "npx",
+    "npm",
+    "devbox",
+    "watchexec",
+    "entr",
+    "nodemon",
 ];
 
 /// Whether a command's `argv` runs a shell, so that its elements are shell

@@ -7,8 +7,9 @@
 //! [`Digest`], an admitted id), or a structure `#[derive(Classified)]` built
 //! of classes. A [`Word`] or a [`Template`] is a literal of the code
 //! ([`word!`](crate::word), [`template!`](crate::template)).
-//! The [`gatekeeper`] checks values at run time in tests and debug builds;
-//! the derive checks types at compile time. [`ExportLine`] is the typed
+//! The [`gatekeeper`] checks values at run time, in every build, before
+//! anything is serialized or rendered from them; the derive checks types
+//! at compile time. [`ExportLine`] is the typed
 //! status line the web and the sidecars share.
 
 mod classes;
@@ -75,13 +76,11 @@ mod tests {
         #[derive(Serialize)]
         struct Wrapper(String);
         assert!(check(&Wrapper("x".into())).is_err());
-        // The emitters refuse it in a debug build.
+        // The emitters refuse it, in every build.
         #[derive(Serialize)]
         struct Leak(u64);
         impl Classified for Leak {}
-        if cfg!(debug_assertions) {
-            assert!(matches!(to_string(&Leak(1)), Err(EmitError::Naked(_))));
-        }
+        assert!(matches!(to_string(&Leak(1)), Err(EmitError::Naked(_))));
     }
 
     /// Every class passes, alone and inside structure, as a map key too.

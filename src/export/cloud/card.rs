@@ -253,7 +253,9 @@ impl Card {
     }
 
     /// The text `lineage card` and `exp card` print.
-    pub fn render(&self) -> Rendered {
+    pub fn render(
+        &self,
+    ) -> std::result::Result<Rendered, blut_types::cloud::gatekeeper::EmitError> {
         Rendered::of(self, text)
     }
 }

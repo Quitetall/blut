@@ -12,8 +12,9 @@
 //! 4. shell-unquoted ([`super::shell::unquote`]), when it holds a quote or
 //!    `\`, and always for a shell script or an `argv` element; an unbalanced
 //!    quote runs to the end;
-//! 5. `$NAME` and `${NAME}` expanded from the stage environment, when it
-//!    holds `$` (an unset name expands to nothing);
+//! 5. `$NAME` and `${NAME}` expanded from the environment its reader starts
+//!    with (the stage environment, or a command node's own), when it holds
+//!    `$` (an unset name expands to nothing);
 //! 6. a leading `~` or `~user` expanded.
 //!
 //! A backquote anywhere, a `$` form other than `$NAME` and `${NAME}`
@@ -70,8 +71,9 @@ pub(super) struct Form {
 /// What the forms expand from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Expansion<'a> {
-    /// The stage environment: the launch environment plus the run-facts
-    /// variables.
+    /// The environment the leaf's reader starts with: the launch
+    /// environment plus the run-facts variables, or a command node's own
+    /// (`super::env::StageEnv::command`).
     pub env: &'a BTreeMap<String, String>,
     /// The launch's home.
     pub home: Option<&'a Path>,
@@ -314,6 +316,24 @@ pub(super) fn var_ref(text: &str) -> Result<Option<(&str, usize)>, FormError> {
         }
         Some(_) => Err(FormError::Unjudgeable),
     }
+}
+
+/// The name of each `$NAME` and `${NAME}` reference in `text`, in order;
+/// an error for any other `$` form.
+pub(super) fn references(text: &str) -> Result<Vec<&str>, FormError> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        let tail = &rest[at..];
+        match var_ref(tail)? {
+            Some((name, len)) => {
+                names.push(name);
+                rest = &tail[len..];
+            }
+            None => rest = &tail[1..],
+        }
+    }
+    Ok(names)
 }
 
 /// `text` with each `$NAME` and `${NAME}` replaced by its value in `env`

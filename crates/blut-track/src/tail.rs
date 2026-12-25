@@ -167,6 +167,12 @@ impl Poller {
         })
     }
 
+    /// Whether the configured `blut` runs `export sweep` (R2.11): what to
+    /// tell the owner when it does not.
+    pub fn check_sweeper(&self) -> Result<(), String> {
+        self.sweeper.check()
+    }
+
     /// Run `hook` after each accepted batch, before the cursor moves.
     pub fn after_send(mut self, hook: AfterSend) -> Self {
         self.after_send = Some(hook);

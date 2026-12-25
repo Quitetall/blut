@@ -58,6 +58,31 @@ pub fn new_job_id() -> String {
     format!("{y:04}{m:02}{d:02}-{h:02}{mi:02}{se:02}-{nanos:09}")
 }
 
+/// The length of a job id ([`new_job_id`]).
+pub const JOB_ID_LEN: usize = 25;
+
+/// The fewest characters of a job id that name it by prefix: its date and
+/// its time through the minutes (`YYYYMMDD-HHMM`). The launch judge reads a
+/// prefix this long or longer as a read of each job it begins
+/// (docs/EXPORT_BOUNDARY.md §3.3 item 3), so nothing shorter may resolve.
+pub const JOB_PREFIX_MIN: usize = 13;
+
+/// Whether byte `b` may stand at position `at` of a job id
+/// (`YYYYMMDD-HHMMSS-NNNNNNNNN`).
+pub fn job_id_byte(at: usize, b: u8) -> bool {
+    match at {
+        8 | 15 => b == b'-',
+        _ => b.is_ascii_digit(),
+    }
+}
+
+/// Whether `query` may name jobs by prefix: it is shaped as the start of a
+/// job id, [`JOB_PREFIX_MIN`] characters or more and shorter than one.
+pub fn is_job_id_prefix(query: &str) -> bool {
+    (JOB_PREFIX_MIN..JOB_ID_LEN).contains(&query.len())
+        && query.bytes().enumerate().all(|(at, b)| job_id_byte(at, b))
+}
+
 /// Lifecycle state for one job. Persisted as a single-word file so
 /// `lamu-train jobs` doesn't need to parse JSON to filter.
 ///
@@ -847,8 +872,10 @@ pub fn unix_to_ymdhms_pub(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
 }
 
 /// Look up a job by exact id OR by unique prefix. Used so the user
-/// can type `lamu-train cancel 20260510` instead of pasting the
-/// full id. Errors when zero or multiple matches.
+/// can type `blut cancel 20260510-1100` instead of pasting the
+/// full id. A prefix must run through the minutes (`YYYYMMDD-HHMM`,
+/// [`is_job_id_prefix`]): the launch judge reads no shorter one as naming a
+/// job. Errors when zero or multiple matches.
 pub fn resolve_job_id(query: &str) -> Result<String> {
     if query.trim().is_empty() {
         return Err(TrainError::other(
@@ -859,6 +886,12 @@ pub fn resolve_job_id(query: &str) -> Result<String> {
     let exact: Vec<_> = jobs.iter().filter(|j| j.id == query).collect();
     if exact.len() == 1 {
         return Ok(exact[0].id.clone());
+    }
+    if !is_job_id_prefix(query) {
+        return Err(TrainError::other(format!(
+            "no job matches '{query}'; give the whole id, or its first {JOB_PREFIX_MIN} \
+             characters or more (YYYYMMDD-HHMM...). Run `blut jobs` to list."
+        )));
     }
     let prefix: Vec<_> = jobs.iter().filter(|j| j.id.starts_with(query)).collect();
     match prefix.len() {

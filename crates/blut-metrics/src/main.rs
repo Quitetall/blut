@@ -76,6 +76,9 @@ async fn main() -> Result<()> {
             args.cli.clone(),
             interval.max(std::time::Duration::from_secs(1)),
         );
+        if let Err(warning) = sweeper.check() {
+            tracing::warn!("{warning}");
+        }
         tokio::spawn(async move {
             loop {
                 // Only a job JobCustody::of_record admits is scraped, and
