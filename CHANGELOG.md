@@ -360,6 +360,16 @@ release has had.
   exit by it too; `blut-web comfy` takes its codes from there.
 
 ### Changed
+- **`contrib/wrappers/heavy`: the `wd` pool defaults to 4 slots (was 8) and
+  `HEAVY_WAIT` to 10800 s (was 3600 s).** The contrib shim, the example
+  `[pools.heavy-wd]` and the HOST_SCHEDULING.md pools table now match the
+  installed `heavy` they replace, so swapping it in does not double the
+  build-drive slots or cut the slot wait to an hour. `HEAVY_POOL=wd
+  HEAVY_SLOTS=4` now takes the blut path; only 1 to 3 run the legacy body.
+- **Bake-off: arm B of a trace takes the wrappers' pool slots.** In a trace
+  schedule that also runs arm W (trace13), each job's `blut run` gets the
+  pools the S5 shim would take for its wrapper (`--pool`), so both arms run
+  under the same slot limits; the candidate broker's `heavy-wd` is 4.
 - **Docs: the status documents describe the state after 0.4.0-alpha.1.**
   ROADMAP.md names 0.4.0-alpha.1 as the latest release, marks what landed
   since as unreleased, and lists what is still owed (a real second machine,

@@ -10,6 +10,14 @@
 # Pools and slices: contrib/broker.toml.example (S5-shims). The heavy pools
 # share the legacy flock files with the installed wrappers, so blut and any
 # other session's `heavy` count each other's slots.
+#
+# Slot counts are those of the wrappers arm W runs (~/.local/bin/heavy as
+# installed on 2026-12-24), so both arms run as many jobs at once: 4tb 2 per
+# default caller (heavy-4tb-default) and 4 with HEAVY_SLOTS=4 (heavy-4tb); wd
+# (priority-build) 4, halved from 8 on 2026-12-21, where
+# contrib/broker.toml.example still says 8; oneoff 2. Arm B takes them through
+# the S5 shim in a jobs schedule, and through `blut run --pool` in a trace
+# schedule that also runs arm W (bakeoff.py, load.py --wrapper-pools).
 
 [pools.heavy-4tb]
 slots = 4
@@ -20,7 +28,7 @@ legacy_prefix = "4tb-slot"
 slots = 2
 
 [pools.heavy-wd]
-slots = 8
+slots = 4
 legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
 legacy_prefix = "wd-slot"
 
