@@ -1,0 +1,24 @@
+icon: dialog-information
+title: GPU: presence is off
+tooltip: presence is off: no [presence] in the broker config
+menu:
+  GPU: presence is off
+  presence is off: no [presence] in the broker config
+  ----
+  [ ] Use GPU at next checkpoint >
+    [ ] for 1 hour
+    [ ] for 3 hours
+    [ ] until morning (08:00)
+  [ ] Use GPU now >
+    [ ] for 1 hour
+    [ ] for 3 hours
+    [ ] until morning (08:00)
+  [ ] Give GPU back >
+    [ ] for 1 hour
+    [ ] for 3 hours
+    [ ] until morning (08:00)
+  [ ] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray

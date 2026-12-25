@@ -56,7 +56,9 @@ PY=${BLUT_BAKEOFF_PYTHON:-python3}
 # set-property without --runtime writes.
 CONTROL=${BLUT_BAKEOFF_CONTROL_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user.control}
 PCONTROL=${BLUT_BAKEOFF_PERSISTENT_CONTROL_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user.control}
-CAP_PROPS="CPUQuota CPUWeight IOWeight MemoryHigh MemoryMax"
+# The properties blut's participation profiles set (PT-CAP, and PT-PIN's
+# AllowedCPUs): another drop-in that sets one after blut's decides it.
+CAP_PROPS="AllowedCPUs CPUQuota CPUWeight IOWeight MemoryHigh MemoryMax"
 
 usage() {
   sed -n '3,46p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'

@@ -49,7 +49,20 @@ different schedules or jobs files.
   `batch` for heavy non-CI work). The shim has no supersede or extra-needs
   flags, so a small `blut` wrapper in the run's `bin/` adds the submission's
   `--supersede KEY --supersede-ref REF --generation N` and appends
-  `needs_extra` to `--needs`. blut's state is scratch under the run directory:
+  `needs_extra` to `--needs`. A trace schedule (trace13) makes no shim call:
+  each job is a `load.py` DAG file, which arm W runs node by node through the
+  job's wrapper and arm B as one `blut run` with the job's class. That `blut
+  run` gets a `--pool` for each pool the shim takes for the wrapper, so every
+  node holds one slot of each (`priority-build` and `heavy:wd`: `heavy-wd`;
+  `oneoff`: `heavy-oneoff`; `heavy`: `heavy-4tb` and `heavy-4tb-default`).
+  `broker.candidate.toml` gives the pools the installed wrappers' slot counts
+  (4tb 2, or 4 with `HEAVY_SLOTS=4`; wd 4; oneoff 2), so both arms run as many
+  nodes at once. A pooled node never gets the idle weight (`idle_except`,
+  docs/HOST_SCHEDULING.md), so the trial-like batch job's nodes, which hold
+  `heavy-4tb` slots, run at a numeric weight (100 unless set), not idle. The
+  trace13 runs of 2026-12-20 predate this: their arm B took no slots, so the
+  11 jobs that arrive at 0 s all started at once.
+  blut's state is scratch under the run directory:
   `BLUT_BROKER_CONFIG` (a copy of `broker.candidate.toml`),
   `BLUT_ADMISSION_DIR`, `BLUT_EXP_STATE_DIR`, `BLUT_REGISTRY_DB`, `LAMU_TRAIN_*`
   and `XDG_{CONFIG,DATA,STATE,CACHE}_HOME`. Nothing under `~/.config`,
@@ -171,9 +184,11 @@ A recorded rerun that passes is still owed.
 
 The load is trace13's shape (13 CI projects and a trial-like batch job,
 about 49 cores of declared demand at the start, at half time scale) through
-`load.py`, so it needs no repositories and repeats exactly. The trace13 rerun
-that docs/PARTICIPATION.md also asks for is the H2 schedule above, run again
-with `broker.candidate.toml` as PT-ADM leaves it.
+`load.py`, so it needs no repositories and repeats exactly. With no arm W to
+match, its jobs take no `heavy-*` pool slots: every node starts as soon as
+its job is submitted and its dependencies end, as the `away` check assumes.
+The trace13 rerun that docs/PARTICIPATION.md also asks for is the H2
+schedule above, run again with `broker.candidate.toml` as PT-ADM leaves it.
 
 **The frame-time probe** (`scripts/responsiveness/frametime.py`) stands in
 for a game: a frame loop paced to a 144 Hz display, each frame a fixed CPU
@@ -212,7 +227,10 @@ ticking blut holds caps on those slices, or while those slices have, in the
 runtime or the persistent control directory
 (`$XDG_CONFIG_HOME/systemd/user.control`, where `set-property` without
 `--runtime` writes), a drop-in that sorts after blut's and sets a capped
-property (`50-CPUQuota.conf`, `50-MemoryHigh.conf`, an `override.conf`, …).
+property (`50-CPUQuota.conf`, `50-MemoryHigh.conf`, `50-AllowedCPUs.conf`,
+an `override.conf`, …). PT-PIN's `AllowedCPUs` drop-in is one of blut's
+caps here like the others: lifted between arms, so the `away` arm starts on
+every CPU.
 Such a drop-in is the owner's, or an older blut's, and would decide the caps
 in both arms. `--dry-run` prints both.
 
@@ -222,7 +240,11 @@ in both arms. `--dry-run` prints both.
   the profile, and the caps the kernel enforces on blut's queue slices (the
   tightest `cpu.max`, `memory.high` and `memory.max` on each slice's cgroup
   path, which `sample.py` now records as `limits`) are at most 40% of the
-  host's cores and 6 GB under `present`, and absent under `away`;
+  host's cores and 6 GB under `present`, and absent under `away`; under
+  `away` no slice may be pinned either (`limits.cpus_allowed`: the CPUs in
+  the slice's `cpuset.cpus.effective` when fewer than the user manager's,
+  PT-PIN). `present` records the pin but does not require it (a host
+  without efficiency cores or the cpuset controller has none);
 - `present`: each of p50, p95 and p99 under load at most 1.10, 1.25 and 1.50
   times idle (a rise under 1 ms is no difference), and at most 1 more missed
   frame in 100 than idle;

@@ -226,6 +226,8 @@ def cap_problem(lim: dict, profile: str, host_cpus: int, crit: dict):
         return None
     if cores is not None and cores < host_cpus:
         return f"CPU capped at {cores:g} cores under away"
+    if lim.get("cpus_allowed") is not None:
+        return f"CPUs pinned to {lim['cpus_allowed']} under away"
     return None
 
 

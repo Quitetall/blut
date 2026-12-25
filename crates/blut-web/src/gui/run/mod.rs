@@ -23,6 +23,10 @@
 //!    boundary cannot read refuse it (503). The CLI is run with
 //!    `--require-open`, so it judges again and refuses before it records
 //!    anything.
+//!    The plan is parsed and judged in one of the editor's `work` slots
+//!    ([`super::editor::slots`]; 503 when none is free), as every plan
+//!    parsed in process is: a `serde_json` value of nested arrays takes
+//!    about 60 times their text.
 //! 4. Copy the bytes that were compared to
 //!    `<state dir>/runs/<launch>.planspec.json` (0600, created fresh). That
 //!    is what runs, so the file can be edited on while the run goes.
@@ -65,6 +69,8 @@
 //! Open now, or whose job the boundary withholds, reads as a launch that
 //! does not exist (404). No job is shown until the CLI names one the
 //! boundary admits, and no line of the CLI's output is ever shown.
+//! Each judges the plan again, in a `work` slot: a status asked for when
+//! none is free is refused (503), and a dry run's answer waits for one.
 //!
 //! Nothing here sees the launch token: it is in no argv, environment, file
 //! or answer of a run.
@@ -344,6 +350,26 @@ fn bad_request(text: Template) -> Response {
     CloudResponse::error(StatusCode::BAD_REQUEST, text)
 }
 
+/// The 503 of a launch or status that finds every one of the editor's
+/// `work` slots taken ([`super::editor::slots`]): fixed text, as every
+/// answer of an export is.
+fn busy() -> Response {
+    CloudResponse::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        blut_types::template!("the editor is busy with plans already; try again in a moment"),
+    )
+}
+
+/// What judging a run's plan found.
+enum Judged {
+    /// Open: it may run.
+    Open,
+    /// Not Open, or a key twice in one object (no one reading to judge).
+    Refused,
+    /// Not a JSON document.
+    NotJson,
+}
+
 /// Refuse a body that does not say it is JSON. The guard already requires a
 /// bearer header, which no form or plain cross-site request can carry; this
 /// keeps the route from parsing anything else as a request at all.
@@ -486,32 +512,40 @@ async fn start_authorized(
     // The launch custody, before anything is copied or started: the whole
     // PlanSpec, judged with the workspace as the base its relative paths
     // name files under. A plan with a key twice in one object has no one
-    // reading to judge, and is refused (AL-W3).
-    let plan = match crate::stamp::json_document(&bytes) {
-        Ok(Some(plan)) => plan,
-        Ok(None) => {
+    // reading to judge, and is refused (AL-W3). The plan is parsed only in
+    // a work slot, which the judgement keeps to its end.
+    let slot = gui.editor.work.take().map_err(|_| busy())?;
+    let root = gui.workspace.root().to_path_buf();
+    let (bytes, judged) = on_boundary(move |b| {
+        let _slot = slot;
+        let judged = match crate::stamp::json_document(&bytes) {
+            Ok(Some(plan)) => {
+                if crate::launch_is_open(b, blut::custody::Origin::PlanSpec, &plan, &root)? {
+                    Judged::Open
+                } else {
+                    Judged::Refused
+                }
+            }
+            Ok(None) => Judged::NotJson,
+            Err(crate::stamp::DuplicateKey) => Judged::Refused,
+        };
+        Ok((bytes, judged))
+    })
+    .await?;
+    match judged {
+        Judged::Open => {}
+        Judged::NotJson => {
             return Err(CloudResponse::error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 blut_types::template!("the plan is not JSON"),
             ));
         }
-        Err(crate::stamp::DuplicateKey) => {
+        Judged::Refused => {
             return Err(CloudResponse::error(
                 StatusCode::FORBIDDEN,
                 crate::LAUNCH_REFUSED,
             ));
         }
-    };
-    let root = gui.workspace.root().to_path_buf();
-    if !on_boundary(move |b| {
-        crate::launch_is_open(b, blut::custody::Origin::PlanSpec, &plan, &root)
-    })
-    .await?
-    {
-        return Err(CloudResponse::error(
-            StatusCode::FORBIDDEN,
-            crate::LAUNCH_REFUSED,
-        ));
     }
 
     let dir = runs_dir(gui).map_err(|_| internal())?;
@@ -567,10 +601,16 @@ async fn start_authorized(
             ));
         }
         // The answer is the status, as `GET /api/plan/runs/{launch}` gives
-        // it.
+        // it, in a work slot (it parses the plan). The dry run has run, so
+        // its answer waits for one rather than be lost.
+        let slot = gui.editor.work.wait().await;
         let root = gui.workspace.root().to_path_buf();
         return Ok(answer(
-            on_boundary(move |b| export_status(b, &launch, &root)).await?,
+            on_boundary(move |b| {
+                let _slot = slot;
+                export_status(b, &launch, &root)
+            })
+            .await?,
         ));
     }
 
@@ -763,7 +803,10 @@ fn answer(status: Option<Status>) -> Response {
     }
 }
 
-/// `GET /api/plan/runs/{launch}` (through [`export_status`]).
+/// `GET /api/plan/runs/{launch}` (through [`export_status`]). Judging the
+/// launch parses its plan, so it runs in one of the editor's `work` slots,
+/// and a status asked for when none is free is refused (503), which the
+/// page asks again after.
 pub(crate) async fn status(
     State(gui): State<Arc<GuiState>>,
     AxPath(launch): AxPath<String>,
@@ -773,9 +816,18 @@ pub(crate) async fn status(
     }
     let launch = Launch::new(gui.state_dir.join("runs"), launch);
     let root = gui.workspace.root().to_path_buf();
+    let slot = match gui.editor.work.take() {
+        Ok(slot) => slot,
+        Err(_) => return busy(),
+    };
     // The boundary first: where the stores refuse, a launch that exists and
     // one that does not are refused alike.
-    match on_boundary(move |b| export_status(b, &launch, &root)).await {
+    match on_boundary(move |b| {
+        let _slot = slot;
+        export_status(b, &launch, &root)
+    })
+    .await
+    {
         Ok(status) => answer(status),
         Err(refused) => refused,
     }

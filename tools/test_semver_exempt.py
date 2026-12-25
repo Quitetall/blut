@@ -12,6 +12,7 @@ missing or misspelled row fails here, in the fast tier.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,10 +22,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CHECKER = ROOT / "scripts" / "semver_exempt.py"
 EXEMPTIONS = ROOT / "scripts" / "semver_exemptions.tsv"
+# The release scripts/semver_checks.sh compares `blut` against.
+BASELINE = "0.4.0-alpha.1"
 
 
 def failure_log(
-    findings: list[tuple[str, str]], crate: str = "blut", baseline: str = "0.3.0-alpha.1"
+    findings: list[tuple[str, str]], crate: str = "blut", baseline: str = BASELINE
 ) -> str:
     """A failed cargo-semver-checks run of `crate` against `baseline`
     reporting `findings`, each a (lint, "Failed in" line) pair, the line as
@@ -61,7 +64,7 @@ def check(
     findings: list[tuple[str, str]],
     exemptions: Path = EXEMPTIONS,
     crate: str = "blut",
-    baseline: str = "0.3.0-alpha.1",
+    baseline: str = BASELINE,
 ) -> subprocess.CompletedProcess[str]:
     """Run the checker for `crate` at `baseline` on a log of `findings`."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -76,12 +79,12 @@ def check(
 
 
 # The `blut` breaks CHANGELOG.md records under Unreleased that
-# cargo-semver-checks reports against 0.3.0-alpha.1. Breaks of items that did
-# not exist at 0.3.0-alpha.1 (StageEvent::StageAdmitted, StagePlaced) and
-# parameter type changes at the same count (LineageDb::graph_upstream,
-# model_card, catalog::project) are not findings.
+# cargo-semver-checks reports against 0.4.0-alpha.1 and the exemptions
+# record. Parameter type changes at the same count
+# (LineageDb::graph_upstream, model_card, catalog::project) are not findings.
 UNRELEASED_BREAKS = [
     ("enum_variant_added", "variant Action:PlanEdit in /src/blut/src/rbac.rs:40"),
+    ("enum_variant_added", "variant Action:HostPresence in /src/blut/src/rbac.rs:72"),
     (
         "method_parameter_count_changed",
         "blut::lineage_db::LineageDb::trace takes 2 parameters in /src/blut/src/lineage_db/graph.rs:63, "
@@ -137,8 +140,8 @@ UNRELEASED_BEHAVIOUR_MISSTATEMENTS = [
 
 
 # The newest release of blut, blut-types and blut-notify, which the gate
-# compares against once it moves there.
-RELEASE = "0.4.0-alpha.1"
+# compares against (scripts/semver_checks.sh).
+RELEASE = BASELINE
 
 # Every finding of cargo-semver-checks 0.50.0's lints the published API of
 # blut, blut-types and blut-notify shows against RELEASE, each as its lint's
@@ -205,6 +208,14 @@ PUBLIC_CHANGES = [
         "enum_variant_added",
         "variant Action:PlanEdit in /src/blut/src/rbac.rs:40",
         "`rbac::Action` gains `PlanEdit`",
+    ),
+    # The Computer page's changes (yellow's GPU-WEB): recorded from the
+    # exemptions row and the code, not re-measured from rustdoc JSON.
+    (
+        "blut",
+        "enum_variant_added",
+        "variant Action:HostPresence in /src/blut/src/rbac.rs:72",
+        "`rbac::Action` gains `HostPresence`",
     ),
     (
         "blut",
@@ -398,7 +409,7 @@ class SemverExemptTest(unittest.TestCase):
                 with self.subTest(item=item):
                     tsv = Path(tmp) / "exemptions.tsv"
                     tsv.write_text(
-                        f"blut\t0.3.0-alpha.1\tfunction_parameter_count_changed\t{item}\n",
+                        f"blut\t{BASELINE}\tfunction_parameter_count_changed\t{item}\n",
                         encoding="utf-8",
                     )
                     result = check(finding, tsv)
@@ -410,6 +421,23 @@ class SemverExemptTest(unittest.TestCase):
                 continue
             with self.subTest(line=n):
                 self.assertEqual(len(row.split("\t")), 4, row)
+
+    def test_every_row_is_against_the_baseline_the_gate_compares(self) -> None:
+        # A row against an older release never applies again: it reads as an
+        # exemption and exempts nothing.
+        script = (ROOT / "scripts" / "semver_checks.sh").read_text(encoding="utf-8")
+        targets = re.search(r"^TARGETS=\(\n(.*?)^\)", script, re.M | re.S)
+        self.assertIsNotNone(targets, "no TARGETS in scripts/semver_checks.sh")
+        baselines = dict(
+            re.findall(r'^\s*"([^:"]+):([^:"]+):[^"]*"\s*$', targets.group(1), re.M)
+        )
+        self.assertEqual(baselines.get("blut"), BASELINE)
+        for n, row in enumerate(EXEMPTIONS.read_text(encoding="utf-8").splitlines(), 1):
+            if row.startswith("#") or not row.strip():
+                continue
+            crate, baseline = row.split("\t")[:2]
+            with self.subTest(line=n):
+                self.assertEqual(baseline, baselines.get(crate), row)
 
 
 if __name__ == "__main__":

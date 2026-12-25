@@ -1,0 +1,16 @@
+┌ GPU handoff (b back) ────────────────────────────────────────────────────────────────────────────────────────────────┐
+│GPU status not read yet (r reads it)                                                                                  │
+│                                                                                                                      │
+│n  use the GPU at the next checkpoint, for 3 hours: no work lost                                                      │
+│t  use the GPU now, for 3 hours: may lose work since the last checkpoint (asks first)                                 │
+│g  give the GPU back to training, for 3 hours                                                                         │
+│a  back to automatic: no override in force                                                                            │
+│d  how long: for 1 hour · [for 3 hours] · until morning (08:00)                                                       │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ presence off · no [presence] in the broker config, no caps applied
+ n GPU at next checkpoint • t GPU now (asks) • g give GPU back • d how long • a automatic • b back • r refresh • J/L/Y/H

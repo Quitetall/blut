@@ -28,10 +28,11 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::header;
 use axum::routing::any;
+use blut::framework::plan_spec::PlanSpec;
 use blut_web::gui::comfy::cli;
 use blut_web::gui::comfy::client::{self, Limits, RunError, RunRequest, ServerUrl};
 use blut_web::gui::comfy::convert::{self, MAX_DIAGNOSTICS, MAX_PROMPT_BYTES, NAME_BYTES};
-use blut_web::gui::types::MAX_FILE_BYTES;
+use blut_web::gui::types::{COMFY_STAGE, MAX_FILE_BYTES};
 use serde_json::{Map, Value, json};
 
 /// The system allocator, counting what each thread holds.
@@ -263,6 +264,135 @@ fn many_problems_about_a_class_that_escapes_long_make_a_bounded_list() {
         peak < parsing + CEILING,
         "the import held {peak} bytes at once, parsing the file {parsing}"
     );
+}
+
+// ── what rendering a prompt holds ───────────────────────────────────
+
+/// An API-format prompt of one node whose inputs are arrays nested `depth`
+/// deep, as many as fit in about `bytes` of compact JSON. Pretty, each level
+/// is indented once more, so its text is about `depth` times larger.
+fn deep_prompt(bytes: usize, depth: usize) -> Value {
+    let chain: Value =
+        serde_json::from_str(&format!("{}{}", "[".repeat(depth), "]".repeat(depth))).unwrap();
+    let inputs: Map<String, Value> = (0..bytes / (2 * depth + 8))
+        .map(|i| (format!("a{i}"), chain.clone()))
+        .collect();
+    json!({"9": {"class_type": "SaveImage", "inputs": inputs}})
+}
+
+/// Counts what is written to it.
+struct Count(usize);
+
+impl std::io::Write for Count {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A prompt within the 120 KiB limit as compact JSON whose pretty text is
+/// many times the 2 MiB limit of a file is refused having rendered no more
+/// than a file of it: the render stops at the budget. Export rendered it
+/// whole, as did import with the plan's canonical text (14.8 MB of text for
+/// a 120 KiB prompt nested 119 deep, and 40.8 MiB held). A fix that rendered
+/// the text and then measured it would pass a test of the refusal alone.
+#[test]
+fn a_prompt_too_deep_to_render_is_refused_holding_no_more_than_a_file_of_its_text() {
+    let prompt = deep_prompt(110 * 1024, 120);
+    let compact = serde_json::to_vec(&prompt).unwrap();
+    assert!(compact.len() <= MAX_PROMPT_BYTES, "{}", compact.len());
+    let mut pretty = Count(0);
+    serde_json::to_writer_pretty(&mut pretty, &prompt).unwrap();
+    assert!(pretty.0 > 4 * MAX_FILE_BYTES, "{} bytes pretty", pretty.0);
+    let over = format!("over the {MAX_FILE_BYTES}-byte limit");
+
+    // Export: against the same export refused before it renders (a knob is
+    // set), which does all the rest of the work.
+    let plan = |knob: bool| -> PlanSpec {
+        let mut node = json!({"stage": COMFY_STAGE, "args": {"prompt": prompt}});
+        if knob {
+            node["priority"] = json!(1);
+        }
+        serde_json::from_value(json!({"name": "deep", "nodes": [node]})).unwrap()
+    };
+    let (knob, deep) = (plan(true), plan(false));
+    let (refused, unrendered) = peak_during(|| convert::export(&knob));
+    let problems = refused.unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .all(|d| d.field.as_deref() == Some("priority")),
+        "{problems:#?}"
+    );
+    let (refused, peak) = peak_during(|| convert::export(&deep));
+    let problems = refused.unwrap_err();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(problems[0].message.contains(&over), "{problems:#?}");
+    println!("export held {peak} bytes at once, {unrendered} without rendering");
+    // The text grows to its budget at most, in a buffer at most twice that.
+    assert!(
+        peak <= unrendered + 2 * MAX_FILE_BYTES + (1 << 20),
+        "export held {peak} bytes at once, {unrendered} without rendering"
+    );
+
+    // Import: against parsing the file, which no conversion can change; the
+    // plan holds the prompt parsed and a copy of it.
+    let (parsed, parsing) = peak_during(|| serde_json::from_slice::<Value>(&compact).unwrap());
+    drop(parsed);
+    let (imported, peak) = peak_during(|| convert::import("deep.json", &compact, None, None));
+    let problems = imported.unwrap_err();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(problems[0].message.contains(&over), "{problems:#?}");
+    println!("import held {peak} bytes at once, parsing the file {parsing}");
+    assert!(
+        peak <= 3 * parsing + 2 * MAX_FILE_BYTES + (1 << 20),
+        "import held {peak} bytes at once, parsing the file {parsing}"
+    );
+}
+
+/// An export judges the plan it is given without copying it: its fields and
+/// a node's knobs are read from the typed plan. It made a `serde_json::Value`
+/// copy of the whole plan, held to the end, and one of the node, before the
+/// prompt was measured; a body of a file and more can hold its bulk in an
+/// argument the prompt does not use or in another field of the plan, so
+/// one export held about three times what parsing the body does.
+#[test]
+fn an_export_holds_no_copy_of_the_plan() {
+    let bulk = Value::Array(vec![json!(0); 200_000]);
+    let prompt = json!({"9": {"class_type": "SaveImage", "inputs": {}}});
+    for (field, plan) in [
+        (
+            "args.bulk",
+            json!({"name": "bulk", "nodes": [
+                {"stage": COMFY_STAGE, "args": {"prompt": prompt, "bulk": bulk}}
+            ]}),
+        ),
+        (
+            "expansions",
+            json!({"name": "bulk", "nodes": [
+                {"stage": COMFY_STAGE, "args": {"prompt": prompt}}
+            ], "expansions": [
+                {"parent": 0, "template": {"name": "each", "nodes": [{"stage": "x", "args": bulk}]}}
+            ]}),
+        ),
+    ] {
+        let plan: PlanSpec = serde_json::from_value(plan).unwrap();
+        let (copy, copying) = peak_during(|| serde_json::to_value(&plan).unwrap());
+        drop(copy);
+        let (exported, peak) = peak_during(|| convert::export(&plan));
+        let problems = exported.unwrap_err();
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert_eq!(problems[0].field.as_deref(), Some(field), "{problems:#?}");
+        println!("{field}: export held {peak} bytes at once; a copy of the plan is {copying}");
+        assert!(
+            copying > 4 << 20 && peak < copying / 16,
+            "{field}: export held {peak} bytes at once; a copy of the plan is {copying}"
+        );
+    }
 }
 
 // ── what a server's answers hold ────────────────────────────────────

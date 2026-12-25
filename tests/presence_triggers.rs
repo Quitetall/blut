@@ -64,6 +64,11 @@ fn sandbox(broker: &str) -> Sandbox {
                 .into(),
         ),
     );
+    // No efficiency cores (an empty /sys): the game profile's default
+    // `cpuset = "auto"` pins nothing here, whatever CPU runs the tests.
+    let sysfs = sb.path().join("sysfs");
+    std::fs::create_dir_all(&sysfs).unwrap();
+    sb.set("BLUT_SYSFS_ROOT", Some(sysfs.into()));
     let src = sources(&sb);
     let bin = src.join("bin");
     std::fs::create_dir_all(&bin).unwrap();

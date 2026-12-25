@@ -134,6 +134,12 @@ impl CompiledPlan {
     /// is the allocation bound during postcard decode; the count limits are
     /// post-decode semantic bounds within that already-bounded envelope.
     pub fn from_aot_bytes(bytes: &[u8], limits: PlanLimits) -> Result<Self, PlanDecodeError> {
+        Self::validated(Self::decoded(bytes, limits)?, limits)
+    }
+
+    /// The plan the bytes encode, decoded within `max_bytes`, before anything
+    /// it says is checked.
+    fn decoded(bytes: &[u8], limits: PlanLimits) -> Result<Self, PlanDecodeError> {
         if bytes.len() > limits.max_bytes {
             return Err(PlanDecodeError::TooLarge);
         }
@@ -143,6 +149,12 @@ impl CompiledPlan {
         if !remainder.is_empty() {
             return Err(PlanDecodeError::Malformed);
         }
+        Ok(plan)
+    }
+
+    /// `plan` if it is structurally valid under `limits` and its `plan_id` is
+    /// the identity its content hashes to.
+    fn validated(plan: Self, limits: PlanLimits) -> Result<Self, PlanDecodeError> {
         if plan.schema_version != 3 {
             return Err(PlanDecodeError::UnsupportedSchema(plan.schema_version));
         }
@@ -602,19 +614,27 @@ impl CompiledPlan {
     /// Decode and authorize an executable AOT plan against identity supplied
     /// by a trusted compiler, signed manifest, or statically linked firmware.
     /// `from_aot_bytes` alone performs structural validation, not authorization.
+    ///
+    /// The realm and `PlanId` the bytes claim are compared with
+    /// `authorization` as soon as they are decoded, before any structural
+    /// check, so a plan that is not the authorized one costs only its decode,
+    /// whatever its content makes the checks cost. Such a plan is refused with
+    /// `RealmMismatch` or `UnauthorizedPlan` even when it is also malformed.
+    /// The claim alone authorizes nothing: `from_aot_bytes`'s checks then run,
+    /// and they recompute the identity from the content.
     pub fn from_authorized_aot_bytes(
         bytes: &[u8],
         limits: PlanLimits,
         authorization: PlanAuthorization,
     ) -> Result<Self, PlanDecodeError> {
-        let plan = Self::from_aot_bytes(bytes, limits)?;
+        let plan = Self::decoded(bytes, limits)?;
         if plan.realm != authorization.expected_realm {
             return Err(PlanDecodeError::RealmMismatch);
         }
         if plan.plan_id != authorization.expected_plan_id {
             return Err(PlanDecodeError::UnauthorizedPlan);
         }
-        Ok(plan)
+        Self::validated(plan, limits)
     }
 }
 

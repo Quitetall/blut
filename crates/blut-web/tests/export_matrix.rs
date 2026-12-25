@@ -2143,6 +2143,11 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
             }
         }
         ExportSurface::WebCost => vec![get("/api/cost".into())],
+        // The Computer page's view (`blut host presence show --json`
+        // through the boundary). The child's CLI prints nothing, so this
+        // holds the view to the stores' refusal and to one answer in both
+        // worlds; tests/host_page.rs drives it with GPU jobs of both kinds.
+        ExportSurface::WebHostPresence => vec![get("/api/host/presence".into())],
         // The GUI's runs: a launch of a workspace plan (its `sha256` is the
         // file's, which the child fills in), refused where the plan reads
         // restricted data, a marker or a path in an expansion template
@@ -3908,7 +3913,8 @@ fn every_export_surface_is_listed_once() {
             | ExportSurface::WebCancel
             | ExportSurface::WebRun
             | ExportSurface::WebCost
-            | ExportSurface::WebPlanRun => EXPORT_SURFACES.contains(&s),
+            | ExportSurface::WebPlanRun
+            | ExportSurface::WebHostPresence => EXPORT_SURFACES.contains(&s),
         }
     };
     for &surface in EXPORT_SURFACES {
@@ -3916,7 +3922,7 @@ fn every_export_surface_is_listed_once() {
     }
     assert_eq!(
         EXPORT_SURFACES.len(),
-        18,
+        19,
         "a new surface: list it and drive it"
     );
 }
@@ -4717,8 +4723,10 @@ fn registered_routes(src: &Source) -> Vec<String> {
         }
     }
     if src.rel == ROUTE_TABLE {
+        // The read side, the GUI, the Computer page's controls and the
+        // routes that say a part is off.
         assert_eq!(
-            iterations, 3,
+            iterations, 4,
             "{ROUTE_TABLE} builds its router by iterating the table, once per state"
         );
         out.extend(table_entries(&src.ast).into_iter().map(|(path, _)| path));
@@ -6718,6 +6726,11 @@ fn every_launch_surface_refuses_every_form_and_an_unknown_reference() {
         | ExportSurface::WebQueue
         | ExportSurface::WebCancel
         | ExportSurface::WebCost => false,
+        // A change of the Computer page runs `host presence set|clear`
+        // with a fixed argv (its duration and release checked, its reason
+        // fixed text): it launches nothing and carries no word of the
+        // caller's.
+        ExportSurface::WebHostPresence => false,
     };
     assert_eq!(EXPORT_SURFACES.iter().filter(|s| driven(**s)).count(), 2);
     let answers = ask_world(&root, &asks);

@@ -51,6 +51,7 @@ pub(super) fn draw(f: &mut Frame<'_>, app: &mut App) {
         View::Reset => draw_reset(f, body, app),
         View::Queue => super::queue_view::draw(f, body, app),
         View::Experiments => super::exp_view::draw(f, body, app),
+        View::Gpu => super::gpu_view::draw(f, body, app),
         View::Node => {
             let running = app
                 .jobs
@@ -61,7 +62,10 @@ pub(super) fn draw(f: &mut Frame<'_>, app: &mut App) {
         }
     }
     f.render_widget(
-        Paragraph::new(super::host_status::status_line(&app.host)),
+        Paragraph::new(super::host_status::status_line(
+            &app.host,
+            app.gpu.segment(),
+        )),
         outer[1],
     );
     draw_status(f, outer[2], app);
@@ -1583,6 +1587,7 @@ mod render_tests {
             View::Queue,
             View::Experiments,
             View::Node,
+            View::Gpu,
         ];
         for view in views {
             let mut app = test_app();
@@ -1615,6 +1620,7 @@ mod render_tests {
                 View::Queue => "Queue",
                 View::Experiments => "Experiments",
                 View::Node => "single node",
+                View::Gpu => "GPU handoff",
             };
             assert!(
                 text.contains(needle),
@@ -1703,7 +1709,8 @@ mod render_tests {
         assert_eq!(
             row(&buf, 19),
             " b back • ↑↓ move • x cancel job • Enter open log • r refresh • \
-             J/L/Y/H/B/C/G/I/A/M/P/X/N views • Q queue • E experiments • ? keys • q quit"
+             J/L/Y/H/B/C/G/I/A/M/P/X/N views • Q queue • E experiments • U GPU handoff • ? keys \
+             • q quit"
         );
     }
 

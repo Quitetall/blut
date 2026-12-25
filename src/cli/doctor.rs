@@ -146,8 +146,19 @@ async fn gather() -> Vec<Check> {
             crate::host_setup::probe::slice_check().await,
         ));
         checks.push(presence_timer_check(broker.as_ref(), unit_dir().as_deref()));
+        checks.push(cpuset_check(broker.as_ref(), || {
+            use crate::broker::presence_caps::{HostRoots, read_cpu_host};
+            // A read-only entry: the test seams may stand in for the host.
+            let _seams = crate::broker::probe::allow_seams();
+            read_cpu_host(&HostRoots::from_seams())
+        }));
     } else {
-        for id in ["systemd.bus", "systemd.slices", "presence.timer"] {
+        for id in [
+            "systemd.bus",
+            "systemd.slices",
+            "presence.timer",
+            "presence.cpuset",
+        ] {
             checks.push(Check::new(id, Status::Skip, "only on Linux"));
         }
     }
@@ -384,6 +395,97 @@ pub(crate) fn presence_timer_check(
         Status::Ok,
         format!("{PRESENCE_TIMER} is installed and enabled"),
     )
+}
+
+/// `presence.cpuset` (PT-PIN, docs/HOST_SCHEDULING.md): each profile with a
+/// `cpuset` can keep BLUT's work off the desktop's cores on this host: it
+/// finds efficiency cores for `"auto"` (or names online CPUs), and the user
+/// manager has the cpuset controller `AllowedCPUs=` needs. `host` is read
+/// only when a profile pins.
+pub(crate) fn cpuset_check(
+    cfg: Option<&crate::config::broker::BrokerConfig>,
+    host: impl FnOnce() -> crate::broker::presence_caps::CpuHost,
+) -> Check {
+    const ID: &str = "presence.cpuset";
+    let Some(cfg) = cfg else {
+        return Check::new(ID, Status::Skip, "broker.toml does not parse");
+    };
+    if !cfg.presence.is_enabled() {
+        return Check::new(ID, Status::Skip, "no [presence] in broker.toml");
+    }
+    let pinning: Vec<_> = cfg
+        .presence
+        .profiles()
+        .filter_map(|(name, p)| Some((name, p.slice_caps.cpuset.as_ref()?)))
+        .collect();
+    if pinning.is_empty() {
+        return Check::new(ID, Status::Skip, "no profile pins CPUs (cpuset)");
+    }
+    let host = host();
+    let mut detail = Vec::new();
+    let mut unpinned = Vec::new();
+    let mut undelegated = false;
+    let mut doubt = false;
+    for (name, set) in &pinning {
+        let pin = crate::broker::presence_caps::pin(set, &host);
+        match &pin.cpus {
+            Some(cpus) => detail.push(format!(
+                "{name}: cpuset = \"{}\" holds BLUT's slice to CPUs {cpus}",
+                set.as_str()
+            )),
+            None => unpinned.push(*name),
+        }
+        if let Some(note) = &pin.note {
+            detail.push(format!("{name}: {note}"));
+            doubt |= pin.cpus.is_some();
+        }
+        undelegated |=
+            pin.controller.as_deref() == Some(crate::broker::presence_caps::NOT_DELEGATED);
+    }
+    if undelegated {
+        return Check::new(
+            ID,
+            Status::Warn,
+            "the user manager lacks the cpuset controller: BLUT's work is not kept off the \
+             desktop's cores",
+        )
+        .detail(detail)
+        .fix(
+            "sudo mkdir -p /etc/systemd/system/user@.service.d && printf '[Service]\\nDelegate=cpu \
+             cpuset io memory pids\\n' | sudo tee /etc/systemd/system/user@.service.d/cpuset.conf \
+             && sudo systemctl daemon-reload, then log out and in",
+        );
+    }
+    if !unpinned.is_empty() {
+        let names = unpinned.join(", ");
+        return Check::new(
+            ID,
+            Status::Warn,
+            format!("profile {names} pins no CPU on this host"),
+        )
+        .detail(detail)
+        .fix(format!(
+            "set cpuset to a CPU list (or \"off\") in [presence.profiles.{}] of broker.toml",
+            unpinned[0]
+        ));
+    }
+    if doubt {
+        return Check::new(ID, Status::Warn, "whether the CPU pin holds is unknown").detail(detail);
+    }
+    Check::new(
+        ID,
+        Status::Ok,
+        format!(
+            "{} keep{} BLUT's work off the desktop's cores",
+            pinning
+                .iter()
+                .map(|(n, _)| format!("profile {n}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if pinning.len() == 1 { "s" } else { "" }
+        ),
+    )
+    .detail(detail)
 }
 
 /// `node.identity` and `node.calibration`: this machine has a node identity,
@@ -935,6 +1037,53 @@ mod tests {
             presence_timer_check(Some(&cfg), Some(dir.path())).status,
             Status::Ok
         );
+    }
+
+    /// PT-PIN: the doctor says when a profile's `cpuset` cannot hold here,
+    /// and how to fix it.
+    #[test]
+    fn the_cpu_pin_is_checked_against_the_host() {
+        use crate::broker::presence_caps::{CpuHost, CpusetController};
+        let host = |efficiency: Result<&str, &str>, controller| CpuHost {
+            efficiency: efficiency.map(str::to_string).map_err(str::to_string),
+            online: Some((0..32).collect()),
+            controller,
+        };
+        let i9 = || host(Ok("16-31"), CpusetController::Delegated);
+        let skip = cpuset_check(Some(&presence_config()), || panic!("no profile pins"));
+        assert_eq!(skip.status, Status::Skip, "{skip:?}");
+        let none = crate::config::broker::BrokerConfig::default();
+        assert_eq!(cpuset_check(Some(&none), i9).status, Status::Skip);
+
+        let cfg: crate::config::broker::BrokerConfig =
+            toml::from_str("[presence.profiles.present]\nclasses = [\"ci\"]\ncpu = \"40%\"\n")
+                .unwrap();
+        let ok = cpuset_check(Some(&cfg), i9);
+        assert_eq!(ok.status, Status::Ok, "{ok:?}");
+        assert!(ok.summary.contains("profile present keeps"), "{ok:?}");
+        assert!(ok.detail[0].contains("CPUs 16-31"), "{ok:?}");
+
+        let undelegated = cpuset_check(Some(&cfg), || {
+            host(
+                Ok("16-31"),
+                CpusetController::NotDelegated("x lists cpu memory pids".into()),
+            )
+        });
+        assert_eq!(undelegated.status, Status::Warn, "{undelegated:?}");
+        assert!(undelegated.summary.contains("cpuset controller"));
+        assert!(undelegated.fix.unwrap().contains("Delegate=cpu cpuset"));
+
+        let plain = cpuset_check(Some(&cfg), || {
+            host(Err("not hybrid"), CpusetController::Delegated)
+        });
+        assert_eq!(plain.status, Status::Warn, "{plain:?}");
+        assert!(plain.summary.contains("profile present pins no CPU"));
+        assert!(plain.fix.unwrap().contains("[presence.profiles.present]"));
+
+        let unknown = cpuset_check(Some(&cfg), || {
+            host(Ok("16-31"), CpusetController::Unknown("no proc".into()))
+        });
+        assert_eq!(unknown.status, Status::Warn, "{unknown:?}");
     }
 
     #[test]

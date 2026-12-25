@@ -32,6 +32,7 @@ pub enum ExportSurface {
     WebRun,
     WebCost,
     WebPlanRun,
+    WebHostPresence,
 }
 
 /// Every [`ExportSurface`], once.
@@ -54,6 +55,7 @@ pub const EXPORT_SURFACES: &[ExportSurface] = &[
     ExportSurface::WebRun,
     ExportSurface::WebCost,
     ExportSurface::WebPlanRun,
+    ExportSurface::WebHostPresence,
 ];
 
 /// How a command, route or primitive is classified.
@@ -384,6 +386,21 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
         "/api/comfy/export",
         NoTenantData("converts the PlanSpec it is sent; gui/comfy reads no store and no file"),
     ),
+    (
+        "/host",
+        NoTenantData("a static page; its data is /api/host/presence"),
+    ),
+    (
+        "/api/host/session",
+        NoTenantData("who the Computer page's token is; reads no store"),
+    ),
+    // A GPU job names a job: the view is an export, and a change (POST) is
+    // classified with it.
+    ("/api/host/presence", Export(S::WebHostPresence)),
+    (
+        "/api/host/{*rest}",
+        NoTenantData("the Computer page's controls are off"),
+    ),
     ("/api/gui/{*rest}", NoTenantData("the GUI is off")),
     ("/api/plan/{*rest}", NoTenantData("the GUI is off")),
     ("/api/comfy/{*rest}", NoTenantData("the GUI is off")),
@@ -451,6 +468,10 @@ pub const PROGRAMS: &[(&str, Class)] = &[
     ("nvidia-smi", Local("this host's GPUs")),
     ("rocm-smi", Local("this host's GPUs")),
     ("df", Local("this host's disks")),
+    (
+        "xdg-open",
+        Local("`blut-web open`: this box's own blut-web page, in this desktop's browser"),
+    ),
 ];
 
 /// Every off-box primitive, by the file that calls it and the call, and
@@ -459,6 +480,14 @@ pub const PROGRAMS: &[(&str, Class)] = &[
 /// custody (docs/EXPORT_BOUNDARY.md §10); an entry that says something is
 /// owed names what is not yet gated.
 pub const EGRESS: &[(&str, &str, Class)] = &[
+    (
+        "crates/blut-web/src/host/open.rs",
+        "TcpStream::connect",
+        Local(
+            "`blut-web open` asks the loopback address it was given (refused unless loopback) \
+             whether this box's own blut-web is up and takes its token; never another host",
+        ),
+    ),
     (
         "crates/blut-web/src/lib.rs",
         "Command::new(&state.cli)",
@@ -794,6 +823,42 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "crates/blut-tui/src/lib.rs",
         "Command::new(exe)",
         Local("this binary, running a recipe the cockpit starts, which judges the launch (§4.1)"),
+    ),
+    (
+        "crates/blut-tui/src/gpu.rs",
+        "Command::new(program)",
+        Local(
+            "this host's CLI, reading and changing the GPU handoff (`host presence show|set|clear`) \
+             for the cockpit on this box",
+        ),
+    ),
+    (
+        "crates/blut-tray/src/cli.rs",
+        "Command::new(&self.program)",
+        Local(
+            "this host's CLI, reading and changing the GPU handoff (`host presence show|set|clear`) \
+             for the tray on this desktop",
+        ),
+    ),
+    (
+        "crates/blut-tray/src/launch.rs",
+        "Command::new(program)",
+        Local(
+            "the tray's \"Open BLUT\": `blut-web open`, or `blut tui` in a terminal, on this box",
+        ),
+    ),
+    (
+        "crates/blut-web/src/host/open.rs",
+        "Command::new(exe)",
+        Local("`blut-web open` starting this binary as `blut-web --computer` on loopback"),
+    ),
+    (
+        "crates/blut-web/src/host/mod.rs",
+        "Command::new(&self.app.cli)",
+        Local(
+            "the Computer page's own CLI (`host presence show|set|clear`, a fixed argv); its answer \
+             leaves only as the typed view of `/api/host/presence` (WebHostPresence)",
+        ),
     ),
     (
         "crates/blut-web/src/program.rs",

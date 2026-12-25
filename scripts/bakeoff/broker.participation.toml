@@ -11,9 +11,12 @@
 # PT-CAP syntax: `cpu` and `ram` are caps on blut's slice (P2), applied by
 # the presence tick as blut's own runtime drop-ins on the common slice of
 # the capped classes (ci.slice, from broker.candidate.toml's
-# [queue.slices]); `gpu = false` stays an admission cap. run.sh lifts them
-# before and after each arm. The proof reads the
-# caps the kernel enforces (sample.py `limits`), not this file.
+# [queue.slices]); `gpu = false` stays an admission cap. `cpuset = "auto"`
+# (PT-PIN, the default of a profile that caps a slice, written here to be
+# seen) keeps that slice on the efficiency cores, off the desktop's (owner
+# decision 2026-12-24, docs/PARTICIPATION.md P13); `away` lifts it. run.sh
+# lifts them before and after each arm. The proof reads the caps the kernel
+# enforces (sample.py `limits`), not this file.
 [presence]
 tick_secs = 10
 
@@ -21,6 +24,7 @@ tick_secs = 10
 classes = ["ci", "batch"]
 cpu = "40%"
 ram = "6G"
+cpuset = "auto"
 gpu = false
 
 [presence.profiles.away]

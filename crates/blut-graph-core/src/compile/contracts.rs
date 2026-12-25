@@ -112,10 +112,41 @@ pub(crate) fn valid_state_contract(state: &StateContract) -> bool {
 /// no node produced, which carries exactly what the graph's own contract says
 /// ([`ProvidedContract::invocation`]). All are judged by one predicate,
 /// [`contract_authorizes`], so the bindings cannot drift apart.
+///
+/// Both label lists are sorted ascending, which [`contract_authorizes`]
+/// relies on to bisect them: a registered port's lists are normalized at
+/// registration, a decoded plan's are refused unless strictly ascending
+/// (`wire::valid_compiled_port`), and the graph's are sorted once per compile
+/// ([`GraphContract`]).
 struct ProvidedContract<'a> {
     proofs: &'a [String],
     policy: &'a [String],
     fidelity: &'a FidelityContract,
+}
+
+/// The graph's own contract, its labels sorted: what every value no node
+/// produced is assumed to carry ([`ProvidedContract::invocation`]). The graph
+/// lists its labels in any order; sorting them once per compile, under
+/// `CompileLimits::max_contract_labels`, lets each invocation-bound port and
+/// each feedback initial value be judged by bisection.
+pub(super) struct GraphContract {
+    proofs: Vec<String>,
+    policy: Vec<String>,
+}
+
+impl GraphContract {
+    pub(super) fn new(graph: &Graph) -> Self {
+        let sorted = |labels: &[String]| {
+            let mut labels = labels.to_vec();
+            labels.sort_unstable();
+            labels.dedup();
+            labels
+        };
+        Self {
+            proofs: sorted(&graph.required_proofs),
+            policy: sorted(&graph.policy),
+        }
+    }
 }
 
 /// The fidelity contract of a value bound at invocation. The graph declares no
@@ -145,13 +176,29 @@ impl<'a> ProvidedContract<'a> {
     /// The contract of a value no node produced (bound at invocation, or a
     /// feedback edge's initial value): the graph's required proofs and policy,
     /// which are what every such value is assumed to carry, and full fidelity.
-    fn invocation(graph: &'a Graph) -> Self {
+    fn invocation(graph: &'a GraphContract) -> Self {
         Self {
-            proofs: &graph.required_proofs,
+            proofs: &graph.proofs,
             policy: &graph.policy,
             fidelity: &INVOCATION_FIDELITY,
         }
     }
+}
+
+/// Whether `label` is among `held`, which is sorted ascending
+/// ([`ProvidedContract`]), found by bisection: a logarithm of `held` per label
+/// where a scan cost one comparison per entry, so a port requiring many labels
+/// of a producer providing many was quadratic to check, on decode before the
+/// `PlanId` was compared. Bisection reports a label only where it compares
+/// equal, so a list that is not sorted can make it refuse, never authorize.
+/// Unit tests count each comparison (`crate::probe`).
+fn holds(held: &[String], label: &str) -> bool {
+    held.binary_search_by(|entry| {
+        #[cfg(test)]
+        crate::probe::compared();
+        entry.as_str().cmp(label)
+    })
+    .is_ok()
 }
 
 /// The authorization half of an input port's contract: every proof and every
@@ -168,11 +215,11 @@ fn contract_authorizes(
     proof
         .requires
         .iter()
-        .all(|required| provided.proofs.contains(required))
+        .all(|required| holds(provided.proofs, required))
         && policy
             .requires
             .iter()
-            .all(|required| provided.policy.contains(required))
+            .all(|required| holds(provided.policy, required))
         && provided.fidelity.maximum_loss <= fidelity.maximum_loss
         && provided.fidelity.minimum_input >= fidelity.minimum_input
 }
@@ -183,7 +230,7 @@ fn contract_authorizes(
 /// half of [`port_contract_satisfies`], with the graph standing in for the
 /// producer: the structural half (type, domain, extent, lease) has no producer
 /// to compare against, because such a value is shaped by this port.
-pub(super) fn invocation_contract_satisfies(graph: &Graph, input: &PortDescriptor) -> bool {
+pub(super) fn invocation_contract_satisfies(graph: &GraphContract, input: &PortDescriptor) -> bool {
     contract_authorizes(
         &ProvidedContract::invocation(graph),
         &input.proof,
@@ -373,7 +420,7 @@ mod tests {
     use alloc::string::{String, ToString};
     use alloc::vec;
 
-    use super::{invocation_contract_satisfies, port_contract_satisfies};
+    use super::{GraphContract, invocation_contract_satisfies, port_contract_satisfies};
     use crate::compile::test_support::fixture;
     use crate::model::{FidelityContract, PortDescriptor};
 
@@ -401,21 +448,30 @@ mod tests {
         graph.required_proofs = names("signed");
         graph.policy = names("phi-cleared");
         assert!(port_contract_satisfies(&output, &input));
-        assert!(invocation_contract_satisfies(&graph, &input));
+        assert!(invocation_contract_satisfies(
+            &GraphContract::new(&graph),
+            &input
+        ));
 
         let mut unproven = output.clone();
         unproven.proof.provides.clear();
         assert!(!port_contract_satisfies(&unproven, &input));
         let mut unproven_graph = graph.clone();
         unproven_graph.required_proofs.clear();
-        assert!(!invocation_contract_satisfies(&unproven_graph, &input));
+        assert!(!invocation_contract_satisfies(
+            &GraphContract::new(&unproven_graph),
+            &input
+        ));
 
         let mut ungranted = output.clone();
         ungranted.policy.adds.clear();
         assert!(!port_contract_satisfies(&ungranted, &input));
         let mut ungranted_graph = graph.clone();
         ungranted_graph.policy.clear();
-        assert!(!invocation_contract_satisfies(&ungranted_graph, &input));
+        assert!(!invocation_contract_satisfies(
+            &GraphContract::new(&ungranted_graph),
+            &input
+        ));
 
         let mut lossier = output.clone();
         lossier.fidelity.maximum_loss = 11;
@@ -430,6 +486,31 @@ mod tests {
             minimum_input: u16::MAX,
             maximum_loss: 0,
         };
-        assert!(invocation_contract_satisfies(&graph, &input));
+        assert!(invocation_contract_satisfies(
+            &GraphContract::new(&graph),
+            &input
+        ));
+    }
+
+    /// A graph lists its contract's labels in any order, and repeats them if
+    /// it likes; the labels are bisected, so they are sorted first.
+    #[test]
+    fn the_graph_contract_is_judged_in_any_order() {
+        let labels = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let mut input = PortDescriptor::opaque("in", "sample.block", 64);
+        input.proof.requires = labels(&["a", "m", "z"]);
+        input.policy.requires = labels(&["b", "y"]);
+        let (_, mut graph) = fixture(false);
+        graph.required_proofs = labels(&["z", "m", "q", "m", "a"]);
+        graph.policy = labels(&["y", "c", "b"]);
+        assert!(invocation_contract_satisfies(
+            &GraphContract::new(&graph),
+            &input
+        ));
+        graph.required_proofs.retain(|label| label != "a");
+        assert!(!invocation_contract_satisfies(
+            &GraphContract::new(&graph),
+            &input
+        ));
     }
 }

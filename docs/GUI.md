@@ -121,27 +121,56 @@ their own rules unchanged.
      is rendered through a 2 MiB budget
      (`gui::types::canonical_text_within`), and its nodes' args through
      another. Past either, `apply` and `star` answer 413, and `open` and
-     `save` show no graph and send a diagnostic saying why. The text can
-     still be edited. The structural check lists at most 1000 problems,
-     then one saying there are more. It follows expansion templates 8
-     deep and names a template's path only in the diagnostic's field.
-     The CLI and `blut-dsl` are read only up to their limits, and either
-     is killed past them: the CLI at 9 MiB on stdout (502; a refusal
-     quotes the buffer back escaped twice, up to 4 times its length),
-     `blut-dsl` at 2 MiB (413, the plan it prints is its canonical text),
-     and both at 64 MiB on stderr (502). Stderr is only shown, so of it
-     the first and last 32 KiB are kept, with a line saying how much was
-     left out; a long refusal on stderr does not lose the verdict. Both
-     run with `RLIMIT_AS` at 1 GiB, set by the engine's rlimit
-     containment rung, and with `MALLOC_ARENA_MAX=2` and
+     `save` show no graph; each lists the plan's structural diagnostics
+     after one saying why. The text can still be edited. The structural
+     check lists at most 1000 problems, then one saying there are more.
+     It follows expansion templates 8 deep and names a template's path
+     only in the diagnostic's field. A parse message (of a plan, a file,
+     a request body or the CLI's verdict, in every GUI answer: the
+     editor's, a run's and ComfyUI's) keeps at most its first and last
+     512 bytes, with a note of how many were left out
+     (`gui::types::bounded`): serde quotes a string it did not expect in
+     full, escaped as Rust's `Debug` writes it, and the answer escapes it
+     again, 7 times the text for U+007F. The CLI and
+     `blut-dsl` are read only up to their limits, and either is killed
+     past them: the CLI at 15 MiB on stdout (502; its refusal quotes the
+     buffer back that way, up to 7 times its length, 14,679,612 bytes of
+     verdict for 2 MiB of U+007F), `blut-dsl` at 2 MiB (413, the plan it
+     prints is its canonical text), and both at 64 MiB on stderr (502;
+     the CLI repeats its refusal there, up to 6 times the buffer). Stderr
+     is only shown, so of it the first and last 32 KiB are kept, with a
+     line saying how much was left out; a long refusal on stderr does not
+     lose the verdict, and the verdict's `error` is cut as a parse
+     message is. Both run with `RLIMIT_AS` at 1 GiB, set by the
+     engine's rlimit containment rung, and with `MALLOC_ARENA_MAX=2` and
      `TOKIO_WORKER_THREADS=2`, because glibc and tokio reserve address
      space per core (the CLI reserved about 2 GiB on 32 cores, 14 MiB of
-     it resident). An `apply` carries at most 64 edits. At most 4 tools
-     run at once, and at most 4 plans are parsed, checked, edited and
-     rendered in process at once, on the blocking pool; a request that
-     finds no free slot is refused (503) before it does anything. Opening,
-     checking and evaluating need no role, so these bound what any
-     admitted token can make the server do at once.
+     it resident). An `apply` carries at most 64 edits, of at most 2 MiB
+     of JSON together, and `star` at most 64 KiB of `args` (one argument
+     of `blut-dsl`'s command line, which Linux caps at 128 KiB); more is
+     a 413. At most 4 tools run at once, and at most 4 plans are parsed,
+     checked, edited and rendered in process at once, on the blocking
+     pool; a run's plan is parsed and judged in one of those 4 too, for
+     the launch and for each status, and a ComfyUI import or export is
+     parsed, converted and rendered in one (§5), its body read in an
+     intake slot first. A request's body is read first, as
+     bytes and at most the body limit, in one of 8 intake slots and
+     within 30 s (408 after), so slow clients hold at most 8 bodies and
+     no other slot. It is parsed, and a script read, only once the
+     request holds its slot, and a request that finds no free slot is
+     refused (503) then, having cost about its body; a run's status the
+     page asks for again. Parsing is what costs: a `serde_json` value of
+     nested arrays takes about 60 times their text, so a slot's parse
+     can take about 60 times the body limit, some 250 MiB, and the 4
+     about 1 GiB. What is only passed on is never parsed: `apply` counts
+     and measures its edits on the text sent, keeping none past the
+     64th, and checks the buffer's size before it parses an edit, and
+     `star` hands a script's `args` to `blut-dsl` as the text sent.
+     Opening, checking and evaluating need no role, so these bound what
+     any admitted token can make the editor do at once. They do not
+     bound connections: an answer is held until its client reads it,
+     and blut-web caps neither how many connections are open nor how
+     long a write may take (§7).
 6. **Runs and writes are authorized and audited like the exec bridge.** A
    write calls `rbac::enforce(PlanEdit)` and a run calls
    `rbac::enforce(Run)`. Both target tenant `default`, and the allow or deny
@@ -537,9 +566,14 @@ is written: the editor saves the result.
   limit holds while a UI-format workflow is converted: each value is measured
   before it is copied, so a primitive's value fed to thousands of inputs is
   refused at 120 KiB, not copied thousands of times first. A prompt over the
-  limit is refused for its size alone, before its nodes are checked. A name
-  from the file (a class, a node id, an input's name) is quoted, escaped and
-  cut to 80 bytes of escaped text in the messages that name it.
+  limit is refused for its size alone, before its nodes are checked. The
+  plan's canonical text is rendered through a 2 MiB budget, a file's limit
+  (`gui::types::canonical_text_within`), and an import whose text would be
+  longer is refused (422) with nothing more rendered: indentation grows with
+  nesting, so a prompt under 120 KiB of nested arrays can be a hundred times
+  that as pretty text, and no file could hold it. A name from the file (a
+  class, a node id, an input's name) is quoted, escaped and cut to 80 bytes
+  of escaped text in the messages that name it.
 - **Problems** are counted in full and listed up to 100: a refusal (and the
   warnings of an import) keeps the first 100 and ends with one more that
   says how many were not listed, on stderr and in the 422 body alike. A file
@@ -565,7 +599,28 @@ diagnostic per problem, all at once:
   `needs`, `launch`, `cache`), named by field, since ComfyUI has no equivalent
   and nothing is dropped silently;
 - a prompt over 120 KiB, which could not run (it travels as one argv
-  element), refused for its size before its nodes are checked.
+  element), refused for its size before its nodes are checked;
+- a prompt whose pretty text would pass 2 MiB, a file's limit (a prompt
+  that nests deep), refused as it is rendered, never rendered whole
+  (`gui::types::pretty_within`).
+
+The plan's fields and the node's knobs are read from the typed plan, each by
+name, never from a `serde_json::Value` copy of the plan, which for a body of
+a file and more is many times its text; a field added to `PlanSpec` or
+`SpecNode` does not compile until export refuses it by name.
+
+So an export's answer is the prompt, at most 120 KiB as compact JSON, and
+its text, at most 2 MiB with its newline, which the JSON answer escapes to
+at most twice that: under 4.2 MiB in all. An import's answer is the plan,
+whose compact JSON is shorter than its text, the text (at most 2 MiB,
+escaped to at most twice that) and at most 101 warnings.
+
+Both routes share the editor's slots (§2, item 5, Limits). A body is read as bytes
+in an intake slot, at most 64 KiB for an import (three short strings) and
+a file and 64 KiB for an export (the page sends the buffer it holds as the
+`spec`, as it is), and is parsed, converted and rendered only in one of the
+4 work slots, on the blocking pool; a request that finds no free slot is
+refused (503).
 
 **Delegate** (`blut-web comfy run`) is the program behind the node. It runs
 under BLUT's containment like any command and needs no GPU of its own; the GPU
@@ -576,20 +631,44 @@ is ComfyUI's.
    `status_str` is `error` (exit 1).
 3. Fetch each output with `GET /view?filename&subfolder&type` into
    `<out>/<node_id>/`. The server is not trusted for file names: only a plain
-   base name is accepted, with no leading `-`, no character that reorders
-   text (the text-direction marks, overrides and isolates) and no invisible
-   character that only hides (the zero-width space, the soft hyphen, the tag
+   base name is accepted. It has no character that reorders text (the
+   text-direction marks, overrides and isolates) and no invisible character
+   that only hides (the zero-width space, the soft hyphen, the tag
    characters, the fillers, the byte-order mark and the rest of Unicode's
    default-ignorable characters). The joiners and selectors that ordinary
-   text needs are accepted, because ComfyUI names an output after the prefix
-   a person typed: the zero-width non-joiner and joiner (Persian and Indic
-   spelling, emoji sequences), the variation selectors, the Mongolian
-   selectors and vowel separator, and the combining grapheme joiner. A
-   plain name can still look like another (letters of two scripts, or a
-   joiner where it changes nothing); it cannot fake its extension. Nor is
-   the server trusted for amounts: one run fetches at most 10,000 files
-   (more are refused before the first is fetched) and 16 GiB over all of
-   them.
+   text needs are accepted, because ComfyUI names an output after the
+   prefix a person typed: the zero-width non-joiner and joiner (Persian and
+   Indic spelling, emoji sequences), the variation selectors, the Mongolian
+   selectors and vowel separator, and the combining grapheme joiner; but
+   not first in a name, where they join or select nothing (`\u{200d}.png`
+   shows as `.png`). The rules for a name's ends hold for what shows of it,
+   the name without those joiners and selectors, so none of them can hide
+   an end: what shows is not empty and has no leading `-`, no blank at
+   either end (a space of any kind, the Braille blank U+2800 or the musical
+   null notehead U+1D159: `a.png `, `a.png \u{fe0f}` and `a.png\u{2800}`
+   would each sit beside `a.png` looking the same), no trailing `.`
+   (Windows drops it, so `x.exe.` would be written as `x.exe`), and is no
+   name Windows reads as a device (`CON`, `PRN`, `AUX`, `NUL`,
+   `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, in any case and with
+   any extension: `con.txt`). On Windows a `:` is refused too, since `C:x`
+   is a path on drive C and `a.png:x` a hidden stream; elsewhere it is
+   accepted, as ComfyUI names a group node's inner nodes with one (`12:3`),
+   and a node id must be a plain name as well. Each path is also checked to
+   be one entry in its folder after it is joined, on every system. (No CI
+   job runs blut-web's tests on Windows: the tests of the Windows rules run
+   their Windows form on Linux, and the one that needs Windows' own paths
+   is compiled for Windows but runs only there.) Two outputs of one node
+   whose names differ only in the joiners and selectors, or in which blank
+   they use (`a b.png`, `a\u{a0}b.png`, `a\u{2800}b.png`), are refused,
+   before the first file is fetched. A plain name can still look like
+   another name: letters and punctuation of other scripts can look like
+   Latin ones (a Cyrillic `\u{435}` for `e`, the one-dot leader `\u{2024}`
+   for `.`, so `invoice\u{2024}pdf` seems to end in `.pdf` and has no
+   extension), an accented letter can be written composed or decomposed,
+   and a font may draw a character blank that is none of those named here.
+   Nothing here compares names by Unicode's confusable skeleton (UTS #39). Nor is the server trusted for amounts: one run fetches at most
+   10,000 files (more are refused before the first is fetched) and 16 GiB
+   over all of them.
 4. Write `comfy-result.json` with the server, the prompt id, and each file with
    its SHA-256.
 
@@ -746,6 +825,135 @@ packages.
 | Q9 | Who owns `Action::PlanEdit`? | It was added to the engine in this design package (operator, audited `plan_edit`). |
 | Q10 | Should a remote GUI over plain HTTP be allowed on a trusted LAN? | No: https only. |
 | Q11 | With a token store, should the launch token also open the 0.4 read routes (`/api/jobs/{id}/events`, `/queue`'s API)? | No. Those keep their own rule (store tokens only when a store exists; anonymous on loopback without one). A page opened with the launch token follows a run through `GET /api/plan/runs/{launch}` (its state, job id and exit code); a store token in the box also opens the event stream. |
+| Q12 | Should blut-web cap how many connections are open, and how long writing an answer may take? | Not yet. Each answer is bounded (the largest, a plan's, is a few MiB) and the editor's slots bound the work, but an answer is held until its client reads it, so many clients that never read hold many answers. A cap applies to every route, and needs a listener of blut-web's own: axum 0.8 gives a peer address, which the GUI's guard reads, only for its own `TcpListener`. |
 
 Status: design and seams landed; gui-editor, gui-run and gui-comfy
 landed.
+
+## 8. The Computer page
+
+`/host` (the nav's "computer") says who has this machine's GPU and has the
+buttons that take it from training or give it back. It is the GUI side of
+the GPU handoff (`blut host presence`, docs/HOST_SCHEDULING.md); everything
+it does, a person can type.
+
+**What it shows.** Whether you count as present, away or unknown; the
+profile in force and where it came from (the live readings, a trigger such
+as a game, or an override and when it ends); the release mode in force and
+where it came from; the caps applied; and each GPU job: its state
+(training, stopping at its next checkpoint, stopping, paused waiting for the
+GPU, resuming), its last checkpoint ("12 min ago"), its next one ("in ~6
+min") and what stopping it now would lose; a job that got another release
+than the one asked says so, and one whose release grows stronger by itself
+says when. Free text the CLI prints (why you count as present or away, a
+trigger's why, who set the override and their reason, a profile's summary)
+is not shown: the view leaves the box only as typed values (below). A job that cannot be stopped for you says so. The page refreshes itself every 15 s, every 3 s while a job is
+stopping or resuming, backs off to 2 min on errors, pauses in a hidden tab,
+and stops after 30 minutes without a click or a key.
+
+**The buttons**, each for the duration picked (1 hour, 3 hours, or until a
+time; at most 24 hours):
+
+| Button | Runs |
+|---|---|
+| Use the GPU at the next checkpoint | `<cli> host presence set present --for DUR --release next-checkpoint --reason "blut-web Computer page (TOKEN-ID)" --json` |
+| Use the GPU now | the same with `--release now`, after a confirmation in the page that says what it loses |
+| Stop now instead (on a job stopping at its next checkpoint) | `set present --for REST --release now`, REST being what is left of the override |
+| Give it back to training | `<cli> host presence set away --for DUR --reason … --json` |
+| Let BLUT decide (end the override) | `<cli> host presence clear --json` |
+
+**Routes.** All under the GUI's guard (§2): the host and origin checks,
+then the launch token or a store token.
+
+| Route | Does |
+|---|---|
+| `GET /host` | the page; static, always served |
+| `GET /api/host/session` | who the token is and whether it may change presence |
+| `GET /api/host/presence` | `<cli> host presence show --json`, read into typed structs and served as a cloud value on the export boundary's allowlist |
+| `POST /api/host/presence` | one change, as JSON: `{"action":"take","release":"next-checkpoint"\|"now"\|"graceful","for_secs":N}`, `{"action":"give-back","for_secs":N}` or `{"action":"automatic"}`; its answer is a cloud value too |
+
+**Security.**
+
+- The `/api/host` routes are off unless asked for: on with the editor
+  (`--workspace`, its launch token), or alone with `--computer` (loopback
+  only, a launch token of its own). Off, they answer 404 saying how to turn
+  them on.
+- A change is `rbac::Action::HostPresence` (operator), audited allowed or
+  denied as `host_presence` before its body is read. A viewer's token sees
+  the page with its buttons off.
+- A change takes one of four intake slots before it reads at most 1 KiB of
+  `application/json`, which must arrive within 5 s (408 after); only then
+  does it take the one slot the CLI runs in, so a stalled body holds no
+  change back. The request is typed (`deny_unknown_fields`), its duration
+  60 s to 24 h, and becomes one fixed argv. Nothing goes through a shell.
+  Reads take one of four slots. A request that finds none is refused (503),
+  not queued.
+- The CLI's answer is untrusted: read within 20 s and 1 MiB, parsed into
+  typed, bounded structs (unknown fields dropped, strings at most 2 KiB, job
+  ids checked). A CLI that fails, hangs or prints something else answers a
+  fixed text (502); its stderr stays in blut-web's log.
+- The view is an export, on the allowlist (docs/EXPORT_BOUNDARY.md §8):
+  `/api/host/presence` answers only through `CloudResponse`, every refusal
+  included. A GPU job leaves only when the boundary admits its job (one
+  that read restricted data, such as TUH, is left out, uncounted), its
+  numbers drawn from its admitted row; the CLI's host-wide count of frozen
+  nodes, which counts withheld jobs, never leaves. The host's own numbers
+  leave from a row admitted for the `default` tenant the page acts in. A
+  state, a release mode or a source leaves as a word of the code; a
+  profile, trigger, class, node or cap name only as a name of the metric
+  grammar (no space, path or id-shaped part); free text never. Where the
+  stores refuse, the view and a change are refused (503) before anything
+  else. The page says, in a fixed sentence, that `blut host presence show`
+  on the machine lists every job. The buttons act on the whole machine
+  either way.
+- The page builds every element with `textContent`; it never parses data as
+  HTML, and it asks for confirmation in the page, never with `confirm()`.
+
+## 9. Use it as an app
+
+**Install.** Put `blut-web` and `blut` on `PATH` (`cargo install --path
+crates/blut-web`, and the engine's `blut` or a cookbook's binary). Then, as
+your user:
+
+```
+install -Dm644 contrib/desktop/blut.desktop ~/.local/share/applications/blut.desktop
+install -Dm644 contrib/desktop/blut.svg ~/.local/share/icons/hicolor/scalable/apps/blut.svg
+```
+
+"BLUT" is then in the desktop's application menu.
+
+**Start.** `blut-web open` (what the menu entry runs) asks
+`http://127.0.0.1:7838`. If nothing answers, it starts `blut-web --computer`
+there in the background (its log is `web-gui/open.log` beside the audit log,
+`~/.local/state/blut/` by default) and waits for it. Then it opens the
+Computer page in the default browser: it writes a private page,
+`web-gui/open.html` (mode 0600), that forwards the browser to the page's URL,
+and hands `xdg-open` that file, so the token is on no command line. A
+browser confined away from `~/.local/state` (a snap or a flatpak) cannot read
+it; use `blut-web open --print-url` and paste the URL. Another blut-web
+already there is used as it is. `--print-url` prints the URL instead,
+`--bind` and `--cli` choose another address or CLI (`--cli lqt` for a
+cookbook), and something other than blut-web on the address is an error.
+
+**Autostart.** To have the server up from login, without the browser:
+
+```
+install -Dm644 contrib/systemd/blut-web.service ~/.config/systemd/user/blut-web.service
+systemctl --user daemon-reload
+systemctl --user enable --now blut-web.service
+```
+
+The unit runs `blut-web --computer --bind 127.0.0.1:7838`, loopback only.
+`blut-web open` then finds it and only opens the page. To start the
+browser at login as well, copy `blut.desktop` to `~/.config/autostart/`.
+
+**The token.** A server makes a new launch token each time it starts. It
+writes the page's URL, token included, to
+`~/.local/state/blut/web-gui/computer-7838.url` (mode 0600; with
+`--workspace`, the editor's `gui-7838.url` carries the same token), and
+prints it only when stderr is a terminal, never into the journal.
+`blut-web open` reads that file and checks that the server takes the token
+before it opens the page. The token is in the URL's fragment, which the
+browser never sends to a server; the page moves it into the nav's token box,
+in memory only. A store token (`web-tokens.toml`) pasted in that box works
+too: an operator's may change presence, a viewer's only look.

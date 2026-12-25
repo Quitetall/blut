@@ -164,6 +164,99 @@ impl CpuShare {
     }
 }
 
+/// The highest CPU number a `cpuset` list may name (Linux's `NR_CPUS` is at
+/// most 8192).
+pub const MAX_CPU: u32 = 8191;
+
+/// A profile's `cpuset` (PT-PIN, owner decision of 2026-12-24): the CPUs
+/// BLUT's slice may run on while the profile is in force, `AllowedCPUs=` on
+/// the slice, so background work stays off the cores the desktop uses.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpuSet {
+    /// `"auto"`: the host's efficiency cores, read at each tick
+    /// (`/sys/devices/cpu_atom/cpus` on a hybrid Intel CPU). A host without
+    /// them gets no pin, and the reports say so.
+    Auto,
+    /// A CPU list (`"16-31"`, `"16-23,28"`), kept in its canonical form
+    /// ([`format_cpu_list`]).
+    List(String),
+}
+
+impl CpuSet {
+    /// The value as `broker.toml` writes it.
+    pub fn as_str(&self) -> &str {
+        match self {
+            CpuSet::Auto => "auto",
+            CpuSet::List(list) => list,
+        }
+    }
+}
+
+/// A CPU list as the kernel (`/sys/devices/cpu_atom/cpus`, `cpuset.cpus`)
+/// and systemd (`AllowedCPUs=`) write one: numbers and `N-M` ranges,
+/// separated by commas or white space. Empty text is no CPU. Refused: a
+/// range that runs backwards and a CPU above [`MAX_CPU`].
+pub fn parse_cpu_list(text: &str) -> Result<std::collections::BTreeSet<u32>, String> {
+    let mut out = std::collections::BTreeSet::new();
+    let number = |s: &str| -> Result<u32, String> {
+        let n: u32 = s
+            .trim()
+            .parse()
+            .map_err(|_| format!("{s:?} is not a CPU number"))?;
+        if n > MAX_CPU {
+            return Err(format!("CPU {n} is above {MAX_CPU}"));
+        }
+        Ok(n)
+    };
+    for item in text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        match item.split_once('-') {
+            Some((lo, hi)) => {
+                let (lo, hi) = (number(lo)?, number(hi)?);
+                if lo > hi {
+                    return Err(format!("the range {item:?} runs backwards"));
+                }
+                out.extend(lo..=hi);
+            }
+            None => {
+                out.insert(number(item)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `cpus` as a canonical CPU list: ascending ranges joined by commas
+/// (`16-23,28`), empty for no CPU.
+pub fn format_cpu_list(cpus: &std::collections::BTreeSet<u32>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut run: Option<(u32, u32)> = None;
+    let push = |out: &mut Vec<String>, (lo, hi): (u32, u32)| {
+        out.push(if lo == hi {
+            lo.to_string()
+        } else {
+            format!("{lo}-{hi}")
+        });
+    };
+    for &cpu in cpus {
+        run = match run {
+            Some((lo, hi)) if hi + 1 == cpu => Some((lo, cpu)),
+            Some(done) => {
+                push(&mut out, done);
+                Some((cpu, cpu))
+            }
+            None => Some((cpu, cpu)),
+        };
+    }
+    if let Some(done) = run {
+        push(&mut out, done);
+    }
+    out.join(",")
+}
+
 /// A profile's participation caps: operating-system limits on the slice
 /// that holds BLUT's work, applied live as BLUT's own runtime drop-ins by
 /// the presence tick (PT-CAP, `broker::presence_caps`). Never admission
@@ -177,6 +270,10 @@ pub struct SliceCaps {
     pub ram_bytes: Option<u64>,
     /// `io`: `IOWeight=`, 1 to 10000.
     pub io_weight: Option<u16>,
+    /// `cpuset`: `AllowedCPUs=` (PT-PIN). `"auto"` unless the profile says
+    /// otherwise in every profile but `away` that sets `cpu`, `ram` or
+    /// `io`; `None` pins nothing (`cpuset = "off"`).
+    pub cpuset: Option<CpuSet>,
 }
 
 impl SliceCaps {
@@ -203,9 +300,18 @@ impl SliceCaps {
         self
     }
 
+    /// With a CPU set.
+    pub fn with_cpuset(mut self, cpuset: Option<CpuSet>) -> Self {
+        self.cpuset = cpuset;
+        self
+    }
+
     /// Whether nothing is capped.
     pub fn is_empty(&self) -> bool {
-        self.cpu.is_none() && self.ram_bytes.is_none() && self.io_weight.is_none()
+        self.cpu.is_none()
+            && self.ram_bytes.is_none()
+            && self.io_weight.is_none()
+            && self.cpuset.is_none()
     }
 }
 
@@ -733,6 +839,7 @@ struct RawProfile {
     cpu: Option<toml::Value>,
     ram: Option<toml::Value>,
     io: Option<toml::Value>,
+    cpuset: Option<toml::Value>,
     gpu: Option<toml::Value>,
     gpu_hold: Option<RawGpuHold>,
     freeze_batch: bool,
@@ -1032,10 +1139,19 @@ impl RawProfile {
         let mut classes = self.classes;
         classes.sort();
         classes.dedup();
-        let slice_caps = SliceCaps {
+        let mut slice_caps = SliceCaps {
             cpu: self.cpu.as_ref().map(|v| parse_cpu(t, v)).transpose()?,
             ram_bytes: self.ram.as_ref().map(|v| parse_ram(t, v)).transpose()?,
             io_weight: self.io.as_ref().map(|v| parse_io(t, v)).transpose()?,
+            cpuset: None,
+        };
+        // PT-PIN (owner decision of 2026-12-24): a profile that caps BLUT's
+        // slice while the owner is there also keeps it off the desktop's
+        // cores; `away` uses every CPU.
+        slice_caps.cpuset = match &self.cpuset {
+            Some(v) => parse_cpuset(t, v)?,
+            None if name != "away" && !slice_caps.is_empty() => Some(CpuSet::Auto),
+            None => None,
         };
         let caps = CapacityConfig {
             gpu: self
@@ -1311,6 +1427,34 @@ fn parse_io(t: &str, v: &toml::Value) -> Result<u16, String> {
             t,
             format!("io = {v}: write an IO weight from 1 to 10000 (systemd's IOWeight=)"),
         )),
+    }
+}
+
+/// `cpuset`: `"auto"` (the efficiency cores), `"off"` (no pin, `None`) or
+/// a CPU list (`"16-31"`) of at least one CPU.
+fn parse_cpuset(t: &str, v: &toml::Value) -> Result<Option<CpuSet>, String> {
+    let bad = |why: String| {
+        refusal(
+            t,
+            format!(
+                "cpuset = {v}: {why}; write \"auto\" (the efficiency cores), \"off\" (no pin) \
+                 or a CPU list such as \"16-31\""
+            ),
+        )
+    };
+    let Some(text) = v.as_str().map(str::trim) else {
+        return Err(bad("not a string".into()));
+    };
+    match text {
+        "auto" => Ok(Some(CpuSet::Auto)),
+        "off" => Ok(None),
+        list => {
+            let cpus = parse_cpu_list(list).map_err(bad)?;
+            if cpus.is_empty() {
+                return Err(bad("no CPU".into()));
+            }
+            Ok(Some(CpuSet::List(format_cpu_list(&cpus))))
+        }
     }
 }
 
@@ -1781,6 +1925,89 @@ max_freeze_secs = 600
         let err = parse("[presence]\nslice = \"blut\"\n").unwrap_err();
         assert!(err.contains("not a slice unit name"), "{err}");
         let err = parse("[presence.profiles.away]\ncpu = \"40%\"\n").unwrap_err();
+        assert!(err.contains("cap nothing"), "{err}");
+    }
+
+    #[test]
+    fn cpu_lists_read_as_the_kernel_and_systemd_write_them() {
+        let set = |cpus: &[u32]| {
+            cpus.iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        for (text, want) in [
+            ("16-31", (16..=31).collect::<Vec<_>>()),
+            ("16-31\n", (16..=31).collect()),
+            ("0,2-3", vec![0, 2, 3]),
+            ("16-23 28", vec![16, 17, 18, 19, 20, 21, 22, 23, 28]),
+            ("3,1,2", vec![1, 2, 3]),
+            ("", vec![]),
+        ] {
+            assert_eq!(parse_cpu_list(text).unwrap(), set(&want), "{text:?}");
+        }
+        for bad in ["a", "3-1", "1-", "8192", "0-99999999"] {
+            assert!(parse_cpu_list(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            format_cpu_list(&set(&[16, 17, 18, 20, 28, 29])),
+            "16-18,20,28-29"
+        );
+        assert_eq!(format_cpu_list(&set(&[5])), "5");
+        assert_eq!(format_cpu_list(&set(&[])), "");
+    }
+
+    /// PT-PIN: `cpuset` is `"auto"` by default in every profile but `away`
+    /// that caps BLUT's slice; `"off"` and a profile without slice caps pin
+    /// nothing; a list is kept canonical.
+    #[test]
+    fn cpuset_defaults_to_auto_while_the_owner_is_there() {
+        assert_eq!(
+            profile("cpu = \"40%\"").unwrap().slice_caps.cpuset,
+            Some(CpuSet::Auto)
+        );
+        assert_eq!(
+            profile("ram = \"6G\"").unwrap().slice_caps.cpuset,
+            Some(CpuSet::Auto)
+        );
+        assert_eq!(
+            profile("cpu = 4\ncpuset = \"off\"")
+                .unwrap()
+                .slice_caps
+                .cpuset,
+            None
+        );
+        let gpu_only = profile("gpu = false").unwrap();
+        assert_eq!(gpu_only.slice_caps.cpuset, None, "no slice caps, no pin");
+        assert!(gpu_only.slice_caps.is_empty());
+        let pinned = profile("cpuset = \"31,16-30\"").unwrap();
+        assert_eq!(pinned.slice_caps.cpuset, Some(CpuSet::List("16-31".into())));
+        assert!(!pinned.slice_caps.is_empty(), "a pin alone is a slice cap");
+        let cfg = parse(
+            "[presence.profiles.present]\nclasses = [\"ci\"]\ncpu = 2\n\
+             [presence.profiles.away]\nclasses = [\"ci\"]\ncpu = \"90%\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.present.slice_caps.cpuset, Some(CpuSet::Auto));
+        assert_eq!(cfg.away.slice_caps.cpuset, None, "away uses every CPU");
+        let cfg = parse(&format!("[presence]\ntick_secs = 10\n{GAME}")).unwrap();
+        assert_eq!(
+            cfg.named["game"].slice_caps.cpuset,
+            Some(CpuSet::Auto),
+            "a trigger's profile: the owner is there"
+        );
+        for (body, want) in [
+            ("cpuset = 16", "not a string"),
+            ("cpuset = \"e-cores\"", "is not a CPU number"),
+            ("cpuset = \"31-16\"", "runs backwards"),
+            ("cpuset = \"9000\"", "above 8191"),
+            ("cpuset = \",\"", "no CPU"),
+        ] {
+            let err = profile(body).expect_err(body);
+            assert!(err.contains(want), "{body}: {err}");
+            assert!(err.contains("\"auto\""), "{body}: {err}");
+            assert!(err.contains(DOCS), "{body}: {err}");
+        }
+        let err = parse("[presence.profiles.present]\ncpuset = \"auto\"\n").unwrap_err();
         assert!(err.contains("cap nothing"), "{err}");
     }
 

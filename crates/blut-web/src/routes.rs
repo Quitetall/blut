@@ -26,6 +26,7 @@ use axum::routing::{MethodRouter, any, get, post};
 use blut::export::surfaces::{Class, WEB_ROUTES};
 
 use crate::gui::{self, GuiState};
+use crate::host::{self, Computer};
 use crate::{AppState, Bridge, exp, queue, stamp};
 
 /// What serves a route, and with which state.
@@ -39,6 +40,11 @@ pub(crate) enum Mount {
     Gui(fn() -> MethodRouter<Arc<GuiState>>),
     /// What the GUI's routes answer when it is off.
     Off,
+    /// The Computer page's controls (`--computer`, or with the GUI), behind
+    /// their guard ([`host::guard`]).
+    Host(fn() -> MethodRouter<Arc<Computer>>),
+    /// What the Computer page's routes answer when its controls are off.
+    HostOff(fn() -> MethodRouter),
 }
 
 /// One route: its path and what serves it.
@@ -75,6 +81,20 @@ const fn off(path: &'static str) -> Route {
     }
 }
 
+const fn host(path: &'static str, serve: fn() -> MethodRouter<Arc<Computer>>) -> Route {
+    Route {
+        path,
+        mount: Mount::Host(serve),
+    }
+}
+
+const fn host_off(path: &'static str, serve: fn() -> MethodRouter) -> Route {
+    Route {
+        path,
+        mount: Mount::HostOff(serve),
+    }
+}
+
 /// Every route of the server.
 pub(crate) static ROUTES: &[Route] = &[
     api("/api/jobs", || get(crate::jobs).post(crate::run_recipe)),
@@ -100,6 +120,7 @@ pub(crate) static ROUTES: &[Route] = &[
     open("/queue", || get(queue::page)),
     open("/exp", || get(exp::page)),
     open("/plan", || get(gui::editor::page)),
+    open("/host", || get(host::page::page)),
     open("/{*path}", || get(crate::ui_asset)),
     gui("/api/gui/session", || get(gui::security::session)),
     gui("/api/plan/files", || get(gui::editor::list_files)),
@@ -117,6 +138,9 @@ pub(crate) static ROUTES: &[Route] = &[
     off("/api/gui/{*rest}"),
     off("/api/plan/{*rest}"),
     off("/api/comfy/{*rest}"),
+    host("/api/host/session", || get(host::session)),
+    host("/api/host/presence", || get(host::show).post(host::change)),
+    host_off("/api/host/{*rest}", || any(host::off)),
 ];
 
 /// The class `WEB_ROUTES` gives `path`.
@@ -146,16 +170,28 @@ fn stamped<S: Clone + Send + Sync + 'static>(
 }
 
 /// The server: every route of [`ROUTES`], the GUI's when `gui` is given or
-/// the routes that say it is off, a fallback for any other path, and the
-/// whole-app middleware ([`stamp::require`]).
-pub(crate) fn app(state: AppState, bridge: Bridge, gui: Option<Arc<GuiState>>) -> Router {
-    finish(table(state, bridge, gui))
+/// the routes that say it is off, the Computer page's controls when
+/// `computer` is given or the routes that say they are off, a fallback for
+/// any other path, and the whole-app middleware ([`stamp::require`]).
+pub(crate) fn app(
+    state: AppState,
+    bridge: Bridge,
+    gui: Option<Arc<GuiState>>,
+    computer: Option<Arc<Computer>>,
+) -> Router {
+    finish(table(state, bridge, gui, computer))
 }
 
 /// The routes of [`ROUTES`], unfinished.
-pub(crate) fn table(state: AppState, bridge: Bridge, gui: Option<Arc<GuiState>>) -> Router {
+pub(crate) fn table(
+    state: AppState,
+    bridge: Bridge,
+    gui: Option<Arc<GuiState>>,
+    computer: Option<Arc<Computer>>,
+) -> Router {
     let mut main: Router<AppState> = Router::new();
     let mut gui_routes: Router<Arc<GuiState>> = Router::new();
+    let mut host_routes: Router<Arc<Computer>> = Router::new();
     let mut off_routes: Router = Router::new();
     for route in ROUTES {
         let Some(class) = class_of(route.path) else {
@@ -184,20 +220,38 @@ pub(crate) fn table(state: AppState, bridge: Bridge, gui: Option<Arc<GuiState>>)
                     .layer(from_fn_with_state(gui.clone(), guard));
                 gui_routes = gui_routes.route(route.path, method);
             }
-            Mount::Off => {
-                if gui.is_some() {
+            Mount::Host(serve) => {
+                let Some(computer) = &computer else { continue };
+                let method = serve().fallback(stamp::method_not_allowed);
+                let Some(method) = stamped(method, class, None) else {
                     continue;
-                }
-                let method = any(gui::off).layer(from_fn(stamp::mint_no_tenant));
+                };
+                let method = method
+                    .layer(from_fn(stamp::reached))
+                    .layer(from_fn_with_state(computer.clone(), host_guard));
+                host_routes = host_routes.route(route.path, method);
+            }
+            Mount::Off | Mount::HostOff(_) => {
+                let method = match route.mount {
+                    Mount::HostOff(serve) if computer.is_none() => serve(),
+                    Mount::Off if gui.is_none() => any(gui::off),
+                    _ => continue,
+                };
+                let Some(method) = stamped(method, class, None) else {
+                    continue;
+                };
                 off_routes = off_routes.route(route.path, method);
             }
         }
     }
-    let main = main.layer(axum::Extension(bridge)).with_state(state);
-    match gui {
-        Some(gui) => main.merge(gui_routes.with_state(gui)),
-        None => main.merge(off_routes),
+    let mut app = main.layer(axum::Extension(bridge)).with_state(state);
+    if let Some(gui) = gui {
+        app = app.merge(gui_routes.with_state(gui));
     }
+    if let Some(computer) = computer {
+        app = app.merge(host_routes.with_state(computer));
+    }
+    app.merge(off_routes)
 }
 
 /// `routes` with a fallback for any other path and the whole-app
@@ -212,6 +266,19 @@ pub(crate) fn finish(routes: Router) -> Router {
 /// it, so a route a caller merged after [`app`] finished it is refused too.
 pub(crate) fn served(app: Router) -> Router {
     app.layer(from_fn(stamp::require))
+}
+
+/// The Computer page's guard ([`host::guard`]), whose own refusals hold no
+/// tenant data and are stamped so ([`stamp::mint_guarded`]).
+async fn host_guard(
+    axum::extract::State(computer): axum::extract::State<Arc<Computer>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    stamp::mint_guarded(request, |request| {
+        host::guard(axum::extract::State(computer), request, next)
+    })
+    .await
 }
 
 /// The GUI's guard, whose own refusals hold no tenant data and are stamped
@@ -456,7 +523,7 @@ mod tests {
                 "{} is a class the web does not serve",
                 route.path
             );
-            if matches!(route.mount, Mount::Off) {
+            if matches!(route.mount, Mount::Off | Mount::HostOff(_)) {
                 assert!(matches!(class, Class::NoTenantData(_)), "{}", route.path);
             }
         }
@@ -484,7 +551,7 @@ mod tests {
         // A planted route that answers a store's rows itself is refused.
         use tower::ServiceExt as _;
         let state = crate::tests::state(None);
-        let planted = table(state, Bridge::default(), None).route(
+        let planted = table(state, Bridge::default(), None, None).route(
             "/api/planted",
             get(|| async { axum::Json(vec![serde_json::json!({"id": "20270101-000000-1"})]) }),
         );

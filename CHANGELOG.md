@@ -158,6 +158,9 @@ release has had.
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
+- **`rbac::Action` gains `HostPresence`** (the Computer page's changes, see
+  Added), audited as `host_presence`, operator. An exhaustive `match` on
+  `Action` needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
 - **`blut-graph-core` 0.4.0 closes three compiler gaps.** An input
   port bound at invocation was never checked: its proof and policy
   requirements now must be in the graph's contract, judged by the predicate
@@ -178,6 +181,38 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **While the owner is there, BLUT keeps off the desktop's cores
+  (docs/HOST_SCHEDULING.md PT-PIN, docs/PARTICIPATION.md P13).** A presence
+  profile gains `cpuset`: `"auto"`, a CPU list (`"16-31"`) or `"off"`. The
+  presence tick sets it as `AllowedCPUs=` on BLUT's slice, as one more of
+  BLUT's participation drop-ins (`40-blut-participation-AllowedCPUs.conf`),
+  so it is lifted the same way: on `away`, with `[presence]` off, and by any
+  BLUT's tick after the BLUT that set it stopped ticking. `"auto"` is the
+  host's efficiency cores, read each tick from `/sys/devices/cpu_atom/cpus`
+  (less offline CPUs, and only while `/sys/devices/cpu_core/cpus` lists
+  performance cores); a host without them gets no pin and a note saying
+  why. When the user manager lacks the cpuset controller (no `cpuset` in its
+  `cgroup.controllers`; stock systemd 262 delegates `pids memory cpu` only),
+  `AllowedCPUs=` would not be enforced: nothing is pinned, the other caps
+  apply, and `blut host show` (`participation.cpuset`) and `blut doctor`
+  (`presence.cpuset`, with the `Delegate=` drop-in to add) warn.
+  `participation.json`, `blut queue tick --json` and `blut host show --json`
+  report `cpuset` (`wanted`, `cpus`, `controller`, `note`). The bake-off's
+  `run.sh` treats `AllowedCPUs` as a cap (lifted between arms, refused in a
+  foreign drop-in), `sample.py` records `limits.cpus_allowed`, and
+  `participation.py` fails an `away` run with a pin in force.
+- **The GPU handoff in the cockpit and the tray (docs/HOST_SCHEDULING.md,
+  PT-GPU-UI).** `blut tui` gains `U`, the GPU handoff view: who has the GPU
+  and why, each GPU job's state, release, last checkpoint, next checkpoint
+  and what stopping it now would lose, and the keys `n` (use the GPU at the
+  next checkpoint), `t` (now, behind a confirm that states the loss), `g`
+  (give it back), `a` (back to automatic) and `d` (1 hour, 3 hours, until
+  morning). The status bar shows who has the GPU on every view. The new
+  `blut-tray` sidecar shows the same in the desktop's tray (a
+  StatusNotifierItem, KDE Plasma on Wayland included), with the same actions
+  in its menu and "Open BLUT"; `contrib/desktop/blut-tray.desktop` starts it
+  at login. Both read `blut host presence show --json` and act only through
+  `blut host presence set|clear`.
 - **GPU release modes (docs/PARTICIPATION.md P12, PT-REL).** The owner
   chooses how a training job gives the GPU back: `next-checkpoint` (it stops
   at its next scheduled checkpoint, losing nothing), `graceful` (SIGTERM, as
@@ -210,6 +245,26 @@ release has had.
   `PresenceProfile::{release, caps_gpu}`, `Trigger::release`,
   `ReleaseSource`, `containment::Signaller` and
   `ContainedChild::signaller`. New `events.jsonl` kind `presence_release`.
+- **The Computer page and `blut-web open` (the GPU handoff's GUI,
+  [docs/GUI.md](docs/GUI.md) §8–9).** `/host` shows whether you count as
+  present, the profile and why, the caps, and each GPU job's state, last and
+  next checkpoint and what stopping it now would lose; its buttons run
+  `blut host presence set present --release next-checkpoint|now`, `set
+  away` and `clear` for 1 h, 3 h or until a time (at most 24 h), with the
+  "now" confirmation in the page and a "Stop now instead" on a pending
+  drain. The `/api/host` routes are on with `--workspace` or with the new
+  `--computer` (loopback only, its own launch token), behind the GUI's
+  guard; a change is audited as `host_presence` before its body is read,
+  its body (1 KiB, 5 s) is read in an intake slot and only the CLI run holds
+  the change slot, and the CLI's answer is parsed into typed, bounded
+  structs, re-serialized and escaped. GPU jobs the export boundary withholds
+  are left out, uncounted, and the host-wide frozen count is not served.
+  `blut-web open` starts `blut-web --computer` when nothing serves
+  127.0.0.1:7838 and opens the page through a private 0600 page handed to
+  `xdg-open`, so the token is on no command line;
+  `contrib/desktop/blut.desktop` (with an icon) and
+  `contrib/systemd/blut-web.service` (a user unit, not enabled) make it an
+  app.
 - **Launch custody and the export boundary's helpers.**
   `export::launch_custody` and `ExportBoundary::launch_class` judge a
   launch; `jobs::write_custody` records it under
@@ -381,6 +436,22 @@ release has had.
   exit by it too; `blut-web comfy` takes its codes from there.
 
 ### Changed
+- **`contrib/wrappers/heavy`: the `wd` pool defaults to 4 slots (was 8) and
+  `HEAVY_WAIT` to 10800 s (was 3600 s).** The contrib shim, the example
+  `[pools.heavy-wd]` and the HOST_SCHEDULING.md pools table now match the
+  installed `heavy` they replace, so swapping it in does not double the
+  build-drive slots or cut the slot wait to an hour. `HEAVY_POOL=wd
+  HEAVY_SLOTS=4` now takes the blut path; only 1 to 3 run the legacy body.
+- **Bake-off: arm B of a trace takes the wrappers' pool slots.** In a trace
+  schedule that also runs arm W (trace13), each job's `blut run` gets the
+  pools the S5 shim would take for its wrapper (`--pool`), so both arms run
+  under the same slot limits; the candidate broker's `heavy-wd` is 4.
+- **A presence profile that caps BLUT's slice now also pins it to the
+  efficiency cores** (PT-PIN): `cpuset = "auto"` is the default of every
+  profile but `away` that sets `cpu`, `ram` or `io`, so an existing
+  `present` or `game` profile pins on a hybrid Intel host whose user manager
+  has the cpuset controller. Write `cpuset = "off"` in the profile to keep
+  the old behaviour. `SliceCaps` gains `cpuset` (it is `#[non_exhaustive]`).
 - **Docs: the status documents describe the state after 0.4.0-alpha.1.**
   ROADMAP.md names 0.4.0-alpha.1 as the latest release, marks what landed
   since as unreleased, and lists what is still owed (a real second machine,
@@ -444,6 +515,22 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
+- **A launch on the host queue is no longer held or refused for the box's
+  free RAM unless its class gates `ram`.** With no `[queue.admission]` (the
+  default since the owner's decision of 2026-12-19), `blut run`, `plan run`,
+  `recipe run`, `plan resume` and `hpo run` read the box as a whole: the
+  executor's memory budget is the tenant's share of `MemTotal` less the 6 GiB
+  floor, and only a footprint larger than that is refused. Before, a launch
+  that arrived while other jobs held the box failed with exit 1 ("effective
+  RAM ceiling 0.000 GiB ... live 0.000 GiB": jobs p11 to p13 of the recorded
+  trace13 bake-off of 2026-12-20, at 1.5 GiB free) and, after #309, waited
+  for free RAM it had not been told to wait for. A class that gates ram is
+  still held on `free_ram` within `--wait`, and is now admitted against the
+  reading that ended the hold: a second probe used to refuse, with exit 1,
+  what the hold had just let through. Without `broker.toml` nothing changes.
+  New: `broker::tenant_quota::LiveRam`, `TenantAdmission::prepare_from` and
+  `TenantAdmission::live_ram`, and `wait_for_live_headroom_reading`, which
+  returns the reading that ended the hold.
 - **A launch that supersedes others finishes cancelling them before it
   ends.** The cancel ran as a task on the launch's own runtime, so a launch
   whose job ended first (a quick job, or one that failed) took it down: the
@@ -568,6 +655,33 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **The Computer page is served on the export boundary's allowlist.**
+  `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
+  export route, so every answer of theirs, each refusal included, is now a
+  cloud value answered through `CloudResponse`, and the routes are mounted
+  from the route table with the class `WEB_ROUTES` gives them (the
+  `host::router` and `host::off_router` of the page's first version built
+  routers of their own, which the table refuses). A GPU job leaves only
+  when the boundary admits its job, as an `Open` job with its numbers drawn
+  from its admitted row; the host's own numbers (presence times, the
+  override's, drain and grace limits, caps, a change's answer) from a row
+  admitted for the `default` tenant the page's changes act in (owner
+  decision O18). States, release modes and sources leave as words of the
+  code; profile, trigger, class, node and cap names only as names of the
+  metric grammar; free text the CLI prints (why you count as present or
+  away, a trigger's why, who set the override and their reason, a profile's
+  summary) no longer leaves, and a job's release fallback leaves only as
+  fixed text. Where the stores refuse, a change is refused (503) before the
+  CLI runs, as the view is (docs/GUI.md §8, docs/EXPORT_BOUNDARY.md §8,
+  `crates/blut-web/src/host/cloud.rs`).
+- **A GUI run's plan is parsed and judged on the allowlist in an editor
+  `work` slot.** `POST /api/plan/run`, a dry run's answer and
+  `GET /api/plan/runs/{launch}` parse the plan (`stamp::json_document`)
+  and judge it (`launch_is_open`) only while holding one of the editor's
+  `work` slots, on the blocking pool; with none free, a run or a status is
+  refused (503, fixed text) and a dry run that has run waits for one. A
+  request that is not a run request is refused with fixed text, none of
+  serde's message (`tests/gui_run.rs`).
 - **The allowlist boundary closes eleven gaps of its second repair round (R2), and records three as owner decisions.** A command node's `${X}` is judged with what the node is handed (the stage base, `env_pass`, its own `env`, the run facts), not the launch's environment, and a variable the node binds is unjudgeable in every field, with 51 script runners (`env -S`, `sbatch --wrap`, `tmux`, `nix-shell --run` among them); a job-id prefix of 13 or more characters and a hash prefix of 12 or more read what they name, and the CLI resolves no shorter one; a token reads the entries it cuts short (`tuh` reads `tuh_eeg`); `POST /events/{trigger}` answers 401 `webhook request refused` to every request it cannot verify, whatever the configuration; `/api/queue` no longer shows a pool's capacity or a capacity or presence cap's limit, which beside the jobs shown counted the withheld ones' use; a cloud answer passes the gatekeeper's run-time check in release builds too; reinstalling a changed or missing epoch trigger rotates the store's generation, so the next sweep is full; an empty `-wal` fingerprints as missing, so opens that write nothing keep the validation fresh; a sweep that began before a tightening no longer validates; and a sidecar reports a sweep that fails, is killed at its timeout, or a `blut` without `export sweep`, and holds its jobs. The web launch refusal as a name oracle (O16), the 0.4.0-alpha.1 sidecars against v2 stores (O15: upgrade them with the engine or stop them) and the quick sweep's cost (O17) wait on the owner (docs/EXPORT_BOUNDARY.md §5.4, §13.2, §14).
 - **The allowlist boundary closes eleven gaps of its repair round (R1).** A listed directory entry whose name is not UTF-8 is matched by globs and prefixes, so it no longer hides a symlink into a restricted path; an SSH host and a P2P mesh worker judge a remote node's args and handed environment by their own stores before it runs; the restriction epoch is the sum of the dataset and model registries', so a model-registry write moves it; an experiment name leaves only as a short word that is not id-shaped and names no withheld record, and `--experiment` and the run facts are judged with the launch options; a W&B or Trackio sink moved off the box mirrors each run afresh from records kept apart from its local era, and `wandb sync` uploads only the folders the off-box bridge wrote; the Gatekeeper checks every emitted value in release builds too, and the source guard holds `impl Grammar` and hand-written `Serialize` on classes to listed files; a runtime tightening (and a restricted resume) makes the validation stale and runs a quick sweep, so a job resting on the tightened one is held and re-judged (the doc no longer promises a sweep on daemon ticks or at launch, which never ran); `Rejudged` records how many log entries it judged, so a tightening appended while it judged stands; `custody-validated.json` (now v2) names the Open jobs the sweep covered, and the sidecars admit only those and sweep for any other; each store's generation nonce and change-row digest make the sweep full after a registry is replaced in place or restored from a backup; and a name added to `judged_env` reaches the jobs whose stage environment held it, which the predicate withholds when no gate judged that value.
 - **An Open run's arguments no longer say which withheld hashes begin with a token, and the run diff no longer counts what it withholds.** A token or key of an Open run's arguments that was hex and began a hash any store held, admitted or not, was `withheld`, at any length: a token of one to eleven hex characters (`bad22`) left as itself in a world without restricted data and as `withheld` where a restricted hash began with it, so an operator who can launch could read prefixes of withheld hashes off a trace a token at a time, and a restricted record registered later flipped a token the same way. No store is asked now: a token long enough to name a hash (12 hex or more) or shaped like a job id is no label and is `withheld` in every world, and a shorter one leaves as itself in every world (`Judge::names_a_hash`, `LineageDb::names_hash_prefix` and its table list are gone). The run diff's input hashes are the inputs of the run's edges whose input and output are both admitted, as the graph draws an edge, with no `withheld` placeholder (an input on an edge to a withheld output said the run made one). The export matrix now classes each leaf of its fixture runs as the launch judge does, so it compares their tokens across the worlds; compares the run diff across them; drives the web's launches through a CLI stand-in that records each argv and refuses as the CLI does, so a launch handed over without `--require-open` fails it; asks the queue without `all`, the experiment routes with `tenant` and `metric`, and `exp card --tenant`; adds pool grants to the worlds; hides only times near the clock, with the restricted jobs' files dated 2100; and its source scans see code inside macros, every socket constructor that dials out and a module file declared both with and without `cfg(test)`. clippy.toml names the client builders it missed (`reqwest::ClientBuilder::new`, the blocking one, `lettre::AsyncSmtpTransport`'s constructors, `hyper_util::client::legacy::Builder::new`); a trait impl's `default()` cannot be named there and the source scan holds it.
@@ -586,6 +700,129 @@ release has had.
 - **The launch judge resolves every leaf.** `custody::judge_launch` reads each string and key of a launch in every form (percent, JSON, backslash, shell, `$VAR`, `~`) and lets the filesystem decide where a path ends, so a restricted record, a job that is not Open, a withheld hash or an unknown job is found through spaces, `=`, `:`, parentheses, `//`, `file:` URLs, glued flags, relative paths from every base (a sibling `root` included), `..`, symlinks, dangling links, truncated or extended names, hex runs, glued job ids, registry handles and names in prose; whatever it cannot resolve, code that builds a path, and a judge past its bounds are Restricted.
 - **The launch judge reads a script as a shell would.** In a command's `shell`, or an `argv` that runs a shell or holds a command list, `cd` in any quoting, a variable the script may bind or the environment does not hold, and a `?` glob are Restricted, while any other `argv` entry is read as exec'd (`--title "Brian's run"` and `-m "cd fix"` stay Open); a URL ends where a URL cannot go on, a `/` or `~` after a glued short flag is a path, a directory any input or config names is a base for every leaf, a config is known by the name the leaf spells and is Restricted when larger than 1 MiB or not a regular file, an unlistable directory and a store error on a write target are Restricted, `experiment://` is a run handle, and a URL filled in from the environment is recorded only as its digest.
 - **The export views are built from what the boundary admits.** `lineage graph`, `lineage card`, `lineage trace`, `dataset catalog search --cloud`, `exp card` and the experiment export forms (`exp::view::*_export`) are typed cloud builders (`export::cloud`, `blut_types::cloud::experiment`) printed through `json_out::emit_export` and `print_cloud`; `Visibility::Export` and the redaction backstop (`export::redact`, `views`, `tree`) are gone. A graph or trace ends at the first withheld hop with no placeholder; a card is built from admitted content and licences and hashed once, so it verifies and matches the local card's hash when nothing is left out; the catalog keeps an open version's name beside a withheld sibling, and `clinical: false`; a record named `train` no longer refuses the board; a trial with a withheld job is left out before any count or sum, a scorecard with no producer or a withheld champion-eval job is withheld with its verdicts, and a refusal is a kind plus fixed text with no amount; a move of the champion to a withheld checkpoint is not shown and nothing is drawn from it (no arm reads as promoted, no curves name its arm); a verdict citing a scorecard the export does not show, or one the ledger holds no record of, is left out of the board, the history and `exp card`; a run whose index arguments are none of its custody inputs is named by no view; an argument key is checked as a token is; the lineage walkers (`trace`, `graph_upstream`, `model_card`, `run_diff`, `dataset_sources::upstream_licences` and `model_card_with_licences`) take a `LocalOnly` capability that blut-web cannot make (a signature change for library callers); `model show` stays local, with `card_hash` none when the card is refused.
+- **A test holds the key fingerprint `blut p2p keys` prints to the one
+  `blut p2p peers rotate` checks (PARTICIPATION.md P11).** Nothing tied
+  the pubkey line and fingerprint that `keys generate`, `keys show` and
+  `keys rotate` print, in JSON or in text, to what `peers rotate
+  --fingerprint` checks: with all six outputs printing the peer id as the
+  fingerprint, as before blake3 over both halves of the line, every test
+  passed. Such a slip fails closed (no owner could accept a new key by
+  hand; no wrong key is taken), and no release had one.
+  `cli::json_schema_tests::every_printed_p2p_key_is_accepted_by_hand_on_another_machine`
+  runs the commands for two scratch machines: one trusts the other's key,
+  then accepts a new key by hand with the pubkey line and fingerprint read
+  from each of the six outputs in turn. Each `keys rotate` must print the
+  key `keys show` then reads from the key file, and the new key's whole
+  peer id (the fingerprint before) and its 16-hex short form are each
+  refused as the fingerprint.
+- **`blut-graph-core` 0.4.0 charges a search candidate for what lowering it
+  walks, and checks a plan's contract labels by bisection.**
+  `max_region_states` charged a candidate one per semantic region, but
+  lowering it copied every port of its regions' node types and bound every
+  edge, feedback edge and invocation input of the graph, and each edge's
+  ports were found by scanning its node type's port list, there and in
+  `verify_edges` and the feedback passes. Node types with many ports, bound by
+  many edges, cost far more than they were charged: 12 nodes of 256 inputs
+  and 256 outputs with two kernels each were charged 4.7% of the default
+  budget and compiled in 24 s, and 16 passed every default limit. Each
+  candidate after the compile's first is now charged one per region plus one
+  per port of the graph's nodes and one per edge, feedback edge and
+  invocation input, and ports are found through an index of each node type's
+  port names built once per compile: the 12 nodes are refused with
+  `SearchLimitExceeded` in 0.52 s, and a fan-in of 4,096 ports compiles in
+  27 ms, where it took 84 ms. The first candidate, which a compile with
+  nothing to search lowers alone, is charged its regions only, so any graph
+  within `max_semantic_nodes` still fits the default budget. A search that
+  fitted the old budget may now exhaust it; raise `max_region_states` for
+  such a graph. The fused kernels that may start a region at each node are
+  found once per compile, among the registered fused kernels whose first node
+  type is that node's, and each node's kernels among those for its type:
+  they were found for every kernel assignment by examining every registered
+  kernel at every node, so kernels for node types the graph does not use
+  multiplied the time per region state charged (4,000 of them made the 1,024
+  assignments of a 10-node chain 47 times slower in an unoptimized build).
+  `CompiledPlan::from_aot_bytes` checked each consumer
+  port's required proof and policy labels by scanning its producer's, on
+  untrusted bytes before comparing the `PlanId`: 32,000 required against
+  32,000 provided, within the default `PlanLimits`, took 1.39 s per decode
+  attempt. Labels are now found by bisection in the producer's list, which
+  decode already requires sorted (8.7 ms), and `from_authorized_aot_bytes`,
+  and so `decode_authorized_plan`, compares the realm and `PlanId` the bytes
+  claim with the trusted ones before any other check (1.8 ms for those bytes
+  under a wrong `PlanId`, where it took 1.70 s); bytes both malformed and
+  unauthorized now get `RealmMismatch` or `UnauthorizedPlan`. The tests that
+  run by default now catch conversion steps placed by matching every route
+  against every region (unit tests count a region number's uses as they
+  count identifier comparisons), a port found by scanning its node type's
+  ports (unit tests count the port index's lookups, one per binding, and
+  time a node type of 65,536 ports in every build), and kernels examined
+  for every assignment. Times are release builds unless marked. Plans and
+  `PlanId`s are unchanged.
+- **A ComfyUI import or export renders through a budget and works in the
+  editor's slots, and a server's output names are checked for spaces,
+  Windows and look-alikes (blut-web GUI).** `POST /api/comfy/export`
+  measured the prompt as compact JSON (120 KiB at most) and then rendered it
+  as pretty JSON with no budget, on the server's async workers, with no
+  slot: indentation grows with nesting, so a 120 KiB prompt of arrays
+  nested 119 deep was answered with 200 and 15.1 MB, its text 121 times the
+  prompt, and 40.8 MiB held to make it, as many at once as any admitted
+  token sent (eight held 164.8 MiB). `POST /api/comfy/import` rendered the
+  plan's canonical text the same way, and neither route took a slot. Now an
+  export renders its text through a 2 MiB budget (a file the editor can
+  save) and an import its canonical text, and refuses (422) what would pass
+  it, never rendering it whole; an export's answer is under 4.2 MiB. Both
+  routes read their body as bytes in one of the editor's 8 intake slots (64
+  KiB at most for an import, a file and 64 KiB for an export, whose page
+  sends a whole buffer: one of 2 MiB was refused before) and parse, convert
+  and render only in one of its 4 work slots, on the blocking pool (503 when
+  none is free). And a plain name, which a server's output file and a
+  prompt's node id must be, now refuses a space of any kind at either end
+  (`a.png ` beside `a.png`), a trailing `.` and Windows device names (`NUL`,
+  `con.txt`), and on Windows a `:` (`C:evil.exe` was joined to a path on
+  drive C, outside `--out`, and `a.png:x` would write a hidden stream);
+  each path is checked to be one entry in its folder after it is joined;
+  and two outputs of one node whose names differ only in the joiners and
+  selectors a name keeps, or in which space they use (`a.png` and
+  `a\u{fe0f}.png`), are refused before the first file is fetched. A plain
+  name can still look like another, as docs/GUI.md §5 says: letters of
+  other scripts (`x.\u{435}\u{445}\u{435}` for `x.exe`), the one-dot
+  leader (`invoice\u{2024}pdf`, which has no extension) and an accent
+  composed or decomposed. The entry "What a ComfyUI server or file says
+  costs a bounded amount to show" said a server's file name could not pass
+  for another and could not fake its extension; neither held, and it is
+  corrected. No shipped binary was affected by the Windows path:
+  blut-web is built for Linux only.
+- **A ComfyUI output name's ends are judged by what shows of them, and an
+  export holds no copy of the plan (blut-web GUI).** The entry above refused
+  a space at either end of a plain name by its first and last characters
+  only, so a space followed by a variation selector or a joiner, which
+  draws nothing, passed: a server could list `a.png \u{fe0f}` (or
+  `a.png\u{a0}\u{200d}`, `\u{200c} a.png`) beside `a.png` for one node,
+  and `comfy run` fetched both into one folder, since the look-alike key
+  dropped the selector and kept the space. A name made only of such
+  characters (`\u{fe0f}`) passed too, and one starting with one
+  (`\u{200d}.png`, shown as `.png`). Now the rules for a name's ends (not
+  empty, no leading `-`, no blank at either end, no trailing `.`, no
+  Windows device name) hold for what shows of it, the name without the
+  joiners and selectors it keeps, and a joiner or selector may not start a
+  name. The Braille blank (U+2800) and the musical null notehead (U+1D159)
+  draw blank space and are neither whitespace nor default-ignorable, so
+  nothing took them: they now count as a space, at a name's ends (refused:
+  `a.png\u{2800}`) and in the look-alike key (`a b.png` and
+  `a\u{2800}b.png` of one node are refused together). And `POST
+  /api/comfy/export` and `blut-web comfy export` made a `serde_json::Value`
+  copy of the whole plan, held to the end, and one of the node, to read
+  their fields, before the prompt was measured: a body of a file and 64 KiB
+  could hold its bulk in an argument the prompt does not use, or in an
+  expansion, and be held as three `Value` trees, the parsed plan and two
+  copies (a plan holding 200,000 numbers: 12.8 MB held by the export beyond
+  the plan, 392 bytes now, `tests/gui_comfy_memory.rs`). The fields and
+  knobs are now read from the typed plan, each by name, so a field added to
+  `PlanSpec` or `SpecNode` does not compile until export refuses it. The
+  path checks are tested where they are made (each output's folder and file
+  one entry inside `--out`); a test of a drive in a name (`C:evil.exe`) is
+  compiled for Windows and runs only there, since no CI job runs blut-web's
+  tests on Windows.
 - **The export backstop replaces what it missed, and keeps what it must
   not replace.** `redact` and `scrub` now replace a withheld registry
   record's path or name where spaces or delimiters are in it
@@ -863,10 +1100,10 @@ release has had.
   refuses a buffer over 2 MiB. Plans and node args render through a 2 MiB
   budget: past it, `apply` and `star` answer 413, and `open` and `save` show
   no graph and say why. A tool's stdout and stderr are read through limits,
-  and a tool past one is killed. The CLI's stdout limit is 8 MiB (502) and
-  `blut-dsl`'s is 2 MiB (413). Both have 1 MiB of stderr (502). `blut-dsl`
-  also runs with `RLIMIT_AS` at 1 GiB, set through the engine's rlimit
-  containment rung.
+  and a tool past one is killed: the CLI past 15 MiB of stdout (502),
+  `blut-dsl` past 2 MiB (413), and either past 64 MiB of stderr (502), of
+  which only the first and last 32 KiB are kept. `blut-dsl` also runs with
+  `RLIMIT_AS` at 1 GiB, set through the engine's rlimit containment rung.
 - **The plan editor bounds how much runs at once, and keeps a verdict
   whatever the CLI prints on stderr (blut-web GUI).** Any admitted token,
   a viewer's included, could start as many `blut-dsl` and `plan check`
@@ -882,16 +1119,68 @@ release has had.
   canonical text of a buffer to compare it, and tests did not notice the
   bounds of the earlier fix being reverted. Now at most 4 tools and 4
   in-process plan renderings run at once, on the blocking pool; a request
-  that finds no free slot is refused (503) before it starts, and work
-  keeps its slot until it is done. `apply` takes at most 64 edits (413).
+  that finds no free slot is refused (503) before its body is parsed, and
+  work keeps its slot until it is done. `apply` takes at most 64 edits (413).
   The CLI runs with `RLIMIT_AS` at 1 GiB like `blut-dsl`, and both with
   `MALLOC_ARENA_MAX=2` and `TOKIO_WORKER_THREADS=2`, so the cap does not
   depend on the core count: the CLI reserved about 2 GiB on 32 cores, 14
   MiB of it resident. A tool's stderr is read up to 64 MiB and its first
-  and last 32 KiB kept; the CLI's stdout limit is 9 MiB. New tests fail
+  and last 32 KiB kept; the CLI's stdout limit is 15 MiB. New tests fail
   when the size check in `apply`, or the bound on the canonical
   comparison (`is_canonical` and the editor's), is reverted; the latter
   counts allocations.
+- **The plan editor parses a request only in a slot, cuts every parse
+  message, and keeps the CLI's longest verdict (blut-web GUI).** `apply`,
+  `star`, `save` and `check` parsed the request body before taking their
+  slot, and `star` read its script too, so a request refused as busy (503)
+  had already done the costly part: an edit's args and a script's `args`
+  parse to about 60 times their text, and one 4 MiB `apply` peaked at 258
+  MiB, eight at once at 2 GiB, all refused. serde quotes a string it did not
+  expect whole, escaped as Rust's `Debug` writes it, and every refusal
+  carried that message: a 2 MiB buffer of U+007F gave a 14.7 MB `apply`
+  refusal and a 16.8 MB `open` answer. The CLI's refusal quotes the buffer
+  the same way, up to 7 times its length, not 4 as its 9 MiB stdout limit
+  assumed, so a buffer of about 1.35 MB of such text lost its verdict
+  (502). `apply` and `star` refused a plan too large to show (413) without
+  its structural diagnostics, so the raw view lost a plan's problems after
+  the first keystroke. And no test held the work slots for `star`. Now a
+  body is read as bytes first, so a slow client holds no slot, and parsed
+  only in the slot; a refused request costs about its body. `apply` counts
+  its edits and checks the buffer's size before it parses an edit, and
+  `star` hands `args` to `blut-dsl` as the text sent. A parse message keeps
+  its first and last 512 bytes. The CLI's stdout limit is 15 MiB, 7 times
+  the largest buffer and 1 MiB. A 413 from `apply` or `star` lists the
+  diagnostics `open` lists. New tests fail when any of these is reverted;
+  the one for the slots counts allocations.
+- **The GUI cuts every parse message it answers with, parses a run's plan
+  only in a slot, and reads request bodies a few at a time within 30 s
+  (blut-web GUI).** The verdict `check` answered with carried the CLI's
+  refusal whole: 14.7 MB for 2 MiB of U+007F, and the page put about 27
+  million characters of it into the DOM. `POST /api/comfy/export` answered
+  a body that was not its request with axum's whole message (14.0 MB for a
+  2 MB body), and `POST /api/plan/run` with serde's (14.0 MB). Each status
+  of a run (`GET /api/plan/runs/{launch}`, any admitted token) parsed the
+  launch's plan, up to 2 MiB and about 60 times that as a `serde_json`
+  value, with no bound on how many at once, and so did each launch.
+  `apply` kept one boxed edit for each element sent before counting them
+  (66 MiB for 2 million) and parsed one edit of 4 MiB of nested args (258
+  MiB) although no plan it shows could hold it. And editor bodies were
+  read before any slot, as many at once as were sent and for as long as
+  each client took. Now the verdict's `error`, the export rejection and
+  the run request's message keep their first and last 512 bytes
+  (`gui::types::bounded`). A run's plan is parsed and judged in one of the
+  editor's 4 work slots: a status or launch that finds none free is
+  refused (503), and a dry run's answer waits for one. `apply` keeps the
+  first 64 edits as text borrowed from the body, counts the rest without
+  keeping them, and refuses edits over 2 MiB of JSON together (413) before
+  it parses one. `star` refuses `args` over 64 KiB (413), which no command
+  line could pass to `blut-dsl`. An editor body is read in one of 8 intake
+  slots (503 when none is free) and within 30 s (408). New tests fail when
+  any of these is reverted, two of them counting allocations: `star` and
+  `apply` with a free slot, and `apply` refused for its limits (413), not
+  for an edit it parsed (422). An answer is still held until its client
+  reads it, and blut-web caps neither connections nor write time
+  (docs/GUI.md §7, Q12).
 - **No program blut-web starts with the GUI on finds a program, library,
   module or script in the workspace through a variable blut-web names in
   its environment (blut-web GUI).** Gaps were left in the cut search lists. The dynamic loader
@@ -1077,7 +1366,8 @@ release has had.
   escape, and the text parses to the same value. A file name from the server
   in a `comfy run` write error is escaped too.
 - **What a ComfyUI server or file says costs a bounded amount to show, and a
-  server's file name cannot pass for another (blut-web GUI).** A `comfy run`
+  server's file name cannot reorder its text or hide a character (blut-web
+  GUI).** A `comfy run`
   refused with HTTP 400 wrote one line per node error, with no cap, and
   escaped the node's whole id again for each line before cutting it, in a
   step neither the timeout nor SIGTERM could interrupt: an answer of a few
@@ -1114,8 +1404,10 @@ release has had.
   spelling, emoji sequences such as the astronaut), the variation
   selectors, the Mongolian selectors and vowel separator, and the
   combining grapheme joiner. A plain name can still look like another
-  (letters of two scripts, or a joiner where it changes nothing); it cannot
-  fake its extension.
+  (letters of two scripts, or a joiner where it changes nothing); the
+  entries "A ComfyUI import or export renders through a budget" and "A
+  ComfyUI output name's ends are judged by what shows of them", at the top
+  of this section, narrow that.
 - **A ComfyUI server's answer costs `comfy run` and `object-info` its bytes,
   not a hundred times them (blut-web GUI).** The client parsed every answer
   of up to 64 MiB into a `serde_json::Value`, which for many small values
@@ -1145,7 +1437,9 @@ release has had.
   graph (conversion steps were placed once per region per route, buffers
   aliased by scanning every slot, fusion windows and feedback ports found by
   scanning every edge or step), so `max_region_states` did not bound the work
-  it charged for; each is now linear up to a logarithmic factor.
+  it charged for; each is now linear up to a logarithmic factor, and a
+  candidate is charged for the ports and edges it walks as well as its regions
+  (the entry on ports and contract labels above).
   `max_subgraph_entries` was reset for every node instance, and
   `decode_authorized_plan`'s `max_contract_entries` for every plan step: both
   are now spent across the whole compile or decode, and a lowering used by

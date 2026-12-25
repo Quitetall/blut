@@ -31,6 +31,7 @@ fn capability_matrix_holds_exactly() {
         (Action::Cancel, false, true, true, false),
         (Action::Retry, false, true, true, false),
         (Action::PlanEdit, false, true, true, false),
+        (Action::HostPresence, false, true, true, false),
         (Action::PlanPromote, false, false, true, false),
         (Action::PlanRollback, false, false, true, false),
         (Action::SecretSet, false, false, true, false),
@@ -145,4 +146,32 @@ fn plan_edit_is_an_operator_mutation_audited_by_its_own_name() {
     assert!(!enforce(Some(&viewer), Action::PlanEdit, &research, &audit, 7).allowed);
     let body = std::fs::read_to_string(&audit).unwrap();
     assert!(body.contains("\"action\":\"plan_edit\""), "{body}");
+}
+
+/// Taking the GPU from training, or giving it back (`blut-web`'s Computer
+/// page, docs/GUI.md): its own action on the audit record, `host_presence`,
+/// an operator mutation.
+#[test]
+fn host_presence_is_an_operator_mutation_audited_by_its_own_name() {
+    assert_eq!(
+        serde_json::to_string(&Action::HostPresence).unwrap(),
+        "\"host_presence\""
+    );
+    assert!(Action::HostPresence.is_mutation());
+    assert_eq!(Action::HostPresence.required_role(), Role::Operator);
+    let td = tempfile::tempdir().unwrap();
+    let audit = td.path().join("audit.jsonl");
+    let default = Tenant::default();
+    let viewer = prin("v", Role::Viewer, "default");
+    let operator = prin("o", Role::Operator, "default");
+    assert!(!enforce(Some(&viewer), Action::HostPresence, &default, &audit, 7).allowed);
+    assert!(!enforce(None, Action::HostPresence, &default, &audit, 8).allowed);
+    assert!(enforce(Some(&operator), Action::HostPresence, &default, &audit, 9).allowed);
+    let body = std::fs::read_to_string(&audit).unwrap();
+    assert_eq!(body.lines().count(), 3, "{body}");
+    assert!(
+        body.lines()
+            .all(|l| l.contains("\"action\":\"host_presence\"")),
+        "{body}"
+    );
 }

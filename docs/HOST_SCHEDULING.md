@@ -90,6 +90,17 @@ cpu = true
   and a `cpu=` above the machine's cores is not an error. Memory permits
   are unchanged: they are the job's own reserved budget (`--memory`, the
   tenant reservation), not the host's capacity.
+- **The launch-wide RAM gates follow the ram switch.** A launch whose class
+  does not gate ram is never held or refused for the box's free RAM
+  (`MemAvailable`) at that instant: its executor memory budget is the
+  tenant's share of the box (`MemTotal` less the 6 GiB floor), and only a
+  footprint larger than the box less the floor is refused. A class that
+  gates ram is held on `free_ram` within `--wait` (GENERAL_RUNNER.md section
+  13). Until 2026-12-24 every launch on the queue was gated on its free RAM:
+  the trace13 bake-off of 2026-12-20 had jobs p11 to p13 exit 1 ("effective
+  RAM ceiling 0.000 GiB (tenant 56.554 GiB, live 0.000 GiB)") because the
+  jobs started before them held the box (1.5 GiB free), and #309 then held
+  them instead, a limit the default does not set.
 - **Replaying a trace**: `blut queue simulate` replays a trace whose
   recorded `[queue]` table has no `admission` key with cpu and ram gated,
   which is what the host that recorded it did. `--config` replays under
@@ -194,7 +205,8 @@ the ledger's records.
 `$BLUT_SYSFS_ROOT`, `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE`,
 `$BLUT_LOGINCTL`, and PT-GAME's `$BLUT_BUSCTL`, `$BLUT_XPROP` and
 `$BLUT_PROC_ROOT` are honoured only by the read-only CLI entries (`queue
-rules`, `queue tick`, `host show`, `host presence show`) and in `cfg(test)`,
+rules`, `queue tick`, `host show`, `host presence show`, and `doctor`'s
+`presence.cpuset`) and in `cfg(test)`,
 never inside a launch or its in-process ticker. Nothing derived from a seam is
 written to the shared `readings.json`. A `loginctl` stand-in may name an
 absolute path as a session's `TTY`, which is read as it is, so a test sets a
@@ -1020,6 +1032,7 @@ classes = ["ci", "batch"]
 cpu = "10-40%"              # or "40%", or a number of CPUs (cpu = 4)
 ram = "6G"
 io = 50                     # IOWeight, 1 to 10000
+cpuset = "auto"             # PT-PIN: the efficiency cores (the default here), "off", or "16-31"
 gpu = false                 # admission: no GPU work while present (true: no cap)
 
 [presence.profiles.away]    # no caps: everything lifted while away
@@ -1032,6 +1045,7 @@ gpu = false                 # admission: no GPU work while present (true: no cap
 | `cpu = 4` | `CPUQuota=400%` |
 | `ram = "6G"` | `MemoryHigh=` seven eighths of it, then `MemoryMax=6G` |
 | `io = 50` | `IOWeight=50` |
+| `cpuset = "auto"`, `"16-31"`, `"off"` | `AllowedCPUs=` the efficiency cores, the list, or none (PT-PIN, below) |
 | `gpu = false`, `true`, `N` | none: an admission cap of 0, none, or N devices |
 
 **The floor is best effort.** cgroup v2 has no CPU floor. The floor `f` of
@@ -1046,7 +1060,9 @@ share what the slice gets.
 above 100%, a floor above the ceiling, a string without `%`, a number of CPUs
 of 0 or less, a `ram` that is not a size above 0, an `io` outside 1 to 10000,
 a `gpu` that is not a boolean or a count, `cpu` or `ram` in a per-class
-sub-cap (only `gpu` is per class), and a `slice` that is not a slice name.
+sub-cap (only `gpu` is per class), a `slice` that is not a slice name, and a
+`cpuset` that is not `"auto"`, `"off"` or a CPU list, names a CPU above 8191,
+or stands in a profile that caps nothing else.
 
 **The slice.** `[presence] slice` when set. Otherwise the capped classes'
 `[queue.slices]` targets must share a parent: one slice (`ci.slice` for both)
@@ -1123,9 +1139,10 @@ reconciles the live slices, not a state file:
    runtime control directory), the previous target first, it lifts each one
    no other ticking BLUT holds. A previous target it cannot clear keeps the
    tick from capping the new one until a later tick.
-1. It reads `systemctl --user show` of the slice (`CPUQuotaPerSecUSec`,
-   `CPUWeight`, `IOWeight`, `MemoryHigh`, `MemoryMax`, `MemoryCurrent`,
-   `DropInPaths`, `NeedDaemonReload`) and BLUT's drop-ins on it.
+1. It reads `systemctl --user show` of the slice (`AllowedCPUs`,
+   `CPUQuotaPerSecUSec`, `CPUWeight`, `IOWeight`, `MemoryHigh`, `MemoryMax`,
+   `MemoryCurrent`, `DropInPaths`, `NeedDaemonReload`) and BLUT's drop-ins on
+   it; a profile with a `cpuset` also reads the host's CPUs (PT-PIN).
 2. It writes the drop-in of each property the profile wants that is
    missing or different, and removes each BLUT drop-in the profile does not
    want. Raising or removing a `ram` cap changes `MemoryHigh` and
@@ -1178,8 +1195,8 @@ the CPU-pressure thaws (away, calm) leave it alone.
 admission state directory) reports the last tick: the profile and slice,
 `properties` (BLUT's drop-ins and their values), `pending_memory_max`,
 `memory_current`, `live` (the capped properties as `systemctl show` printed
-them), `foreign`, `others`, `reload_pending`, the errors, the time and
-`lease_until_unix_ms`. `presence_caps`
+them), `foreign`, `others`, `reload_pending`, `cpuset` (PT-PIN), the errors,
+the time and `lease_until_unix_ms`. `presence_caps`
 in `events.jsonl` when a drop-in was written or removed (`profile`, `slice`,
 `from`, `to`, `changes`, `pending_memory_max`). `presence_freeze` carries
 `resource` (`cpu` or `memory`). `blut queue tick --json` has a
@@ -1188,7 +1205,7 @@ in `events.jsonl` when a drop-in was written or removed (`profile`, `slice`,
 one removed, `daemon-reload`; on `--dry-run` what it would do, having read
 the slice and changed nothing), `set` (the writes of `changes`, the field
 0.4 named its `set-property` calls), `pending_memory_max`, `memory_current`,
-`live`, `foreign`, `others`, `reload_pending`, `errors`).
+`live`, `foreign`, `others`, `reload_pending`, `cpuset`, `errors`).
 
 **`blut host show`** prints a Participation section (and `--json` a
 `participation` object) while `[presence]` is configured, caps are applied,
@@ -1197,7 +1214,8 @@ force and its state and source, the slice, what the profile wants, what is
 applied and by which profile, what the slice showed (`in force`), a pending
 reload or `MemoryMax`, `foreign` drop-ins, `others` (each BLUT drop-in this
 state directory does not hold: another ticking BLUT's, or a leftover the
-next tick lifts) and the last errors. It reads files only.
+next tick lifts), the CPU pin (PT-PIN) and the last errors. It reads files
+only.
 
 **Tests.** tests/participation_caps.rs drives `blut queue tick` and `blut
 host show` with `$XDG_RUNTIME_DIR` in a temp dir and a `$BLUT_SYSTEMCTL`
@@ -1208,6 +1226,93 @@ and `show`. The unit tests in `broker::presence_caps` run `converge` and
 `tick_caps` against a fake manager over temp control directories. The
 user's systemd manager is never called.
 <!-- PT-CAP:end -->
+
+<!-- PT-PIN:begin -->
+### PT-PIN: off the desktop's cores while the owner is there
+
+Decided in docs/PARTICIPATION.md (P13, owner 2026-12-24): while the owner is
+present, BLUT's slice runs on the efficiency cores only, so builds and the
+like slow down instead of sharing the cores the desktop uses; away gives
+every core back. It is one more PT-CAP property, `AllowedCPUs=` (cgroup
+`cpuset.cpus`), on the same slice, as BLUT's drop-in
+`40-blut-participation-AllowedCPUs.conf`, so it has PT-CAP's whole life:
+written and lifted at the tick's one reload, removed when the profile in
+force does not want it (away, `[presence]` off, a profile without it), held
+under the lease, and lifted by any BLUT's tick when the BLUT that set it
+stopped ticking or its state is gone. Nothing outlives a reboot. A crash
+leaves the pin only until the next tick of any BLUT on the host.
+
+**Key.** `cpuset` in a profile:
+
+| Value | `AllowedCPUs=` |
+|---|---|
+| `"auto"` | the efficiency cores this host reports (below) |
+| `"16-31"`, `"0,2,16-31"` | that CPU list (kernel syntax; written back canonical) |
+| `"off"` | none: the slice runs on every CPU |
+
+The default is `"auto"` in every profile but `away` that caps the slice
+(`cpu`, `ram` or `io`), so the owner's decision holds without a new key;
+`away`'s default is no pin, and a profile that caps only `gpu` has none (it
+holds no slice). `cpuset` alone, in a profile that caps nothing else, is
+refused: the pin needs the slice the other caps name. CPUQuota is still a
+fraction of the machine's CPUs: `cpu = "40%"` of 32 is 12.8 CPUs, run on the
+16 efficiency cores.
+
+**The efficiency cores** are read each tick from the kernel, never assumed:
+`/sys/devices/cpu_atom/cpus` (the hybrid Intel PMU's E-cores, `16-31` on an
+i9-14900K), less the CPUs not in `/sys/devices/system/cpu/online`, provided
+`/sys/devices/cpu_core/cpus` lists the performance cores. Without
+`cpu_atom` (not a hybrid CPU), with no online E-core, or with no
+`cpu_core` (every CPU an E-core, nothing left for the desktop), `"auto"`
+pins nothing and says why. A CPU list is the fallback for such hosts (or for
+AMD parts with dense cores, which the kernel does not mark): it is written
+as given, and refused at the tick (no pin, a note) only when it names no
+online CPU.
+
+**Delegation.** systemd enforces `AllowedCPUs=` on a user slice only when
+the user manager has the cpuset controller: `cpuset` in
+`/sys/fs/cgroup/<manager>/cgroup.controllers`, where `<manager>` is the
+`user@<uid>.service` cgroup from `/proc/self/cgroup`. systemd's own
+`user@.service` delegates `pids memory cpu` only (systemd 262.3); some
+distributions add `cpuset` (this desktop's CachyOS ships
+`/usr/lib/systemd/system/user@.service.d/delegate.conf` with `Delegate=cpu
+cpuset io memory pids`, from `cachyos-settings`). Without it, the pin is not
+written (an existing one is lifted), the other caps are, and the tick
+reports it as a note, not an error: `participation.json` and `blut queue tick
+--json` carry `cpuset.controller = "not-delegated"` and the note, the tick
+logs it once at warn, `blut host show` warns (`participation.cpuset`), and
+`blut doctor` warns (`presence.cpuset`) with the fix:
+
+```sh
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' |
+  sudo tee /etc/systemd/system/user@.service.d/cpuset.conf
+sudo systemctl daemon-reload   # then log out and in again
+```
+
+When the files cannot be read (no `/proc/self/cgroup`, a process not under a
+user manager), whether it holds is unknown: the pin is written and the note
+says so.
+
+**Reported.** `participation.json` and the tick's `participation` object
+carry `cpuset`: `wanted` (`auto` or the list), `cpus` (the `AllowedCPUs=`
+written, absent when none), `controller` (`delegated`, `not-delegated`,
+`unknown`), and `note` (why there is no pin, or why it may not hold).
+`live.AllowedCPUs` is what the slice shows (systemd prints ranges apart by
+spaces: `16-23 28`); it is in force when it names the same CPUs. `blut host
+show` prints `cpuset   CPUs 16-31 (cpuset = "auto")`, or `no pin` and the
+note.
+
+**Tests.** The unit tests in `broker::presence_caps` read a fake `/sys`,
+`/proc/self/cgroup` and cgroup tree from temp dirs. tests/participation_caps.rs
+sets `$BLUT_SYSFS_ROOT`, `$BLUT_PROC_ROOT` and `$BLUT_CGROUP_ROOT` to an
+i9-14900K's files with and without `cpuset` delegated, and `AllowedCPUs` in
+the `systemctl` stand-in, which models the manager; its other tests, and
+tests/presence_triggers.rs, point `$BLUT_SYSFS_ROOT` at an empty `/sys`, so
+the default `"auto"` pins nothing whatever CPU runs them. The pin only reads
+the host's `/sys`, `/proc` and cgroup files; the user's slices are never
+touched.
+<!-- PT-PIN:end -->
 
 <!-- PT-GAME:begin -->
 ### PT-GAME: interactive triggers
@@ -2590,7 +2695,7 @@ that sets `HEAVY_CLASS=batch` is batch.
 |---|---|---|---|
 | `heavy-4tb` | 4 | `4tb-slot1..4` | every 4tb call |
 | `heavy-4tb-default` | 2 | none | 4tb calls with `HEAVY_SLOTS` unset or 2, so they stay at 2 while HPR (`HEAVY_SLOTS=4`) may use 4 (owner decision 2026-11-13) |
-| `heavy-wd` | 8 | `wd-slot1..8` | `HEAVY_POOL=wd` (priority-build) |
+| `heavy-wd` | 4 | `wd-slot1..4` | `HEAVY_POOL=wd` (priority-build) |
 | `heavy-oneoff` | 2 | `oneoff-slot1..2` | `oneoff` |
 
 The legacy files live in `${XDG_RUNTIME_DIR:-/tmp}/heavy`, the old script's
@@ -3075,3 +3180,136 @@ without `drain`, a malicious status file, and `--profile` naming a missing
 profile. `broker::preempt` unit-tests the plan, the exit rule and the status
 reader. Running it on a real GPU is the owner's.
 <!-- PT-REL:end -->
+
+<!-- PT-GPU-UI:begin -->
+### PT-GPU-UI: taking the GPU from the terminal and the tray
+
+Training holds the GPU while nobody is at the desk. When the owner sits down
+to play or work, they take the GPU, either at the job's next checkpoint (no
+work lost) or now (the work since its last checkpoint is lost): PT-REL's
+`next-checkpoint` and `now`. At night they
+give it back, or the override they set simply ends. Two clients do this:
+the cockpit (`blut tui`, key `U`) and a desktop tray icon (`blut-tray`). Both
+read `blut host presence show --json` and act only through `blut host
+presence set|clear`. They never signal a job, write a lease or read a store.
+That one path means a take from the tray, the cockpit or a shell is the same
+audited override.
+
+**What the clients read.** They read the `gpu_jobs` list of `presence show
+--json` (schema `blut.presence-show/v1` or `/v2`; PT-REL lists every key).
+Each entry gives the job,
+node, GPUs, class, `preemptible`, `drain`, its state (`running`, `draining`,
+`stopping`, `waiting_for_gpu`, `resuming`), the release asked for, its
+last checkpoint, `lose_if_now_secs` and `next_checkpoint_in_secs`. From this
+list a client works out who has the GPU:
+
+| State | When | Tray icon |
+|---|---|---|
+| draining | a job is `draining` or `stopping` | `appointment-soon` |
+| training | a job is `running` or `resuming` | `media-playback-start` |
+| yours | presence is `present` and no job holds the GPU | `input-gaming` |
+| away | presence is away or unknown, and no job holds the GPU | `weather-clear-night` |
+| off | no `[presence]` in the broker config | `dialog-information` |
+
+When the status cannot be read (the CLI is missing, fails, hangs past its
+20 s bound, or prints something that is not this schema), the icon is
+`dialog-warning` and the first error line is shown. The actions stay enabled,
+because a failed read is no reason to block a take. A blut that prints no
+`gpu_jobs` (one older than the handoff) is shown as such, and presence still
+works.
+
+**The actions.** Each action is one command line. Durations are 1 hour,
+3 hours, or until morning (08:00 local by default, `--morning HH:MM` on the
+tray). A duration is sent as whole minutes rounded up, at most `24h`.
+
+| Action | Command line |
+|---|---|
+| Use GPU at the next checkpoint | `blut host presence set present --for D --release next-checkpoint --reason "<client>: use the GPU at the next checkpoint" --json` |
+| Use GPU now | `blut host presence set present --for D --release now --reason "<client>: use the GPU now" --json` |
+| Give GPU back | `blut host presence set away --for D --reason "<client>: give the GPU back" --json` |
+| Back to automatic | `blut host presence clear --json` |
+
+"Give GPU back" is an `away` override with a duration, not `clear`. Under
+`clear`, live presence takes over again, and live presence says the owner is
+at the desk, so it would take the GPU straight back. The `away` override ends
+on its own, after which live presence and the triggers decide again. While
+it lasts it also outranks a trigger (`gamemode`), as every override does.
+"Back to automatic" drops any override at once; the tray offers it only
+while one is in force.
+
+**The cockpit.** `U` opens the GPU handoff view from every view, and `b` or
+Esc returns to the view it was opened from. The view shows who has the GPU
+and why, then a table with the columns JOB, NODE, GPU, STATE, RELEASE, LAST
+CHECKPOINT, NEXT, LOSE NOW and NOTE, then the actions with their keys:
+
+| Key | Action |
+|---|---|
+| `n` | use the GPU at the next checkpoint |
+| `t` | use the GPU now; a confirm states what is killed and how much work it loses (`y` confirms, any other key cancels) |
+| `g` | give the GPU back |
+| `a` | back to automatic |
+| `d` | duration: 1 hour, 3 hours, until morning (08:00) |
+| `r` | read the status again |
+
+The keys and the legend come from the keymap (`crates/blut-tui/src/keymap.rs`).
+The status bar shows who has the GPU on every view, after the profile and
+its trigger: `GPU: training (next checkpoint ~6 min)`, `GPU: draining (yours
+at the checkpoint, ~4 min)`, `GPU: yours until 23:00`, or `GPU: ? (U shows
+why)`. It is read every 10 s, and every 3 s while the view is open. Reads and
+actions run off the UI thread. The CLI is `$BLUT_CLI`, else the binary
+running the cockpit when that is a cookbook binary (`lqt tui`), else `blut`.
+
+**The tray.** `crates/blut-tray` is a sidecar in its own workspace. It
+depends on nothing in the engine: it runs the CLI and parses the JSON. It is
+a StatusNotifierItem (KDE Plasma, also on Wayland, and any desktop with an
+SNI host) built on `ksni`, which speaks D-Bus through pure-Rust `zbus` and
+needs no GTK or system libraries. Its menu:
+
+```
+GPU: training (next checkpoint ~6 min)
+presence away (live) · profile away
+last: done: blut tray: use the GPU at the next checkpoint
+----
+Use GPU at next checkpoint (~6 min) >  for 1 hour / for 3 hours / until morning (08:00)
+Use GPU now (lose ~12 min)          >  for 1 hour / for 3 hours / until morning (08:00)
+Give GPU back                       >  for 1 hour / for 3 hours / until morning (08:00)
+Back to automatic
+----
+Open BLUT
+Refresh
+Quit tray
+```
+
+The `last:` line appears only after an action. The tooltip lists each job
+with its checkpoint age. "Open BLUT" runs `blut-web open` when `blut-web` is
+on PATH. Otherwise it opens `blut tui` in a terminal: `$TERMINAL`, else the
+first of konsole, gnome-terminal, kgx, kitty, alacritty, foot and xterm.
+
+Build it, then run it once without a desktop to see what it would show:
+
+```sh
+cargo build --release --locked --manifest-path crates/blut-tray/Cargo.toml
+crates/blut-tray/target/release/blut-tray --once            # blut on PATH
+crates/blut-tray/target/release/blut-tray --once --cli lqt  # a cookbook binary
+```
+
+`blut-tray` with no options shows the icon and reads the status every 5 s
+(`--interval`, 2 to 300). To start it at login, copy
+`contrib/desktop/blut-tray.desktop` to `~/.config/autostart/`. Nothing
+installs it for you.
+
+**Tests.** Both clients are tested against the same fixtures,
+`tests/fixtures/gpu_handoff/*.json`, which cover each state, presence off,
+an older blut, two jobs, and a hostile file with escapes, bidi marks, wrong
+types and huge numbers. `crates/blut-tui/src/gpu_tests.rs` draws every state
+against golden frames (`crates/blut-tui/tests/goldens/gpu/`,
+`BLUT_UPDATE_TUI_GOLDENS=1` rewrites them). It also checks the command line
+each key runs, the confirm and its loss, the status bar segment, that the
+legend comes from the keymap, and that the runner is bounded. The tray's
+tests (`crates/blut-tray/tests/`) check the state, icon and menu of every
+fixture against goldens (`BLUT_UPDATE_TRAY_GOLDENS=1`) and the command line
+of every menu entry. They click the `ksni` menu without D-Bus, behind the
+`Surface` trait, and run the runner against stub programs that hang, flood,
+fail, print binary output or leave a grandchild holding stdout. No test runs
+`blut` or touches a session bus.
+<!-- PT-GPU-UI:end -->

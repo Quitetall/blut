@@ -29,7 +29,7 @@ slots = 2
 
 # The system disk (priority-build).
 [pools.heavy-wd]
-slots = 8
+slots = 4
 legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
 legacy_prefix = "wd-slot"
 

@@ -19,8 +19,9 @@ adverts (P9), key rotation (P11) and GPU release modes (P12, PT-REL,
 decided 2026-12-23) landed after it, unreleased. The release
 went out without the recorded proof. The `present`, `away` and `trace13` runs
 recorded on 2026-12-20 failed (docs/DISTRIBUTED_VALIDATION.md); their reruns,
-after the owner decides the `present` profile's policy, and the two-machine
-run are still owed.
+after the owner decides the `present` profile's policy (its CPUs decided
+2026-12-24, P13, PT-PIN, unreleased; fitting work to its memory cap still
+open), and the two-machine run are still owed.
 
 ## 1. The owner's goal
 
@@ -433,6 +434,26 @@ lower the old key on each of them before the new one could rebind.
   command's checkpoint status file) are in `blut host presence show --json`,
   for the console and the desktop app.
 
+**P13. While the owner is there, BLUT keeps off the desktop's cores.**
+(decided 2026-12-24)
+- The owner's words: "The point is that when you're there, builds and
+  whatnot should slow down because it's not afk where you can use 100%
+  system resources." Of the options put to them, they chose "Keep off
+  desktop cores" (this decision) and "Fit to memory cap" (admission against
+  the `ram` cap; its design is still under discussion and not decided here).
+- A profile that caps BLUT's slice (`present`, and a named profile such as
+  `game`) also pins it to the host's efficiency cores (`AllowedCPUs=`), read
+  from the kernel each tick, never hard-coded. `away` lifts the pin with the
+  other caps, so BLUT gets every core back.
+- `cpuset` in the profile sets it: `"auto"` (the default of such a profile),
+  a CPU list for a host the kernel marks no efficiency cores on, or `"off"`.
+- A host with no efficiency cores, or whose user manager lacks the cpuset
+  controller (so `AllowedCPUs=` would not be enforced), gets no pin, and BLUT
+  says so in `blut host show`, `blut doctor` and the tick's report, instead of
+  pinning in vain. The other caps apply either way.
+- The pin is a PT-CAP property: the same drop-in, lease, lift on away and
+  lift after a crash (docs/HOST_SCHEDULING.md PT-PIN).
+
 ## 4. Work packages
 
 | Package | What | Depends on | Release |
@@ -447,6 +468,7 @@ lower the old key on each of them before the new one could rebind.
 | PT-GPU | GPU release by checkpoint-and-exit (P7): a preemptible declaration, the signal, the requeue and the resume. Running it on a real GPU needs the owner's go. | PT-CAP | 0.5 |
 | PT-PROOF2 | Two-machine evidence: CI spread across the desktop and a second machine, each under its own profile, against the same CI on one machine. | PT-PLACE | 0.5 |
 | PT-REL | GPU release modes (P12): `release` on `[presence]`, profiles and triggers, `drain_max_secs`, the `drain = true` node declaration with `BLUT_DRAIN_FILE` and `BLUT_CHECKPOINT_STATUS` (CONTRACT.md §13), library stages (`Stage::drains`, `StageContext::handoff` and `release`, `StageRelease`, `StageError::Preempted`), exit 75 as preempted, the run ledger outcome `preempted`, escalation and drain cancellation by the presence tick, SIGKILL for `now`, `gpu_jobs` in `blut host presence show --json`, and `blut host presence set --profile --release`. | PT-GPU | 0.5 |
+| PT-PIN | Off the desktop's cores while present (P13): `cpuset` in a profile (`"auto"`, a CPU list or `"off"`; `"auto"` by default where the slice is capped) as `AllowedCPUs=` on BLUT's slice, the efficiency cores from `/sys/devices/cpu_atom/cpus`, the cpuset delegation check (`participation.cpuset` in `blut host show`, `presence.cpuset` in `blut doctor`), and the bake-off's `away` arm failing on a pin left in force. | PT-CAP | unreleased |
 | PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys that no statement rewrites, refused keys in `cluster status` and `doctor` (a command offered only for a registered key's hand-over that the node's key signed), `blut p2p peers rotate --fingerprint` by hand, and `p2p::peer_text` for every string a peer supplies. | PT-JOIN | 0.5 |
 
 PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF

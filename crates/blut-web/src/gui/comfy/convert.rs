@@ -34,10 +34,15 @@
 //! have without writing them. A primitive's value fed to thousands of inputs
 //! is refused at the limit, never copied thousands of times first. A prompt
 //! is measured before its nodes are checked, so one over the limit makes no
-//! message per node. A name from the file (a node's class or id, an input's
-//! name) is quoted, escaped and cut to [`NAME_BYTES`] of escaped text in a
-//! message, so messages do not copy it once per problem, and a character
-//! that escapes long (`\u{e0001}`) cannot make the cut text grow.
+//! message per node. The text an answer carries (an import's canonical
+//! text, an export's pretty prompt) is rendered through a byte budget of
+//! [`MAX_FILE_BYTES`], a file the editor can save, and refused past it:
+//! indentation grows with nesting, so a prompt under the limit as compact
+//! JSON can be a hundred times it as pretty text. A name from the file (a
+//! node's class or id, an input's name) is quoted, escaped and cut to
+//! [`NAME_BYTES`] of escaped text in a message, so messages do not copy it
+//! once per problem, and a character that escapes long (`\u{e0001}`)
+//! cannot make the cut text grow.
 //! And a refusal, or a list of warnings, keeps its first [`MAX_DIAGNOSTICS`]
 //! and counts the rest ([`Diagnostics`]): a file of many small faults (a
 //! node with a hundred thousand bad inputs) makes a bounded list.
@@ -59,8 +64,8 @@ use serde_json::{Map, Value};
 
 use super::client::ServerUrl;
 use crate::gui::types::{
-    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, FileKind, Imported, Severity,
-    canonical_text, sniff_value,
+    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, FileKind, Imported,
+    MAX_FILE_BYTES, Severity, canonical_text_within, pretty_within, sniff_value,
 };
 
 /// The largest prompt, as compact JSON, that an import accepts. The prompt
@@ -223,27 +228,147 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// Whether `name` is a plain base name: not empty, at most 255 bytes, not
-/// `.` or `..`, not starting with `-` (a file name read as an option), and
-/// free of `/`, `\` and every [refused character](is_refused_in_a_name),
-/// such as a text-direction override that makes `invoice\u{202e}fdp.exe`
-/// look like `invoiceexe.pdf`. Node ids name output folders and the server
-/// names output files, so both must be plain names.
+/// Whether `name` is a plain base name, one that names a single file here
+/// and on Windows alike: at most 255 bytes, free of `/`, `\` and every
+/// [refused character](is_refused_in_a_name), such as a text-direction
+/// override that makes `invoice\u{202e}fdp.exe` look like `invoiceexe.pdf`,
+/// not starting with one of the [invisible characters a name
+/// keeps](is_kept_invisible) (a joiner or selector there joins or selects
+/// nothing), and with rules for its ends, held by what shows of it (its
+/// [`look_alike_key`], the name without those invisible characters, with
+/// each [blank](is_blank) as a space), so an invisible character cannot hide
+/// an end: what shows is not empty, does not start with `-` (a file name
+/// read as an option), does not start or end with a blank (`a.png ` and
+/// `a.png \u{fe0f}` would sit beside `a.png` looking the same), does not end
+/// with `.` (which also refuses `.` and `..`; Windows drops a trailing dot,
+/// so `x.exe.` would be written as `x.exe`), and is not a name Windows reads
+/// as a device (`NUL`, `con.txt`, `COM1`). On Windows a plain name has no
+/// `:` either: there `C:x` is a path on drive C, outside any folder it is
+/// joined to, and `a.png:x` a hidden stream of `a.png`. Elsewhere a `:` is
+/// plain, and ComfyUI names the nodes inside a group node with one (`12:3`).
+/// Node ids name output folders and the server names output files, so both
+/// must be plain names.
 ///
-/// A plain name can still look like another: letters of two scripts can
-/// look the same, and so can a name with a joiner or a variation selector
-/// where it changes nothing. What it cannot do is reorder its own text, as
-/// an override does to fake an extension, or hold a character that only
-/// hides.
+/// A plain name can still look like another name. Letters and punctuation of
+/// other scripts can look like Latin ones (a Cyrillic `\u{435}` for `e`, the
+/// one-dot leader `\u{2024}` for `.`, so `invoice\u{2024}pdf` seems to end in
+/// `.pdf` and has no extension at all), an accented letter can be written
+/// composed or decomposed, and a joiner or a variation selector can sit
+/// inside a name where it changes nothing. What a plain name cannot do is
+/// reorder its own text, as an override does, hold a character that only
+/// hides, or show a blank at either end. And two outputs of one node cannot
+/// differ only in the joiners and selectors or in which blank they use:
+/// `comfy run` compares their [`look_alike_key`]s.
 pub fn is_plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && name != "."
-        && name != ".."
-        && !name.starts_with('-')
-        && !name
+    is_plain_name_on(name, cfg!(windows))
+}
+
+/// [`is_plain_name`] as it is on Windows (`windows`) or elsewhere, so each
+/// can be tested on the other.
+fn is_plain_name_on(name: &str, windows: bool) -> bool {
+    if name.len() > 255
+        || name.starts_with(is_kept_invisible)
+        || name
             .chars()
-            .any(|c| c == '/' || c == '\\' || is_refused_in_a_name(c))
+            .any(|c| c == '/' || c == '\\' || (windows && c == ':') || is_refused_in_a_name(c))
+    {
+        return false;
+    }
+    // The rules for the ends, held by what shows, hold for the name too:
+    // what shows keeps every character of it but the invisible ones it
+    // keeps, and maps a blank only to a space.
+    let shown = look_alike_key(name);
+    !shown.is_empty()
+        && !shown.starts_with(['-', ' '])
+        && !shown.ends_with([' ', '.'])
+        && !is_device_name(&shown)
+}
+
+/// Whether `c` draws as blank space: whitespace (`char::is_whitespace`, from
+/// the space and the no-break space to the ideographic space), the Braille
+/// blank (U+2800) and the musical null notehead (U+1D159). The last two are
+/// neither whitespace nor default-ignorable, so no other rule here takes
+/// them; text needs them (Braille's word space, music), so a [plain
+/// name](is_plain_name) keeps them inside it, like a space, and refuses them
+/// at either end.
+pub fn is_blank(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{2800}' | '\u{1D159}')
+}
+
+/// Whether Windows reads `name` as a device, not a file: `CON`, `PRN`,
+/// `AUX`, `NUL`, `COM0` to `COM9` and `LPT0` to `LPT9` (and `COM` or `LPT`
+/// with a superscript 1, 2 or 3), `CONIN$` and `CONOUT$`, in any case, with
+/// spaces after it or not, and alone or before a `.` or `:` (`nul.txt`,
+/// `CON.tar.gz`). A file written under such a name goes to the device (`CON`
+/// is the console). They are refused on every system: ComfyUI never makes
+/// one (its outputs end in a counter and an extension), and a folder of
+/// outputs can be copied anywhere.
+fn is_device_name(name: &str) -> bool {
+    let stem = name
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ');
+    let numbered = |device: &str| {
+        // `get` is `None` unless 3 is a character boundary, so the slice
+        // after it is one too.
+        stem.get(..3)
+            .is_some_and(|head| head.eq_ignore_ascii_case(device))
+            && matches!(
+                &stem[3..],
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+    };
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        || numbered("COM")
+        || numbered("LPT")
+}
+
+/// Whether `c` is one of the invisible characters a [plain
+/// name](is_plain_name) keeps because ordinary text needs them: the
+/// zero-width non-joiner and joiner (U+200C, U+200D), the variation
+/// selectors (U+FE00–U+FE0F, U+E0100–U+E01EF), the Mongolian free variation
+/// selectors and vowel separator (U+180B–U+180F) and the combining grapheme
+/// joiner (U+034F). Every other default-ignorable character is
+/// [refused](is_refused_in_a_name).
+pub fn is_kept_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{034F}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// `name` as a reader sees it, near enough to tell two names apart: without
+/// the [invisible characters it keeps](is_kept_invisible), and with each
+/// [blank](is_blank) as a space. Two plain names with one key differ only
+/// where nothing shows (`a.png` and `a\u{fe0f}.png`) or in which blank they
+/// use (`a b.png`, `a\u{a0}b.png` and `a\u{2800}b.png`), so `comfy run`
+/// refuses two outputs of one node with one key, and [`is_plain_name`]
+/// holds the rules for a name's ends by it. It is not Unicode's confusable
+/// skeleton (UTS #39): letters of two scripts that look alike, and an accent
+/// composed and decomposed, give two keys.
+pub fn look_alike_key(name: &str) -> String {
+    name.chars()
+        .filter(|&c| !is_kept_invisible(c))
+        .map(|c| if is_blank(c) { ' ' } else { c })
+        .collect()
 }
 
 /// Whether `c` is refused in a [plain name](is_plain_name):
@@ -261,15 +386,14 @@ pub fn is_plain_name(name: &str) -> bool {
 ///
 /// Every [unsafe character](super::cli::is_unsafe) is refused but two, the
 /// zero-width non-joiner and joiner. They and the other default-ignorable
-/// joiners and selectors that ordinary text needs are allowed: the
-/// zero-width non-joiner and joiner (U+200C, U+200D: Persian and Indic
-/// spelling, emoji sequences such as the astronaut U+1F469 U+200D U+1F680),
-/// the variation selectors (U+FE00–U+FE0F and U+E0100–U+E01EF: emoji and
-/// ideographic variants), the Mongolian free variation selectors and vowel
-/// separator (U+180B–U+180F) and the combining grapheme joiner (U+034F).
-/// ComfyUI names an output after the prefix a person typed, so such a name
-/// is a person's text; where it is printed here it is escaped like all text
-/// from the server.
+/// joiners and selectors that ordinary text needs are allowed
+/// ([`is_kept_invisible`]): the zero-width non-joiner and joiner (Persian and
+/// Indic spelling, emoji sequences such as the astronaut U+1F469 U+200D
+/// U+1F680), the variation selectors (emoji and ideographic variants), the
+/// Mongolian free variation selectors and vowel separator and the combining
+/// grapheme joiner. ComfyUI names an output after the prefix a person typed,
+/// so such a name is a person's text; where it is printed here it is escaped
+/// like all text from the server.
 pub fn is_refused_in_a_name(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -367,7 +491,16 @@ pub fn import(
         condition_gates: Vec::new(),
         version: PLAN_SPEC_VERSION,
     };
-    let text = canonical_text(&spec);
+    // Rendered through a budget: the prompt is at most `MAX_PROMPT_BYTES` as
+    // compact JSON, but indentation grows with nesting, and 120 KiB of nested
+    // arrays is some 15 MB of pretty text. A text over the limit of a file
+    // could not be saved, so it is refused, never rendered whole.
+    let text = canonical_text_within(&spec, MAX_FILE_BYTES).map_err(|_| {
+        Diagnostic::error(format!(
+            "the plan's canonical text is over the {MAX_FILE_BYTES}-byte limit of a file, so it \
+             could not be saved: the prompt nests too deep"
+        ))
+    })?;
     Ok(Imported {
         source_format,
         spec,
@@ -495,25 +628,33 @@ pub fn export(spec: &PlanSpec) -> Result<Exported, Diagnostics> {
     let mut errors = Diagnostics::errors();
 
     // The plan: any field beyond one node is something ComfyUI cannot hold.
-    // Read from the serialized plan, so a field added to PlanSpec later is
-    // refused by name too and never dropped.
-    let plan = serde_json::to_value(spec).expect("a PlanSpec serializes");
-    for (field, value) in plan.as_object().into_iter().flatten() {
-        match field.as_str() {
-            "name" | "nodes" | "version" => {}
-            _ if value.is_null() || value.as_array().is_some_and(Vec::is_empty) => {}
-            _ => {
-                let count = value.as_array().map_or(1, Vec::len);
-                errors.push(
-                    Diagnostic::error(format!(
-                        "`{field}` is not empty ({count}); a single ComfyUI prompt has none"
-                    ))
-                    .at_field(field.clone()),
-                );
-            }
+    // Every field is named, with no `..`, so a field added to PlanSpec later
+    // does not compile here until it is refused by name too: none is dropped.
+    // Read from the typed plan: a `Value` copy of it would be many times the
+    // body that sent it, which may be a file and more.
+    let PlanSpec {
+        name: _,
+        nodes,
+        edges,
+        expansions,
+        condition_gates,
+        version: _,
+    } = spec;
+    for (field, count) in [
+        ("edges", edges.len()),
+        ("expansions", expansions.len()),
+        ("condition_gates", condition_gates.len()),
+    ] {
+        if count > 0 {
+            errors.push(
+                Diagnostic::error(format!(
+                    "`{field}` is not empty ({count}); a single ComfyUI prompt has none"
+                ))
+                .at_field(field),
+            );
         }
     }
-    match spec.nodes.len() {
+    match nodes.len() {
         1 => {}
         0 => errors.push(
             Diagnostic::error(format!(
@@ -531,35 +672,53 @@ pub fn export(spec: &PlanSpec) -> Result<Exported, Diagnostics> {
     }
 
     let mut prompt = None;
-    for (i, node) in spec.nodes.iter().enumerate() {
+    for (i, node) in nodes.iter().enumerate() {
         let at = i as u64;
-        if node.stage != COMFY_STAGE {
+        // The knobs, named the same way: every field beyond the stage and its
+        // arguments is a knob, refused when it is set.
+        let SpecNode {
+            stage,
+            args,
+            retry,
+            timeout,
+            priority,
+            pure,
+            needs,
+            launch,
+            cache,
+        } = node;
+        if stage != COMFY_STAGE {
             errors.push(
                 Diagnostic::error(format!(
                     "node {i} is stage {}, not {COMFY_STAGE}; ComfyUI cannot run it",
-                    quoted(&node.stage)
+                    quoted(stage)
                 ))
                 .at_node(at)
                 .at_field("stage"),
             );
             continue;
         }
-        // The knobs, read the same way: every serialized field beyond the
-        // stage and its arguments is a knob that is set.
-        let fields = serde_json::to_value(node).expect("a node serializes");
-        for field in fields.as_object().into_iter().flat_map(|o| o.keys()) {
-            if field != "stage" && field != "args" {
+        for (field, set) in [
+            ("retry", retry.is_some()),
+            ("timeout", timeout.is_some()),
+            ("priority", priority.is_some()),
+            ("pure", *pure),
+            ("needs", needs.is_some()),
+            ("launch", launch.is_some()),
+            ("cache", cache.is_some()),
+        ] {
+            if set {
                 errors.push(
                     Diagnostic::error(format!(
                         "node {i} sets `{field}`, which ComfyUI has no equivalent for; remove \
                          it to export (nothing is dropped silently)"
                     ))
                     .at_node(at)
-                    .at_field(field.clone()),
+                    .at_field(field),
                 );
             }
         }
-        if let Some(found) = prompt_arg(&node.args, at, &mut errors) {
+        if let Some(found) = prompt_arg(args, at, &mut errors) {
             // Measured before it is checked, as on import: a prompt over the
             // limit could not run (it travels as one argument), and checking
             // it would make a message per bad node and input.
@@ -568,16 +727,32 @@ pub fn export(spec: &PlanSpec) -> Result<Exported, Diagnostics> {
                 errors.push(too_big(Some(size)).at_node(at).at_field("args.prompt"));
             } else {
                 check_prompt(found, &mut |problem| errors.push(problem.in_plan(at)));
-                prompt = Some(found.clone());
+                prompt = Some((at, found));
             }
         }
     }
     match prompt {
-        Some(prompt) if errors.is_empty() => {
-            let mut text =
-                serde_json::to_string_pretty(&prompt).expect("a JSON value serializes to JSON");
-            text.push('\n');
-            Ok(Exported { prompt, text })
+        Some((at, prompt)) if errors.is_empty() => {
+            // Rendered through a budget, as on import: indentation grows with
+            // nesting, so a prompt under `MAX_PROMPT_BYTES` can be a hundred
+            // times that as pretty text. The text, its newline included, is at
+            // most a file the editor can save.
+            match pretty_within(prompt, MAX_FILE_BYTES - 1) {
+                Ok(mut text) => {
+                    text.push('\n');
+                    Ok(Exported {
+                        prompt: prompt.clone(),
+                        text,
+                    })
+                }
+                Err(_) => Err(Diagnostic::error(format!(
+                    "the prompt as pretty JSON is over the {MAX_FILE_BYTES}-byte limit of a \
+                     file, so it could not be saved: it nests too deep"
+                ))
+                .at_node(at)
+                .at_field("args.prompt")
+                .into()),
+            }
         }
         _ => Err(errors),
     }
@@ -716,9 +891,11 @@ fn check_prompt<'a>(prompt: &'a Value, report: &mut dyn FnMut(Problem<'a>)) {
             report(problem(
                 Some(id),
                 None,
-                "the node id is not a plain name (no `/`, `\\`, `..`, leading `-`, control \
-                 character, text-direction character or invisible character): it names the \
-                 folder the node's outputs are fetched into"
+                "the node id is not a plain name (no `/`, `\\`, `..`, leading `-`, blank at \
+                 either end, trailing `.`, Windows device name, `:` on Windows, control \
+                 character, text-direction character or invisible character, and no joiner or \
+                 selector first or hiding an end): it names the folder the node's outputs are \
+                 fetched into"
                     .to_string(),
             ));
         }
@@ -1691,7 +1868,6 @@ mod tests {
     fn plain_names() {
         for good in [
             "9",
-            "12:3",
             "ComfyUI_00001_.png",
             ".hidden",
             "a b.png",
@@ -1709,6 +1885,26 @@ mod tests {
             "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}.png",
             "\u{915}\u{94d}\u{200d}\u{937}.png",
             "\u{182c}\u{1820}\u{1837}\u{180e}\u{1820}.png",
+            // A space of any kind inside a name, as a person may type one
+            // (the ideographic space between Japanese words), and the other
+            // blanks: Braille's word space, the musical null notehead.
+            "a\u{a0}b.png",
+            "\u{732b}\u{3000}\u{753b}\u{50cf}_00001_.png",
+            "\u{281e}\u{2800}\u{2811}.png",
+            "a\u{1d159}b.png",
+            // A selector or a joiner after what it selects or joins, at the
+            // end of a name too (an emoji with no extension), or after a
+            // space inside one.
+            "\u{2764}\u{fe0f}",
+            "a.png\u{fe0f}",
+            "a \u{fe0f}b.png",
+            // Close to a device name, and not one.
+            "CONSOLE.png",
+            "COM10.png",
+            "con_00001_.png",
+            "NULL",
+            "lpt.png",
+            "x.y.png",
         ] {
             assert!(is_plain_name(good), "{good}");
         }
@@ -1753,10 +1949,169 @@ mod tests {
             "a\u{17b4}.png",
             "a\u{1bca0}.png",
             "a\u{1d173}.png",
+            // A space at either end: next to `a.png`, each looks the same.
+            "a.png ",
+            " a.png",
+            "a.png\u{a0}",
+            "\u{3000}a.png",
+            "a.png\u{2003}",
+            // And so does a space with an invisible character a name keeps
+            // between it and the end, and a blank that is not whitespace
+            // (the Braille blank, the musical null notehead) at an end.
+            "a.png \u{fe0f}",
+            "a.png\u{a0}\u{200d}",
+            "a.png \u{34f}",
+            "a.png\u{3000}\u{e01ef}\u{180b}",
+            "\u{200c} a.png",
+            "\u{fe0f}\u{3000}a.png",
+            "a.png\u{2800}",
+            "\u{2800}a.png",
+            "a.png\u{1d159}",
+            // An invisible character a name keeps, first: it joins or
+            // selects nothing, and `\u{200d}.png` shows as `.png`. A name of
+            // nothing else shows as nothing.
+            "\u{fe0f}",
+            "\u{200d}\u{200c}",
+            "\u{200d}.png",
+            "\u{34f}-rf",
+            // A trailing dot or a device that an invisible character hides.
+            "x.exe.\u{fe0f}",
+            "NUL\u{200d}",
+            // A trailing dot, which Windows drops: `x.exe.` is written as
+            // `x.exe`.
+            "x.exe.",
+            "a.",
+            // Devices on Windows, in any case, alone or before a `.` or `:`.
+            "NUL",
+            "nul",
+            "Nul.txt",
+            "CON.tar.gz",
+            "con .txt",
+            "AUX",
+            "PRN.png",
+            "COM0",
+            "com9.png",
+            "LPT1",
+            "lpt\u{b9}",
+            "COM\u{b3}.png",
+            "CONIN$",
+            "conout$.txt",
+            "NUL:x",
         ] {
             assert!(!is_plain_name(bad), "{bad:?}");
+            assert!(!is_plain_name_on(bad, true), "{bad:?}");
+            assert!(!is_plain_name_on(bad, false), "{bad:?}");
         }
         assert!(!is_plain_name(&"x".repeat(256)));
+    }
+
+    /// On Windows a `:` makes a name more than a name: `C:x` is a path on
+    /// drive C, which `Path::join` puts in place of the folder it joins, and
+    /// `a.png:x` a hidden stream of `a.png`. Elsewhere it is plain, and
+    /// ComfyUI names a group node's inner nodes with one.
+    #[test]
+    fn a_colon_is_refused_on_windows_only() {
+        for name in ["C:evil.exe", "C:", "a.png:ads", "12:3", "x::$DATA"] {
+            assert!(!is_plain_name_on(name, true), "{name}");
+            assert!(is_plain_name_on(name, false), "{name}");
+        }
+        assert_eq!(is_plain_name("12:3"), !cfg!(windows));
+    }
+
+    /// The look-alike key drops what a plain name keeps but nothing shows,
+    /// and reads every space as one; it tells apart what does show, and is
+    /// no confusable skeleton: a Cyrillic `е` is not an `e`.
+    #[test]
+    fn names_that_differ_only_where_nothing_shows_have_one_key() {
+        for (a, b) in [
+            ("a.png", "a\u{fe0f}.png"),
+            ("a.png", "a\u{200d}\u{200c}.png"),
+            ("a.png", "a\u{34f}.png"),
+            ("a.png", "a\u{180b}.png"),
+            ("a.png", "a.png\u{e01ef}"),
+            ("a b.png", "a\u{a0}b.png"),
+            ("a b.png", "a\u{3000}b.png"),
+            ("a b.png", "a\u{2800}b.png"),
+            ("a b.png", "a\u{1d159}b.png"),
+            ("a b.png", "a \u{fe0f}b.png"),
+        ] {
+            assert_eq!(look_alike_key(a), look_alike_key(b), "{a:?} {b:?}");
+        }
+        for (a, b) in [
+            ("a.png", "b.png"),
+            ("ab.png", "a b.png"),
+            ("A.png", "a.png"),
+            ("e.png", "\u{435}.png"),
+        ] {
+            assert_ne!(look_alike_key(a), look_alike_key(b), "{a:?} {b:?}");
+        }
+        // What the key drops is exactly what a plain name keeps of the
+        // invisible characters.
+        for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            if is_kept_invisible(c) {
+                assert!(!is_refused_in_a_name(c), "U+{:04X}", u32::from(c));
+            }
+        }
+        for c in [
+            '\u{34f}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_kept_invisible(c), "U+{:04X}", u32::from(c));
+        }
+    }
+
+    /// No invisible character a name keeps can hide a blank, a dot or a
+    /// device at either end of a name, stand first, or make up a name: each
+    /// of these looks like `a.png`, `.png`, `x.exe.` or nothing. Every kept
+    /// invisible character is tried with every blank a name may hold.
+    #[test]
+    fn an_invisible_character_cannot_hide_an_end() {
+        let all = || (0..=0x10_FFFF).filter_map(char::from_u32);
+        let kept: Vec<char> = all().filter(|&c| is_kept_invisible(c)).collect();
+        let blanks: Vec<char> = all()
+            .filter(|&c| is_blank(c) && !is_refused_in_a_name(c))
+            .collect();
+        assert!(kept.len() > 250 && blanks.len() > 15, "{kept:?} {blanks:?}");
+        for &k in &kept {
+            for name in [
+                format!("{k}"),
+                format!("{k}{k}"),
+                format!("{k}.png"),
+                format!("{k}a.png"),
+                format!("x.exe.{k}"),
+                format!("NUL{k}"),
+                format!("CON{k}.txt"),
+            ] {
+                assert!(!is_plain_name(&name), "{name:?}");
+            }
+            for &b in &blanks {
+                for name in [
+                    format!("a.png{b}{k}"),
+                    format!("a.png{b}{k}{k}"),
+                    format!("{b}{k}a.png"),
+                    format!("{k}{b}a.png"),
+                ] {
+                    assert!(!is_plain_name(&name), "{name:?}");
+                }
+                // Inside a name, either is plain, and the key reads the
+                // pair as one space.
+                let inside = format!("a{b}{k}b.png");
+                assert!(is_plain_name(&inside), "{inside:?}");
+                assert_eq!(look_alike_key(&inside), "a b.png", "{inside:?}");
+            }
+        }
+        for &b in &blanks {
+            for name in [format!("a.png{b}"), format!("{b}a.png")] {
+                assert!(!is_plain_name(&name), "{name:?}");
+            }
+        }
     }
 
     /// A plain name refuses every character a terminal is not shown raw

@@ -1,0 +1,26 @@
+icon: media-playback-start
+title: GPU: training (next checkpoint ~6 min)
+tooltip: presence away (live) · profile away
+tooltip: no session: nobody is logged in
+tooltip: 20261223-180000-000000001 node 0 on 1 GPU: running, checkpoint ~12 min ago
+menu:
+  GPU: training (next checkpoint ~6 min)
+  presence away (live) · profile away
+  ----
+  [x] Use GPU at next checkpoint (~6 min) >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Use GPU now (lose ~12 min) >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Give GPU back >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [ ] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray

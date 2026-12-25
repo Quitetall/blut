@@ -49,6 +49,7 @@ use blut_types::cloud::{
 
 mod exp;
 pub mod gui;
+pub mod host;
 mod pages;
 pub mod program;
 mod queue;
@@ -1487,7 +1488,7 @@ pub(crate) async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
 /// name given, as in 0.4 (no GUI: its routes say it is off; see
 /// [`build_app`]).
 pub fn build_router(state: AppState) -> Router {
-    routes::app(state, Bridge::default(), None)
+    routes::app(state, Bridge::default(), None, None)
 }
 
 /// The whole server: [`build_router`]'s read side and exec bridge, plus the
@@ -1496,15 +1497,28 @@ pub fn build_router(state: AppState) -> Router {
 /// the GUI's CLI through the GUI's launcher, as the GUI's runs do. Every
 /// route is `routes::ROUTES`'s.
 pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
+    build_app_with(state, gui, None)
+}
+
+/// [`build_app`], and the Computer page's controls ([`host`]): on with the
+/// GUI, behind its guard, or on alone when `computer` is given
+/// (`--computer`); else the routes that say they are off.
+pub fn build_app_with(
+    state: AppState,
+    gui: Option<gui::GuiState>,
+    computer: Option<host::Computer>,
+) -> Router {
     match gui {
         Some(gui) => {
             let bridge = Bridge(Some(Arc::new(BridgeGui {
                 cli: gui.cli.clone(),
                 launcher: gui.launcher.clone(),
             })));
-            routes::app(state, bridge, Some(Arc::new(gui)))
+            let gui = Arc::new(gui);
+            let computer = computer.unwrap_or_else(|| host::Computer::of_gui(&state, gui.clone()));
+            routes::app(state, bridge, Some(gui), Some(Arc::new(computer)))
         }
-        None => build_router(state),
+        None => routes::app(state, Bridge::default(), None, computer.map(Arc::new)),
     }
 }
 

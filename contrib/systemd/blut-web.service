@@ -1,0 +1,25 @@
+# blut-web with the Computer page's controls (docs/GUI.md, "Use it as an
+# app"), a user service on loopback. Install it as
+# ~/.config/systemd/user/blut-web.service and run
+# `systemctl --user enable --now blut-web.service`; nothing enables it for
+# you. `blut-web open` (the desktop entry) then finds it and opens the page.
+#
+# It makes a new launch token each start and writes the page's URL to
+# ~/.local/state/blut/web-gui/computer-7838.url (0600), never into the
+# journal. PATH is set for the user manager, whose own PATH has no
+# ~/.cargo/bin: blut-web starts `blut` (or the --cli given, such as `lqt`)
+# by name. Change ExecStart if blut-web is installed elsewhere.
+[Unit]
+Description=blut-web: BLUT's Computer page on 127.0.0.1:7838
+Documentation=https://github.com/Quitetall/blut/blob/main/docs/GUI.md
+
+[Service]
+Type=simple
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.cargo/bin/blut-web --computer --bind 127.0.0.1:7838 --cli blut
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -29,6 +29,7 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Catalog>>) -> R
         View::Queue,
         View::Experiments,
         View::Node,
+        View::Gpu,
     ];
     let mut app = App::new(registry);
     app.refresh_jobs();
@@ -139,6 +140,14 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Catalog>>) -> R
             render_overlay_check(&mut term, &mut app, &format!("Experiments({level:?})"))?;
     }
     app.exp = exp_view::ExpView::new();
+    // The GPU handoff with a training job and the "use the GPU now" confirm,
+    // from a built-in sample: the check never runs the CLI.
+    app.view = View::Gpu;
+    app.gpu = gpu_view::GpuView::sample();
+    overlays_checked += render_overlay_check(&mut term, &mut app, "Gpu(confirm)")?;
+    app.gpu.confirm = None;
+    overlays_checked += render_overlay_check(&mut term, &mut app, "Gpu")?;
+    app.gpu = gpu_view::GpuView::new();
 
     println!(
         "blut tui --check: OK ({} views + {tabs_checked} console tabs + {overlays_checked} overlays render)",

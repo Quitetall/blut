@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The BLUT GPU handoff tray (crates/blut-tray). Nothing installs this file.
+# To start the tray at login, copy it to ~/.config/autostart/; to list it in
+# the application menu, copy it to ~/.local/share/applications/. Exec runs
+# `blut-tray` from PATH; a cookbook binary goes in as
+# `Exec=blut-tray --cli /full/path/to/lqt`. docs/HOST_SCHEDULING.md (PT-GPU-UI).
+[Desktop Entry]
+Type=Application
+Name=BLUT GPU handoff
+GenericName=GPU handoff
+Comment=Take the GPU from training at its next checkpoint or now, and give it back
+Exec=blut-tray
+Icon=input-gaming
+Terminal=false
+Categories=System;Monitor;
+Keywords=GPU;training;BLUT;game;presence;
+StartupNotify=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5
+X-KDE-autostart-after=panel
+X-KDE-StartupNotify=false

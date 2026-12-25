@@ -87,6 +87,24 @@ fn coordinator_pubkey_accepts_both_key_forms() {
     assert!(parse_ed25519_hex("k", "abcd").is_err());
 }
 
+/// The pubkey line `blut p2p keys` prints, read back as `blut p2p peers
+/// rotate` reads it, is the same key with the same fingerprint.
+#[test]
+fn the_printed_pubkey_line_reads_back_with_the_printed_fingerprint() {
+    let kp = crate::p2p::crypto::KeyPair::generate();
+    let peer = peer_from_pubkey_line(
+        &p2p_pubkey_hex(&kp),
+        crate::p2p::trust::TrustLevel::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(peer.fingerprint(), kp.fingerprint());
+    assert_eq!(
+        peer.id,
+        crate::p2p::peer::PeerId::from_pubkey(&kp.verifying)
+    );
+    assert_eq!(peer.x25519_pub.as_bytes(), kp.x25519_public.as_bytes());
+}
+
 #[test]
 fn shared_store_defaults_to_a_directory_and_gates_urls() {
     assert!(open_node_store(Some("/tmp/x")).is_ok());

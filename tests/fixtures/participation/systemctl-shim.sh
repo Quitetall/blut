@@ -189,6 +189,8 @@ case "$verb" in
       for p in $props; do
         case "$p" in
           CPUQuotaPerSecUSec) echo "CPUQuotaPerSecUSec=$(usec "$(value_in "$live" CPUQuota)")" ;;
+          # systemd prints a CPU set's ranges apart by spaces.
+          AllowedCPUs) echo "AllowedCPUs=$(value_in "$live" AllowedCPUs | tr ',' ' ')" ;;
           CPUWeight | IOWeight)
             v=$(value_in "$live" "$p")
             echo "$p=${v:-[not set]}"

@@ -293,7 +293,13 @@ impl Access {
     /// (a fragment is never sent to a server, so it is in no request line,
     /// referrer or access log).
     pub fn launch_url(&self) -> String {
-        format!("{}/plan#token={}", self.launch_base, self.token.hex())
+        self.url_for("/plan")
+    }
+
+    /// The URL of the page at `path` (`/host`, the Computer page) with the
+    /// launch token in its fragment, like [`Access::launch_url`].
+    pub fn url_for(&self, path: &str) -> String {
+        format!("{}{path}#token={}", self.launch_base, self.token.hex())
     }
 
     /// The `Host` values accepted.
@@ -435,6 +441,13 @@ pub struct GuiPrincipal(pub Principal);
 /// `nosniff`. The peer is the connection's address, which
 /// [`serve`](crate::serve) records.
 pub async fn guard(State(gui): State<Arc<GuiState>>, request: Request, next: Next) -> Response {
+    guard_with(&gui.access, request, next).await
+}
+
+/// [`guard`] with the rules of `access`: the Computer page's routes
+/// ([`crate::host`]) pass it with the GUI's, or with their own when they
+/// are on without the GUI.
+pub async fn guard_with(access: &Access, request: Request, next: Next) -> Response {
     let (mut parts, body) = request.into_parts();
     // axum's own extractor: the connection's address, or a test's
     // `MockConnectInfo`.
@@ -444,9 +457,7 @@ pub async fn guard(State(gui): State<Arc<GuiState>>, request: Request, next: Nex
         .map(|ConnectInfo(peer)| peer);
     let mut request = Request::from_parts(parts, body);
     let authority = request.uri().authority().map(|a| a.as_str().to_string());
-    let admitted = gui
-        .access
-        .admit_from(peer, authority.as_deref(), request.headers());
+    let admitted = access.admit_from(peer, authority.as_deref(), request.headers());
     let mut response = match admitted {
         Ok(principal) => {
             request.extensions_mut().insert(GuiPrincipal(principal));

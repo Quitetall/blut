@@ -1553,17 +1553,41 @@ on 2026-12-22.
 What the runs found, and what changed since:
 
 - The three jobs of the `trace13` rerun that ended differently (p11 to p13)
-  exited 1 under blut and 0 under the wrappers: a launch was refused for RAM
-  instead of waiting for it. #309 made a launch wait for free RAM within
-  `--wait`, before 0.4.0-alpha.1 was published.
+  exited 1 under blut and 0 under the wrappers: a launch was refused for RAM.
+  They arrived at 30, 60 and 90 s, when the jobs started at t=0 held the box
+  (`samples.jsonl` MemAvailable 1.5 GiB from t=20 s, against 9 to 14 GiB in
+  the wrappers' runs, whose slots start fewer jobs at once); the launch-wide
+  gate compared that reading with the 6 GiB floor. #309 then held such a
+  launch for free RAM; since 2026-12-24 a class that does not gate `ram`
+  (the candidate broker.toml's, which has no `[queue.admission]`) is neither
+  held nor refused for it (CHANGELOG, Unreleased). Not yet rerun.
 - The `away` runs measured the `present` caps, not `away`: caps outlived the
   state directory that set them. The caps are now BLUT's own drop-ins,
   reconciled every tick and lifted whatever state directory set them
-  (CHANGELOG, Unreleased); this is not yet rerun.
+  (CHANGELOG, Unreleased); this is not yet rerun. Without the cap the same
+  load kept the host busy: over the same saturated span, `participation.py`'s
+  `judge_away` reads CPU busy 0.998 in both arm-B runs of the `trace13`
+  rerun (the same trace at the same time scale, no profile), against 0.447
+  and 0.451 under the leftover cap.
 - The `present` caps (40% of the cores, 6 GB) did not keep the frame loop
-  within its limits. Whether the `present` profile gets a cpuset, a lower
-  ceiling or relaxed thresholds is the owner's decision, owed before the
-  rerun.
+  within its limits, though they were in force: every phase-L sample shows
+  `cpu.max` 12.8 cores, `memory.high` 5.25 GiB and `memory.max` 6 GiB on
+  `ci.slice`, which used 12.8 cores (median of 1 s samples). The frame loop's
+  `app.slice` had no memory or IO pressure (PSI `some` avg10 0) and little
+  CPU pressure (95th percentile 2.3% and 2.1%). The seconds with missed
+  frames follow the swap-out rate (Pearson r 0.82 and 0.74 between a
+  second's missed fraction and `pswpout`), much less ci.slice's CPU use
+  (0.09 and 0.58): the 6 GB cap against the trace's ~57 GB of declared
+  demand, all admitted at once, kept ci.slice reclaiming into zram (3.1 and
+  2.6 million `memory.high` events in phase L, no OOM kill; about 39,000 and
+  82,000 pages swapped out per second), and 7 and 4 jobs failed: 10 ran
+  past their timeouts, and one's stress-ng could not allocate its tmpfs
+  scratch under the cap (ENOMEM).
+  A CPU quota alone also lets ci.slice's jobs run on every CPU, so they
+  share P-cores and their hyperthread siblings with the frame loop on this
+  i9-14900K (P-cores 0 to 15 with SMT, E-cores 16 to 31). Whether the `present` profile gets a cpuset, a
+  lower ceiling, RAM-aware admission while capped, or relaxed thresholds is
+  the owner's decision, owed before the rerun.
 
 No row above moves to Validated until a rerun after those changes passes.
 

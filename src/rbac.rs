@@ -66,6 +66,10 @@ pub enum Action {
     /// saving a PlanSpec, or an imported or exported ComfyUI workflow, into
     /// the editor's workspace. Audited as `plan_edit`, not as `run`.
     PlanEdit,
+    /// Change who has this host's GPU from `blut-web`'s Computer page
+    /// (docs/GUI.md): `blut host presence set` or `clear`, which take the GPU
+    /// from training or give it back. Audited as `host_presence`.
+    HostPresence,
     // administer (admin)
     PlanPromote,
     PlanRollback,
@@ -78,7 +82,11 @@ impl Action {
     pub fn required_role(self) -> Role {
         match self {
             Action::ReadStatus | Action::ReadLineage => Role::Viewer,
-            Action::Run | Action::Cancel | Action::Retry | Action::PlanEdit => Role::Operator,
+            Action::Run
+            | Action::Cancel
+            | Action::Retry
+            | Action::PlanEdit
+            | Action::HostPresence => Role::Operator,
             Action::PlanPromote
             | Action::PlanRollback
             | Action::SecretSet

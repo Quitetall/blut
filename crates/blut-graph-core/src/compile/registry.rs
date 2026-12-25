@@ -749,6 +749,150 @@ mod tests {
         }
     }
 
+    /// A compiled `source -> sink` plan whose one buffer's producer port
+    /// provides `count` proof and `count` policy labels and whose consumer
+    /// port requires all of them, its identity recomputed. Valid: decode does
+    /// not check a port's contract against the registry.
+    fn labelled_plan(count: usize) -> CompiledPlan {
+        let (registry, mut graph) = fixture(false);
+        graph.nodes.retain(|node| node.id != NodeId(1));
+        graph.edges = vec![Edge {
+            from: PortRef {
+                node: NodeId(0),
+                port: "out".to_string(),
+            },
+            to: PortRef {
+                node: NodeId(2),
+                port: "in".to_string(),
+            },
+        }];
+        let mut plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap()
+            .into_plan();
+        // Zero-padded, so they sort as they are numbered.
+        let labels: Vec<String> = (0..count)
+            .map(|index| alloc::format!("label-{index:08}"))
+            .collect();
+        let buffer = plan.buffers[0].clone();
+        let producer = &mut plan.nodes[buffer.producer.0 as usize].output_contracts[0];
+        producer.proof.provides = labels.clone();
+        producer.policy.adds = labels.clone();
+        let consumer = &mut plan.nodes[buffer.consumers[0].0 as usize].input_contracts[0];
+        consumer.proof.requires = labels.clone();
+        consumer.policy.requires = labels;
+        plan.plan_id = PlanId(hash_plan(&plan));
+        plan
+    }
+
+    /// A port's required proof and policy labels are found among its
+    /// producer's by bisection, which decode already requires sorted, not by
+    /// a scan: `from_aot_bytes` checks untrusted bytes before anything
+    /// authorizes them, and a port requiring as many labels as its producer
+    /// provides cost the square of that count. Labels are strings, so the
+    /// lookup counts its own comparisons (`crate::probe`): at least one per
+    /// required label, since each must be found, and at most a logarithm of
+    /// the labels provided, plus one.
+    #[test]
+    fn plan_decode_bisects_contract_labels() {
+        let decode = |plan: &CompiledPlan| {
+            let bytes = plan.to_aot_bytes().unwrap();
+            let (decoded, compared) = crate::probe::comparisons(|| {
+                CompiledPlan::from_aot_bytes(&bytes, crate::PlanLimits::default())
+            });
+            assert_eq!(decoded.as_ref(), Ok(plan));
+            compared
+        };
+        let count = 4096usize;
+        // Identifier comparisons do not depend on the labels.
+        let labelled = decode(&labelled_plan(count)) - decode(&labelled_plan(0));
+        let lookups = 2 * count as u64;
+        let per_lookup = u64::from(usize::BITS - count.leading_zeros()) + 1;
+        assert!(
+            (lookups..=lookups * per_lookup).contains(&labelled),
+            "{labelled} label comparisons for {lookups} lookups among {count} labels"
+        );
+    }
+
+    /// Bytes that do not claim the authorized realm and `PlanId` are refused
+    /// before they are checked, so they cost their decode and no more: no
+    /// identifier or label is compared, however many labels their ports
+    /// require. The claim alone authorizes nothing.
+    #[test]
+    fn an_unauthorized_plan_is_refused_before_it_is_checked() {
+        let plan = labelled_plan(4096);
+        let authorize = |bytes: &[u8], expected_realm, expected_plan_id| {
+            crate::probe::comparisons(|| {
+                CompiledPlan::from_authorized_aot_bytes(
+                    bytes,
+                    crate::PlanLimits::default(),
+                    crate::PlanAuthorization {
+                        expected_realm,
+                        expected_plan_id,
+                    },
+                )
+            })
+        };
+        let bytes = plan.to_aot_bytes().unwrap();
+        assert_eq!(
+            authorize(&bytes, plan.realm, PlanId([9; 32])),
+            (Err(crate::PlanDecodeError::UnauthorizedPlan), 0)
+        );
+        assert_eq!(
+            authorize(&bytes, ExecutionRealm::McuAot, plan.plan_id),
+            (Err(crate::PlanDecodeError::RealmMismatch), 0)
+        );
+        let (authorized, compared) = authorize(&bytes, plan.realm, plan.plan_id);
+        assert_eq!(authorized, Ok(plan.clone()));
+        assert!(compared > 0);
+
+        let mut forged = plan.clone();
+        let consumer = forged.buffers[0].consumers[0].0 as usize;
+        forged.nodes[consumer].input_contracts[0]
+            .proof
+            .requires
+            .pop();
+        assert_eq!(
+            authorize(&forged.to_aot_bytes().unwrap(), plan.realm, plan.plan_id).0,
+            Err(crate::PlanDecodeError::IdentityMismatch)
+        );
+    }
+
+    /// The bisection above, timed: decoding a port that requires every one of
+    /// its producer's labels costs about the same per label at 16,000 labels
+    /// as at 1,000. A scan cost sixteen times as much per label.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "times an optimized build; run with cargo test --release"
+    )]
+    fn plan_decode_time_is_linear_in_contract_labels() {
+        let limits = crate::PlanLimits {
+            max_bytes: 16 << 20,
+            max_contract_entries: 1 << 20,
+            ..crate::PlanLimits::default()
+        };
+        let nanos_per_label = |count: usize| {
+            let bytes = labelled_plan(count).to_aot_bytes().unwrap();
+            let fastest = (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    CompiledPlan::from_aot_bytes(&bytes, limits).unwrap();
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs");
+            fastest.as_nanos() / count as u128
+        };
+        let small = nanos_per_label(1000);
+        let large = nanos_per_label(16_000);
+        std::eprintln!("ns per label {small} at 1000, {large} at 16000");
+        assert!(
+            large <= 3 * small,
+            "{large} ns per label at 16000, {small} ns at 1000"
+        );
+    }
+
     #[test]
     fn descriptor_lookup_returns_normalized_registered_contract_only() {
         let mut registry = KernelRegistry::default();

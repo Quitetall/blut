@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Every HTML page (`/`, `/queue`, `/exp`, `/plan`) is served with the same kind of
+// Every HTML page (`/`, `/queue`, `/exp`, `/plan`, `/host`) is served with the same kind of
 // content security policy, built the same way: each inline script and style
 // sheet by its SHA-256 and nothing else inline. Each page carries the shared
 // nav (links to every page) and exactly one token box.
@@ -105,6 +105,7 @@ async fn every_page_shares_the_hashed_policy_the_nav_and_one_token_box() {
         "/exp",
         "/exp?e=demo&arm=a",
         "/plan",
+        "/host",
     ] {
         let (html, csp) = page(uri).await;
 
@@ -158,6 +159,7 @@ async fn every_page_shares_the_hashed_policy_the_nav_and_one_token_box() {
             r#"href="/queue""#,
             r#"href="/exp""#,
             r#"href="/plan""#,
+            r#"href="/host""#,
         ] {
             assert!(html.contains(link), "{uri}: nav link {link}");
         }
@@ -181,7 +183,7 @@ async fn only_the_dashboard_may_load_its_own_module_and_wasm() {
     let (_, dashboard) = page("/").await;
     let scripts = directive(&dashboard, "script-src");
     assert!(scripts.contains(&"'self'") && scripts.contains(&"'wasm-unsafe-eval'"));
-    for uri in ["/queue", "/exp", "/plan"] {
+    for uri in ["/queue", "/exp", "/plan", "/host"] {
         let (_, csp) = page(uri).await;
         let scripts = directive(&csp, "script-src");
         assert!(

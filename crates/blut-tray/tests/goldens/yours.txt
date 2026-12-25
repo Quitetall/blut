@@ -1,0 +1,26 @@
+icon: input-gaming
+title: GPU: yours until 23:00, 1 job waiting
+tooltip: presence present (override) · profile present
+tooltip: override by owner@desk: blut tui: use the GPU now
+tooltip: 20261223-180000-000000001 node 0 on 1 GPU: waiting for the GPU, checkpoint ~10 min ago
+menu:
+  GPU: yours until 23:00, 1 job waiting
+  presence present (override) · profile present
+  ----
+  [x] Use GPU at next checkpoint >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Use GPU now >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Give GPU back >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray

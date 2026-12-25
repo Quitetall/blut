@@ -1,0 +1,26 @@
+icon: appointment-soon
+title: GPU: draining (yours at the checkpoint, <1 min)
+tooltip: presence present (override) · profile present
+tooltip: override by owner@desk
+tooltip: 20261223-184430-237185627 node 0 on 1 GPU: draining (at the next checkpoint)
+menu:
+  GPU: draining (yours at the checkpoint, <1 min)
+  presence present (override) · profile present
+  ----
+  [x] Use GPU at next checkpoint (<1 min) >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Use GPU now (lose <1 min) >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Give GPU back >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray

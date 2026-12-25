@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# blut-tray — the GPU handoff in the desktop's system tray: a
+# StatusNotifierItem (KDE Plasma, and any desktop with an SNI host) that shows
+# who has the GPU (training, draining, yours, away) and offers "use the GPU at
+# the next checkpoint", "use the GPU now", "give the GPU back" and "Open BLUT".
+#
+# A SIDECAR in the strictest sense: it links nothing of BLUT, not the engine
+# and not blut-types. Everything it knows comes from the `blut` CLI's JSON
+# (`blut host presence show --json`), and everything it does is a `blut host
+# presence set|clear` command line. The engine never links it.
+#
+# Standalone workspace with its own committed Cargo.lock, which
+# scripts/dependency_policy.sh audits like every other.
+[workspace]
+
+[package]
+name = "blut-tray"
+version = "0.4.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Brian Lam"]
+license = "AGPL-3.0-or-later"
+description = "BLUT tray icon — hand the GPU between training and its owner from the desktop."
+repository = "https://github.com/Quitetall/blut"
+publish = false
+
+[lib]
+name = "blut_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blut-tray"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+# Local clock times ("yours until 23:00") and "until morning". The engine's
+# own time library, so no second one enters the tree.
+jiff = "1"
+# The StatusNotifierItem over D-Bus (zbus, pure Rust: no libdbus). The
+# blocking API runs the D-Bus service on its own thread.
+ksni = { version = "0.3", features = ["blocking"] }
+
+[dev-dependencies]
+tempfile = "3"

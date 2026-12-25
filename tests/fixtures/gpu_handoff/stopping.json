@@ -1,0 +1,94 @@
+{
+  "schema": "blut.presence-show/v1",
+  "configured": true,
+  "drain_max_secs": 1800,
+  "frozen": 1,
+  "gpu_jobs": [
+    {
+      "checkpoint": null,
+      "class": "batch",
+      "drain": false,
+      "gpus": 1,
+      "job": "20261223-190000-000000002",
+      "lose_if_now_secs": null,
+      "next_checkpoint_in_secs": null,
+      "node": 0,
+      "preemptible": true,
+      "release": "graceful",
+      "release_asked": "next-checkpoint",
+      "release_deadline_unix_ms": 1798059600000,
+      "release_fallback": "the node does not declare drain = true, so it cannot stop at its next checkpoint",
+      "release_requested_unix_ms": 1798059480000,
+      "state": "stopping"
+    },
+    {
+      "checkpoint": {
+        "schema": "blut.checkpoint-status/v1",
+        "step": 5000,
+        "last_checkpoint_step": 5000,
+        "last_checkpoint_unix_ms": 1798059000000,
+        "next_checkpoint_step": null,
+        "next_checkpoint_eta_unix_ms": null,
+        "updated_unix_ms": 1798059000000
+      },
+      "class": "batch",
+      "drain": true,
+      "gpus": 1,
+      "job": "20261223-180000-000000001",
+      "lose_if_now_secs": null,
+      "next_checkpoint_in_secs": null,
+      "node": 0,
+      "preemptible": true,
+      "release": null,
+      "release_asked": null,
+      "release_deadline_unix_ms": null,
+      "release_fallback": null,
+      "release_requested_unix_ms": null,
+      "state": "waiting_for_gpu"
+    }
+  ],
+  "next": {
+    "state": "present",
+    "why": "trigger gamemode selects game",
+    "source": "live",
+    "active_ticks": 2,
+    "hot_ticks": 0,
+    "calm_ticks": 0,
+    "want_freeze": false,
+    "want_thaw": false
+  },
+  "preempt_grace_secs": 120,
+  "profile": "game",
+  "profiles": [
+    {
+      "caps_gpu": true,
+      "name": "present",
+      "summary": "caps batch at gpu 0"
+    },
+    {
+      "caps_gpu": false,
+      "name": "away",
+      "summary": "caps nothing"
+    },
+    {
+      "caps_gpu": true,
+      "name": "game",
+      "release": "now",
+      "summary": "caps batch at gpu 0; takes the GPU back with now"
+    }
+  ],
+  "release": {
+    "mode": "graceful",
+    "source": "trigger"
+  },
+  "since_unix_ms": 1798059480000,
+  "source": "live",
+  "state": "present",
+  "trigger": {
+    "trigger": "gamemode",
+    "profile": "game",
+    "why": "GameMode has 1 client",
+    "since_unix_ms": 1798059480000
+  },
+  "why": "trigger gamemode selects game"
+}
