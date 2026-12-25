@@ -17,6 +17,7 @@ use crate::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, RunRow};
 
 mod repair;
 mod repair2;
+mod state;
 
 /// A 64-hex hash of `c` repeated.
 fn h(c: char) -> String {
@@ -1338,8 +1339,10 @@ fn the_sweep_finds_a_withheld_name_however_the_inputs_spell_it() {
 
 /// AL-P6: an Open job whose custody inputs cannot be checked for a newly
 /// withheld name is revoked, not skipped: a stray file among its runtime
-/// additions, or a pruned directory whose inputs ingest never mirrored. A
-/// pruned job whose inputs ingest mirrored is checked from the mirror.
+/// additions. A pruned directory whose inputs ingest never mirrored cannot
+/// be checked for any name, so it is withheld at once and the first sweep
+/// revokes it (G14, AL-P13). A pruned job whose inputs ingest mirrored is
+/// checked from the mirror.
 #[test]
 fn the_sweep_revokes_a_job_whose_inputs_it_cannot_check() {
     use crate::custody::sweep::{Mode, migrate, sweep};
@@ -1366,14 +1369,15 @@ fn the_sweep_revokes_a_job_whose_inputs_it_cannot_check() {
     w.ingest_and_prune(&mirrored_named);
     w.ingest_and_prune(&mirrored_clean);
     w.prune(&unmirrored);
-    assert!(migrate(&w.stores).unwrap().swept.validated);
-    for id in [
-        &stray,
-        &unmirrored,
-        &mirrored_named,
-        &mirrored_clean,
-        &readable,
-    ] {
+    let migrated = migrate(&w.stores).unwrap();
+    assert!(migrated.swept.validated, "{migrated:?}");
+    assert_eq!(
+        migrated.swept.revoked,
+        std::slice::from_ref(&unmirrored),
+        "{migrated:?}"
+    );
+    assert!(!w.allows_job(&unmirrored));
+    for id in [&stray, &mirrored_named, &mirrored_clean, &readable] {
         assert!(w.allows_job(id), "{id}: {:?}", w.reasons(id));
     }
     let inputs_dir = w.job_dir(&stray).join(crate::custody::CUSTODY_INPUTS_DIR);
@@ -1389,12 +1393,9 @@ fn the_sweep_revokes_a_job_whose_inputs_it_cannot_check() {
     let swept = sweep(&w.stores, Mode::Quick).unwrap();
     let mut revoked = swept.revoked.clone();
     revoked.sort();
-    assert_eq!(
-        revoked,
-        [stray, unmirrored, mirrored_named.clone()],
-        "{swept:?}"
-    );
+    assert_eq!(revoked, [stray, mirrored_named.clone()], "{swept:?}");
     assert!(swept.validated);
+    assert!(!w.allows_job(&unmirrored));
     assert!(w.allows_job(&mirrored_clean));
     assert!(w.allows_job(&readable));
     assert!(!w.allows_job(&mirrored_named));

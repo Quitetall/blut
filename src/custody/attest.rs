@@ -250,7 +250,9 @@ pub fn recorded_judge(rejudging: &Rejudging<'_>) -> Result<Judgement> {
 /// stat identity recorded; otherwise the entry is Restricted with why. A
 /// runtime addition that cannot be read refuses, and nothing is written.
 /// The job's effective custody after it, which `effective` never loosens
-/// past a reason of a kind no owner act loosens.
+/// past a reason of a kind no owner act loosens. A job it stops holding
+/// Open marks the validation stale (§5.7), so the sidecars hold until a
+/// sweep validates again.
 pub fn rejudge(
     stores: &Stores,
     job: &str,
@@ -287,6 +289,13 @@ pub fn rejudge(
         log: &log,
     })?;
     let index = lineage(stores)?;
+    let held_open = super::effective(Some(&record), &log) == VerdictWord::Open
+        || match &index {
+            Some(lineage) => lineage
+                .custody_row(job)?
+                .is_some_and(|row| row.effective == VerdictWord::Open),
+            None => false,
+        };
     let (verdict, reasons) = match judgement.verdict {
         Verdict::Restricted(reasons) => (VerdictWord::Restricted, reasons),
         Verdict::Open => {
@@ -358,6 +367,13 @@ pub fn rejudge(
     let effective = super::effective(Some(&record), &read_log(&dir)?);
     if let Some(lineage) = &index {
         lineage.set_custody_effective(job, effective)?;
+    }
+    if held_open && effective == VerdictWord::Restricted {
+        // What rests on the job may rest on restricted data now, and no
+        // store file changed to tell the sidecars (G15): the validation is
+        // made stale, as after a runtime tightening, so every sidecar holds
+        // until a sweep re-judges what rests on it (the command runs one).
+        super::sweep::mark_stale(stores)?;
     }
     Ok(effective)
 }

@@ -25,12 +25,18 @@
 //! `<admission_state_dir>/prune-jobs.jsonl` ([`pruned_record`]). A dry run
 //! takes no lock and writes nothing.
 //!
-//! Removal is resumable. [`MARKER`], holding the directory's `prune`
-//! record, is written into it first; then everything but `state` and the
-//! marker is removed, then `state`, the marker and the directory. A run
-//! interrupted part-way leaves the marker, and the next run finishes the
-//! directory. Until then `blut jobs` still reads the job's state. A marker
-//! that is not a record of the directory's own job is ignored.
+//! Removal is resumable. The job's custody is mirrored into the lineage
+//! index first (G13, docs/EXPORT_BOUNDARY.md §5.6). [`MARKER`], holding the
+//! directory's `prune` record, is written into it next; then the custody
+//! record, everything but `state` and the marker, then `state`, the marker
+//! and the directory. A run interrupted part-way leaves the marker, and the
+//! next run finishes the directory, keeping the mirror the first run wrote
+//! while `state` is as that run read it (or gone) and what is left of the
+//! custody does not say the job is not Open. Otherwise (a marker that does
+//! not say it mirrored, a job that ran again since) the mirror is held
+//! restricted.
+//! Until then `blut jobs` still reads the job's state. A marker that is not
+//! a record of the directory's own job is ignored.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -192,6 +198,17 @@ pub(crate) struct PruneRecord {
     pub(crate) jobs_dir: String,
     #[serde(flatten)]
     pub(crate) job: Pruned,
+    /// The run that wrote it mirrored the directory's custody into the
+    /// lineage index before it began removing (G13): a run that resumes
+    /// the removal keeps that mirror ([`crate::custody::record::PruneStart`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) custody_mirrored: bool,
+    /// The `state` file's modification time (unix nanoseconds) as the run
+    /// read it before it mirrored: a run that resumes the removal trusts
+    /// the mirror only while `state` is unchanged or gone, so a job that ran
+    /// again since never keeps a mirror its new run outgrew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) state_modified_ns: Option<i64>,
 }
 
 /// How to run [`prune`].
@@ -226,6 +243,8 @@ struct Candidate {
     /// goes first.
     expires_unix: i64,
     resumed: bool,
+    /// For a resumed removal: the run that began it mirrored the custody.
+    custody_mirrored: bool,
 }
 
 /// What the files of one job directory say, before any liveness check.
@@ -262,6 +281,33 @@ fn modified_unix(path: &Path) -> Option<i64> {
         .map(|t| t.as_second())
 }
 
+/// The modification time of `dir`'s `state` file, in unix nanoseconds:
+/// `None` when the file is gone, an error when it cannot be read.
+fn state_modified_ns(dir: &Path) -> std::io::Result<Option<i64>> {
+    match std::fs::metadata(dir.join(STATE_FILE)) {
+        Ok(meta) => Ok(Some(
+            meta.modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|since| i64::try_from(since.as_nanos()).ok())
+                .unwrap_or(i64::MIN),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether nothing ran in `dir` since the run that wrote the marker
+/// `record` read it: its `state` is as that run read it, or gone (the
+/// removal got past everything else, and a new run writes it anew).
+fn marker_holds(dir: &Path, record: &PruneRecord) -> bool {
+    match state_modified_ns(dir) {
+        Ok(None) => true,
+        Ok(Some(now)) => record.state_modified_ns == Some(now),
+        Err(_) => false,
+    }
+}
+
 fn rfc3339(unix: i64) -> String {
     jiff::Timestamp::from_second(unix).map_or_else(|_| unix.to_string(), |t| t.to_string())
 }
@@ -280,6 +326,7 @@ fn marker_record(dir: &Path, job_id: &str) -> Option<PruneRecord> {
 /// retained.
 fn classify(job_id: &str, dir: &Path, now_unix: i64) -> Verdict {
     if let Some(record) = marker_record(dir, job_id) {
+        let custody_mirrored = record.custody_mirrored && marker_holds(dir, &record);
         return match read_state(dir) {
             Some(state) if !is_terminal(state) => Verdict::Keep(
                 KeepReason::NotTerminal,
@@ -293,6 +340,7 @@ fn classify(job_id: &str, dir: &Path, now_unix: i64) -> Verdict {
                 retain_secs: record.job.retain_secs,
                 expires_unix: i64::MIN,
                 resumed: true,
+                custody_mirrored,
             }),
         };
     }
@@ -327,6 +375,7 @@ fn classify(job_id: &str, dir: &Path, now_unix: i64) -> Verdict {
         retain_secs: Some(retain),
         expires_unix: expires,
         resumed: false,
+        custody_mirrored: false,
     })
 }
 
@@ -421,6 +470,14 @@ fn dir_bytes(dir: &Path) -> u64 {
 /// symlink in it is removed, never followed.
 fn remove_job_dir(dir: &Path, marker: &[u8]) -> std::io::Result<()> {
     std::fs::write(dir.join(MARKER), marker)?;
+    // The custody record first: a directory whose record is gone while the
+    // index mirrors one is withheld (docs/EXPORT_BOUNDARY.md §5.6), so a
+    // removal that stops part-way never leaves a record beside part of its
+    // log and inputs, which could say less than the whole did.
+    match std::fs::remove_file(dir.join(crate::custody::CUSTODY_RECORD)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -546,6 +603,7 @@ pub(crate) fn prune(
     } else {
         ledger_jobs()?
     };
+    let mut any_tightened = false;
     for candidate in expired {
         if report.pruned.len() >= opts.limit {
             report.deferred += 1;
@@ -577,11 +635,33 @@ pub(crate) fn prune(
                 });
                 continue;
             }
+            // Read before the mirror: a run after it changes `state`.
+            let state_modified_ns = state_modified_ns(&candidate.dir).ok().flatten();
+            let start = if candidate.resumed {
+                crate::custody::record::PruneStart::Resumed {
+                    mirrored: candidate.custody_mirrored,
+                }
+            } else {
+                crate::custody::record::PruneStart::Whole
+            };
+            match mirror_custody(&candidate.dir, start) {
+                Ok(tightened) => any_tightened |= tightened,
+                Err(e) => {
+                    report.kept.push(Kept {
+                        job_id,
+                        reason: KeepReason::Unchecked,
+                        detail: Some(format!("custody: {e}")),
+                    });
+                    continue;
+                }
+            }
             let record = PruneRecord {
                 event: "prune".into(),
                 at_unix: opts.now_unix,
                 jobs_dir: report.jobs_dir.clone(),
                 job: pruned.clone(),
+                custody_mirrored: true,
+                state_modified_ns,
             };
             if let Err(e) = remove_job_dir(&candidate.dir, &serde_json::to_vec(&record)?) {
                 report.kept.push(Kept {
@@ -599,8 +679,62 @@ pub(crate) fn prune(
         on_prune(&pruned);
         report.pruned.push(pruned);
     }
+    // A sweep is owed for a mirror this run tightened, and for one an
+    // earlier run tightened and stopped before its sweep (the index keeps
+    // it pending, §9).
+    if !opts.dry_run
+        && let Ok(stores) = crate::export::Stores::from_env()
+        && sweep_owed(&stores, any_tightened)
+    {
+        crate::custody::sweep::after_tightening(&stores, "a pruned job");
+    }
     report.kept.sort_by(|a, b| a.job_id.cmp(&b.job_id));
     Ok(report)
+}
+
+/// Mirror the custody of the job directory `dir` into this host's lineage
+/// index before the directory is removed (G13,
+/// docs/EXPORT_BOUNDARY.md §5.6): once it is gone, the mirror is all that
+/// says what the job read and whether it is Open, and a mirror ingest never
+/// wrote, or wrote before a runtime addition or a tightening, would say
+/// less than the directory did. See
+/// [`crate::custody::record::mirror_before_prune`]. No index: nothing to
+/// mirror into, and nothing to judge the job by once its directory is
+/// gone (it is withheld). True when the mirror stopped holding the job
+/// Open. An error keeps the directory.
+fn mirror_custody(
+    dir: &Path,
+    start: crate::custody::record::PruneStart,
+) -> crate::error::Result<bool> {
+    let stores = crate::export::Stores::from_env()?;
+    let lineage = match stores.lineage.try_exists() {
+        Ok(true) => crate::lineage_db::LineageDb::open_at(&stores.lineage)?,
+        Ok(false) => return Ok(false),
+        Err(source) => {
+            return Err(crate::error::TrainError::Io {
+                path: stores.lineage.clone(),
+                source,
+            });
+        }
+    };
+    let boundary = crate::export::ExportBoundary::open(&lineage, &stores)?;
+    crate::custody::record::custody_before_prune(&stores, &boundary, dir, start)
+}
+
+/// Whether a prune owes a sweep (§9): it tightened a mirror, or the index
+/// holds a job pending (a mirror an earlier run tightened, whose sweep
+/// never ran). An index that cannot be read owes one.
+pub(crate) fn sweep_owed(stores: &crate::export::Stores, tightened: bool) -> bool {
+    if tightened {
+        return true;
+    }
+    match stores.lineage.try_exists() {
+        Ok(false) => false,
+        Ok(true) => crate::lineage_db::LineageDb::open_at(&stores.lineage)
+            .and_then(|lineage| lineage.custody_pending())
+            .map_or(true, |pending| !pending.is_empty()),
+        Err(_) => true,
+    }
 }
 
 /// The state and the driver, read once more right before a directory is
@@ -766,6 +900,85 @@ mod tests {
         std::fs::write(dir.join(MARKER), body).unwrap();
     }
 
+    /// Review of d12c9e7e, finding 4: a removal that stops part-way never
+    /// leaves the custody record beside part of what it covers (the record
+    /// goes first, so the predicate withholds the directory until it is
+    /// gone), and its marker says whether its run mirrored the custody
+    /// first, which a resumed run keeps.
+    #[test]
+    fn the_custody_record_goes_first_and_the_marker_says_it_was_mirrored() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dir = job(root, "j", Some(1), Some("done"), 30 * DAY);
+        let record_file = dir.join(crate::custody::CUSTODY_RECORD);
+        std::fs::write(&record_file, "{}").unwrap();
+        // Made last, so it is listed first: its removal fails.
+        let stuck = dir.join("stuck").join("inner");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("f"), "f").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let removed = remove_job_dir(&dir, b"{}");
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(removed.is_err(), "the stuck folder stops it");
+        assert!(!record_file.exists(), "the record went first");
+        assert!(dir.join(MARKER).exists());
+
+        for mirrored in [false, true] {
+            let mut body = record("j", 9);
+            body.custody_mirrored = mirrored;
+            body.state_modified_ns = state_modified_ns(&dir).unwrap();
+            std::fs::write(dir.join(MARKER), serde_json::to_vec(&body).unwrap()).unwrap();
+            let Verdict::Expired(candidate) = classify("j", &dir, now()) else {
+                panic!("a marker resumes");
+            };
+            assert!(candidate.resumed);
+            assert_eq!(candidate.custody_mirrored, mirrored);
+        }
+    }
+
+    /// Review finding (round 3): a job run again in a part-removed
+    /// directory may have read and been tightened after the mirror its
+    /// marker vouches for. Its marker is trusted only while `state` is as
+    /// the first run read it, or gone.
+    #[test]
+    fn a_marker_vouches_for_the_mirror_only_while_the_job_has_not_run_since() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dir = job(root, "j", Some(1), Some("done"), 30 * DAY);
+        let mut body = record("j", 9);
+        body.custody_mirrored = true;
+        body.state_modified_ns = state_modified_ns(&dir).unwrap();
+        assert!(body.state_modified_ns.is_some());
+        std::fs::write(dir.join(MARKER), serde_json::to_vec(&body).unwrap()).unwrap();
+        let mirrored = || match classify("j", &dir, now()) {
+            Verdict::Expired(candidate) => {
+                assert!(candidate.resumed);
+                candidate.custody_mirrored
+            }
+            other => panic!("a marker beside a terminal state resumes: {other:?}"),
+        };
+        assert!(mirrored(), "nothing ran since");
+
+        // The job ran again and finished: `state` was written anew.
+        let path = dir.join(STATE_FILE);
+        std::fs::write(&path, "done").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(DAY))
+            .unwrap();
+        assert!(!mirrored(), "a run since outgrew the mirror");
+
+        // A marker that names no `state` vouches only once `state` is gone.
+        body.state_modified_ns = None;
+        std::fs::write(dir.join(MARKER), serde_json::to_vec(&body).unwrap()).unwrap();
+        assert!(!mirrored());
+        std::fs::remove_file(&path).unwrap();
+        assert!(mirrored(), "the removal got past everything but the marker");
+    }
+
     #[test]
     fn a_prune_marker_resumes_unless_the_job_runs_again_or_it_is_not_ours() {
         let root = tempfile::tempdir().unwrap();
@@ -838,6 +1051,8 @@ mod tests {
                 bytes,
                 resumed: false,
             },
+            custody_mirrored: false,
+            state_modified_ns: None,
         }
     }
 

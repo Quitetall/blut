@@ -486,6 +486,9 @@ fn rotate_status_with_cap(path: &std::path::Path, cap: u64) -> bool {
     true
 }
 
+/// Append `update` to the job's `status.jsonl`, stamped
+/// `"data_class":"restricted"` while the job's custody is not Open
+/// (docs/EXPORT_BOUNDARY.md §5.4).
 pub fn append_status(job_id: &str, update: &StatusUpdate) -> Result<()> {
     use std::io::Write;
     let path = paths::job_dir(job_id)?.join("status.jsonl");
@@ -498,8 +501,14 @@ pub fn append_status(job_id: &str, update: &StatusUpdate) -> Result<()> {
             path: path.clone(),
             source: e,
         })?;
-    let line = serde_json::to_string(update)
+    let mut line = serde_json::to_value(update)
         .map_err(|e| TrainError::other(format!("serialize status: {e}")))?;
+    // G16: a line of a job that is not Open says so (§5.4).
+    if let Some(dir) = path.parent()
+        && crate::custody::record::lines_restricted(dir)
+    {
+        crate::framework::status::stamp_restricted(&mut line);
+    }
     writeln!(f, "{line}").map_err(|e| TrainError::Io {
         path: path.clone(),
         source: e,

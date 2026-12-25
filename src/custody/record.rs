@@ -437,6 +437,171 @@ pub fn effective_in(job_dir: &Path) -> Result<blut_types::trust::VerdictWord> {
     Ok(super::effective(record.as_ref(), &log))
 }
 
+/// Whether the status lines the job in `job_dir` writes now are
+/// restricted data (G16, docs/EXPORT_BOUNDARY.md §5.4): unless its record
+/// and log say it is Open ([`effective_in`]), they are. A record or log
+/// that cannot be read, and a directory with no record, say it is not.
+pub(crate) fn lines_restricted(job_dir: &Path) -> bool {
+    !matches!(effective_in(job_dir), Ok(super::VerdictWord::Open))
+}
+
+/// How a prune meets a job directory (G13): whole, or part-removed by an
+/// earlier run, whose marker says whether that run mirrored the custody
+/// before it began removing and nothing ran in the directory since
+/// (`job_retention` checks the `state` file against the marker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PruneStart {
+    Whole,
+    Resumed { mirrored: bool },
+}
+
+/// Before the job directory `dir` is pruned (G13): leave `boundary`'s index
+/// mirroring the custody the directory holds, for once the directory is
+/// gone the mirror is the only custody authority left (§5.6, §6.2).
+///
+/// A whole directory is mirrored ([`mirror_before_prune`]). A part-removed
+/// one is never mirrored again: what is left of its custody files may say
+/// less than the whole did, and mirroring it would shrink the mirror. The
+/// mirror a run wrote before it began removing stands, unless what is left
+/// of the record and the log says the job is not Open
+/// ([`left_says_restricted`]); a removal no run mirrored first (an older
+/// binary's), or one the job ran again since, leaves the mirror restricted.
+///
+/// Before the mirror stops holding the job Open, the validation is made
+/// stale ([`super::sweep::mark_stale`]): the signal that what rests on the
+/// job needs a sweep is on disk before the mirror changes, so a prune that
+/// stops between the two leaves every sidecar holding. True when the mirror
+/// held the job Open and holds it restricted now. An error when the index
+/// cannot be written or the predicate cannot judge: the directory must
+/// then be kept.
+pub(crate) fn custody_before_prune(
+    stores: &crate::export::Stores,
+    boundary: &crate::export::ExportBoundary<'_>,
+    dir: &Path,
+    start: PruneStart,
+) -> Result<bool> {
+    let Some(job) = dir.file_name().and_then(|name| name.to_str()) else {
+        return Err(TrainError::other(format!(
+            "custody: {} is not a job directory",
+            dir.display()
+        )));
+    };
+    match start {
+        PruneStart::Whole => mirror_before_prune(stores, boundary, dir, job),
+        PruneStart::Resumed { mirrored: true } if !left_says_restricted(dir) => Ok(false),
+        PruneStart::Resumed { mirrored: true } => hold_restricted(stores, boundary, dir, job),
+        PruneStart::Resumed { mirrored: false } => hold_restricted(stores, boundary, dir, job),
+    }
+}
+
+/// Mirror the whole job directory `dir`: the record, with its effective
+/// custody, and the custody inputs (strings and runtime reads). The
+/// effective custody is Open only when the predicate allows the job now,
+/// with its directory, and its inputs read; anything it withholds the job
+/// for, the mirror holds restricted from then on. It never loosens: the
+/// predicate withholds a job whose mirror is not Open. A record that cannot
+/// be read, a directory without one, or a record the index holds another
+/// of, leaves the mirror restricted.
+fn mirror_before_prune(
+    stores: &crate::export::Stores,
+    boundary: &crate::export::ExportBoundary<'_>,
+    dir: &Path,
+    job: &str,
+) -> Result<bool> {
+    use super::VerdictWord;
+    let index = boundary.lineage();
+    let was_open = index
+        .custody_row(job)?
+        .is_some_and(|row| row.effective == VerdictWord::Open);
+    let restrict = || -> Result<bool> {
+        if was_open {
+            super::sweep::mark_stale(stores)?;
+        }
+        index.set_custody_effective(job, VerdictWord::Restricted)?;
+        Ok(was_open)
+    };
+    let record = match read_record(dir) {
+        Ok(Some(record)) if record.job_id == job => record,
+        // No record (a legacy job), or one that cannot be trusted: nothing
+        // to mirror, and a mirror that says otherwise is wrong.
+        Ok(_) | Err(_) => return restrict(),
+    };
+    let digest = match std::fs::read(dir.join(CUSTODY_RECORD)) {
+        Ok(bytes) => sha256_hex(&bytes),
+        Err(_) => return restrict(),
+    };
+    let inputs = super::sweep::input_strings(dir)
+        .and_then(|texts| Ok((texts, super::sweep::runtime_reads(dir)?)));
+    let allowed = boundary.job_reasons(job)?.is_empty();
+    let effective = if allowed && inputs.is_ok() {
+        VerdictWord::Open
+    } else {
+        VerdictWord::Restricted
+    };
+    if was_open && effective == VerdictWord::Restricted {
+        super::sweep::mark_stale(stores)?;
+    }
+    if index.mirror_custody(&record, &digest, effective).is_err() {
+        // The index mirrors another record for this job.
+        return restrict();
+    }
+    if let Ok((texts, reads)) = inputs {
+        index.mirror_custody_inputs(job, &texts, &reads)?;
+    }
+    Ok(was_open && effective == VerdictWord::Restricted)
+}
+
+/// Whether what is left of a part-removed job directory's custody says the
+/// job is not Open, failing closed: a record left beside its log, by their
+/// effective custody; a log alone, by its last word (a tightening, a
+/// revocation, a restricted resume or rejudge restrict, and only a
+/// rejudge to Open opens again); a record or log that cannot be read says
+/// so.
+fn left_says_restricted(dir: &Path) -> bool {
+    let Ok(log) = read_log(dir) else {
+        return true;
+    };
+    match read_record(dir) {
+        Ok(Some(record)) => super::effective(Some(&record), &log) != super::VerdictWord::Open,
+        Ok(None) => log.iter().fold(false, |restricted, entry| match entry {
+            LogEntry::Rejudged { verdict, .. } => *verdict != super::VerdictWord::Open,
+            entry if entry.tightens() => true,
+            _ => restricted,
+        }),
+        Err(_) => true,
+    }
+}
+
+/// A removal no run mirrored first: the mirror is held restricted, as is
+/// the job. A record left in the directory, when the index mirrors none,
+/// is mirrored restricted, with no inputs: what the job read is not known.
+fn hold_restricted(
+    stores: &crate::export::Stores,
+    boundary: &crate::export::ExportBoundary<'_>,
+    dir: &Path,
+    job: &str,
+) -> Result<bool> {
+    use super::VerdictWord;
+    let index = boundary.lineage();
+    let row = index.custody_row(job)?;
+    let was_open = row
+        .as_ref()
+        .is_some_and(|row| row.effective == VerdictWord::Open);
+    if was_open {
+        super::sweep::mark_stale(stores)?;
+    }
+    if row.is_none()
+        && let Ok(Some(record)) = read_record(dir)
+        && record.job_id == job
+        && let Ok(bytes) = std::fs::read(dir.join(CUSTODY_RECORD))
+    {
+        // A mismatch leaves the index's own record, restricted below.
+        let _ = index.mirror_custody(&record, &sha256_hex(&bytes), VerdictWord::Restricted);
+    }
+    index.set_custody_effective(job, VerdictWord::Restricted)?;
+    Ok(was_open)
+}
+
 fn parse_inputs(path: &Path, bytes: &[u8]) -> Result<InputsFile> {
     let file: InputsFile = serde_json::from_slice(bytes)
         .map_err(|error| TrainError::other(format!("custody: {}: {error}", path.display())))?;

@@ -86,6 +86,52 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("record digests: commit: {e}")))
     }
 
+    /// Whether the index holds any artifact row: without a usable bridge
+    /// ([`bridge_present`](Self::bridge_present)) the files of those
+    /// artifacts are not known, so neither is which bytes they hold.
+    pub(crate) fn holds_artifacts(&self) -> Result<bool> {
+        let fail = |e: rusqlite::Error| TrainError::other(format!("look up artifacts: {e}"));
+        let present: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                 AND name = 'artifacts')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(fail)?;
+        if !present {
+            return Ok(false);
+        }
+        self.conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM artifacts)", [], |r| r.get(0))
+            .map_err(fail)
+    }
+
+    /// The jobs holding an artifact whose file list is not known
+    /// ([`file_digests`](Self::file_digests) is `None`: never recorded, or
+    /// by a scan older than [`SCAN_VERSION`]), as producer or as the job
+    /// that served it from cache: no store knows the bytes of its files.
+    /// Distinct, sorted. One pass over `artifacts`, each row looked up by
+    /// the primary key of `artifact_digests_known`. Needs
+    /// [`bridge_present`](Self::bridge_present).
+    pub(crate) fn jobs_holding_unlisted_artifacts(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT a.job_id FROM artifacts a
+                 WHERE NOT EXISTS (SELECT 1 FROM artifact_digests_known k
+                     WHERE k.content_hash = lower(a.content_hash) AND k.scanner >= ?1)
+                 ORDER BY a.job_id",
+            )
+            .map_err(|e| TrainError::other(format!("unlisted artifacts prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![SCAN_VERSION], |r| r.get::<_, String>(0))
+            .map_err(|e| TrainError::other(format!("unlisted artifacts query: {e}")))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| TrainError::other(format!("unlisted artifacts collect: {e}")))
+    }
+
     /// Whether the file-list tables exist. A db only ever opened read-only
     /// by an older binary's writer may lack them; then no file list is
     /// known.

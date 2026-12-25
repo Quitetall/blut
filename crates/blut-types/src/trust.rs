@@ -194,12 +194,26 @@ impl JobCustody {
 
 // ── The v2 custody record (docs/EXPORT_BOUNDARY.md §5, §9) ────────────
 
+/// [`MIN_ACCEPTED_JUDGE`] as a literal, so [`CUSTODY_VALIDATED_SCHEMA`]
+/// names it: the one place the judge floor is raised.
+macro_rules! min_accepted_judge {
+    () => {
+        1
+    };
+}
+
 /// The schema of a v2 custody record.
 pub const CUSTODY_SCHEMA_V2: &str = "blut.custody/v2";
 /// The schema of the inputs a v2 record was judged on.
 pub const CUSTODY_INPUTS_SCHEMA_V2: &str = "blut.custody-inputs/v2";
-/// The schema of `custody-validated.json`.
-pub const CUSTODY_VALIDATED_SCHEMA: &str = "blut.custody-validated/v2";
+/// The schema of `custody-validated.json`. It names the judge floor
+/// ([`MIN_ACCEPTED_JUDGE`]) the sweep that wrote it judged under (G15): a
+/// binary that raises the floor reads a validation written under the old
+/// one as no validation, so the sidecars hold every job until a full sweep
+/// has re-judged them all under the new floor. Without it, a job resting
+/// on a record that fell below the floor stayed admitted.
+pub const CUSTODY_VALIDATED_SCHEMA: &str =
+    concat!("blut.custody-validated/v2+judge", min_accepted_judge!());
 /// A job's immutable custody record, beside its [`TENANT_MARKER`].
 pub const CUSTODY_RECORD: &str = "custody.json";
 /// The full argument set the record was judged on (§5.2).
@@ -222,7 +236,9 @@ pub const CUSTODY_WORD_V2: &str = "v2";
 /// record an older judge wrote is Restricted to every reader ([`effective`])
 /// until a `Rejudged` entry by an accepted judge follows it. A judge bug fix
 /// raises it; the sidecars, which link this crate, hold such records too.
-pub const MIN_ACCEPTED_JUDGE: u32 = 1;
+/// Raised in `min_accepted_judge!`, which [`CUSTODY_VALIDATED_SCHEMA`]
+/// spells too.
+pub const MIN_ACCEPTED_JUDGE: u32 = min_accepted_judge!();
 
 /// A verdict as a record spells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1217,6 +1233,55 @@ mod tests {
             validated_unix: 0,
         })
         .unwrap()
+    }
+
+    /// G15: a validation names the judge floor it was written under, and
+    /// one written under another floor (a binary that raised it since, or
+    /// one from before the floor was named) is stale: an upstream job below
+    /// the new floor would otherwise leave its dependents admitted.
+    #[test]
+    fn a_validation_written_under_another_judge_floor_admits_nothing() {
+        assert_eq!(
+            CUSTODY_VALIDATED_SCHEMA,
+            format!("blut.custody-validated/v2+judge{MIN_ACCEPTED_JUDGE}")
+        );
+        let open = serde_json::to_string(&record(VerdictWord::Open, vec![])).unwrap();
+        let files = vec![FileFingerprint {
+            path: DB.into(),
+            stat: Some(stat()),
+        }];
+        let now = |path: &std::path::Path| {
+            if path == std::path::Path::new(DB) {
+                StatRead::Found(stat())
+            } else {
+                StatRead::Missing
+            }
+        };
+        let under = |schema: &str| {
+            let mut v: CustodyValidated = serde_json::from_str(&validated(files.clone())).unwrap();
+            v.schema = schema.into();
+            serde_json::to_string(&v).unwrap()
+        };
+        let current = under(CUSTODY_VALIDATED_SCHEMA);
+        let admits = |validated: &str| {
+            custody_of(
+                MarkerRead::Text(&open),
+                MarkerRead::Text("research/dev"),
+                MarkerRead::Missing,
+                MarkerRead::Text(validated),
+                &now,
+            )
+        };
+        assert!(admits(&current).allows_off_box());
+        for other in [
+            "blut.custody-validated/v2".to_string(),
+            format!("blut.custody-validated/v2+judge{}", MIN_ACCEPTED_JUDGE + 1),
+            format!("blut.custody-validated/v2+judge{}", MIN_ACCEPTED_JUDGE - 1),
+        ] {
+            let held = admits(&under(&other));
+            assert!(!held.allows_off_box(), "{other}");
+            assert!(held.awaits_sweep(), "{other}");
+        }
     }
 
     /// Only the fully good case is Open; every way the sidecars cannot be
