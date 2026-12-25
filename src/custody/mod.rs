@@ -261,7 +261,10 @@ pub trait Authorities {
     ) -> crate::error::Result<Option<HandleMatch>>;
 
     /// Every hash the lineage index, the dataset registry or the model
-    /// registry knows that begins with `prefix` (12 to 63 hex digits).
+    /// registry knows, or an artifact sidecar in the job directories holds
+    /// (a running job's, which no index holds yet), that begins with
+    /// `prefix` (12 to 63 hex digits): every hash `blut artifact inspect`
+    /// could resolve it to.
     fn hashes_known_with_prefix(&self, prefix: &str) -> crate::error::Result<Vec<String>>;
 
     /// Every job id the job store holds that begins with `prefix` (the

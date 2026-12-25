@@ -538,14 +538,20 @@ pub struct ArtifactRecord {
     pub job_id: String,
 }
 
+/// The folder of a job directory that holds its stage directories.
+const STAGES_DIR: &str = "stages";
+
+/// The sidecar of a stage directory's output.
+const STAGE_SIDECAR: &str = "output.metadata.json";
+
 /// Scan one job's `stages/*/output.metadata.json` sidecars.
 pub fn scan_artifacts(job_id: &str) -> Result<Vec<ArtifactRecord>> {
     let id = jobs::resolve_job_id(job_id)?;
-    let stages = jobs::job_dir_path(&id)?.join("stages");
+    let stages = jobs::job_dir_path(&id)?.join(STAGES_DIR);
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&stages) {
         for e in rd.flatten() {
-            let sidecar = e.path().join("output.metadata.json");
+            let sidecar = e.path().join(STAGE_SIDECAR);
             if let Ok(meta) = ArtifactMetadata::read_from(&sidecar) {
                 out.push(ArtifactRecord {
                     meta,
@@ -599,9 +605,128 @@ pub fn find_by_hash_prefix(prefix: &str) -> Result<Vec<ArtifactRecord>> {
     Ok(out)
 }
 
+/// Why [`sidecar_hashes_under`] could not list every hash.
+#[derive(Debug)]
+pub(crate) enum SidecarScanError {
+    /// More than the bound of directory entries.
+    Bound,
+    /// A directory that exists could not be read.
+    Io(PathBuf, std::io::Error),
+}
+
+impl std::fmt::Display for SidecarScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bound => f.write_str("the job directories hold too many stage directories"),
+            Self::Io(path, error) => write!(f, "read {}: {error}", path.display()),
+        }
+    }
+}
+
+/// The hash (lowercase hex) of every artifact sidecar under the jobs root
+/// `jobs_root` that [`find_by_hash_prefix`] could resolve: each
+/// `<dir>/stages/*/output.metadata.json` that parses, for every directory
+/// in it, a running job's included (`blut artifact inspect` reads the
+/// sidecars, not the lineage index). The launch judge asks it which hashes
+/// a hex run may name (docs/EXPORT_BOUNDARY.md §3.3 item 3). It reads at
+/// most `bound` directory entries, and fails past them, or when a
+/// directory that exists cannot be read, rather than leave a hash out.
+pub(crate) fn sidecar_hashes_under(
+    jobs_root: &std::path::Path,
+    bound: usize,
+) -> std::result::Result<Vec<String>, SidecarScanError> {
+    fn entries(
+        dir: &std::path::Path,
+        seen: &mut usize,
+        bound: usize,
+    ) -> std::result::Result<Vec<std::fs::DirEntry>, SidecarScanError> {
+        let read = match std::fs::read_dir(dir) {
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(SidecarScanError::Io(dir.to_path_buf(), error)),
+        };
+        let mut out = Vec::new();
+        for entry in read {
+            *seen += 1;
+            if *seen > bound {
+                return Err(SidecarScanError::Bound);
+            }
+            out.push(entry.map_err(|error| SidecarScanError::Io(dir.to_path_buf(), error))?);
+        }
+        Ok(out)
+    }
+    let mut seen = 0usize;
+    let mut out = Vec::new();
+    for job in entries(jobs_root, &mut seen, bound)? {
+        for stage in entries(&job.path().join(STAGES_DIR), &mut seen, bound)? {
+            if let Ok(meta) = ArtifactMetadata::read_from(&stage.path().join(STAGE_SIDECAR))
+                && let Some(hash) = meta.display_hash()
+            {
+                out.push(hash.to_hex());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sidecar scan the launch judge asks (G9) lists the hash of every
+    /// stage sidecar under every directory of the jobs root, skips what is
+    /// no directory, and fails past its bound, or on a directory it cannot
+    /// read, rather than leave a hash out.
+    #[test]
+    fn the_sidecar_scan_lists_every_stage_hash_and_fails_closed() {
+        let td = tempfile::tempdir().unwrap();
+        for (job, byte) in [("a", 1u8), ("b", 2)] {
+            let stage = td.path().join(job).join("stages/0-s");
+            std::fs::create_dir_all(&stage).unwrap();
+            ArtifactMetadata::new("k", 1, ArtifactContentId::from_bytes([byte; 32]))
+                .write_to(&stage.join(STAGE_SIDECAR))
+                .unwrap();
+        }
+        std::fs::write(td.path().join("a-file"), b"x").unwrap();
+        assert_eq!(
+            sidecar_hashes_under(td.path(), 100).unwrap(),
+            vec!["01".repeat(32), "02".repeat(32)]
+        );
+        // Three entries in the root and one in each `stages`: five.
+        assert!(sidecar_hashes_under(td.path(), 5).is_ok());
+        assert!(matches!(
+            sidecar_hashes_under(td.path(), 4),
+            Err(SidecarScanError::Bound)
+        ));
+        assert!(
+            sidecar_hashes_under(&td.path().join("missing"), 1)
+                .unwrap()
+                .is_empty()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let stages = td.path().join("b/stages");
+            std::fs::set_permissions(&stages, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads it anyway; anyone else cannot.
+            if std::fs::read_dir(&stages).is_err() {
+                assert!(matches!(
+                    sidecar_hashes_under(td.path(), 100),
+                    Err(SidecarScanError::Io(..))
+                ));
+            }
+            std::fs::set_permissions(&stages, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 
     #[test]
     fn cache_stats_tallies_hits_and_misses() {

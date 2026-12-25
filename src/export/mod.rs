@@ -229,6 +229,9 @@ struct Memo {
     tainted: HashMap<String, bool>,
     /// The directories in the job directories, read on first use.
     job_dirs: Option<Vec<String>>,
+    /// The hash of every artifact sidecar in the job directories, read on
+    /// first use (`lineage::sidecar_hashes_under`).
+    sidecar_hashes: Option<Rc<Vec<String>>>,
     /// The run ledger's tenant of each run, read on first use.
     ledger: Option<HashMap<String, String>>,
     /// Every spelling of every withheld record, built on first use.

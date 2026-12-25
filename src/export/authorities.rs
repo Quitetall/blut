@@ -10,6 +10,7 @@
 //! index and registries, read-only.
 
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use super::judge::{normal_hash, tenant_label_internal};
 use super::snapshot::canonical;
@@ -246,6 +247,23 @@ impl ExportBoundary<'_> {
         Ok(String::new())
     }
 
+    /// The hash of every artifact sidecar in the job directories, which
+    /// `blut artifact inspect` resolves a prefix against (a running job's
+    /// included), read once per boundary and at most [`DIR_SCAN_BOUND`]
+    /// directory entries. An error past them, or when a job directory
+    /// cannot be read: the launch is then Restricted (`store`, §3.6).
+    fn sidecar_hashes(&self) -> Result<Rc<Vec<String>>> {
+        if let Some(hashes) = &self.memo.borrow().sidecar_hashes {
+            return Ok(Rc::clone(hashes));
+        }
+        let hashes = Rc::new(
+            crate::framework::lineage::sidecar_hashes_under(&self.jobs_dir, DIR_SCAN_BOUND)
+                .map_err(|error| super::refused(format!("the artifact sidecars: {error}")))?,
+        );
+        self.memo.borrow_mut().sidecar_hashes = Some(Rc::clone(&hashes));
+        Ok(hashes)
+    }
+
     /// The longest of `names` that `rest` begins with, ending where a name
     /// may end.
     fn longest_prefix(rest: &str, names: impl Iterator<Item = String>) -> Option<String> {
@@ -433,6 +451,14 @@ impl Authorities for ExportBoundary<'_> {
             .map_err(super::refused)?;
         out.extend(self.registry.shas_with_prefix(&prefix));
         out.extend(self.models.hashes_with_prefix(&prefix));
+        // A running job's artifacts are in no index yet, and `blut artifact
+        // inspect` finds them by their sidecars (G9).
+        out.extend(
+            self.sidecar_hashes()?
+                .iter()
+                .filter(|hash| hash.starts_with(&prefix))
+                .cloned(),
+        );
         out.sort();
         out.dedup();
         Ok(out)

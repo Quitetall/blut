@@ -331,9 +331,16 @@ judge cannot know it reads the value the judge expands.
      hash read.
    - A hex run of 12 to 63 characters is a read of each hash that one of its
      12-character windows begins and that the lineage index, the dataset
-     registry or the model registry knows. When it begins none, it is inert,
+     registry or the model registry knows, or that an artifact sidecar in
+     the job directories holds (`<job>/stages/*/output.metadata.json`,
+     `lineage::sidecar_hashes_under`). When it begins none, it is inert,
      so a git SHA is inert. The CLI resolves a hash prefix no shorter
-     (`lineage::HASH_PREFIX_MIN`: `blut artifact inspect`).
+     (`lineage::HASH_PREFIX_MIN`: `blut artifact inspect`), and it resolves
+     one against those sidecars, a running job's included, whose artifacts
+     no index holds yet; so the judge asks them too, once per judgement and
+     reading at most `DIR_SCAN_BOUND` directory entries. Past that bound,
+     or when a job directory cannot be read, the stores are unreadable
+     (`store`, §3.6).
 4. **Filesystem walks.** The filesystem, not a delimiter grammar, decides
    where a path ends.
    - **Starts.**
