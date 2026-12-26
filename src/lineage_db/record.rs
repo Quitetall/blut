@@ -182,9 +182,18 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("metrics tx: {e}")))?;
         for m in rows {
             tx.execute(
-                "INSERT OR REPLACE INTO metrics (job_id, node_idx, step, metric, value, wall_unix)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-                params![m.job_id, m.node_idx, m.step, m.metric, m.value, m.wall_unix],
+                "INSERT OR REPLACE INTO metrics
+                     (job_id, node_idx, step, metric, value, wall_unix, restricted)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    m.job_id,
+                    m.node_idx,
+                    m.step,
+                    m.metric,
+                    m.value,
+                    m.wall_unix,
+                    m.restricted
+                ],
             )
             .map_err(|e| TrainError::other(format!("record metric {}: {e}", m.metric)))?;
         }

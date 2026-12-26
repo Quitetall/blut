@@ -2408,7 +2408,8 @@ time (`track.lock`).
 
 1. route: `RunStarted.track.mirror` when it names sinks, else every matching
    `[[track.route]]`;
-2. open idempotently: the state's id, else the `tracker_linked` record, else
+2. open idempotently: the state's id, else the `tracker_linked` record (a
+   loopback sink only: an off-box sink is not sent a recorded id), else
    `runs/search` on the tag `blut.run_uid`, else `runs/create` with the run's
    tags. The first time a process touches an entry it reads the run back
    (`runs/get`): the latest step per key, the params set and the `blut.seq` tag;
@@ -2556,9 +2557,13 @@ every (key, `seq`) it already logged.
 **Credentials** reach the child only in its environment, resolved from the
 sink's `SecretRef`s when it starts: `api_key` as `WANDB_API_KEY`, `token` as
 `HF_TOKEN`, `write_token` as `BLUT_TRACKIO_WRITE_TOKEN` (the bridge appends it
-to `server_url` itself). The child never inherits `TRACKIO_SPACE_ID`,
-`TRACKIO_SERVER_URL` or `WANDB_MODE`, which would send a local sink off-box;
-`WANDB_MODE` is always `offline`.
+to `server_url` itself). The child starts with an empty environment plus the
+allowlist `BridgeSpec::inherited_env` applies (docs/TRACKING.md), so no
+inherited variable (`TRACKIO_SPACE_ID`, `TRACKIO_SERVER_URL`, `WANDB_MODE`,
+a token, `GRADIO_SHARE`) sends a sink anywhere or gathers anything;
+`WANDB_MODE` is always `offline`. W&B runs are opened with
+`WANDB_SETTINGS` and Trackio runs with `TRACKIO_QUIET`
+(docs/EXPORT_BOUNDARY.md §9).
 
 **W&B.** The run id is `blut-<root run uid>` (the job id), so a resumed attempt
 continues the same run. `wandb.init(project, entity, id, name = root run uid,

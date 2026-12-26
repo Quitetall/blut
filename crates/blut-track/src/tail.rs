@@ -41,8 +41,8 @@ use crate::sinks::custody::Sweeper;
 use crate::sinks::mlflow::{SEQ_TAG, sanitize_key};
 use crate::sinks::{
     ATTEMPT_TAG, Boundary, Custody, DeliverError, Floor, GAP_TAG, Limits, MetricOut, OpenRequest,
-    PARAM_VALUE_MAX, ParamValue, Pending, RECIPE_TAG, RunStatus, Sink, TENANT_TAG, Words, deliver,
-    deliver_floor, deliver_open, deliver_status,
+    PARAM_VALUE_MAX, ParamOut, ParamValue, Pending, RECIPE_TAG, RunStatus, Sink, TENANT_TAG, Words,
+    deliver, deliver_floor, deliver_open, deliver_status,
 };
 use crate::source::{self, Paths, Run, TrackItem, canonical_tenant};
 use crate::state::{Entry, PollLock, State, key, now_unix};
@@ -292,7 +292,8 @@ impl Poller {
             &self.paths.jobs_dir.join(&run.job_id),
             &self.paths.data_dir,
             self.recipes.clone(),
-        );
+        )
+        .judging_names_with(&self.config.track.blut);
         if off_box
             && !custody.allows_off_box()
             && (custody.awaits_sweep()
@@ -533,7 +534,7 @@ impl Poller {
                 }
                 match unit {
                     Unit::Metric(m) => batch.metrics.push(m),
-                    Unit::Param(k, v) => batch.params.push((k, v)),
+                    Unit::Param(p) => batch.params.push(p),
                     Unit::Tag(k, v) => batch.tags.push((k, v)),
                 }
             }
@@ -599,7 +600,7 @@ impl Poller {
                 }
                 entry
                     .params_sent
-                    .extend(batch.params.iter().map(|(k, _)| k.clone()));
+                    .extend(batch.params.iter().map(|p| p.key.clone()));
             }
             File::Metrics => {
                 if mark.end > entry.metrics_offset {
@@ -636,6 +637,8 @@ impl From<DeliverError> for Abort {
     fn from(error: DeliverError) -> Self {
         match error {
             DeliverError::Refused => Self::Refused,
+            // What was read and not sent is read again at the next poll.
+            unjudged @ DeliverError::Unjudged(_) => Self::Error(unjudged.to_string()),
             DeliverError::Sink(e) => Self::Error(e),
         }
     }
@@ -644,7 +647,7 @@ impl From<DeliverError> for Abort {
 /// One thing to send.
 enum Unit {
     Metric(MetricOut),
-    Param(String, ParamValue),
+    Param(ParamOut),
     Tag(String, String),
 }
 
@@ -714,6 +717,7 @@ fn units_of(
                     step,
                     seq: Some(p.seq),
                     epoch: p.epoch,
+                    restricted: p.restricted,
                 }));
             }
             (out, Some(p.seq))
@@ -736,6 +740,7 @@ fn units_of(
                     step,
                     seq: None,
                     epoch: None,
+                    restricted: s.restricted,
                 }));
             }
             (out, None)
@@ -743,16 +748,20 @@ fn units_of(
         Some(TrackLine::Params(p)) => {
             for (name, value) in &p.params {
                 let k = key_of(name.clone());
-                if entry.params_sent.contains(&k) || batch.params.iter().any(|(b, _)| *b == k) {
+                if entry.params_sent.contains(&k) || batch.params.iter().any(|b| b.key == k) {
                     continue;
                 }
                 if out
                     .iter()
-                    .any(|u| matches!(u, Unit::Param(b, _) if *b == k))
+                    .any(|u| matches!(u, Unit::Param(b) if b.key == k))
                 {
                     continue;
                 }
-                out.push(Unit::Param(k, ParamValue::of(value)));
+                out.push(Unit::Param(ParamOut {
+                    key: k,
+                    value: ParamValue::of(value),
+                    restricted: p.restricted,
+                }));
             }
             (out, None)
         }
@@ -1053,12 +1062,13 @@ mod tests {
             &serde_json::json!({
                 "kind": "metric", "v": 1, "seq": 1, "at_ms": 1001, "node_idx": 0,
                 "stage": "train", "step": 1, "source": "metric",
-                "values": {"loss": 0.5, "patient Alice": 1.0},
+                "values": {"loss": 0.5, "patient Alice": 1.0}, "restricted": false,
             }),
         );
         append(
             &track.join("params.jsonl"),
-            &serde_json::json!({"kind": "params", "at_ms": 1, "origin": "trainer", "params": params}),
+            &serde_json::json!({"kind": "params", "at_ms": 1, "origin": "trainer",
+                                "params": params, "restricted": false}),
         );
     }
 
@@ -1069,7 +1079,7 @@ mod tests {
     fn of_record_in_each_sidecar() {
         for (case, w, job) in held_cases() {
             run(&w, job, serde_json::json!({"lr": 0.001}));
-            let mut rig = Rig::new(&w, "true");
+            let mut rig = Rig::new(&w, &w.engine());
             let report = rig.poll();
             assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
             assert_eq!(report.refused, 1, "{case}");
@@ -1079,7 +1089,7 @@ mod tests {
         let w = World::new();
         w.v2_job(JOB, "research/dev", VerdictWord::Open);
         run(&w, JOB, serde_json::json!({"lr": 0.001}));
-        let mut rig = Rig::new(&w, "true");
+        let mut rig = Rig::new(&w, &w.engine());
         let report = rig.poll();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.refused, 0);
@@ -1103,7 +1113,8 @@ mod tests {
             &w.job(JOB).join("track/metrics.jsonl"),
             &serde_json::json!({"kind": "metric", "v": 1, "seq": 2, "at_ms": 1002,
                                 "node_idx": 0, "stage": "train", "step": 2,
-                                "source": "metric", "values": {"loss": 0.4}}),
+                                "source": "metric", "values": {"loss": 0.4},
+                                "restricted": false}),
         );
         let sent = rig.remote().len();
         assert_eq!(rig.poll().refused, 1);
@@ -1126,7 +1137,7 @@ mod tests {
                 "subject": "ward7-alice-20261224", "nested": {"a": 1},
             }),
         );
-        let mut rig = Rig::new(&w, "true");
+        let mut rig = Rig::new(&w, &w.engine());
         let report = rig.poll();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let params = |calls: Vec<Call>| {
@@ -1159,6 +1170,267 @@ mod tests {
         assert!(remote.contains("train/loss"));
     }
 
+    /// The keys an off-box or loopback tracker was sent, sorted: metric
+    /// names and parameter keys.
+    fn keys_sent(calls: Vec<Call>) -> Vec<String> {
+        let mut keys: Vec<String> = calls
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Send(batch) => Some(
+                    batch
+                        .metrics
+                        .into_iter()
+                        .map(|m| m.key)
+                        .chain(batch.params.into_iter().map(|(k, _)| k))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// The project each `open` asked for.
+    fn projects(calls: Vec<Call>) -> Vec<Option<String>> {
+        calls
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Open(request) => Some(request.project),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An Open run of `w` whose ledger names the project `project`, with
+    /// points `loss` and `ward7` and params `lr` and `WARD7_lr`.
+    fn named_run(w: &World, project: Option<&str>) {
+        append(
+            &w.data().join("run-ledger.jsonl"),
+            &serde_json::json!({
+                "kind": "run_started", "schema": "blut.run-ledger/v1", "run_uid": JOB,
+                "recipe": "train", "intent": "probe", "started_unix": 1,
+                "tenant": "research/dev", "identity": {"blut_job_id": JOB},
+                "track": {"project": project},
+            }),
+        );
+        let track = w.job(JOB).join("track");
+        append(
+            &track.join("metrics.jsonl"),
+            &serde_json::json!({
+                "kind": "metric", "v": 1, "seq": 1, "at_ms": 1001, "node_idx": 0,
+                "stage": "train", "step": 1, "source": "metric",
+                "values": {"loss": 0.5, "ward7": 0.25}, "restricted": false,
+            }),
+        );
+        append(
+            &track.join("params.jsonl"),
+            &serde_json::json!({"kind": "params", "at_ms": 1, "origin": "trainer",
+                                "params": {"lr": 0.001, "WARD7_lr": 0.5},
+                                "restricted": false}),
+        );
+    }
+
+    /// Owner decision 2026-12-26: a metric name, a parameter key or a
+    /// project leaves only once the engine judged it (`blut export names`,
+    /// the rule every export holds a chosen name to): an open name is sent,
+    /// one holding a withheld record's spelling (`ward7`, in any case) is
+    /// dropped, with its value. The loopback tracker gets every name.
+    #[test]
+    fn a_name_leaves_only_once_the_engine_lets_it() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        named_run(&w, Some("ward7_study"));
+        let mut rig = Rig::new(&w, &w.engine());
+        let report = rig.poll();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(keys_sent(rig.remote()), ["lr", "train/loss"]);
+        assert_eq!(projects(rig.remote()), [None]);
+        assert_eq!(
+            keys_sent(rig.local()),
+            ["WARD7_lr", "lr", "train/loss", "train/ward7"]
+        );
+        assert_eq!(projects(rig.local()), [Some("ward7_study".to_string())]);
+        let mut asked = w.names_asked();
+        asked.sort();
+        asked.dedup();
+        assert_eq!(
+            asked,
+            ["WARD7_lr", "lr", "train/loss", "train/ward7", "ward7_study"]
+        );
+        let remote = format!("{:?}", rig.remote()).to_lowercase();
+        assert!(!remote.contains("ward7"), "{remote}");
+    }
+
+    /// Owner decision 2026-12-26: with no verdict from the engine (a CLI
+    /// that is not there, fails, answers nothing, or answers another
+    /// schema), an off-box tracker is sent nothing at all: no run, no name,
+    /// no number, whether or not the run names a project (a run that opens
+    /// with no name to judge still waits for an answer). The poll says why,
+    /// and keeps what it read for the next one, which sends it once the
+    /// engine answers.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_verdict_sends_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Each CLI but the missing one does every other command (`exp link`
+        // for the loopback sink) as the engine would.
+        let cases: [(&str, Option<&str>); 4] = [
+            ("a CLI that is not there", None),
+            (
+                "a CLI that fails",
+                Some(
+                    "[ \"$2\" = names ] && { echo 'no such command: names' >&2; exit 2; }; exit 0",
+                ),
+            ),
+            ("a CLI that answers nothing", Some("exit 0")),
+            (
+                "a CLI that answers another schema",
+                Some(
+                    "[ \"$2\" = names ] && echo '{\"schema\":\"blut.other/v1\",\"open\":[\"lr\"]}'; exit 0",
+                ),
+            ),
+        ];
+        for ((case, body), project) in cases
+            .into_iter()
+            .flat_map(|case| [(case, Some("ward7_study")), (case, None)])
+        {
+            let case = format!("{case}, project {project:?}");
+            let w = World::new();
+            w.v2_job(JOB, "research/dev", VerdictWord::Open);
+            named_run(&w, project);
+            let cli = w.td.path().join("cli");
+            if let Some(body) = body {
+                std::fs::write(&cli, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut rig = Rig::new(&w, &cli.display().to_string());
+            let report = rig.poll();
+            assert!(rig.remote().is_empty(), "{case}: {:?}", rig.remote());
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("remote") && e.contains("the engine gave no verdict")),
+                "{case}: {:?}",
+                report.errors
+            );
+            if body.is_some() {
+                assert_eq!(
+                    keys_sent(rig.local()),
+                    ["WARD7_lr", "lr", "train/loss", "train/ward7"],
+                    "{case}"
+                );
+            }
+            // Once the engine answers, what was held is sent.
+            let mut rig = Rig::new(&w, &w.engine());
+            let report = rig.poll();
+            assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
+            assert_eq!(keys_sent(rig.remote()), ["lr", "train/loss"], "{case}");
+        }
+    }
+
+    /// Owner decision 2026-12-26: a job whose custody is not open off the
+    /// box sends nothing off it (no run, no name, no number, no metadata),
+    /// and its names are not even put to the engine: a Restricted verdict,
+    /// and each way the sidecar cannot be sure a job is open (no record,
+    /// a legacy job, a revoked log, a stale validation).
+    #[test]
+    fn a_job_not_open_off_the_box_sends_nothing() {
+        let restricted = World::new();
+        restricted.v2_job(JOB, "research/dev", VerdictWord::Restricted);
+        let cases = std::iter::once(("a Restricted verdict", restricted, JOB))
+            .chain(held_cases())
+            .collect::<Vec<_>>();
+        for (case, w, job) in cases {
+            run(&w, job, serde_json::json!({"lr": 0.001}));
+            let mut rig = Rig::new(&w, &w.engine());
+            let report = rig.poll();
+            assert_eq!(report.refused, 1, "{case}");
+            assert!(rig.remote().is_empty(), "{case}: {:?}", rig.remote());
+            assert!(w.names_asked().is_empty(), "{case}: {:?}", w.names_asked());
+            assert!(!rig.local().is_empty(), "{case}");
+        }
+    }
+
+    /// EMIT-S1: a record drawn from a line marked restricted, or written
+    /// before the engine kept the mark, never reaches an off-box tracker,
+    /// whatever it is (a point, a summary, params); the loopback tracker
+    /// still gets it. An unmarked record of the same run leaves.
+    #[test]
+    fn a_marked_record_stays_on_the_box() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        run(&w, JOB, serde_json::json!({"lr": 0.001}));
+        let track = w.job(JOB).join("track");
+        let metrics = track.join("metrics.jsonl");
+        append(
+            &metrics,
+            &serde_json::json!({"kind": "metric", "v": 1, "seq": 2, "at_ms": 1002,
+                                "node_idx": 0, "stage": "train", "step": 2, "source": "metric",
+                                "values": {"marked": 0.25}, "restricted": true}),
+        );
+        append(
+            &metrics,
+            &serde_json::json!({"kind": "metric", "v": 1, "seq": 3, "at_ms": 1003,
+                                "node_idx": 0, "stage": "train", "step": 3, "source": "metric",
+                                "values": {"unjudged": 0.5}}),
+        );
+        append(
+            &metrics,
+            &serde_json::json!({"kind": "summary", "at_ms": 1004, "node_idx": 0,
+                                "stage": "train", "values": {"best": 0.75},
+                                "restricted": true}),
+        );
+        append(
+            &track.join("params.jsonl"),
+            &serde_json::json!({"kind": "params", "at_ms": 2, "origin": "trainer",
+                                "params": {"secret_lr": 0.5}, "restricted": true}),
+        );
+        append(
+            &track.join("params.jsonl"),
+            &serde_json::json!({"kind": "params", "at_ms": 3, "origin": "trainer",
+                                "params": {"old_lr": 0.5}}),
+        );
+        let mut rig = Rig::new(&w, &w.engine());
+        let report = rig.poll();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let sent = |calls: Vec<Call>| {
+            let mut keys: Vec<String> = calls
+                .into_iter()
+                .filter_map(|call| match call {
+                    Call::Send(batch) => Some(
+                        batch
+                            .metrics
+                            .into_iter()
+                            .map(|m| m.key)
+                            .chain(batch.params.into_iter().map(|(k, _)| k))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(sent(rig.remote()), ["lr", "train/loss"]);
+        assert_eq!(
+            sent(rig.local()),
+            [
+                "lr",
+                "old_lr",
+                "secret_lr",
+                "summary/best",
+                "train/loss",
+                "train/marked",
+                "train/patient Alice",
+                "train/unjudged",
+            ]
+        );
+    }
+
     /// AL-S1: a JSON string is never a number or a boolean, however it
     /// reads. An identifier logged as a string (an MRN, a date of birth, a
     /// phone number, a long digit run, "true") leaves only as one of the
@@ -1178,7 +1450,7 @@ mod tests {
                 "exp": "1e5", "flag": "true", "lr": 0.001, "big": 1e300, "on": true,
             }),
         );
-        let mut rig = Rig::new(&w, "true");
+        let mut rig = Rig::new(&w, &w.engine());
         assert!(rig.poll().errors.is_empty());
         let sent: Vec<(String, String)> = rig
             .remote()
@@ -1214,7 +1486,7 @@ mod tests {
         run(&w, JOB, serde_json::json!({"lr": 0.001}));
         let job_dir = w.job(JOB);
         let mut revoked = false;
-        let mut rig = Rig::new(&w, "true");
+        let mut rig = Rig::new(&w, &w.engine());
         rig.poller.after_send = Some(Box::new(move |k: &str| {
             if !revoked && k.ends_with(" remote") {
                 crate::sinks::fixture::revoke_dir(&job_dir);
@@ -1260,7 +1532,9 @@ mod tests {
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\n[ \"$1\" = export ] && echo \"$@\" >> '{}'\nexit 0\n",
+                "#!/bin/sh\n[ \"$2\" = names ] && exec '{}' \"$@\"\n\
+                 [ \"$1\" = export ] && echo \"$@\" >> '{}'\nexit 0\n",
+                w.engine(),
                 calls.display()
             ),
         )
@@ -1276,7 +1550,9 @@ mod tests {
         );
         // Re-validated, the run leaves without another sweep.
         w.validate();
-        assert_eq!(rig.poll().refused, 0);
+        let report = rig.poll();
+        assert_eq!(report.refused, 0);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
     }
 
@@ -1288,6 +1564,7 @@ mod tests {
             step: 0,
             seq: None,
             epoch: None,
+            restricted: false,
         })
     }
 
@@ -1303,9 +1580,13 @@ mod tests {
         }
         assert_eq!(batch.metrics.len(), 999, "one slot left for blut.seq");
         let mut batch = Pending::default();
-        let v = || ParamValue::Text("v".into());
-        while fits(&batch, &Unit::Param("p".into(), v()), LIMITS, 0) {
-            batch.params.push(("p".into(), v()));
+        let p = || ParamOut {
+            key: "p".into(),
+            value: ParamValue::Text("v".into()),
+            restricted: false,
+        };
+        while fits(&batch, &Unit::Param(p()), LIMITS, 0) {
+            batch.params.push(p());
         }
         assert_eq!(batch.params.len(), 100);
     }

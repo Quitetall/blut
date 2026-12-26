@@ -666,6 +666,11 @@ const CASES: &[Case] = &[
         Expect::Ok("blut.lineage-freshness/v1"),
     ),
     (
+        "export names",
+        &["export", "names", "--json"],
+        Expect::Ok("blut.export-names/v1"),
+    ),
+    (
         "model register",
         &[
             "model",

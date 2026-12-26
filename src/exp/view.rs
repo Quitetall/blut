@@ -420,6 +420,7 @@ fn curves_in(
                 node,
                 live,
                 &wanted,
+                judge.is_some(),
             )?;
             for (name, points) in by_metric {
                 let total = points.len() as u64;
@@ -1871,7 +1872,9 @@ fn train_node(job_dir: &Path, model_stage: &str) -> Option<u32> {
 
 /// The finite points of each metric of `node` of a job, by step, one per
 /// step (the last, as the lineage index keeps it). An ended job is read
-/// from the index; a live one, or one the index lacks, from its log.
+/// from the index; a live one, or one the index lacks, from its log. For an
+/// export (`exported`) no point is drawn from a line marked restricted, nor
+/// from a row or record without the mark (docs/EXPORT_BOUNDARY.md §9).
 fn job_curves(
     lineage: Option<&LineageDb>,
     job_dir: &Path,
@@ -1879,6 +1882,7 @@ fn job_curves(
     node: u32,
     live: bool,
     wanted: &Option<Vec<String>>,
+    exported: bool,
 ) -> Result<(CurveSource, BTreeMap<String, Vec<CurvePoint>>)> {
     if let (Some(db), false) = (lineage, live) {
         let names = match wanted {
@@ -1891,8 +1895,12 @@ fn job_curves(
         };
         let mut out = BTreeMap::new();
         for name in names {
-            let points: Vec<CurvePoint> = db
-                .metric_series_node(job_id, i64::from(node), &name)?
+            let series = if exported {
+                db.open_metric_series_node(job_id, i64::from(node), &name)?
+            } else {
+                db.metric_series_node(job_id, i64::from(node), &name)?
+            };
+            let points: Vec<CurvePoint> = series
                 .into_iter()
                 .filter(|(_, v)| v.is_finite())
                 .map(|(step, value)| CurvePoint::new(step, value))
@@ -1909,7 +1917,8 @@ fn job_curves(
     for row in fold_metrics_at(job_dir)? {
         let keep = wanted
             .as_ref()
-            .is_none_or(|names| names.contains(&row.metric));
+            .is_none_or(|names| names.contains(&row.metric))
+            && !(exported && row.restricted);
         if row.node_idx == i64::from(node) && row.step >= 0 && row.value.is_finite() && keep {
             by_metric
                 .entry(row.metric)
@@ -2992,6 +3001,41 @@ mod tests {
             .find(|e| e["experiment"] == "digits")
             .unwrap();
         assert_eq!(digits["last_verdict"]["verdict_id"], hash("d1"));
+    }
+
+    /// EMIT-S1: an export's curves hold no point drawn from a line marked
+    /// restricted (docs/EXPORT_BOUNDARY.md §9); the local curves hold it.
+    #[test]
+    fn an_exports_curves_hold_no_point_of_a_marked_line() {
+        let fx = ExportFixture::new(&[], &[]);
+        for job in std::fs::read_dir(fx.dir.path().join("train-jobs")).unwrap() {
+            let status = job.unwrap().path().join("status.jsonl");
+            let mut text = std::fs::read_to_string(&status).unwrap();
+            text.push_str(
+                r#"{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":987654,"loss":0.123456},"data_class":"restricted","at_ms":1796129999000}"#,
+            );
+            text.push('\n');
+            std::fs::write(&status, text).unwrap();
+        }
+        let local_opts = ViewOptions::export()
+            .without_queue()
+            .at_unix_ms(1_796_200_000_000);
+        let mut marked_locally = 0;
+        for arm in ["conv", "ctrl", "wide"] {
+            let local = curves(&fx.src, "digits", arm, None, &local_opts)
+                .unwrap()
+                .unwrap();
+            marked_locally += local
+                .series
+                .iter()
+                .filter(|s| s.points.iter().any(|p| p.step == 987_654))
+                .count();
+            let exported = curves_of(&fx, arm).to_string();
+            for hidden in ["987654", "0.123456"] {
+                assert!(!exported.contains(hidden), "{arm}: {exported}");
+            }
+        }
+        assert!(marked_locally > 0, "no local curve holds the marked line");
     }
 
     /// Over-withholding is a bug too: with nothing withheld, every export

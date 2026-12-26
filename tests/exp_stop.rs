@@ -170,6 +170,7 @@ fn reference_curve_reads_the_lineage_store() {
         metric: metric.to_string(),
         value,
         wall_unix: None,
+        restricted: false,
     };
     db.record_metrics(&[
         row("champ-1", 2, 1, "acc", 0.6),

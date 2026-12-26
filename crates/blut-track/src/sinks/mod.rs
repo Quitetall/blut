@@ -10,7 +10,10 @@
 //! (docs/EXPORT_BOUNDARY.md §8): a parameter whose key is a `Name` and whose
 //! value is a number, a boolean or one of the job's recorded tokens; metrics
 //! as a `Name` and a number; the job, recipe and tenant tags, and the
-//! numbers of the mirror's own bookkeeping. A loopback sink gets everything.
+//! numbers of the mirror's own bookkeeping. Every metric name, parameter key
+//! and project name the run chose leaves only once the engine has judged it
+//! (`blut export names`, the rule every export holds a chosen name to); with
+//! no verdict, nothing is sent. A loopback sink gets everything.
 
 pub mod bridge;
 pub mod mlflow;
@@ -115,6 +118,16 @@ pub struct Custody {
     run: Option<RunRecords>,
     tokens: Words,
     recipes: Words,
+    /// The engine's CLI, which judges each name the run chose before it
+    /// leaves (`blut export names`); `None` judges none, so an off-box sink
+    /// is sent nothing that holds a name.
+    names: Option<PathBuf>,
+    /// The engine's verdict on each name asked so far, for this custody's
+    /// life (one poll of one run): whether it may leave.
+    judged: std::cell::RefCell<BTreeMap<String, bool>>,
+    /// Whether the engine has answered for this custody: until it has, an
+    /// off-box sink is sent nothing, a run with no names to judge included.
+    answered: std::cell::Cell<bool>,
 }
 
 /// A run and where its job's custody is recorded.
@@ -153,7 +166,68 @@ impl Custody {
             }),
             tokens: recorded_tokens(job_dir),
             recipes,
+            names: None,
+            judged: std::cell::RefCell::default(),
+            answered: std::cell::Cell::default(),
         }
+    }
+
+    /// The same custody, with `cli` (the engine's `blut`) judging each name
+    /// the run chose before it leaves.
+    pub fn judging_names_with(mut self, cli: impl Into<PathBuf>) -> Self {
+        self.names = Some(cli.into());
+        self
+    }
+
+    /// The names of `asked` the engine says may leave, asking it about the
+    /// ones it has not judged for this custody, and asking it once even
+    /// when there are none: an off-box call goes only where the engine
+    /// answers. A custody without the engine's CLI, or a CLI that gives no
+    /// verdict, is an error: why.
+    fn open_names(&self, asked: BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+        let unjudged: BTreeSet<String> = asked
+            .iter()
+            .filter(|name| !self.judged.borrow().contains_key(*name))
+            .cloned()
+            .collect();
+        if !unjudged.is_empty() || !self.answered.get() {
+            let cli = self
+                .names
+                .as_deref()
+                .ok_or_else(|| "no engine CLI judges the names".to_string())?;
+            let open = custody::open_names(cli, &unjudged, custody::NAMES_TIMEOUT)?;
+            self.answered.set(true);
+            let mut judged = self.judged.borrow_mut();
+            for name in unjudged {
+                let leaves = open.contains(&name);
+                judged.insert(name, leaves);
+            }
+        }
+        let judged = self.judged.borrow();
+        Ok(asked
+            .into_iter()
+            .filter(|name| judged.get(name) == Some(&true))
+            .collect())
+    }
+
+    /// The names an off-box sink could be sent of `pending`: each key of an
+    /// unrestricted metric or parameter that is a `Name`.
+    fn names_in(pending: &Pending) -> BTreeSet<String> {
+        let metrics = pending
+            .metrics
+            .iter()
+            .filter(|metric| !metric.restricted)
+            .map(|metric| &metric.key);
+        let params = pending
+            .params
+            .iter()
+            .filter(|param| !param.restricted)
+            .map(|param| &param.key);
+        metrics
+            .chain(params)
+            .filter(|key| Name::<Ident>::parse(key).is_some())
+            .cloned()
+            .collect()
     }
 
     /// The run's job, when `of_record` admits it now and it is the run's.
@@ -179,38 +253,55 @@ impl Custody {
     }
 
     /// What an off-box sink may be asked to open for `job`: its run, named
-    /// and tagged by the job, with a project only when it is a `Name`.
-    fn export_open(&self, job: &SidecarJob, request: &OpenRequest) -> OpenRequest {
+    /// and tagged by the job, with a project only when it is a `Name` the
+    /// engine let leave (`open`). A run id the ledger recorded (`blut exp
+    /// link --external-id`, free text an operator typed) is not sent
+    /// (EMIT-S5): MLflow finds the run by its `blut.run_uid` tag, and a
+    /// bridge names it by the job.
+    fn export_open(
+        &self,
+        job: &SidecarJob,
+        request: &OpenRequest,
+        open: &BTreeSet<String>,
+    ) -> OpenRequest {
         OpenRequest {
             root_run_uid: job.id().to_string(),
             project: request
                 .project
                 .as_deref()
                 .and_then(Name::<Ident>::parse)
+                .filter(|name| open.contains(name.as_str()))
                 .map(|name| name.as_str().to_string()),
             run_name: job.id().to_string(),
             tags: self.export_tags(job, &request.tags),
             start_ms: request.start_ms,
-            known_id: request.known_id.clone(),
+            known_id: None,
         }
     }
 
     /// What an off-box sink may be sent of `pending`, for `job`
-    /// (`mlflow_params`).
-    fn export_batch(&self, job: &SidecarJob, pending: &Pending) -> Batch {
+    /// (`mlflow_params`). Nothing drawn from a record marked restricted, or
+    /// from one written before the engine kept the mark, leaves (§9); a
+    /// metric or parameter leaves only under a name the engine let leave
+    /// (`open`).
+    fn export_batch(&self, job: &SidecarJob, pending: &Pending, open: &BTreeSet<String>) -> Batch {
+        let named = |key: &str| Name::<Ident>::parse(key).is_some() && open.contains(key);
         Batch {
             metrics: pending
                 .metrics
                 .iter()
-                .filter(|metric| Name::<Ident>::parse(&metric.key).is_some())
+                .filter(|metric| !metric.restricted && named(&metric.key))
                 .cloned()
                 .collect(),
             params: pending
                 .params
                 .iter()
-                .filter_map(|(key, value)| {
-                    let key = Name::<Ident>::parse(key)?;
-                    let value = self.param_value(value)?;
+                .filter_map(|param| {
+                    if param.restricted || !named(&param.key) {
+                        return None;
+                    }
+                    let key = Name::<Ident>::parse(&param.key)?;
+                    let value = self.param_value(&param.value)?;
                     Some((key.as_str().to_string(), value))
                 })
                 .collect(),
@@ -323,6 +414,59 @@ pub mod custody {
 
     /// How long one `blut export sweep --quick` may run.
     pub const SWEEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// How long one `blut export names` may run.
+    pub const NAMES_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The schema `blut export names --json` answers with.
+    pub const NAMES_SCHEMA: &str = "blut.export-names/v1";
+
+    /// The most bytes of an answer read.
+    const ANSWER_MAX: u64 = 4 << 20;
+
+    /// Which of `asked` the engine says an export may show:
+    /// `<cli> export names --json`, given them one per line, waited for at
+    /// most `timeout`. Its answer is the engine's own rule for a chosen
+    /// name (`ExportBoundary::admit_name`; docs/EXPORT_BOUNDARY.md §9, G1).
+    /// A CLI that cannot start, fails or is killed, or answers anything but
+    /// one `blut.export-names/v1` object, gives no verdict: why. A name the
+    /// answer holds that was not asked is not taken.
+    pub fn open_names(
+        cli: &Path,
+        asked: &std::collections::BTreeSet<String>,
+        timeout: Duration,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            schema: String,
+            open: Vec<String>,
+        }
+        let input: String = asked.iter().map(|name| format!("{name}\n")).collect();
+        let stdout = exec(
+            cli,
+            &["export", "names", "--json"],
+            input.as_bytes(),
+            timeout,
+        )
+        .map_err(|error| format!("`{} export names` {error}", cli.display()))?;
+        let answer: Answer = serde_json::from_slice(&stdout).map_err(|_| {
+            format!(
+                "`{} export names` answered no {NAMES_SCHEMA} object",
+                cli.display()
+            )
+        })?;
+        if answer.schema != NAMES_SCHEMA {
+            return Err(format!(
+                "`{} export names` answered another schema, not {NAMES_SCHEMA}",
+                cli.display()
+            ));
+        }
+        Ok(answer
+            .open
+            .into_iter()
+            .filter(|name| asked.contains(name))
+            .collect())
+    }
 
     /// The stat identity of `path` (following a link), as the sweep records
     /// it: device, inode, size and mtime in nanoseconds.
@@ -470,13 +614,25 @@ pub mod custody {
     /// Run `cli args`, waiting at most `timeout`: why it did not succeed.
     /// Its stderr's last line says why it failed.
     fn run(cli: &Path, args: &[&str], timeout: Duration) -> Result<(), String> {
-        use std::io::Read as _;
+        exec(cli, args, &[], timeout).map(drop)
+    }
+
+    /// Run `cli args` with `input` on its stdin (none when empty), waiting
+    /// at most `timeout`: its stdout (at most [`ANSWER_MAX`] bytes), or why
+    /// it did not succeed. Its stderr's last line says why it failed.
+    fn exec(cli: &Path, args: &[&str], input: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        use std::io::{Read as _, Write as _};
+        use std::process::Stdio;
         let mut command = std::process::Command::new(cli);
         command
             .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
+            .stdin(if input.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         // ETXTBSY: a program just written (an update in progress) is
         // briefly busy; try a few times.
         let mut tries = 0;
@@ -490,7 +646,24 @@ pub mod custody {
                 Err(error) => return Err(format!("could not start: {error}")),
             }
         };
-        // Drained as it is written, so a chatty child cannot fill the pipe.
+        // Written and drained on their own threads, so a child that reads
+        // slowly or writes much cannot stall on a full pipe.
+        let writer = child.stdin.take().map(|mut pipe| {
+            let input = input.to_vec();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&input);
+            })
+        });
+        let stdout = child.stdout.take().map(|pipe| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let mut pipe = pipe.take(ANSWER_MAX);
+                let _ = pipe.read_to_end(&mut bytes);
+                // Whatever is past the limit is drained, not kept.
+                let _ = std::io::copy(&mut pipe.into_inner(), &mut std::io::sink());
+                bytes
+            })
+        });
         let stderr = child.stderr.take().map(|mut pipe| {
             std::thread::spawn(move || {
                 let mut text = String::new();
@@ -513,7 +686,14 @@ pub mod custody {
         let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) if status.success() => {
+                    if let Some(writer) = writer {
+                        let _ = writer.join();
+                    }
+                    return Ok(stdout
+                        .and_then(|reader| reader.join().ok())
+                        .unwrap_or_default());
+                }
                 Ok(Some(status)) => {
                     return Err(format!("failed ({status}): {}", last_line(stderr)));
                 }
@@ -545,6 +725,9 @@ pub struct Cleared {
 pub enum DeliverError {
     /// Custody refused it; the sink saw nothing.
     Refused,
+    /// The engine gave no verdict on the names it would send (why); the
+    /// sink saw nothing.
+    Unjudged(String),
     /// The sink failed. The text never holds run data.
     Sink(String),
 }
@@ -553,6 +736,10 @@ impl std::fmt::Display for DeliverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused => f.write_str("custody: this run's data stays on this machine"),
+            Self::Unjudged(why) => write!(
+                f,
+                "names: the engine gave no verdict ({why}); nothing was sent off the machine"
+            ),
             Self::Sink(message) => f.write_str(message),
         }
     }
@@ -568,6 +755,18 @@ fn judged(sink: &dyn Sink, custody: &Custody) -> Result<Option<SidecarJob>, Deli
     }
 }
 
+/// [`judged`], and for an off-box sink the engine's answer for this
+/// custody: a call that sends no name still goes only where the engine
+/// answers.
+fn judged_and_answered(sink: &dyn Sink, custody: &Custody) -> Result<(), DeliverError> {
+    if judged(sink, custody)?.is_some() {
+        custody
+            .open_names(BTreeSet::new())
+            .map_err(DeliverError::Unjudged)?;
+    }
+    Ok(())
+}
+
 /// Open the run in `sink`: an off-box sink gets the request
 /// [`Custody`] exports, a loopback sink the request as it is.
 pub fn deliver_open(
@@ -576,7 +775,18 @@ pub fn deliver_open(
     request: &OpenRequest,
 ) -> Result<Opened, DeliverError> {
     let request = match judged(sink, custody)? {
-        Some(job) => custody.export_open(&job, request),
+        Some(job) => {
+            let project = request
+                .project
+                .iter()
+                .filter(|name| Name::<Ident>::parse(name).is_some())
+                .cloned()
+                .collect();
+            let open = custody
+                .open_names(project)
+                .map_err(DeliverError::Unjudged)?;
+            custody.export_open(&job, request, &open)
+        }
         None => request.clone(),
     };
     sink.open(&CLEARED, &request).map_err(DeliverError::Sink)
@@ -588,14 +798,15 @@ pub fn deliver_floor(
     custody: &Custody,
     external_id: &str,
 ) -> Result<Floor, DeliverError> {
-    judged(sink, custody)?;
+    judged_and_answered(sink, custody)?;
     sink.floor(&CLEARED, external_id)
         .map_err(DeliverError::Sink)
 }
 
 /// Send `pending` to run `external_id` of `sink`: an off-box sink gets
-/// what [`Custody`] exports of it, and nothing when that is empty; a
-/// loopback sink gets all of it.
+/// what [`Custody`] exports of it under the names the engine let leave, and
+/// nothing when that is empty or the engine gave no verdict; a loopback
+/// sink gets all of it.
 pub fn deliver(
     sink: &mut dyn Sink,
     custody: &Custody,
@@ -603,7 +814,12 @@ pub fn deliver(
     pending: &Pending,
 ) -> Result<(), DeliverError> {
     let batch = match judged(sink, custody)? {
-        Some(job) => custody.export_batch(&job, pending),
+        Some(job) => {
+            let open = custody
+                .open_names(Custody::names_in(pending))
+                .map_err(DeliverError::Unjudged)?;
+            custody.export_batch(&job, pending, &open)
+        }
         None => pending.batch(),
     };
     if batch.is_empty() {
@@ -613,7 +829,8 @@ pub fn deliver(
         .map_err(DeliverError::Sink)
 }
 
-/// Set the status of run `external_id` of `sink`.
+/// Set the status of run `external_id` of `sink`; an off-box sink's only
+/// once the engine answered for this custody (the floor likewise).
 pub fn deliver_status(
     sink: &mut dyn Sink,
     custody: &Custody,
@@ -621,7 +838,7 @@ pub fn deliver_status(
     status: RunStatus,
     end_ms: Option<i64>,
 ) -> Result<(), DeliverError> {
-    judged(sink, custody)?;
+    judged_and_answered(sink, custody)?;
     sink.set_status(&CLEARED, external_id, status, end_ms)
         .map_err(DeliverError::Sink)
 }
@@ -711,6 +928,23 @@ pub struct MetricOut {
     pub seq: Option<u64>,
     /// The line's epoch, when it has one.
     pub epoch: Option<i64>,
+    /// Drawn from a record marked restricted, or from one written before
+    /// the engine kept the mark: only a loopback sink is sent it
+    /// (docs/EXPORT_BOUNDARY.md §9).
+    pub restricted: bool,
+}
+
+/// One parameter as the poller read it, before [`deliver`] judges it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamOut {
+    /// The key.
+    pub key: String,
+    /// The value, as the trainer logged it.
+    pub value: ParamValue,
+    /// Drawn from a record marked restricted, or from one written before
+    /// the engine kept the mark: only a loopback sink is sent it
+    /// (docs/EXPORT_BOUNDARY.md §9).
+    pub restricted: bool,
 }
 
 /// One request's worth of data, as a sink is sent it.
@@ -778,7 +1012,7 @@ pub struct Pending {
     /// Metric values.
     pub metrics: Vec<MetricOut>,
     /// Params, sent once each.
-    pub params: Vec<(String, ParamValue)>,
+    pub params: Vec<ParamOut>,
     /// Tags.
     pub tags: Vec<(String, String)>,
 }
@@ -796,7 +1030,7 @@ impl Pending {
             params: self
                 .params
                 .iter()
-                .map(|(key, value)| (key.clone(), value.text()))
+                .map(|param| (param.key.clone(), param.value.text()))
                 .collect(),
             tags: self.tags.clone(),
         }
@@ -891,6 +1125,51 @@ pub(crate) mod fixture {
 
         pub fn job(&self, job: &str) -> PathBuf {
             self.jobs().join(job)
+        }
+
+        /// A stub engine CLI: `export names` answers every name it is asked
+        /// open but one that holds `ward7` in any case, as the engine does
+        /// for a withheld record's spelling, and logs each name to `asked`;
+        /// any other command succeeds and prints nothing. Its path.
+        pub fn engine(&self) -> String {
+            let cli = self.td.path().join("engine");
+            let script = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = export ] && [ \"$2\" = names ]; then\n\
+                 printf '{{\"schema\":\"blut.export-names/v1\",\"open\":['\n\
+                 sep=''\n\
+                 while IFS= read -r name; do\n\
+                 printf '%s\\n' \"$name\" >> '{asked}'\n\
+                 case \"$name\" in *[Ww][Aa][Rr][Dd]7*) continue ;; esac\n\
+                 printf '%s\"%s\"' \"$sep\" \"$name\"\n\
+                 sep=','\n\
+                 done\n\
+                 printf ']}}\\n'\n\
+                 fi\n\
+                 exit 0\n",
+                asked = self.asked().display()
+            );
+            std::fs::write(&cli, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            cli.display().to_string()
+        }
+
+        /// Where [`World::engine`] logs the names it was asked.
+        pub fn asked(&self) -> PathBuf {
+            self.td.path().join("asked")
+        }
+
+        /// The names [`World::engine`] was asked, in order.
+        pub fn names_asked(&self) -> Vec<String> {
+            std::fs::read_to_string(self.asked())
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
         }
 
         /// Write the sweep's validation of the registry and its `-wal` as
@@ -1180,7 +1459,11 @@ mod tests {
         w.v2_job(fixture::JOB, "research/dev", VerdictWord::Open);
         let custody = open_custody(&w, &[]);
         let job = custody.job().expect("admitted");
-        let param = |k: &str, v: serde_json::Value| (k.to_string(), ParamValue::of(&v));
+        let param = |k: &str, v: serde_json::Value| ParamOut {
+            key: k.to_string(),
+            value: ParamValue::of(&v),
+            restricted: false,
+        };
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         let batch = Pending {
             params: vec![
@@ -1209,6 +1492,7 @@ mod tests {
                     step: 1,
                     seq: Some(1),
                     epoch: None,
+                    restricted: false,
                 },
                 MetricOut {
                     key: "train/patient Alice".into(),
@@ -1217,11 +1501,12 @@ mod tests {
                     step: 1,
                     seq: Some(1),
                     epoch: None,
+                    restricted: false,
                 },
             ],
             tags: vec![],
         };
-        let out = custody.export_batch(&job, &batch);
+        let out = custody.export_batch(&job, &batch, &Custody::names_in(&batch));
         assert_eq!(
             out.params,
             vec![
@@ -1244,7 +1529,7 @@ mod tests {
             br#"{"tampered":true}"#,
         )
         .unwrap();
-        let out = open_custody(&w, &[]).export_batch(&job, &batch);
+        let out = open_custody(&w, &[]).export_batch(&job, &batch, &Custody::names_in(&batch));
         assert!(!out.params.iter().any(|(k, _)| k == "optimizer"));
     }
 
@@ -1268,7 +1553,11 @@ mod tests {
         );
         let custody = open_custody(&w, &[]);
         let job = custody.job().expect("admitted");
-        let param = |k: &str, v: serde_json::Value| (k.to_string(), ParamValue::of(&v));
+        let param = |k: &str, v: serde_json::Value| ParamOut {
+            key: k.to_string(),
+            value: ParamValue::of(&v),
+            restricted: false,
+        };
         let pending = Pending {
             params: vec![
                 param("mrn", json!("00012345")),
@@ -1282,9 +1571,100 @@ mod tests {
         };
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(
-            custody.export_batch(&job, &pending).params,
+            custody
+                .export_batch(&job, &pending, &Custody::names_in(&pending))
+                .params,
             vec![pair("opt", "sgd"), pair("lr", "0.5"), pair("on", "true")]
         );
+    }
+
+    /// EMIT-S1: a point, summary value or param drawn from a record marked
+    /// restricted, or from one written before the engine kept the mark, is
+    /// not exported, whatever its key and value; the loopback batch keeps
+    /// it.
+    #[test]
+    fn a_marked_value_is_not_exported() {
+        use blut_types::trust::VerdictWord;
+        use serde_json::json;
+        let w = fixture::World::new();
+        w.v2_job(fixture::JOB, "research/dev", VerdictWord::Open);
+        let custody = open_custody(&w, &[]);
+        let job = custody.job().expect("admitted");
+        let metric = |key: &str, restricted: bool| MetricOut {
+            key: key.into(),
+            value: 0.5,
+            timestamp_ms: 0,
+            step: 1,
+            seq: Some(1),
+            epoch: None,
+            restricted,
+        };
+        let param = |key: &str, restricted: bool| ParamOut {
+            key: key.into(),
+            value: ParamValue::of(&json!(0.5)),
+            restricted,
+        };
+        let pending = Pending {
+            metrics: vec![metric("train/loss", false), metric("train/marked", true)],
+            params: vec![param("lr", false), param("marked_lr", true)],
+            tags: vec![],
+        };
+        let out = custody.export_batch(&job, &pending, &Custody::names_in(&pending));
+        assert_eq!(
+            out.metrics
+                .iter()
+                .map(|m| m.key.as_str())
+                .collect::<Vec<_>>(),
+            ["train/loss"]
+        );
+        assert_eq!(out.params, vec![("lr".to_string(), "0.5".to_string())]);
+        let local = pending.batch();
+        assert_eq!(local.metrics.len(), 2);
+        assert_eq!(local.params.len(), 2);
+    }
+
+    /// The engine's answer is taken only for the names it was asked: a
+    /// name it adds does not leave.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_names_only_what_was_asked() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("blut");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\ncat > /dev/null\n\
+             echo '{\"schema\":\"blut.export-names/v1\",\"open\":[\"lr\",\"extra\"]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let asked = BTreeSet::from(["lr".to_string(), "loss".to_string()]);
+        let open = custody::open_names(&cli, &asked, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(open, BTreeSet::from(["lr".to_string()]));
+    }
+
+    /// EMIT-S5: a run id the ledger recorded is free text an operator may
+    /// have typed (`blut exp link --external-id`); an off-box sink is not
+    /// sent it, and finds or names its run by the job instead. A loopback
+    /// sink still follows the link.
+    #[test]
+    fn a_recorded_run_id_does_not_leave() {
+        use blut_types::trust::VerdictWord;
+        let w = fixture::World::new();
+        w.v2_job(fixture::JOB, "research/dev", VerdictWord::Open);
+        let custody = open_custody(&w, &[]);
+        let job = custody.job().expect("admitted");
+        let request = OpenRequest {
+            root_run_uid: fixture::JOB.into(),
+            project: None,
+            run_name: fixture::JOB.into(),
+            tags: vec![],
+            start_ms: 0,
+            known_id: Some("ward7 patient Alice".into()),
+        };
+        let open = custody.export_open(&job, &request, &BTreeSet::new());
+        assert_eq!(open.known_id, None);
+        assert_eq!(open.root_run_uid, fixture::JOB);
     }
 
     /// Tags: the job, its tenant, its recipe as a label of the routes'

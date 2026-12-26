@@ -391,8 +391,9 @@ fn content<J: Judge>(
 
 /// Fill `content`'s run part from `job`, when the boundary admits it and
 /// its run is not hidden ([`super::admit_run`]): its id, its run's recipe,
-/// fingerprint and outcome, and its final metrics. With `tenant`, only a run
-/// the index holds in that tenant counts. Whether it filled anything.
+/// fingerprint and outcome, and its final metrics, none drawn from a line
+/// marked restricted (§9). With `tenant`, only a run the index holds in that
+/// tenant counts. Whether it filled anything.
 fn fill<J: Judge>(
     judge: &J,
     content: &mut Content,
@@ -420,7 +421,7 @@ fn fill<J: Judge>(
         content.gate_outcome = r.outcome.as_deref().and_then(|o| words.label(o));
     }
     let mut metrics = Vec::new();
-    for (name, value) in db.final_metrics(job).map_err(refused)? {
+    for (name, value) in db.open_final_metrics(job).map_err(refused)? {
         let Some(name) = judge.admit_name::<Ident>(&name) else {
             continue;
         };

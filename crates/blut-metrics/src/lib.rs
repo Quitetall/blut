@@ -160,22 +160,6 @@ impl MetricStore {
         }
     }
 
-    /// Ingest one status line of the admitted `job` (docs/EXPORT_BOUNDARY.md
-    /// §8): a series keeps only the `job` label and, when its value is one of
-    /// `stages`, the `stage` label, and is skipped when its name is not a
-    /// `Name`; a span is skipped unless its name is one of `stages`; a
-    /// restricted line is skipped.
-    fn ingest_admitted(&mut self, job: &SidecarJob, stages: &Stages, line: &str) {
-        let admitted = line_exportable(line)
-            .then(|| TelemetryRecord::from_line(line))
-            .flatten()
-            .and_then(|record| admit(record, job, stages));
-        match admitted {
-            Some(record) => self.ingest(record),
-            None => self.skipped += 1,
-        }
-    }
-
     pub fn spans(&self) -> &[Span] {
         &self.spans
     }
@@ -418,20 +402,100 @@ pub fn status_job(status: &Path, data_dir: &Path) -> Option<SidecarJob> {
     custody::of_job(status.parent()?, data_dir).job().cloned()
 }
 
-/// One scrape pass: a fresh store of the telemetry of each status file whose
-/// job is admitted (docs/EXPORT_BOUNDARY.md §8). The job is judged after its
-/// status file is read, so a job revoked while the pass reads it is not
-/// scraped. A series is labelled with the job, and with its stage when the
-/// stage is one of `stages`; every other label is dropped, and so is a
-/// series whose name is not a `Name`, a span whose name is not a stage, and
-/// a restricted line. A job held while the validation is stale, or does not
-/// cover it, runs `sweeper`, when it is due, and is judged again after it.
+/// What one scrape pass read: the telemetry each admitted job's status file
+/// holds, as the scrape may show it. It is shown only through
+/// [`Pass::store`], which judges each job again (EMIT-S6): a job revoked
+/// after the pass read it is not shown, however long the next pass takes.
+#[derive(Clone, Debug, Default)]
+pub struct Pass {
+    data_dir: PathBuf,
+    jobs: Vec<Scraped>,
+}
+
+/// One admitted job's telemetry in a [`Pass`].
+#[derive(Clone, Debug)]
+struct Scraped {
+    dir: PathBuf,
+    job: SidecarJob,
+    records: Vec<TelemetryRecord>,
+    skipped: u64,
+}
+
+impl Pass {
+    /// A store of the telemetry of every job of the pass that
+    /// [`JobCustody::of_record`](blut_types::trust::JobCustody::of_record)
+    /// admits now, as the same job.
+    pub fn store(&self) -> MetricStore {
+        let mut store = MetricStore::new();
+        for scraped in &self.jobs {
+            let now = custody::of_job(&scraped.dir, &self.data_dir);
+            if now.job() != Some(&scraped.job) {
+                continue;
+            }
+            store.skipped += scraped.skipped;
+            for record in &scraped.records {
+                store.ingest(record.clone());
+            }
+        }
+        store
+    }
+
+    /// [`Self::store`]'s OpenMetrics body.
+    pub fn render_openmetrics(&self) -> String {
+        self.store().render_openmetrics()
+    }
+
+    /// [`Self::store`]'s spans.
+    pub fn spans(&self) -> Vec<Span> {
+        self.store().spans
+    }
+}
+
+/// What the scrape endpoint serves.
+pub trait Exposition: Send + 'static {
+    /// The OpenMetrics body, as of now.
+    fn render_openmetrics(&self) -> String;
+}
+
+impl Exposition for MetricStore {
+    fn render_openmetrics(&self) -> String {
+        MetricStore::render_openmetrics(self)
+    }
+}
+
+impl Exposition for Pass {
+    fn render_openmetrics(&self) -> String {
+        Pass::render_openmetrics(self)
+    }
+}
+
+/// `line` of the admitted `job` as the scrape may show it
+/// (docs/EXPORT_BOUNDARY.md §8): a series keeps only the `job` label and,
+/// when its value is one of `stages`, the `stage` label, and is skipped when
+/// its name is not a `Name`; a span is skipped unless its name is one of
+/// `stages`; a restricted line is skipped. `None` when it is skipped.
+fn admitted_record(job: &SidecarJob, stages: &Stages, line: &str) -> Option<TelemetryRecord> {
+    line_exportable(line)
+        .then(|| TelemetryRecord::from_line(line))
+        .flatten()
+        .and_then(|record| admit(record, job, stages))
+}
+
+/// One scrape pass: the telemetry of each status file whose job is admitted
+/// (docs/EXPORT_BOUNDARY.md §8). The job is judged after its status file is
+/// read, so a job revoked while the pass reads it is not scraped, and again
+/// whenever the pass is shown ([`Pass::store`]). A series is labelled with
+/// the job, and with its stage when the stage is one of `stages`; every
+/// other label is dropped, and so is a series whose name is not a `Name`, a
+/// span whose name is not a stage, and a restricted line. A job held while
+/// the validation is stale, or does not cover it, runs `sweeper`, when it is
+/// due, and is judged again after it.
 pub fn scrape_pass(
     statuses: &[PathBuf],
     data_dir: &Path,
     stages: &Stages,
     sweeper: Option<&mut custody::Sweeper>,
-) -> MetricStore {
+) -> Pass {
     scrape_with(statuses, data_dir, stages, sweeper, &mut |status| {
         std::fs::read_to_string(status).ok()
     })
@@ -444,8 +508,11 @@ fn scrape_with(
     stages: &Stages,
     mut sweeper: Option<&mut custody::Sweeper>,
     read: &mut dyn FnMut(&Path) -> Option<String>,
-) -> MetricStore {
-    let mut store = MetricStore::new();
+) -> Pass {
+    let mut pass = Pass {
+        data_dir: data_dir.to_path_buf(),
+        jobs: Vec::new(),
+    };
     for status in statuses {
         let Some(text) = read(status) else {
             continue;
@@ -463,14 +530,24 @@ fn scrape_with(
         {
             job = status_job(status, data_dir);
         }
-        let Some(job) = job else {
+        let (Some(job), Some(dir)) = (job, status.parent()) else {
             continue;
         };
+        let mut scraped = Scraped {
+            dir: dir.to_path_buf(),
+            job,
+            records: Vec::new(),
+            skipped: 0,
+        };
         for line in text.lines() {
-            store.ingest_admitted(&job, stages, line);
+            match admitted_record(&scraped.job, stages, line) {
+                Some(record) => scraped.records.push(record),
+                None => scraped.skipped += 1,
+            }
         }
+        pass.jobs.push(scraped);
     }
-    store
+    pass
 }
 
 /// How the sidecar reads a job's custody: by
@@ -701,27 +778,23 @@ pub mod custody {
     }
 }
 
-/// Whether one status line may be scraped off the box: it carries no
-/// `data_class`, or one that is `Public` or `Internal`.
+/// Whether one status line may be scraped off the box: the shared rule,
+/// [`blut_types::trust::line_marked_restricted`], finds no mark on it or on
+/// the update it forwards.
 pub fn line_exportable(line: &str) -> bool {
-    use blut_types::trust::DataClass;
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return true; // not telemetry: the store skips it
     };
-    value.get("data_class").is_none_or(|class| {
-        class
-            .as_str()
-            .is_some_and(|class| DataClass::from_marker(class) != DataClass::Restricted)
-    })
+    !blut_types::trust::line_marked_restricted(&value)
 }
 
 /// The scrape router. Lives in the lib so the acceptance gate exercises the
 /// REAL endpoint over a real socket — a gate that scrapes a stand-in proves
 /// nothing about what an operator's Prometheus will receive.
-pub fn router(store: std::sync::Arc<std::sync::Mutex<MetricStore>>) -> axum::Router {
+pub fn router<S: Exposition>(store: std::sync::Arc<std::sync::Mutex<S>>) -> axum::Router {
     use axum::routing::get;
     axum::Router::new()
-        .route("/metrics", get(scrape))
+        .route("/metrics", get(scrape::<S>))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(store)
 }
@@ -730,15 +803,19 @@ pub fn router(store: std::sync::Arc<std::sync::Mutex<MetricStore>>) -> axum::Rou
 pub const OPENMETRICS_CONTENT_TYPE: &str =
     "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
-async fn scrape(
-    axum::extract::State(store): axum::extract::State<
-        std::sync::Arc<std::sync::Mutex<MetricStore>>,
-    >,
+/// The body, rendered as of the request: a [`Pass`] judges its jobs again,
+/// which reads files, so it renders off the async workers.
+async fn scrape<S: Exposition>(
+    axum::extract::State(store): axum::extract::State<std::sync::Arc<std::sync::Mutex<S>>>,
 ) -> ([(&'static str, &'static str); 1], String) {
-    let body = store
-        .lock()
-        .map(|s| s.render_openmetrics())
-        .unwrap_or_else(|_| "# EOF\n".to_string());
+    let body = tokio::task::spawn_blocking(move || {
+        store
+            .lock()
+            .map(|s| s.render_openmetrics())
+            .unwrap_or_else(|_| "# EOF\n".to_string())
+    })
+    .await
+    .unwrap_or_else(|_| "# EOF\n".to_string());
     ([("content-type", OPENMETRICS_CONTENT_TYPE)], body)
 }
 
@@ -1412,11 +1489,70 @@ mod custody_tests {
         assert_ne!(store.render_openmetrics(), "# EOF\n");
     }
 
+    /// EMIT-S6: a pass is judged again when it is shown, so a job revoked
+    /// after the pass read it is not served, however long the next pass
+    /// takes; nor is a job whose custody now names another job.
+    #[test]
+    fn a_job_revoked_after_the_pass_is_not_served() {
+        let w = World::new();
+        w.open_job(JOB);
+        let status = w.status(JOB);
+        let pass = scrape_pass(std::slice::from_ref(&status), &w.data(), &stages(), None);
+        assert_ne!(pass.render_openmetrics(), "# EOF\n");
+        assert!(!pass.spans().is_empty());
+        let revoked = LogEntry::Revoked {
+            at_unix: 2,
+            epoch: 2,
+            reasons: vec![Reason {
+                code: ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        };
+        std::fs::write(
+            w.job(JOB).join(CUSTODY_LOG),
+            format!("{}\n", serde_json::to_string(&revoked).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(pass.render_openmetrics(), "# EOF\n");
+        assert!(pass.spans().is_empty());
+        // The endpoint serves the pass as of the request.
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(pass));
+        let response = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let app = super::router(shared);
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+                sock.write_all(
+                    b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let mut raw = String::new();
+                sock.read_to_string(&mut raw).await.unwrap();
+                raw
+            });
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("\r\n\r\n# EOF\n"), "{response}");
+    }
+
     #[test]
     fn a_restricted_line_is_not_scraped() {
         assert!(super::line_exportable(r#"{"kind":"stage_step"}"#));
         assert!(super::line_exportable(r#"{"data_class":"Internal"}"#));
         assert!(!super::line_exportable(r#"{"data_class":"restricted"}"#));
         assert!(!super::line_exportable(r#"{"data_class":3}"#));
+        // The shared rule: a mark on the update a stage_step forwards counts.
+        assert!(!super::line_exportable(
+            r#"{"kind":"stage_step","update":{"data_class":"restricted"}}"#
+        ));
     }
 }

@@ -114,9 +114,9 @@ fn label(line: &TrainerLine) -> String {
         TrainerLine::Contract(version) => format!("contract {version}"),
         TrainerLine::Status(obj) => format!("status {}", obj["kind"].as_str().unwrap_or("?")),
         TrainerLine::Metric(_) => "metric".to_owned(),
-        TrainerLine::Params(_) => "params".to_owned(),
-        TrainerLine::Summary(_) => "summary".to_owned(),
-        TrainerLine::Identity(_) => "identity".to_owned(),
+        TrainerLine::Params { .. } => "params".to_owned(),
+        TrainerLine::Summary { .. } => "summary".to_owned(),
+        TrainerLine::Identity { .. } => "identity".to_owned(),
         TrainerLine::Error(_) => "error".to_owned(),
         TrainerLine::Tqdm { current, total } => format!("tqdm {current}/{total}"),
         TrainerLine::Malformed { prefix, .. } => format!("malformed {prefix}"),
@@ -197,14 +197,14 @@ fn status_stream_classifies_line_by_line() {
 /// The records the engine keeps of `status_stream_v1.golden.jsonl`, read from
 /// node 0, stage `train`, in the first attempt.
 const STATUS_EXPECTED: &str = r#"
-{"kind":"metric","v":1,"seq":0,"at_ms":1765400003000,"node_idx":0,"stage":"train","event":"epoch","phase":"warmup","source":"metric","values":{"prd":6.02,"val_r":0.8412}}
-{"kind":"metric","v":1,"seq":1,"at_ms":1765400004000,"node_idx":0,"stage":"train","step":1,"total":100,"event":"step","source":"status","values":{"loss":2.3401,"lr":0.0002,"vram_mb":8123.0}}
-{"kind":"metric","v":1,"seq":2,"at_ms":1765400005000,"node_idx":0,"stage":"train","step":2,"total":100,"event":"step","source":"status","values":{"loss":2.2917,"lr":0.0002,"vram_mb":8123.0}}
-{"kind":"metric","v":1,"seq":3,"at_ms":1765400006000,"node_idx":0,"stage":"train","event":"heartbeat","phase":"checkpoint-save","source":"status","values":{"vram_mb":8123.0}}
-{"kind":"metric","v":1,"seq":4,"at_ms":1765400008000,"node_idx":0,"stage":"train","step":2,"event":"eval","source":"status","values":{"eval_loss":2.3105}}
-{"kind":"metric","v":1,"seq":5,"at_ms":1765400009000,"node_idx":0,"stage":"train","event":"epoch","phase":"quant","source":"metric","values":{"prd":4.31,"val_r":0.912}}
-{"kind":"metric","v":1,"seq":6,"at_ms":1765400010000,"node_idx":0,"stage":"train","step":3,"total":100,"event":"step","source":"status","values":{"loss":2.2409,"lr":0.00019,"vram_mb":8125.0}}
-{"kind":"metric","v":1,"seq":7,"at_ms":1765400012000,"node_idx":0,"stage":"train","event":"done","source":"status","values":{"final_loss":2.2409}}
+{"kind":"metric","v":1,"seq":0,"at_ms":1765400003000,"node_idx":0,"stage":"train","event":"epoch","phase":"warmup","source":"metric","values":{"prd":6.02,"val_r":0.8412},"restricted":false}
+{"kind":"metric","v":1,"seq":1,"at_ms":1765400004000,"node_idx":0,"stage":"train","step":1,"total":100,"event":"step","source":"status","values":{"loss":2.3401,"lr":0.0002,"vram_mb":8123.0},"restricted":false}
+{"kind":"metric","v":1,"seq":2,"at_ms":1765400005000,"node_idx":0,"stage":"train","step":2,"total":100,"event":"step","source":"status","values":{"loss":2.2917,"lr":0.0002,"vram_mb":8123.0},"restricted":false}
+{"kind":"metric","v":1,"seq":3,"at_ms":1765400006000,"node_idx":0,"stage":"train","event":"heartbeat","phase":"checkpoint-save","source":"status","values":{"vram_mb":8123.0},"restricted":false}
+{"kind":"metric","v":1,"seq":4,"at_ms":1765400008000,"node_idx":0,"stage":"train","step":2,"event":"eval","source":"status","values":{"eval_loss":2.3105},"restricted":false}
+{"kind":"metric","v":1,"seq":5,"at_ms":1765400009000,"node_idx":0,"stage":"train","event":"epoch","phase":"quant","source":"metric","values":{"prd":4.31,"val_r":0.912},"restricted":false}
+{"kind":"metric","v":1,"seq":6,"at_ms":1765400010000,"node_idx":0,"stage":"train","step":3,"total":100,"event":"step","source":"status","values":{"loss":2.2409,"lr":0.00019,"vram_mb":8125.0},"restricted":false}
+{"kind":"metric","v":1,"seq":7,"at_ms":1765400012000,"node_idx":0,"stage":"train","event":"done","source":"status","values":{"final_loss":2.2409},"restricted":false}
 "#;
 
 #[test]
@@ -281,10 +281,13 @@ fn bare_non_finite_tokens_become_strings() {
     }
     assert_eq!(
         classify_line(r#"BLUT_SUMMARY {"best":Infinity,"ok":1,"note":"x","flag":true}"#),
-        TrainerLine::Summary(BTreeMap::from([
-            ("best".to_owned(), MetricValue::NonFinite(NonFinite::Inf)),
-            ("ok".to_owned(), MetricValue::Number(1.0)),
-        ]))
+        TrainerLine::Summary {
+            values: BTreeMap::from([
+                ("best".to_owned(), MetricValue::NonFinite(NonFinite::Inf)),
+                ("ok".to_owned(), MetricValue::Number(1.0)),
+            ]),
+            restricted: false,
+        }
     );
     let TrainerLine::Error(obj) =
         classify_line(r#"BLUT_ERROR {"exception_type":"RuntimeError","last_loss":NaN}"#)
@@ -400,22 +403,26 @@ fn params_flatten_and_identity_keeps_its_keys() {
         classify_line(
             r#"BLUT_PARAMS {"model":{"depth":2,"act":{"name":"gelu"}},"lr":0.1,"tags":["a"]}"#
         ),
-        TrainerLine::Params(BTreeMap::from([
-            ("lr".to_owned(), json!(0.1)),
-            ("model.act.name".to_owned(), json!("gelu")),
-            ("model.depth".to_owned(), json!(2)),
-            ("tags".to_owned(), json!(["a"])),
-        ]))
+        TrainerLine::Params {
+            params: BTreeMap::from([
+                ("lr".to_owned(), json!(0.1)),
+                ("model.act.name".to_owned(), json!("gelu")),
+                ("model.depth".to_owned(), json!(2)),
+                ("tags".to_owned(), json!(["a"])),
+            ]),
+            restricted: false,
+        }
     );
     assert_eq!(
         classify_line(
             r#"BLUT_IDENTITY {"blut_job_id":"j","git_sha":"abc","checkpoint_sha256":["s1"]}"#
         ),
-        TrainerLine::Identity(
-            TrackIdentity::new()
+        TrainerLine::Identity {
+            identity: TrackIdentity::new()
                 .with_git_sha("abc".to_owned())
-                .with_checkpoint_sha256(vec!["s1".to_owned()])
-        )
+                .with_checkpoint_sha256(vec!["s1".to_owned()]),
+            restricted: false,
+        }
     );
     // Only the job id: nothing to keep.
     let only_job = classify_line(r#"BLUT_IDENTITY {"blut_job_id":"j"}"#);

@@ -45,6 +45,72 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("final_metrics collect: {e}")))
     }
 
+    /// [`Self::final_metrics`] drawn only from rows an export may read: none
+    /// drawn from a line marked restricted, nor from a track record written
+    /// before the engine kept that mark (docs/EXPORT_BOUNDARY.md §9). An
+    /// index that has no `restricted` column yet (opened read-only before an
+    /// open for writing migrated it) gives none. The local views keep
+    /// [`Self::final_metrics`].
+    pub fn open_final_metrics(&self, job_id: &str) -> Result<Vec<(String, f64)>> {
+        Ok(self
+            .open_finals(job_id)?
+            .into_iter()
+            .fold(
+                std::collections::BTreeMap::<String, f64>::new(),
+                |mut best, (metric, _, value)| {
+                    best.entry(metric)
+                        .and_modify(|v| *v = v.max(value))
+                        .or_insert(value);
+                    best
+                },
+            )
+            .into_iter()
+            .collect())
+    }
+
+    /// [`Self::headline_metrics`] drawn only from rows an export may read
+    /// ([`Self::open_final_metrics`]).
+    pub fn open_headline_metrics(&self, job_id: &str) -> Result<Vec<(String, f64)>> {
+        let Some((_, nodes)) = crate::hpo::results::job_headline_trial(job_id) else {
+            return self.open_final_metrics(job_id);
+        };
+        let mut best: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        for (metric, node, value) in self.open_finals(job_id)? {
+            if !nodes.iter().any(|n| i64::from(*n) == node) {
+                continue;
+            }
+            best.entry(metric)
+                .and_modify(|v| *v = v.max(value))
+                .or_insert(value);
+        }
+        Ok(best.into_iter().collect())
+    }
+
+    /// Every unrestricted FINAL row of a job, as `(metric, node, value)`.
+    fn open_finals(&self, job_id: &str) -> Result<Vec<(String, i64, f64)>> {
+        if !self.has_column("metrics", "restricted")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT metric, node_idx, value FROM metrics
+                 WHERE job_id=?1 AND step=-1 AND restricted=0 ORDER BY metric",
+            )
+            .map_err(|e| TrainError::other(format!("open_finals prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![job_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| TrainError::other(format!("open_finals query: {e}")))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| TrainError::other(format!("open_finals collect: {e}")))
+    }
+
     /// A run's headline metrics for a comparison. For an ordinary run that is
     /// [`Self::final_metrics`]. For an HPO search it is the final values of the
     /// best completed trial's nodes only: the job-wide aggregate mixes trials
@@ -141,6 +207,33 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("metric_series_node query: {e}")))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| TrainError::other(format!("metric_series_node collect: {e}")))
+    }
+
+    /// [`Self::metric_series_node`] drawn only from rows an export may read
+    /// ([`Self::open_final_metrics`]).
+    pub fn open_metric_series_node(
+        &self,
+        job_id: &str,
+        node_idx: i64,
+        metric: &str,
+    ) -> Result<Vec<(i64, f64)>> {
+        if !self.has_column("metrics", "restricted")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT step, value FROM metrics WHERE job_id=?1 AND node_idx=?2 AND metric=?3
+                 AND step>=0 AND restricted=0 ORDER BY step",
+            )
+            .map_err(|e| TrainError::other(format!("open_metric_series_node prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![job_id, node_idx, metric], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+            })
+            .map_err(|e| TrainError::other(format!("open_metric_series_node query: {e}")))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| TrainError::other(format!("open_metric_series_node collect: {e}")))
     }
 
     /// Idempotent bulk upsert of a job's parameters (EX-track-store) in one
@@ -273,6 +366,11 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("final_metrics_stage query: {e}")))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| TrainError::other(format!("final_metrics_stage collect: {e}")))
+    }
+
+    /// Whether `table` has `column` (a read-only open is never migrated).
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        super::table_has_column(&self.conn, table, column)
     }
 
     /// Whether the index has table `name` (a read-only open of an older index

@@ -30,6 +30,13 @@ key, the last ``seq`` logged per key and the param keys set. It is rewritten
 bridge, or a restarted sidecar, resumes from it without logging a value twice.
 Credentials come only from the environment (``WANDB_API_KEY``, ``HF_TOKEN``,
 ``BLUT_TRACKIO_WRITE_TOKEN``) and are never written by this program.
+
+A run holds what the sidecar sent and nothing the library gathers itself
+(EMIT-S3, EMIT-S4): a W&B run is opened with ``WANDB_SETTINGS`` (no system
+metadata, system metrics, console, git state, code or requirements; the host
+named ``blut-track``), and a Trackio run with ``TRACKIO_QUIET`` (no GPU or CPU
+metrics, no console capture, no dashboard). An off-box sink whose library does
+not take one of them opens no run.
 """
 
 from __future__ import annotations
@@ -51,6 +58,33 @@ SUMMARY_PREFIX = "summary/"
 ID_RE = re.compile(r"^[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,255}$")
 STATUSES = ("running", "finished", "failed", "killed")
 SYNC_TIMEOUT_SECS = 600
+
+# ``wandb.Settings`` fields, as wandb 0.31.3 names them (wandb_settings.py):
+# the offline folder a sync uploads holds no file the library wrote of this
+# machine (wandb-metadata.json, output.log, requirements.txt, code, a git diff)
+# and no system metrics; ``host`` is what its run record names instead of
+# ``socket.gethostname()``.
+WANDB_SETTINGS = {
+    "x_disable_meta": True,
+    "x_disable_stats": True,
+    "x_disable_machine_info": True,
+    "console": "off",
+    "disable_git": True,
+    "disable_code": True,
+    "save_code": False,
+    "x_save_requirements": False,
+    "disable_job_creation": True,
+    "host": "blut-track",
+}
+
+# ``trackio.init`` arguments, as trackio 0.47.0 names them (trackio/init.py):
+# no GPU or CPU metrics of this process, no console capture, no dashboard.
+TRACKIO_QUIET = {
+    "auto_log_gpu": False,
+    "auto_log_cpu": False,
+    "capture_console": False,
+    "embed": False,
+}
 
 
 class BridgeError(Exception):
@@ -344,6 +378,9 @@ class Bridge:
                 "resume": "allow",
                 "reinit": "create_new",
             }
+            settings = self._wandb_settings()
+            if settings is not None:
+                kwargs["settings"] = settings
         else:
             kwargs = {
                 "project": opened["project"],
@@ -366,6 +403,11 @@ class Bridge:
             for needed in ("space_id", "server_url"):
                 if needed in kwargs and not _accepts(self.lib.init, needed):
                     raise BridgeError("this trackio has no %s" % needed)
+            for name, value in TRACKIO_QUIET.items():
+                if _accepts(self.lib.init, name):
+                    kwargs[name] = value
+                elif self.off_box:
+                    raise BridgeError("this trackio has no %s" % name)
         kwargs = dict((k, v) for k, v in kwargs.items() if v is not None)
         if not _accepts(self.lib.init, "group"):
             kwargs.pop("group", None)
@@ -379,6 +421,25 @@ class Bridge:
         if self.kind == "wandb":
             self._own_folder(external_id, record, handle)
         return handle
+
+    @property
+    def off_box(self):
+        """Whether this sink sends off the machine: the sidecar says so, and a
+        hello that does not is read as off-box."""
+        return self.settings.get("off_box") is not False
+
+    def _wandb_settings(self):
+        """``WANDB_SETTINGS`` as a ``wandb.Settings``. A wandb that cannot take
+        them opens no run off-box; a local one opens with its defaults, since
+        its folder never leaves."""
+        try:
+            return self.lib.Settings(**WANDB_SETTINGS)
+        except Exception as exc:  # noqa: BLE001 - never echo its message
+            if self.off_box:
+                raise BridgeError(
+                    "this wandb does not take the settings: %s" % type(exc).__name__
+                ) from None
+            return None
 
     def _own_folder(self, external_id, record, handle):
         """Record the offline folder this init wrote in the run's record: the

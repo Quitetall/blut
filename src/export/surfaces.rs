@@ -89,6 +89,10 @@ const WRITE: Class = Local("a local write or control verb; prints only what it w
 const DISPATCH: Class =
     Custody("dispatch: bytes leave by the job's effective custody (EGRESS), not by a view");
 const ENGINE: Class = NoTenantData("engine, host or cookbook state; no tenant data");
+const EXPORT_NAMES: Class = Local(
+    "which of the names it was given an export may show, for the box owner and the track \
+     sidecar; names nothing withheld",
+);
 
 /// Every leaf command of `blut`, by the words after `blut`, plus the flags
 /// that turn a local view into an export (`dataset catalog search --cloud`).
@@ -193,6 +197,7 @@ pub const CLI_COMMANDS: &[(&str, Class)] = &[
         "export audit",
         Local("everything the allowlist withholds, with reason codes, for the box owner"),
     ),
+    ("export names", EXPORT_NAMES),
     ("export rejudge", WRITE),
     ("export attest", WRITE),
     ("export sweep", WRITE),
@@ -302,6 +307,7 @@ pub const EXPORT_COMMANDS: &[(&str, Class)] = &[
         "export audit",
         Local("everything the allowlist withholds, with reason codes, for the box owner"),
     ),
+    ("export names", EXPORT_NAMES),
     ("export rejudge", WRITE),
     ("export attest", WRITE),
     ("export sweep", WRITE),
@@ -966,8 +972,9 @@ mod tests {
     use super::*;
 
     /// [`EXPORT_COMMANDS`] is every `blut export` command the governing doc
-    /// names, and no other, each once. None leaves the box: `why`, `audit`
-    /// and `open-root list` are the owner's views, the rest local writes.
+    /// names, and no other, each once. None leaves the box: `why`, `audit`,
+    /// `names` and `open-root list` are the owner's views, the rest local
+    /// writes.
     /// A command that exists already is classified alike in
     /// [`CLI_COMMANDS`].
     #[test]
@@ -1002,7 +1009,12 @@ mod tests {
             table, named,
             "the doc and EXPORT_COMMANDS name other commands"
         );
-        let views = ["export why", "export audit", "export open-root list"];
+        let views = [
+            "export why",
+            "export audit",
+            "export names",
+            "export open-root list",
+        ];
         for (command, class) in EXPORT_COMMANDS {
             let Local(why) = class else {
                 panic!("{command} must be local: {class:?}");

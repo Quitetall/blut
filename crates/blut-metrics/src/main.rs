@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use blut_metrics::custody::Sweeper;
-use blut_metrics::{MetricStore, Stages, data_dir_from};
+use blut_metrics::{Pass, Stages, data_dir_from};
 use clap::Parser;
 
 // ADR 0097.
@@ -62,7 +62,8 @@ async fn main() -> Result<()> {
         .or_else(|| data_dir_from(&|name| std::env::var_os(name), dirs::data_local_dir()))
         .context("no data directory: name it with --data-dir or $BLUT_TRAIN_DATA_DIR")?;
     let stages = Stages::new(args.stages.clone());
-    let store = Arc::new(Mutex::new(MetricStore::new()));
+    // The latest pass, judged again at each scrape (EMIT-S6).
+    let store = Arc::new(Mutex::new(Pass::default()));
 
     // Re-read from the top each pass: the store is idempotent for gauges and
     // max-merges counters, so a re-read cannot corrupt a series. Simple and

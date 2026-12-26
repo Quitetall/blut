@@ -21,7 +21,9 @@ Where the values go:
   and ``Run.dir`` is ``BLUT_RUN_DIR``.
 - Standalone, the SDK writes the records the engine would have written (§11) to
   ``<dir or ./blut-runs>/<uid>/track/metrics.jsonl`` and ``params.jsonl``, with
-  ``source`` and ``origin`` ``sdk``. ``uid`` is the nanosecond clock in hex and 8
+  ``source`` and ``origin`` ``sdk``. Each record's ``restricted`` is what the
+  engine would have read of its line's ``data_class`` (docs/EXPORT_BOUNDARY.md
+  §9): only a config can carry one, since ``log`` keeps numbers only. ``uid`` is the nanosecond clock in hex and 8
   random hex digits, so two runs started in the same second never share it.
 
 Values: booleans are dropped; a value that is not finite becomes ``"nan"``,
@@ -176,6 +178,29 @@ def _dumps(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _marked_restricted(payload: Any) -> bool:
+    """Whether the engine would read ``payload`` as marked restricted.
+
+    ``blut_types::trust::line_marked_restricted``: a ``data_class`` on the
+    payload, or on its ``update``, that is not a string or does not name
+    ``public`` or ``internal`` (any ASCII case, white space around it ignored).
+    Only ASCII white space is stripped, so this is never laxer than the engine.
+    """
+
+    def marked(value: Any) -> bool:
+        if not isinstance(value, dict) or "data_class" not in value:
+            return False
+        cls = value["data_class"]
+        if not isinstance(cls, str):
+            return True
+        word = "".join(
+            chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in cls.strip(" \t\n\r\x0b\x0c")
+        )
+        return word not in ("public", "internal")
+
+    return marked(payload) or (isinstance(payload, dict) and marked(payload.get("update")))
+
+
 def _record(payload: Mapping[str, Any]) -> str:
     # Records keep their field order, as the engine's serde structs write them.
     return json.dumps(payload, separators=(",", ":"), allow_nan=False)
@@ -300,7 +325,8 @@ class _FileSink(_Sink):
             fh.flush()
 
     def params(self, params: dict) -> None:
-        flat = dict(sorted(_flatten(_json_safe(params), ".")))
+        safe = _json_safe(params)
+        flat = dict(sorted(_flatten(safe, ".")))
         self._write(
             "params.jsonl",
             {
@@ -310,6 +336,7 @@ class _FileSink(_Sink):
                 "stage": self._stage,
                 "origin": "sdk",
                 "params": flat,
+                "restricted": _marked_restricted(safe),
             },
         )
 
@@ -336,6 +363,7 @@ class _FileSink(_Sink):
             record["phase"] = labels["phase"]
         record["source"] = "sdk"
         record["values"] = _record_values(values)
+        record["restricted"] = False
         self._write("metrics.jsonl", record)
 
     def identity(self, fields: dict) -> None:
@@ -348,6 +376,7 @@ class _FileSink(_Sink):
                 "node_idx": self._node_idx,
                 "stage": self._stage,
                 "identity": ordered,
+                "restricted": False,
             },
         )
 
@@ -360,6 +389,7 @@ class _FileSink(_Sink):
                 "node_idx": self._node_idx,
                 "stage": self._stage,
                 "values": _record_values(values),
+                "restricted": False,
             },
         )
 

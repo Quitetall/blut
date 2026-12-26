@@ -131,6 +131,9 @@ impl MetricSink {
     /// - a progress bar goes out as a `StageStep` `{step, total}`, at most once
     ///   every [`BAR_INTERVAL`], and is not recorded;
     /// - a `BLUT_PARAMS`, `BLUT_SUMMARY` or `BLUT_IDENTITY` line is recorded;
+    /// - every record carries the line's `data_class` mark as `restricted`
+    ///   (docs/EXPORT_BOUNDARY.md §9): it is kept for local views, and no
+    ///   export draws from it;
     /// - a `BLUT_ERROR` line is returned;
     /// - anything else, a malformed `BLUT_` line included, passes through.
     ///
@@ -155,8 +158,9 @@ impl MetricSink {
                 }
                 Fed::Consumed
             }
-            line
-            @ (TrainerLine::Params(_) | TrainerLine::Summary(_) | TrainerLine::Identity(_)) => {
+            line @ (TrainerLine::Params { .. }
+            | TrainerLine::Summary { .. }
+            | TrainerLine::Identity { .. }) => {
                 self.record(line);
                 Fed::Consumed
             }
@@ -346,9 +350,11 @@ pub(crate) fn engine_params<'a>(
             flatten_into(&mut params, stage, &node_projection(stage, args));
             params.insert("blut.recipe".to_string(), Value::from(recipe));
             params.insert("blut.class".to_string(), Value::from(class));
+            // What the engine launched, not a trainer line: nothing marks it.
             ParamRecord::new(at_ms, ParamOrigin::Engine, params)
                 .with_node_idx(Some(node_idx))
                 .with_stage(Some(stage.to_string()))
+                .with_restricted(false)
         })
         .collect()
 }

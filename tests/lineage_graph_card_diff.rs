@@ -137,6 +137,7 @@ fn final_metric(job: &str, name: &str, value: f64) -> MetricRow {
         metric: name.to_string(),
         value,
         wall_unix: None,
+        restricted: false,
     }
 }
 
@@ -188,6 +189,75 @@ fn card_is_deterministic_and_a_clinical_input_withholds_it() {
     // The run read clinical-only bytes: its model has no exported card.
     db.record_edge(&edge("job_r", 2, &h('d'), &leaf)).unwrap();
     assert!(exported_card(&db, &td, &leaf).is_none());
+}
+
+/// Two open research runs whose final metrics hold, besides `val_r`, one
+/// drawn from a line marked restricted (`marked`) and one an older binary
+/// wrote, naming no `restricted` column (`older`), which reads as
+/// restricted.
+fn marked_metrics_fixture() -> (LineageDb, tempfile::TempDir, String) {
+    let (db, td, leaf) = fixture_with(false);
+    db.record_run(&run("job_s", "research/dev")).unwrap();
+    db.mirror_open_custody("job_s").unwrap();
+    let marked = |job: &str, name: &str, value: f64| MetricRow {
+        restricted: true,
+        ..final_metric(job, name, value)
+    };
+    db.record_metrics(&[
+        final_metric("job_r", "val_r", 0.87),
+        marked("job_r", "marked", 0.5),
+        final_metric("job_s", "val_r", 0.9),
+        marked("job_s", "marked", 0.75),
+    ])
+    .unwrap();
+    let raw = rusqlite::Connection::open(td.path().join("lineage.db")).unwrap();
+    for (job, value) in [("job_r", 0.25), ("job_s", 0.125)] {
+        raw.execute(
+            "INSERT INTO metrics (job_id, node_idx, step, metric, value, wall_unix)
+             VALUES (?1, 0, -1, 'older', ?2, NULL)",
+            rusqlite::params![job, value],
+        )
+        .unwrap();
+    }
+    (db, td, leaf)
+}
+
+/// EMIT-S1: a final metric drawn from a line marked restricted, or one
+/// without the mark, is on no exported card. The local card still shows
+/// both.
+#[test]
+fn a_metric_from_a_marked_line_is_on_no_exported_card() {
+    let (db, td, leaf) = marked_metrics_fixture();
+    let card = exported_card(&db, &td, &leaf).unwrap();
+    assert_eq!(card.card.content.metrics, vec![("val_r".to_string(), 0.87)]);
+    let local = db
+        .model_card(blut::lineage_db::LocalOnly::box_owner(), &leaf)
+        .unwrap()
+        .unwrap();
+    let mut names: Vec<&str> = local
+        .content
+        .metrics
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["marked", "older", "val_r"]);
+}
+
+/// EMIT-S1: nor is it in an exported run diff.
+#[test]
+fn a_metric_from_a_marked_line_is_in_no_exported_diff() {
+    let (db, td, _) = marked_metrics_fixture();
+    let Found::Shown(diff) = boundary(&db, &td).diff("job_r", "job_s").unwrap() else {
+        panic!("both runs are shown");
+    };
+    let text = blut_types::cloud::gatekeeper::to_value(&diff)
+        .unwrap()
+        .to_string();
+    assert!(text.contains("val_r"), "{text}");
+    for hidden in ["marked", "older"] {
+        assert!(!text.contains(hidden), "{hidden} in {text}");
+    }
 }
 
 #[test]

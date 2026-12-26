@@ -121,14 +121,19 @@ CREATE TABLE IF NOT EXISTS lineage_edges (
 CREATE INDEX IF NOT EXISTS idx_edges_output ON lineage_edges(output_hash);
 -- v2: the queryable metric store (E1). Folded from status.jsonl StageStep
 -- events — a rebuildable INDEX, never the source of truth. `step = -1` is the
--- per-(job,node) FINAL value (the run's headline).
+-- per-(job,node) FINAL value (the run's headline). `restricted` (additive, no
+-- version bump): 1 when the value was drawn from a line marked restricted, or
+-- from a track record without the mark; local views read it, no export does
+-- (docs/EXPORT_BOUNDARY.md §9). A row an older binary writes, which names no
+-- such column, is 1.
 CREATE TABLE IF NOT EXISTS metrics (
-    job_id    TEXT NOT NULL,
-    node_idx  INTEGER NOT NULL,
-    step      INTEGER NOT NULL,
-    metric    TEXT NOT NULL,
-    value     REAL NOT NULL,
-    wall_unix INTEGER,
+    job_id     TEXT NOT NULL,
+    node_idx   INTEGER NOT NULL,
+    step       INTEGER NOT NULL,
+    metric     TEXT NOT NULL,
+    value      REAL NOT NULL,
+    wall_unix  INTEGER,
+    restricted INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (job_id, node_idx, step, metric)
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_metric_val ON metrics(metric, value);
@@ -432,6 +437,16 @@ impl LineageDb {
             .map_err(|e| {
                 TrainError::other(format!("migrate artifact_digests_known.scanner: {e}"))
             })?;
+        }
+        // Additive (EMIT-S1): a metric indexed before the mark was kept is
+        // restricted (1) until a reindex folds it again; an export reads
+        // only rows that are 0.
+        if !table_has_column(&conn, "metrics", "restricted")? {
+            conn.execute(
+                "ALTER TABLE metrics ADD COLUMN restricted INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(|e| TrainError::other(format!("migrate metrics.restricted: {e}")))?;
         }
         // Additive: rows indexed before it read as produced (0) until reindexed.
         if !table_has_column(&conn, "artifacts", "reused")? {

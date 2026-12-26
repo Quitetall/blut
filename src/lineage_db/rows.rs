@@ -117,7 +117,7 @@ pub struct EdgeRow {
 }
 
 /// One metric sample (E1). `step = -1` marks the per-(job,node) FINAL value.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricRow {
     pub job_id: String,
     pub node_idx: i64,
@@ -125,6 +125,18 @@ pub struct MetricRow {
     pub metric: String,
     pub value: f64,
     pub wall_unix: Option<i64>,
+    /// Drawn from a line that said it carries restricted data, or from a
+    /// track record written before the engine kept that mark
+    /// (docs/EXPORT_BOUNDARY.md §9). Local views show it; no export reads it
+    /// ([`LineageDb::open_final_metrics`](crate::lineage_db::LineageDb::open_final_metrics)).
+    /// A row read without the field is restricted (fail closed).
+    #[serde(default = "restricted_unless_said")]
+    pub restricted: bool,
+}
+
+/// A metric row's `restricted` when it has none.
+fn restricted_unless_said() -> bool {
+    true
 }
 
 /// One parameter of a job (EX-track-store), from its track file.
