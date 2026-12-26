@@ -314,10 +314,12 @@ enum CapacitySource {
     Unlimited,
     /// A given capacity.
     Fixed(ResourceNeeds),
-    /// `[queue.capacity]` overrides, else the host's probe, plus pool slots.
+    /// `[queue.capacity]` overrides, else the host's probe (its RAM less
+    /// `reserve`), plus pool slots.
     Host {
         over: CapacityConfig,
         pools: Vec<(String, u32)>,
+        reserve: u64,
     },
 }
 
@@ -330,6 +332,7 @@ impl CapacitySource {
                 .iter()
                 .map(|(name, pool)| (name.to_string(), pool.slots))
                 .collect(),
+            reserve: cfg.queue.admission().reserve,
         }
     }
 
@@ -341,29 +344,36 @@ impl CapacitySource {
         match self {
             CapacitySource::Unlimited => None,
             CapacitySource::Fixed(capacity) => Some(capacity.clone()),
-            CapacitySource::Host { over, pools } => {
+            CapacitySource::Host {
+                over,
+                pools,
+                reserve,
+            } => {
                 let probe_free = over.ram_bytes.is_some() && over.gpu.is_some();
-                (needed || probe_free).then(|| host_capacity(over, pools))
+                (needed || probe_free).then(|| host_capacity(over, pools, *reserve))
             }
         }
     }
 }
 
 /// The capacity the ledger checks: `[queue.capacity]` overrides, else the
-/// available parallelism and the probed RAM and GPUs, plus every pool's
-/// slots. It follows the ledger's own probe (`ledger::HostCapacity`).
-fn host_capacity(over: &CapacityConfig, pools: &[(String, u32)]) -> ResourceNeeds {
+/// available parallelism, the probed RAM less `reserve` and the probed GPUs,
+/// plus every pool's slots. It follows the ledger's own probe
+/// (`ledger::HostCapacity`).
+fn host_capacity(over: &CapacityConfig, pools: &[(String, u32)], reserve: u64) -> ResourceNeeds {
     let snapshot = (over.ram_bytes.is_none() || over.gpu.is_none())
         .then(super::probe::ResourceSnapshot::probe);
     let cpu_millis = over.cpu_millis.unwrap_or_else(|| {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         u32::try_from(cores.saturating_mul(1000)).unwrap_or(u32::MAX)
     });
-    let ram_bytes = over.ram_bytes.unwrap_or_else(|| {
+    let ram_bytes = super::mem_admit::ram_capacity(
+        over.ram_bytes,
         snapshot
             .as_ref()
-            .map_or(0, |s| (s.mem_total_gb * (1u64 << 30) as f64) as u64)
-    });
+            .map_or(0, |s| (s.mem_total_gb * (1u64 << 30) as f64) as u64),
+        reserve,
+    );
     let (gpus, max_vram) = match over.gpu {
         Some(n) => (n, u64::MAX),
         None => {
@@ -414,7 +424,7 @@ impl Default for AdmissionState {
 
 impl AdmissionState {
     /// No capacity limit (only the DAG orders nodes), the default queue
-    /// policy (ageing every 300 s, backfill on, cpu and ram not gated) and
+    /// policy (ageing every 300 s, backfill on, ram gated, cpu not) and
     /// no jobs.
     pub fn new() -> Self {
         Self {
@@ -422,7 +432,7 @@ impl AdmissionState {
             outside: Vec::new(),
             // The policy of an empty `[queue]` table.
             policy: Policy {
-                gates: super::queue_policy::Gates::OFF,
+                gates: super::queue_policy::Gates::RAM,
                 ..Policy::legacy()
             },
             jobs: Vec::new(),

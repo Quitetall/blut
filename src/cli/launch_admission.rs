@@ -141,7 +141,7 @@ pub(super) fn reserve_and_lock(
     }
     let reservation = req
         .tenant_admission
-        .reserve(req.footprint, crate::broker::admission::DEFAULT_FLOOR_GIB)
+        .reserve(req.footprint)
         .map_err(|reason| LaunchLockError::Admission(reason.to_string()))?;
     let lock = if req.launch.gpu_via_ledger {
         None

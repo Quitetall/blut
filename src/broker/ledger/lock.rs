@@ -109,7 +109,7 @@ impl Drop for LedgerLock {
 /// The ledger's entries, sorted by liveness.
 pub(super) struct Scan {
     /// The admission state directory scanned.
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     /// Live tickets of this boot.
     pub(super) tickets: Vec<(PathBuf, Entry)>,
     /// Live leases of this boot.

@@ -457,7 +457,9 @@ impl MeshStageWorker {
             }
         };
         let gpu_devices = granted_gpu_devices(host_lease.as_ref(), &needs);
-        // Memory admission, as for a local run of the same stage.
+        // Memory admission, as for a local run of the same stage: the host
+        // ledger above waited for its footprint to fit (P14); this refuses
+        // only a footprint the host less its reserve could never hold.
         let envelope = stage.resource_envelope(&manifest.args);
         let footprint = crate::broker::Footprint {
             ram_bytes: envelope.ram_bytes.max(crate::broker::GIB),
@@ -467,9 +469,7 @@ impl MeshStageWorker {
         // stays off the task that serves this connection's other streams.
         let admitted = tokio::task::spawn_blocking(move || {
             crate::broker::tenant_quota::TenantAdmission::prepare(crate::tenant::Tenant::default())
-                .and_then(|admission| {
-                    admission.reserve(&footprint, crate::broker::admission::DEFAULT_FLOOR_GIB)
-                })
+                .and_then(|admission| admission.reserve(&footprint))
         })
         .await;
         let admitted = admitted

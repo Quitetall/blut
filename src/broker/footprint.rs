@@ -575,8 +575,26 @@ impl FootprintStore {
         vram_mib: u64,
         source: FootprintSource,
     ) -> std::io::Result<()> {
+        self.record_flat(&key.flat(), ram_bytes, vram_mib, source)
+    }
+
+    /// The entry stored under `flat`, if any.
+    pub fn entry(&self, flat: &str) -> Option<FootprintEntry> {
+        self.entries.get(flat).copied()
+    }
+
+    /// [`record`](Self::record) by flat key: the host ledger records a
+    /// step's measured peak under `step|<project>|<workload>`
+    /// (`broker::mem_admit::step_key`, docs/PARTICIPATION.md P14).
+    pub fn record_flat(
+        &mut self,
+        flat: &str,
+        ram_bytes: u64,
+        vram_mib: u64,
+        source: FootprintSource,
+    ) -> std::io::Result<()> {
         let now = now_unix();
-        let flat = key.flat();
+        let flat = flat.to_string();
         let merged = match self.entries.get(&flat).copied() {
             Some(prev) => {
                 // B2 self-heal — converge from BOTH directions:

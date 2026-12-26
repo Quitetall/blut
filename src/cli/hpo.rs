@@ -314,15 +314,9 @@ pub(super) async fn run_hpo(
             }
         }
     }
-    // Resolved before admission: on the host queue, whether the box's free
-    // RAM gates the study follows its class (LaunchOptions::live_ram).
     let launch = super::launch_options::LaunchOptions::default().resolve()?;
-    let tenant_admission = crate::broker::tenant_quota::TenantAdmission::prepare_from(
-        tenant.clone(),
-        launch.live_ram(),
-        crate::broker::tenant_quota::launch_snapshot(),
-    )
-    .map_err(|e| anyhow!("tenant admission: {e}"))?;
+    let tenant_admission = crate::broker::tenant_quota::TenantAdmission::prepare(tenant.clone())
+        .map_err(|e| anyhow!("tenant admission: {e}"))?;
 
     // Fan-out: N sampled trials → one merged plan.
     let (plan, trials) = crate::hpo::plan_build::build_hpo_plan(
@@ -392,7 +386,7 @@ pub(super) async fn run_hpo(
     ctx = ctx.with_sync_io(sync_io);
 
     if let Some(budget) = tenant_admission
-        .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
+        .executor_budget_gib()
         .map_err(|e| anyhow!("tenant admission: {e}"))?
     {
         ctx = ctx.with_memory_budget(budget);

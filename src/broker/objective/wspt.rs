@@ -278,6 +278,7 @@ pub(super) mod sim {
                         admitted_ms: runs[j].as_ref().map(|r| r.start_ms),
                         p80_ms: Some(jobs[j].duration_ms),
                         timeout_ms: None,
+                        ..LeaseView::default()
                     })
                     .collect();
                 let ctx = OrderCtx {

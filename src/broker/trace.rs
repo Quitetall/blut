@@ -335,8 +335,9 @@ fn export_job(
 }
 
 /// The capacity the ledger checks: `[queue.capacity]` overrides, else the
-/// available parallelism and the probed RAM and GPUs, plus every pool's
-/// slots (as `ledger::HostCapacity` and `estimate::host_capacity` read it).
+/// available parallelism, the probed RAM less `[queue.admission] reserve`
+/// and the probed GPUs, plus every pool's slots (as `ledger::HostCapacity`
+/// and `estimate::host_capacity` read it).
 fn host_capacity(cfg: &BrokerConfig) -> ResourceNeeds {
     let over = cfg.queue.capacity();
     let snapshot = (over.ram_bytes.is_none() || over.gpu.is_none())
@@ -345,11 +346,13 @@ fn host_capacity(cfg: &BrokerConfig) -> ResourceNeeds {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         u32::try_from(cores.saturating_mul(1000)).unwrap_or(u32::MAX)
     });
-    let ram_bytes = over.ram_bytes.unwrap_or_else(|| {
+    let ram_bytes = super::mem_admit::ram_capacity(
+        over.ram_bytes,
         snapshot
             .as_ref()
-            .map_or(0, |s| (s.mem_total_gb * (1u64 << 30) as f64) as u64)
-    });
+            .map_or(0, |s| (s.mem_total_gb * (1u64 << 30) as f64) as u64),
+        cfg.queue.admission().reserve,
+    );
     let (gpus, max_vram) = match over.gpu {
         Some(n) => (n, u64::MAX),
         None => {

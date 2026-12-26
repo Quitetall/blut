@@ -15,7 +15,9 @@
 //!
 //! [queue.admission]
 //! cpu = false                # gate on declared cpu= (default off)
-//! ram = false                # gate on declared ram= (default off)
+//! ram = true                 # gate on each node's memory footprint (default on)
+//! reserve = "2G"             # of the probed RAM, the OS's (default 2G)
+//! default_ram = "2G"         # footprint of a node with none known (default 2G)
 //!
 //! [queue.max_wait]
 //! batch = "12h"
@@ -210,33 +212,69 @@ impl HybridWeights {
     }
 }
 
-/// `[queue.admission]`: which resources the host ledger gates on. A
-/// resource that is on holds a node until its declared need fits what the
-/// live leases leave of the host's capacity (`[queue.capacity]`, else the
-/// probe), as 0.3 did. A resource that is off is never a reason to wait: the
-/// need is still recorded on the ticket and the lease (history, estimates,
-/// `queue status`), but it counts against no capacity, and the kernel shares
-/// the resource through the per-class cgroup settings
-/// (`[queue.class.<class>]`: `cpu_weight`, `io_weight`, `mem_high`,
-/// `mem_max`).
+/// `[queue.admission]`: which resources the host ledger gates on, and how
+/// it counts memory (docs/PARTICIPATION.md P14).
 ///
-/// Both are off by default (owner decision 2026-12-19: BLUT does not
-/// replace the OS scheduler). GPU devices and pool slots have no switch:
-/// a GPU lease is an exclusive device assignment and a pool slot is a slot
-/// someone asked for, so both stay gated. `[queue.class.<class>.admission]`
-/// overrides either key for one class.
+/// A resource that is on holds a node until its need fits what the live
+/// leases leave of the host's capacity (`[queue.capacity]`, else the probe).
+/// A resource that is off is never a reason to wait: the need is still
+/// recorded on the ticket and the lease (history, estimates, `queue
+/// status`), but it counts against no capacity, and the kernel shares the
+/// resource through the per-class cgroup settings (`[queue.class.<class>]`:
+/// `cpu_weight`, `io_weight`, `mem_high`, `mem_max`).
+///
+/// CPU is off by default (owner decision 2026-12-19: BLUT does not replace
+/// the OS scheduler). RAM is on by default (owner decision 2026-12-26:
+/// nothing may run the box out of memory): a node is billed its footprint
+/// (its declared `ram=`, raised to its step's measured peak; else that peak;
+/// else `default_ram`), and starts when BLUT's committed memory, what is in
+/// use outside BLUT and its footprint fit the probed RAM less `reserve`.
+/// GPU devices and pool slots have no switch: a GPU lease is an exclusive
+/// device assignment and a pool slot is a slot someone asked for, so both
+/// stay gated. `[queue.class.<class>.admission]` overrides `cpu` or `ram`
+/// for one class; `reserve` and `default_ram` are the host's.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AdmissionConfig {
     /// Gate on declared `cpu=` against the host's cores. Default off.
     pub cpu: bool,
-    /// Gate on declared `ram=` against the host's memory. Default off.
+    /// Gate on each node's memory footprint. Default on.
     pub ram: bool,
+    /// RAM (bytes) of the probed total that BLUT never commits: the
+    /// operating system's. Default [`DEFAULT_RAM_RESERVE`]. Not taken from a
+    /// `[queue.capacity] ram`, which is what BLUT may commit.
+    #[serde(with = "size_bytes")]
+    pub reserve: u64,
+    /// The footprint (bytes) of a node with none declared or measured.
+    /// Default [`DEFAULT_UNKNOWN_RAM`].
+    #[serde(with = "size_bytes")]
+    pub default_ram: u64,
+}
+
+/// `[queue.admission] reserve` by default: 2 GiB of the probed RAM is the
+/// operating system's.
+pub const DEFAULT_RAM_RESERVE: u64 = 2 << 30;
+
+/// `[queue.admission] default_ram` by default: a node with no declared or
+/// measured footprint is billed 2 GiB, the floor the launch gate bills an
+/// undeclared plan (docs/PARTICIPATION.md P14).
+pub const DEFAULT_UNKNOWN_RAM: u64 = 2 << 30;
+
+impl Default for AdmissionConfig {
+    fn default() -> Self {
+        Self {
+            cpu: false,
+            ram: true,
+            reserve: DEFAULT_RAM_RESERVE,
+            default_ram: DEFAULT_UNKNOWN_RAM,
+        }
+    }
 }
 
 impl AdmissionConfig {
-    /// The defaults: neither cpu nor ram is gated.
+    /// The defaults: ram gated, cpu not, the default reserve and unknown
+    /// footprint.
     pub fn new() -> Self {
         Self::default()
     }
@@ -246,6 +284,16 @@ impl AdmissionConfig {
         Self {
             cpu: true,
             ram: true,
+            ..Self::default()
+        }
+    }
+
+    /// Neither cpu nor ram gated: the 0.4.0-alpha.1 default.
+    pub fn gate_none() -> Self {
+        Self {
+            cpu: false,
+            ram: false,
+            ..Self::default()
         }
     }
 
@@ -259,6 +307,63 @@ impl AdmissionConfig {
     pub fn with_ram(mut self, on: bool) -> Self {
         self.ram = on;
         self
+    }
+
+    /// Set the OS reserve (bytes).
+    pub fn with_reserve(mut self, bytes: u64) -> Self {
+        self.reserve = bytes;
+        self
+    }
+
+    /// Set the footprint of a node with none known (bytes).
+    pub fn with_default_ram(mut self, bytes: u64) -> Self {
+        self.default_ram = bytes;
+        self
+    }
+}
+
+/// A byte size as `broker.toml` writes it (`"2G"`, `"512M"`, a bare number
+/// of bytes), through the needs parser, so it takes exactly what `ram=`
+/// takes.
+mod size_bytes {
+    use blut_types::admission::ResourceNeeds;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &u64, s: S) -> Result<S::Ok, S::Error> {
+        const UNITS: [(u64, &str); 4] = [
+            (1 << 40, "T"),
+            (1 << 30, "G"),
+            (1 << 20, "M"),
+            (1 << 10, "K"),
+        ];
+        let text = UNITS
+            .iter()
+            .find(|(unit, _)| *bytes != 0 && bytes.is_multiple_of(*unit))
+            .map_or_else(
+                || bytes.to_string(),
+                |(unit, suffix)| format!("{}{suffix}", bytes / unit),
+            );
+        s.serialize_str(&text)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        let text = match &value {
+            toml::Value::Integer(n) if *n >= 0 => n.to_string(),
+            toml::Value::String(s) => s.trim().to_string(),
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "expected a size such as \"2G\" or a number of bytes, got {other}"
+                )));
+            }
+        };
+        if text == "0" {
+            return Ok(0);
+        }
+        format!("ram={text}")
+            .parse::<ResourceNeeds>()
+            .map(|needs| needs.ram_bytes)
+            .map_err(|e| serde::de::Error::custom(format!("size {text:?}: {e}")))
     }
 }
 
@@ -304,6 +409,7 @@ impl AdmissionOverride {
         AdmissionConfig {
             cpu: self.cpu.unwrap_or(base.cpu),
             ram: self.ram.unwrap_or(base.ram),
+            ..base
         }
     }
 }
@@ -527,10 +633,10 @@ mod tests {
     #[test]
     fn defaults() {
         let doc = parse("").unwrap();
-        assert!(
-            !doc.admission.cpu && !doc.admission.ram,
-            "admission gates nothing by default"
-        );
+        assert!(!doc.admission.cpu, "cpu is not gated by default");
+        assert!(doc.admission.ram, "ram is gated by default (P14)");
+        assert_eq!(doc.admission.reserve, DEFAULT_RAM_RESERVE);
+        assert_eq!(doc.admission.default_ram, DEFAULT_UNKNOWN_RAM);
         assert_eq!(doc.weights, ClassWeights::default());
         assert_eq!(doc.weights.for_class(QueueClass::Interactive), 4);
         assert_eq!(doc.max_wait.for_class(QueueClass::Batch), None);
@@ -546,6 +652,38 @@ mod tests {
             doc.supersede.protect().is_empty(),
             "no shipped branch names"
         );
+    }
+
+    #[test]
+    fn admission_takes_a_reserve_and_a_default_footprint() {
+        let doc =
+            parse("[admission]\nram = false\nreserve = \"4G\"\ndefault_ram = \"512M\"\n").unwrap();
+        assert!(!doc.admission.ram);
+        assert_eq!(doc.admission.reserve, 4 << 30);
+        assert_eq!(doc.admission.default_ram, 512 << 20);
+        let text = toml::to_string(&doc.admission).unwrap();
+        let back: AdmissionConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, doc.admission, "{text}");
+        assert_eq!(
+            parse("[admission]\nreserve = 0\n")
+                .unwrap()
+                .admission
+                .reserve,
+            0
+        );
+        assert_eq!(
+            parse("[admission]\nreserve = 1048576\n")
+                .unwrap()
+                .admission
+                .reserve,
+            1 << 20
+        );
+        let err = parse("[admission]\nreserve = \"lots\"\n").unwrap_err();
+        assert!(err.contains("lots"), "{err}");
+        // A class override changes cpu and ram only; the reserve is the host's.
+        let base = AdmissionConfig::new().with_reserve(8 << 30);
+        let over = AdmissionOverride::new().with_ram(false).over(base);
+        assert_eq!(over, base.with_ram(false));
     }
 
     #[test]

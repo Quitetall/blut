@@ -842,10 +842,10 @@ fn dry_run_footprint(
     };
     let line = format!(
         "[dry-run] recipe={name} resolved RAM footprint ≈ {} ({basis}; before \
-         auto-tune). Admission would gate it against free RAM + the {}G floor. \
-         No ingredients executed; no GPU/cgroup acquired.",
+         auto-tune). On the host queue each node waits until it fits the RAM \
+         BLUT may commit (docs/PARTICIPATION.md P14). No ingredients executed; \
+         no GPU/cgroup acquired.",
         human_bytes(footprint.ram_bytes),
-        crate::broker::admission::DEFAULT_FLOOR_GIB
     );
     Ok((footprint, line))
 }
