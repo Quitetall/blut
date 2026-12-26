@@ -506,17 +506,25 @@ pub fn enforce(
 /// `GET /api/gui/session`: who the token is, and which workspace the editor
 /// serves. The page calls it first, to tell a wrong token from an editor
 /// that is off.
+///
+/// The route holds no tenant data (`NoTenantData`), and reads no store. A
+/// GUI that clients on other machines may use ([`GuiState::remote`])
+/// answers only the principal and its role: the workspace's absolute path
+/// and the principal's tenant are this host's, and a tenant is shown only
+/// when the boundary admits it, which this route does not ask (EMIT-4).
 pub async fn session(
     State(gui): State<Arc<GuiState>>,
     axum::Extension(GuiPrincipal(principal)): axum::Extension<GuiPrincipal>,
 ) -> Response {
-    axum::Json(serde_json::json!({
+    let mut answer = serde_json::json!({
         "principal": principal.token_id,
         "role": principal.role.as_str(),
-        "tenant": principal.tenant.to_string(),
-        "workspace": gui.workspace.root().display().to_string(),
-    }))
-    .into_response()
+    });
+    if !gui.remote {
+        answer["tenant"] = principal.tenant.to_string().into();
+        answer["workspace"] = gui.workspace.root().display().to_string().into();
+    }
+    axum::Json(answer).into_response()
 }
 
 /// Tell the operator how to open the editor: write the launch URL to

@@ -109,9 +109,26 @@ pub fn snapshot() -> Result<QueueSnapshot> {
 /// several, is an error. A job without `plan.json` (a training job launched
 /// outside a plan) has no nodes.
 pub fn snapshot_with(opts: SnapshotOptions) -> Result<QueueSnapshot> {
+    snapshot_admitted(opts, &mut |_| Ok(true))
+}
+
+/// [`snapshot_with`], with the finished jobs `all` adds windowed over the
+/// jobs `admit` keeps: the last [`FINISHED_JOBS_SHOWN`] of those, read
+/// newest first until that many are kept. An export passes its boundary's
+/// admission, so a job it withholds takes no place in the window: windowed
+/// first and admitted after, the jobs shown would be the window less the
+/// withheld ones, and how many fewer than [`FINISHED_JOBS_SHOWN`] they are
+/// would count the withheld jobs among the recent ones (EMIT-2).
+///
+/// Live jobs and the one job `job` names are read whatever `admit` says:
+/// the caller admits each row as it does already.
+pub fn snapshot_admitted(
+    opts: SnapshotOptions,
+    admit: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<QueueSnapshot> {
     let now_ms = opts.now_unix_ms.unwrap_or_else(now_unix_ms);
     let jobs_dir = crate::paths::jobs_dir()?;
-    let selected = select_jobs(jobs::list_jobs()?, &opts)?;
+    let selected = select_jobs(jobs::list_jobs()?, &opts, admit)?;
     let entries = crate::broker::ledger::queue_entries()?;
     let positions = waiting_positions(&entries);
     let ledger = ledger_entries(&entries);
@@ -167,8 +184,14 @@ fn now_unix_ms() -> u64 {
 }
 
 /// The jobs `opts` selects from `all_jobs` (sorted by id, as
-/// [`jobs::list_jobs`] returns them).
-fn select_jobs(all_jobs: Vec<JobSummary>, opts: &SnapshotOptions) -> Result<Vec<JobSummary>> {
+/// [`jobs::list_jobs`] returns them). The finished jobs `all` adds are the
+/// last [`FINISHED_JOBS_SHOWN`] that `admit` keeps
+/// ([`snapshot_admitted`]).
+fn select_jobs(
+    all_jobs: Vec<JobSummary>,
+    opts: &SnapshotOptions,
+    admit: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<Vec<JobSummary>> {
     if let Some(query) = &opts.job {
         let exact = all_jobs.iter().any(|j| j.id == *query);
         let mut matches: Vec<JobSummary> = all_jobs
@@ -198,8 +221,16 @@ fn select_jobs(all_jobs: Vec<JobSummary>, opts: &SnapshotOptions) -> Result<Vec<
     let (mut out, finished): (Vec<JobSummary>, Vec<JobSummary>) =
         all_jobs.into_iter().partition(|j| j.state.is_live());
     if opts.all {
-        let skip = finished.len().saturating_sub(FINISHED_JOBS_SHOWN);
-        out.extend(finished.into_iter().skip(skip));
+        let mut shown = Vec::new();
+        for job in finished.into_iter().rev() {
+            if shown.len() == FINISHED_JOBS_SHOWN {
+                break;
+            }
+            if admit(&job.id)? {
+                shown.push(job);
+            }
+        }
+        out.extend(shown.into_iter().rev());
     }
     Ok(out)
 }
@@ -530,6 +561,79 @@ mod tests {
             .map(|(from, to)| json!({"from": from, "to": to}))
             .collect();
         serde_json::from_value(json!({"name": "p", "nodes": nodes, "edges": edges})).unwrap()
+    }
+
+    fn summary(id: String, state: JobState) -> JobSummary {
+        JobSummary {
+            id,
+            state,
+            pid: None,
+            output_name: None,
+            last_loss: None,
+            last_step: None,
+            final_loss: None,
+        }
+    }
+
+    /// EMIT-2: the finished jobs `all` adds are the last
+    /// [`FINISHED_JOBS_SHOWN`] the caller admits. Windowed before admission,
+    /// a viewer saw the window less the withheld jobs in it: of the last 20
+    /// finished jobs, every withheld one took a place, so the count shown
+    /// fell by one for each, and an admitted job left the window as soon as
+    /// 20 newer jobs finished, withheld or not.
+    #[test]
+    fn the_finished_window_counts_admitted_jobs_only() {
+        // 30 finished jobs, every third withheld, and one live job.
+        let mut jobs: Vec<JobSummary> = (0..30)
+            .map(|i| summary(format!("20261201-0000{i:02}-000000001"), JobState::Done))
+            .collect();
+        jobs.push(summary(
+            "20261201-010000-000000001".into(),
+            JobState::Running,
+        ));
+        let withheld = |id: &str| {
+            let n: u32 = id[13..15].parse().unwrap();
+            n % 3 == 2
+        };
+        let opts = SnapshotOptions::new().with_all(true);
+        let mut asked = Vec::new();
+        let selected = select_jobs(jobs.clone(), &opts, &mut |id| {
+            asked.push(id.to_string());
+            Ok(!withheld(id))
+        })
+        .unwrap();
+        let ids: Vec<&str> = selected.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(ids[0], "20261201-010000-000000001", "the live job first");
+        let finished = &ids[1..];
+        assert_eq!(finished.len(), FINISHED_JOBS_SHOWN, "{finished:?}");
+        assert!(finished.iter().all(|id| !withheld(id)), "{finished:?}");
+        // The newest 20 admitted, in submission order: jobs 0 to 29 less the
+        // withheld ones (2, 5, …, 29) are 20 jobs, the oldest of which is 0.
+        let expected: Vec<String> = (0..30)
+            .filter(|n| n % 3 != 2)
+            .map(|n| format!("20261201-0000{n:02}-000000001"))
+            .collect();
+        assert_eq!(
+            finished,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        // Only finished jobs are asked about, newest first.
+        assert_eq!(
+            asked.first().map(String::as_str),
+            Some("20261201-000029-000000001")
+        );
+        assert!(!asked.iter().any(|id| id == "20261201-010000-000000001"));
+
+        // A local view admits every job: the last 20 finished, as before.
+        let all = select_jobs(jobs, &opts, &mut |_| Ok(true)).unwrap();
+        let finished: Vec<&str> = all[1..].iter().map(|j| j.id.as_str()).collect();
+        let expected: Vec<String> = (10..30)
+            .map(|n| format!("20261201-0000{n:02}-000000001"))
+            .collect();
+        assert_eq!(
+            finished,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
     }
 
     #[test]

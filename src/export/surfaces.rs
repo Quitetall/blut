@@ -932,7 +932,7 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "crates/blut-web/src/gui/comfy/client.rs",
         "hyper_util::client::",
         Custody(
-            "the ComfyUI client of `blut-web comfy run` and `object-info`, a command the operator runs: it sends the server the one prompt it is given; no web route calls it (docs/GUI.md §5)",
+            "the ComfyUI client of `blut-web comfy run` and `object-info`; no web route calls it. `run` is the program of the `comfy.prompt` cookbook node, so inside a job it sends that job's prompt: to a server on another machine only when the engine set BLUT_MAY_LEAVE_BOX=1 on the node (commands::stage::ENV_MAY_LEAVE_BOX, from StageContext::may_leave_box), else only to a loopback address or `localhost` at its loopback addresses, refusing any other before a connection opens; from a shell, where it is unset, the same. `object-info` sends no job's data (docs/GUI.md §5)",
         ),
     ),
     (

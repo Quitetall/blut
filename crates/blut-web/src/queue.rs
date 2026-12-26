@@ -9,7 +9,9 @@
 //!   rows of `blut::queue::snapshot_with` the boundary admits, or with
 //!   `format=text` a frame drawn from that value. `all=true` adds the last
 //!   finished jobs and `job=ID` (an id or a unique prefix) selects one job,
-//!   as `blut queue status --all --job` do.
+//!   as `blut queue status --all --job` do. The finished jobs are the last
+//!   ones admitted (`blut::queue::snapshot_admitted`): a withheld job takes
+//!   no place among them.
 //! - A job the boundary withholds is not in it, and `job=` never matches
 //!   one (no such job is a 404, a prefix of several admitted jobs a 400). A
 //!   hold leaves typed, never as its rule or reason text, with a reading
@@ -179,9 +181,12 @@ fn read_cloud(
             Err(answer) => return Ok(Err(answer)),
         }
     }
-    // The local readers, each row admitted as it is read.
+    // The local readers, each row admitted as it is read. The finished jobs
+    // `all` adds are windowed over the admitted ones (EMIT-2): windowed
+    // first, how many fewer than the window were shown would count the
+    // withheld jobs among the recent ones.
     #[allow(clippy::disallowed_methods)]
-    let snap = blut::queue::snapshot_with(opts)?;
+    let snap = blut::queue::snapshot_admitted(opts, &mut |id| Ok(b.admit_job(id)?.is_some()))?;
     #[allow(clippy::disallowed_methods)]
     let order = blut::queue::waiting_order()?;
     let pools = Pools::of(snap.pools.iter().map(|p| p.name.clone()));

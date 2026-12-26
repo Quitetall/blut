@@ -21,9 +21,10 @@
 //! `HOME`, `USER`, `LANG` and `TMPDIR` (plus `SYSTEMROOT`, `COMSPEC` and
 //! `PATHEXT` on Windows) from the launching process, then the `env_pass`
 //! variables, then the literal `env`, then what the engine sets: the checkpoint
-//! directory of a node with `checkpoint`, and the variables that identify the
-//! run. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the devices the node was
-//! granted. Under the `systemd` backend, nothing of the user manager's own
+//! directory of a node with `checkpoint`, the variables that identify the
+//! run, and [`ENV_MAY_LEAVE_BOX`], whether the job's custody lets bytes leave
+//! this machine. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the devices the
+//! node was granted. Under the `systemd` backend, nothing of the user manager's own
 //! environment is added ([`EnvMode::Clean`]).
 //!
 //! Its stdout, stderr and exit code are written under
@@ -95,6 +96,7 @@ pub(crate) const BASE_ENV: &[&str] = &[
 /// facts, and `custody::env` reads a reference to one of these as
 /// unjudgeable (docs/EXPORT_BOUNDARY.md §3.2).
 pub(crate) const ENGINE_ENV: &[&str] = &[
+    ENV_MAY_LEAVE_BOX,
     crate::framework::stage_checkpoint::ENV_CHECKPOINT_DIR,
     crate::framework::stage_checkpoint::ENV_RESUME,
     crate::framework::stage_checkpoint::ENV_RUN_ID,
@@ -106,6 +108,16 @@ pub(crate) const ENGINE_ENV: &[&str] = &[
     crate::broker::nested::PARENT_NODE_ENV,
     "CUDA_VISIBLE_DEVICES",
 ];
+
+/// Whether a command may send bytes off this machine: `1` when the job's
+/// tenant and effective custody allow it as the command starts
+/// ([`StageContext::may_leave_box`], docs/EXPORT_BOUNDARY.md §10), else `0`.
+/// The engine sets it on every command and cookbook node after the node's
+/// own `env` and `env_pass`, so a node cannot set it for itself. A program
+/// BLUT ships that sends a job's data off the box reads it and sends only
+/// when it is exactly `1`: `blut-web comfy run`, the `comfy.prompt` node,
+/// reaches a ComfyUI server on another machine only then (EMIT-3).
+pub const ENV_MAY_LEAVE_BOX: &str = "BLUT_MAY_LEAVE_BOX";
 
 /// A command exited with a code outside its success codes. A process killed
 /// by a signal on unix reports `128 + signal`, as a shell does.
@@ -370,6 +382,9 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
     for (name, value) in ctx.track.run_env() {
         set_var(&mut env, name, value.clone());
     }
+    // Nor claim a custody it does not have: set on every command, either way.
+    let may_leave = if ctx.may_leave_box() { "1" } else { "0" };
+    set_engine_var(&mut env, ENV_MAY_LEAVE_BOX, may_leave.to_string());
     // A launch the command starts finds its parent lease (0.4 scheduling
     // track, nested launches).
     if let (Some(job), Some(scope)) = (
@@ -815,6 +830,7 @@ mod tests {
             .map(|(name, _)| name)
             .chain(handoff.env_vars().into_iter().map(|(name, _)| name))
             .chain([
+                ENV_MAY_LEAVE_BOX,
                 crate::broker::nested::PARENT_LEASE_ENV,
                 crate::broker::nested::PARENT_JOB_ENV,
                 crate::broker::nested::PARENT_NODE_ENV,
@@ -1109,6 +1125,38 @@ printf '\r 30%%\n' >&2"#;
             env.contains(&("CUDA_VISIBLE_DEVICES".to_string(), String::new())),
             "no grant hides every device"
         );
+    }
+
+    /// EMIT-3: every command is told whether its job's custody lets bytes
+    /// leave this machine, by the engine and after the node's own `env`
+    /// and `env_pass`, so a node cannot claim a custody it does not have.
+    /// `0` under Restricted custody (a run no launcher recorded one for)
+    /// and in a restricted tenant; `1` only where both allow it.
+    #[test]
+    fn every_command_is_told_whether_it_may_leave_the_box() {
+        use crate::framework::stage::LaunchCustody;
+        let spec = CommandSpec::from_argv("a", vec!["true".into()], std::env::temp_dir())
+            .with_env([(ENV_MAY_LEAVE_BOX.to_string(), "1".to_string())].into())
+            .with_env_pass(vec![ENV_MAY_LEAVE_BOX.into()]);
+        let value = |ctx: &StageContext| {
+            let env = command_env(&spec, ctx, false);
+            let set: Vec<&String> = env
+                .iter()
+                .filter(|(k, _)| k == ENV_MAY_LEAVE_BOX)
+                .map(|(_, v)| v)
+                .collect();
+            assert_eq!(set.len(), 1, "{env:?}");
+            set[0].clone()
+        };
+        let mut ctx = StageContext::for_test(std::env::temp_dir(), std::env::temp_dir());
+        assert!(ctx.may_leave_box(), "the control: an open test context");
+        assert_eq!(value(&ctx), "1");
+        ctx.custody = LaunchCustody::unrecorded();
+        assert_eq!(value(&ctx), "0", "no record: Restricted");
+        let mut ctx = StageContext::for_test(std::env::temp_dir(), std::env::temp_dir());
+        ctx.tenant = crate::tenant::Tenant::parse("clinical/prod").unwrap();
+        assert!(!ctx.may_leave_box(), "the control: a restricted tenant");
+        assert_eq!(value(&ctx), "0", "a restricted tenant");
     }
 
     /// Runs a one-node plan whose command exits 3 and returns the error.

@@ -6,6 +6,17 @@
 //! `comfy` commands use it; no web route calls ComfyUI, so the server never
 //! opens a request to an address a client chose.
 //!
+//! [`run`] sends a prompt, which inside a job is that job's data: the
+//! `comfy.prompt` cookbook node runs `blut-web comfy run`. So it sends only
+//! where its [`Reach`] lets it (docs/EXPORT_BOUNDARY.md §10, EMIT-3): to a
+//! server on this machine ([`ServerUrl::on_this_machine`]: a loopback
+//! address, or `localhost`, connected to only at the loopback addresses it
+//! resolves to), unless the engine told the process that its job's custody
+//! lets bytes leave this machine (`BLUT_MAY_LEAVE_BOX=1`,
+//! [`Reach::from_env`]). Anything else is refused ([`RunError::Stays`])
+//! before a connection is opened. `object-info` sends no job's data, and
+//! asks any server.
+//!
 //! [`run`] submits one API-format prompt and waits for it:
 //!
 //! 1. `POST /prompt {prompt, client_id}`. A 400 is ComfyUI refusing the
@@ -51,7 +62,10 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http_body_util::{BodyExt as _, Full};
@@ -59,6 +73,7 @@ use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri, header};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::rt::TokioExecutor;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -175,6 +190,30 @@ impl ServerUrl {
         Ok(Self {
             authority: authority.to_string(),
         })
+    }
+
+    /// Whether this names a server on this machine: a loopback address
+    /// (`127.0.0.0/8`, `::1`, or `::ffff:127.x.y.z`), or the name
+    /// `localhost`, which [`Http`] connects to only at the loopback
+    /// addresses it resolves to. Any other name may resolve anywhere, and
+    /// an address in another form (`127.1`, `0.0.0.0`) is not taken for
+    /// one.
+    pub fn on_this_machine(&self) -> bool {
+        let Ok(parsed) = self.authority.parse::<hyper::http::uri::Authority>() else {
+            return false;
+        };
+        let host = parsed.host();
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        match bare.parse::<IpAddr>() {
+            Ok(ip) => ip.to_canonical().is_loopback(),
+            Err(_) => {
+                let name = bare.strip_suffix('.').unwrap_or(bare);
+                name.eq_ignore_ascii_case("localhost")
+            }
+        }
     }
 
     fn uri(&self, path_and_query: &str) -> Result<Uri, RunError> {
@@ -340,6 +379,93 @@ impl<'de> Visitor<'de> for Shown {
     }
 }
 
+// ── where it may send ───────────────────────────────────────────────
+
+/// Where [`run`] may send its prompt (docs/EXPORT_BOUNDARY.md §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reach {
+    /// Only to a server on this machine ([`ServerUrl::on_this_machine`]).
+    /// What a run is unless told otherwise.
+    #[default]
+    ThisMachine,
+    /// To any server: the job's custody lets its data leave this machine.
+    AnyHost,
+}
+
+impl Reach {
+    /// What the engine told this process ([`ENV_MAY_LEAVE_BOX`]): any host
+    /// only when it is exactly `1`, which BLUT sets on a node only when its
+    /// job's tenant and effective custody let bytes leave this machine.
+    /// Unset (a shell), `0` or anything else: this machine only.
+    pub fn from_env() -> Self {
+        Self::told(std::env::var_os(ENV_MAY_LEAVE_BOX).as_deref())
+    }
+
+    /// The reach a value of [`ENV_MAY_LEAVE_BOX`] gives ([`Reach::from_env`]).
+    fn told(value: Option<&OsStr>) -> Self {
+        match value {
+            Some(value) if value == "1" => Reach::AnyHost,
+            _ => Reach::ThisMachine,
+        }
+    }
+
+    /// Whether a connection to `ip` stays within this reach.
+    fn admits(self, ip: IpAddr) -> bool {
+        match self {
+            Reach::ThisMachine => ip.to_canonical().is_loopback(),
+            Reach::AnyHost => true,
+        }
+    }
+}
+
+/// The variable the engine sets on every command it starts, `1` when the
+/// job's data may leave this machine (`blut::commands::stage`).
+pub const ENV_MAY_LEAVE_BOX: &str = blut::commands::stage::ENV_MAY_LEAVE_BOX;
+
+/// Resolves a server's name for [`Http`] as the system does, keeping only
+/// the addresses its [`Reach`] admits: under [`Reach::ThisMachine`] only
+/// loopback ones, so a name is checked at the addresses connected to, not
+/// by its spelling alone (a `localhost` the system looks up in DNS under a
+/// search domain resolves elsewhere). A name with none left is not found.
+/// An address literal is never resolved: [`ServerUrl::on_this_machine`]
+/// checks it before.
+#[derive(Clone)]
+struct Resolver {
+    system: GaiResolver,
+    reach: Reach,
+}
+
+impl tower_service::Service<Name> for Resolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = std::io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.system.poll_ready(cx)
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let reach = self.reach;
+        let found = self.system.call(name);
+        Box::pin(async move { within(reach, found.await?).map(Vec::into_iter) })
+    }
+}
+
+/// The addresses of `found` that `reach` admits, or not found when none is.
+fn within(
+    reach: Reach,
+    found: impl Iterator<Item = SocketAddr>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = found.filter(|a| reach.admits(a.ip())).collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the name resolves to no address this run may reach",
+        ));
+    }
+    Ok(addrs)
+}
+
 // ── failures ────────────────────────────────────────────────────────
 
 /// Why [`run`] (or [`object_info`]) did not finish. Every message already
@@ -355,6 +481,9 @@ pub enum RunError {
     Execution(String),
     /// The server could not be reached (exit 75, try again later).
     Unreachable(String),
+    /// The server is not on this machine, and the prompt may not leave it
+    /// ([`Reach::ThisMachine`]); nothing was sent (exit 77, not Open).
+    Stays(String),
     /// The server answered outside the protocol, or named an output that is
     /// refused (exit 1).
     Protocol(String),
@@ -377,6 +506,7 @@ impl RunError {
                 super::cli::EXIT_FAILED
             }
             RunError::Unreachable(_) => super::cli::EXIT_UNREACHABLE,
+            RunError::Stays(_) => super::cli::EXIT_STAYS,
             RunError::Timeout { .. } => super::cli::EXIT_TIMEOUT,
             RunError::Cancelled => super::cli::EXIT_CANCELLED,
         }
@@ -390,6 +520,7 @@ impl std::fmt::Display for RunError {
             RunError::Refused(errors) => write!(f, "ComfyUI refused the prompt:\n{errors}"),
             RunError::Execution(why) => write!(f, "ComfyUI reported an error: {why}"),
             RunError::Unreachable(why) => write!(f, "cannot reach the ComfyUI server: {why}"),
+            RunError::Stays(why) => write!(f, "{why}"),
             RunError::Protocol(why) => write!(f, "unexpected answer from the server: {why}"),
             RunError::Local(why) => write!(f, "cannot write the outputs: {why}"),
             RunError::Timeout { stopped: true } => {
@@ -415,25 +546,43 @@ fn local(context: &str, path: &Path, e: std::io::Error) -> RunError {
 
 // ── HTTP ────────────────────────────────────────────────────────────
 
-/// One server, over one connection pool.
+/// One server, over one connection pool, reached only within its
+/// [`Reach`].
 struct Http {
     server: ServerUrl,
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpConnector<Resolver>, Full<Bytes>>,
 }
 
 impl Http {
-    fn new(server: &ServerUrl) -> Self {
-        let mut connector = HttpConnector::new();
+    /// A client of `server`, or [`RunError::Stays`] when `reach` does not
+    /// let a request go to it: under [`Reach::ThisMachine`], a server not
+    /// [`ServerUrl::on_this_machine`] is refused before anything opens, and
+    /// a name is connected to only at the loopback addresses it resolves
+    /// to ([`Resolver`]).
+    fn new(server: &ServerUrl, reach: Reach) -> Result<Self, RunError> {
+        if reach == Reach::ThisMachine && !server.on_this_machine() {
+            return Err(RunError::Stays(format!(
+                "the ComfyUI server {server} is not on this machine, and nothing said this \
+                 prompt may leave it: give a loopback address or localhost. Inside a job, BLUT \
+                 sets {ENV_MAY_LEAVE_BOX}=1 only when the job's custody lets its data leave \
+                 this machine (docs/EXPORT_BOUNDARY.md §10); from a shell, set it yourself to \
+                 send the prompt to another machine"
+            )));
+        }
+        let mut connector = HttpConnector::new_with_resolver(Resolver {
+            system: GaiResolver::new(),
+            reach,
+        });
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         #[expect(
             clippy::disallowed_methods,
             reason = "the ComfyUI client, an EGRESS entry (export::surfaces)"
         )]
         let client = Client::builder(TokioExecutor::new()).build(connector);
-        Self {
+        Ok(Self {
             server: server.clone(),
             client,
-        }
+        })
     }
 
     async fn send(
@@ -587,6 +736,9 @@ pub struct RunRequest {
     /// How much the run fetches at most (`blut-web comfy run` uses
     /// `Limits::default()`).
     pub limits: Limits,
+    /// Where the prompt may go (`blut-web comfy run` uses
+    /// [`Reach::from_env`]).
+    pub reach: Reach,
 }
 
 /// One output file, as `comfy-result.json` lists it.
@@ -639,7 +791,7 @@ pub async fn run(
             "prompt node id {bad:?} is not a plain name; it would name an output folder"
         )));
     }
-    let http = Http::new(&request.server);
+    let http = Http::new(&request.server, request.reach)?;
     let mut cancel = std::pin::pin!(cancel);
 
     // 1. Submit. A timeout or a stop before the server named the prompt has
@@ -1702,8 +1854,11 @@ fn write_result(out: &Path, result: &RunResult) -> Result<(), RunError> {
 /// checked to be one JSON object. They are not parsed into a value, which
 /// could take a hundred times their size: `object-info` writes them out as
 /// it reads them ([`super::cli::print_object_info`]).
+///
+/// It sends no job's data (the request names nothing but the path), so it
+/// asks any server: an operator's command, which no node runs.
 pub async fn object_info(server: &ServerUrl) -> Result<Vec<u8>, RunError> {
-    let http = Http::new(server);
+    let http = Http::new(server, Reach::AnyHost)?;
     let (status, answer) = http
         .fetch(Method::GET, "/object_info", None, MAX_JSON_BYTES)
         .await?;
@@ -2178,9 +2333,141 @@ mod tests {
         assert_eq!(RunError::Execution(String::new()).exit_code(), 1);
         assert_eq!(RunError::Local(String::new()).exit_code(), 1);
         assert_eq!(RunError::Unreachable(String::new()).exit_code(), 75);
+        assert_eq!(RunError::Stays(String::new()).exit_code(), 77);
         assert_eq!(RunError::Protocol(String::new()).exit_code(), 1);
         assert_eq!(RunError::Timeout { stopped: true }.exit_code(), 1);
         assert_eq!(RunError::Cancelled.exit_code(), 130);
+    }
+
+    /// EMIT-3: a server on this machine is a loopback address or the name
+    /// `localhost`. Any other name may resolve anywhere, and an address in
+    /// another form is not taken for a loopback one.
+    #[test]
+    fn servers_on_this_machine() {
+        for here in [
+            "http://127.0.0.1:8188",
+            "http://127.8.9.10",
+            "http://[::1]:8188",
+            "http://[::ffff:127.0.0.1]:8188",
+            "http://localhost:8188",
+            "http://LocalHost",
+            "http://localhost.:8188",
+        ] {
+            assert!(ServerUrl::parse(here).unwrap().on_this_machine(), "{here}");
+        }
+        for there in [
+            "http://192.0.2.1:8188",
+            "http://0.0.0.0:8188",
+            "http://[::]:8188",
+            "http://[fe80::1]:8188",
+            "http://127.1:8188",
+            "http://gpu-box.lan:8188",
+            "http://localhost.example:8188",
+            "http://127.0.0.1.nip.io:8188",
+        ] {
+            assert!(
+                !ServerUrl::parse(there).unwrap().on_this_machine(),
+                "{there}"
+            );
+        }
+    }
+
+    /// EMIT-3: only `BLUT_MAY_LEAVE_BOX=1` lets a run reach another
+    /// machine; unset (a shell), `0`, or any other spelling of yes does not.
+    #[test]
+    fn only_exactly_1_lets_a_run_leave_this_machine() {
+        assert_eq!(Reach::told(Some(OsStr::new("1"))), Reach::AnyHost);
+        for value in [
+            None,
+            Some("0"),
+            Some(""),
+            Some("yes"),
+            Some("true"),
+            Some(" 1"),
+            Some("1\n"),
+        ] {
+            assert_eq!(
+                Reach::told(value.map(OsStr::new)),
+                Reach::ThisMachine,
+                "{value:?}"
+            );
+        }
+        assert_eq!(Reach::default(), Reach::ThisMachine);
+    }
+
+    /// EMIT-3: a run that may not leave this machine refuses a server on
+    /// another one before anything opens (exit 77), an address or a name
+    /// alike (no name is looked up); the same request with any reach goes
+    /// on to the network (here, a documentation address: unreachable or
+    /// out of time, never refused).
+    #[tokio::test]
+    async fn a_run_within_this_machine_opens_nothing_to_another() {
+        for server in ["http://192.0.2.1:8188", "http://gpu-box.invalid:8188"] {
+            let mut request = RunRequest {
+                server: ServerUrl::parse(server).unwrap(),
+                prompt: json!({"9": {"class_type": "SaveImage", "inputs": {}}}),
+                timeout: Duration::from_secs(1),
+                out: PathBuf::from("/nonexistent/blut-comfy-out"),
+                limits: Limits::default(),
+                reach: Reach::ThisMachine,
+            };
+            let started = std::time::Instant::now();
+            let err = run(&request, std::future::pending()).await.unwrap_err();
+            assert!(matches!(err, RunError::Stays(_)), "{server}: {err:?}");
+            assert_eq!(err.exit_code(), 77);
+            assert!(err.to_string().contains("not on this machine"), "{err}");
+            assert!(started.elapsed() < Duration::from_millis(500), "{server}");
+            // The control, without a name lookup that could outlast the test.
+            if server.contains("192.0.2.1") {
+                request.reach = Reach::AnyHost;
+                let err = run(&request, std::future::pending()).await.unwrap_err();
+                assert!(!matches!(err, RunError::Stays(_)), "{server}: {err:?}");
+            }
+        }
+    }
+
+    /// EMIT-3: a name is connected to only at the addresses the run may
+    /// reach: within this machine the loopback ones, and none left is not
+    /// found (a `localhost` some resolver answers from DNS). `localhost`
+    /// as this system resolves it is on this machine.
+    #[tokio::test]
+    async fn a_name_is_connected_to_only_where_the_run_may_reach() {
+        let found: Vec<SocketAddr> = [
+            "192.0.2.1:8188",
+            "127.0.0.1:8188",
+            "[2001:db8::1]:8188",
+            "[::1]:8188",
+            "[::ffff:127.0.0.1]:8188",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        let kept = within(Reach::ThisMachine, found.clone().into_iter()).unwrap();
+        assert_eq!(kept, [found[1], found[3], found[4]]);
+        assert_eq!(
+            within(Reach::AnyHost, found.clone().into_iter()).unwrap(),
+            found
+        );
+        let elsewhere = within(Reach::ThisMachine, [found[0], found[2]].into_iter()).unwrap_err();
+        assert_eq!(elsewhere.kind(), std::io::ErrorKind::NotFound);
+
+        let mut resolver = Resolver {
+            system: GaiResolver::new(),
+            reach: Reach::ThisMachine,
+        };
+        let name: Name = "localhost".parse().unwrap();
+        std::future::poll_fn(|cx| tower_service::Service::poll_ready(&mut resolver, cx))
+            .await
+            .unwrap();
+        let addrs: Vec<SocketAddr> = tower_service::Service::call(&mut resolver, name)
+            .await
+            .unwrap()
+            .collect();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs.iter().all(|a| a.ip().to_canonical().is_loopback()),
+            "{addrs:?}"
+        );
     }
 
     /// A name joined into a folder must stay one entry in it, whatever the

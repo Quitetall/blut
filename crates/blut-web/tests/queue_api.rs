@@ -411,6 +411,47 @@ async fn the_queue_is_the_admitted_jobs_typed() {
     assert_eq!(b0["needs"]["cpu_millis"], 2000, "{b0}");
 }
 
+/// EMIT-2: the finished jobs `all=true` adds are the last ones the boundary
+/// admits. The engine windowed the last 20 finished jobs first and the web
+/// dropped the withheld ones after: 20 restricted jobs finishing after job
+/// D pushed it out of the answer, and how many fewer than 20 finished jobs
+/// were shown counted the withheld ones among the recent. A withheld job
+/// now takes no place in the window: the answer is world Ø's.
+#[tokio::test]
+async fn the_finished_jobs_shown_are_the_last_admitted_ones() {
+    let sb = Sandbox::new();
+    // 20 restricted copies of the finished job D, each finished after it:
+    // copied from the fixture, so with no custody record of their own.
+    for n in 0..blut::queue::FINISHED_JOBS_SHOWN {
+        let to = sb.jobs().join(format!("20261130-0902{n:02}-0000002{n:02}"));
+        copy_tree(&fixtures().join("jobs").join(JOB_D), &to);
+        std::fs::write(to.join("tenant"), "clinical/prod").unwrap();
+    }
+    // The control: the host's own window of the last 20 finished jobs holds
+    // only the restricted copies.
+    #[allow(clippy::disallowed_methods)] // the control reads the local view
+    let engine = blut::queue::snapshot_with(
+        blut::queue::SnapshotOptions::new()
+            .with_all(true)
+            .without_history_ingest(),
+    )
+    .expect("the fixture queue reads");
+    assert!(
+        !engine.jobs.iter().any(|job| job.job_id == JOB_D),
+        "the control: job D is out of the host's window"
+    );
+
+    let (status, body) = get("/api/queue?all=true").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_never(&body);
+    assert!(!body.contains("20261130-0902"), "{body}");
+    let served: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(job_ids(&served), [JOB_A, JOB_B, JOB_C, JOB_D]);
+    let (status, text) = get("/api/queue?all=true&format=text").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains(JOB_D), "{text}");
+}
+
 /// X18, E1, X21: a fair cap that names a restricted project and a
 /// dependency on a withheld job leave as their kind and resource only; a
 /// dependency on a shown job names it; the text frame is drawn from that

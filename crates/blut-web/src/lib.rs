@@ -1803,6 +1803,7 @@ webhook_secret = { name = "BLUT_LG25_NEVER_SET_KEY" }
             "blut::jobs::read_tenant",
             "blut::queue::snapshot",
             "blut::queue::snapshot_with",
+            "blut::queue::snapshot_admitted",
             "blut::queue::waiting_order",
             "blut::jobs::open_progress",
             "blut::lineage_db::LineageDb::runs_for_experiment_tenant",
@@ -1836,6 +1837,7 @@ webhook_secret = { name = "BLUT_LG25_NEVER_SET_KEY" }
                         next.contains("list_jobs()")
                             || next.contains("open_progress(&summary.id)")
                             || next.contains("snapshot_with(")
+                            || next.contains("snapshot_admitted(")
                             || next.contains("waiting_order()"),
                         "{file}:{}: an allow that admits nothing: {next}",
                         i + 1

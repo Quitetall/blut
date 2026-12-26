@@ -305,8 +305,9 @@ async function session() {
     return;
   }
   showError("");
-  $("session").textContent = "workspace " + r.data.workspace + ", acting as " +
-    r.data.principal + " (" + r.data.role + ")";
+  // A GUI other machines may use does not name its workspace.
+  const where = typeof r.data.workspace === "string" ? "workspace " + r.data.workspace + ", " : "";
+  $("session").textContent = where + "acting as " + r.data.principal + " (" + r.data.role + ")";
   await Promise.all([listFiles(), loadCatalog()]);
 }
 

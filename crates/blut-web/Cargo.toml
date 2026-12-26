@@ -51,6 +51,9 @@ getrandom = "0.2"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
+# The trait of the ComfyUI client's resolver, which keeps a run that may not
+# leave this machine to loopback addresses (hyper-util pulls it in already).
+tower-service = "0.3"
 
 # The user database's home directory, under which OpenSSH reads `~/.ssh`
 # whatever HOME says (src/program.rs). The engine pulls nix in already.
