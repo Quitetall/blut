@@ -110,9 +110,11 @@ footer { margin-top: 1.6em; color: #90a4ae; }
 
 <footer>
   <p id="updated"></p>
-  <p>A job this page may not name (one that read restricted data) is left out of the list.
+  <p id="scope-typed">A job this page may not name (one that read restricted data) is left out of the list.
   <code>blut host presence show</code> on this machine lists every job. The buttons act on the
   whole machine either way.</p>
+  <p id="scope-local" hidden>Only this machine can reach this blut-web, so the page shows everything
+  <code>blut host presence show</code> does: every GPU job, and why.</p>
 </footer>
 </div>
 
@@ -272,8 +274,12 @@ function capsLines(caps) {
 // Everything the page shows for `view` (a GET /api/host/presence answer).
 function model(view) {
   const nowMs = view.now_unix_ms;
+  // A server only this machine reaches answers whole, and says so; any
+  // other answer is the typed one, which leaves out what it may not name.
+  const local = view.local === true;
   if (!view.configured) {
     return {
+      local: local,
       configured: false,
       presence: ["Presence is off", "tone-muted"],
       gpu: "BLUT does not watch who uses this machine: there is no [presence] in its broker config.",
@@ -333,6 +339,7 @@ function model(view) {
   else gpu = "Training has the GPU.";
 
   return {
+    local: local,
     configured: true,
     presence: presence,
     gpu: gpu,
@@ -465,6 +472,8 @@ function item(tag, text, cls) {
 
 function render(m) {
   current = m;
+  el("scope-local").hidden = !m.local;
+  el("scope-typed").hidden = m.local;
   const label = el("presence-label");
   label.textContent = m.presence[0];
   label.className = "big " + m.presence[1];

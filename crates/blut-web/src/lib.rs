@@ -1548,7 +1548,9 @@ pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
 
 /// [`build_app`], and the Computer page's controls ([`host`]): on with the
 /// GUI, behind its guard, or on alone when `computer` is given
-/// (`--computer`); else the routes that say they are off.
+/// (`--computer`); else the routes that say they are off. Given beside a
+/// GUI that clients on other machines may use, `computer` serves the typed
+/// answers, whatever it was built with (O18).
 pub fn build_app_with(
     state: AppState,
     gui: Option<gui::GuiState>,
@@ -1561,7 +1563,10 @@ pub fn build_app_with(
                 launcher: gui.launcher.clone(),
             })));
             let gui = Arc::new(gui);
-            let computer = computer.unwrap_or_else(|| host::Computer::of_gui(&state, gui.clone()));
+            let computer = match computer {
+                Some(computer) => computer.beside(&gui),
+                None => host::Computer::of_gui(&state, gui.clone()),
+            };
             routes::app(state, bridge, Some(gui), Some(Arc::new(computer)))
         }
         None => routes::app(state, Bridge::default(), None, computer.map(Arc::new)),

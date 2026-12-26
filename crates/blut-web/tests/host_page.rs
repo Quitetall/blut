@@ -27,6 +27,9 @@ use tower::util::ServiceExt;
 
 const HEX: &str = "c0ffee00112233445566778899aabbccddeeff00112233445566778899aabbcc";
 const HOST: &str = "127.0.0.1:7838";
+/// The name a TLS proxy serves a GUI that clients on other machines may use
+/// by (`--public-origin`).
+const PUBLIC: &str = "blut.example";
 
 /// Jobs of [`stores`]: two open, two in a clinical tenant (withheld).
 const OPEN_A: &str = "20261222-010000-000000001";
@@ -116,14 +119,36 @@ fn fake_cli() -> &'static Path {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
-    /// `--computer`: the controls alone.
+    /// `--computer`: the controls alone, on loopback: only this machine
+    /// reaches them.
     Alone,
-    /// `--workspace`: with the GUI.
+    /// `--workspace`: with the GUI, on loopback, without
+    /// `--allow-remote-gui`: only this machine reaches them.
     Gui,
+    /// `--computer --allow-remote-gui` on loopback: the flag says a TLS
+    /// proxy may hand the server remote clients.
+    AloneRemote,
+    /// `--workspace --allow-remote-gui --public-origin https://blut.example`
+    /// on loopback: behind a TLS proxy on this machine, every remote client
+    /// arrives as a loopback peer.
+    Proxy,
+    /// `--workspace --allow-remote-gui` on the wildcard address: a bind other
+    /// machines reach.
+    Wide,
+    /// `--computer` on loopback, beside a GUI with `--allow-remote-gui`
+    /// (`build_app_with` given both).
+    AloneBesideRemote,
     /// Neither: the controls are off.
     Off,
+}
+
+impl Mode {
+    /// Whether only this machine can reach the server.
+    fn local(self) -> bool {
+        matches!(self, Mode::Alone | Mode::Gui)
+    }
 }
 
 struct Fixture {
@@ -131,6 +156,9 @@ struct Fixture {
     root: PathBuf,
     audit: PathBuf,
     app: axum::Router,
+    /// The `Host` and `Origin` a client of this server sends.
+    host: &'static str,
+    origin: &'static str,
 }
 
 /// A store with a viewer and an operator token.
@@ -164,42 +192,81 @@ fn fixture_timed(mode: Mode, timeout: Option<Duration>, body: Option<Duration>) 
         triggers: Default::default(),
     };
     let token = LaunchToken::from_hex(HEX).unwrap();
+    let standalone = |state: &blut_web::AppState, allow_remote: bool| {
+        let mut computer = blut_web::host::Computer::standalone(
+            state,
+            HOST.parse().unwrap(),
+            allow_remote,
+            token.clone(),
+        )
+        .unwrap();
+        if let Some(t) = timeout {
+            computer = computer.with_timeout(t);
+        }
+        if let Some(t) = body {
+            computer = computer.with_body_timeout(t);
+        }
+        computer
+    };
+    let gui = |state: &blut_web::AppState, bind: &str, allow_remote: bool| {
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        GuiState::new(
+            state,
+            GuiConfig {
+                workspace,
+                bind: bind.parse().unwrap(),
+                allow_remote,
+                public_origin: allow_remote.then(|| format!("https://{PUBLIC}")),
+                dsl: PathBuf::from("blut-dsl"),
+            },
+            token.clone(),
+        )
+        .unwrap()
+    };
     let app = match mode {
         Mode::Alone => {
-            let mut computer =
-                blut_web::host::Computer::standalone(&state, HOST.parse().unwrap(), token).unwrap();
-            if let Some(t) = timeout {
-                computer = computer.with_timeout(t);
-            }
-            if let Some(t) = body {
-                computer = computer.with_body_timeout(t);
-            }
+            let computer = standalone(&state, false);
+            assert!(computer.is_local());
             blut_web::build_app_with(state, None, Some(computer))
         }
+        Mode::AloneRemote => {
+            let computer = standalone(&state, true);
+            blut_web::build_app_with(state, None, Some(computer))
+        }
+        Mode::AloneBesideRemote => {
+            let computer = standalone(&state, false);
+            assert!(computer.is_local(), "local alone");
+            let gui = gui(&state, HOST, true);
+            blut_web::build_app_with(state, Some(gui), Some(computer))
+        }
         Mode::Gui => {
-            let workspace = root.join("ws");
-            std::fs::create_dir_all(&workspace).unwrap();
-            let gui = GuiState::new(
-                &state,
-                GuiConfig {
-                    workspace,
-                    bind: HOST.parse().unwrap(),
-                    allow_remote: false,
-                    public_origin: None,
-                    dsl: PathBuf::from("blut-dsl"),
-                },
-                token,
-            )
-            .unwrap();
+            let gui = gui(&state, HOST, false);
+            blut_web::build_app(state, Some(gui))
+        }
+        Mode::Proxy => {
+            let gui = gui(&state, HOST, true);
+            blut_web::build_app(state, Some(gui))
+        }
+        Mode::Wide => {
+            let gui = gui(&state, "0.0.0.0:7838", true);
             blut_web::build_app(state, Some(gui))
         }
         Mode::Off => blut_web::build_app(state, None),
+    };
+    // A client of a GUI other machines may use comes through its public name;
+    // the controls alone answer to loopback names only.
+    let (host, origin) = match mode {
+        Mode::Proxy | Mode::Wide => (PUBLIC, "https://blut.example"),
+        _ => (HOST, "http://127.0.0.1:7838"),
     };
     Fixture {
         _dir: dir,
         root,
         audit,
         app,
+        host,
+        origin,
     }
 }
 
@@ -250,8 +317,8 @@ impl Fixture {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
-            .header("host", HOST)
-            .header("origin", "http://127.0.0.1:7838")
+            .header("host", self.host)
+            .header("origin", self.origin)
             .header("sec-fetch-site", "same-origin");
         if let Some(b) = bearer {
             req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
@@ -503,9 +570,10 @@ fn node(code: &str) -> Option<Value> {
     Some(serde_json::from_slice(&out.stdout).unwrap())
 }
 
+/// The page over the typed view a server other machines may reach serves.
 #[tokio::test]
 async fn the_page_renders_every_state_from_fixture_json() {
-    let fx = fixture(Mode::Alone);
+    let fx = fixture(Mode::Proxy);
     let mut views = serde_json::Map::new();
     for (name, shown) in states() {
         views.insert(name.into(), served(&fx, &shown).await);
@@ -1080,7 +1148,9 @@ async fn change_bodies_take_an_intake_slot_before_they_are_read() {
 
 #[tokio::test]
 async fn hostile_cli_output_is_refused_or_left_out() {
-    let fx = fixture_with(Mode::Alone, Some(Duration::from_millis(500)));
+    // The typed view (`--computer --allow-remote-gui`): what is not a name
+    // is left out. A local view keeps it, escaped (below).
+    let fx = fixture_with(Mode::AloneRemote, Some(Duration::from_millis(500)));
     let html = "<img src=x onerror=alert(1)>&amp;</script>";
     let mut shown = states()[2].1.clone();
     shown["why"] = json!(html);
@@ -1100,6 +1170,24 @@ async fn hostile_cli_output_is_refused_or_left_out() {
     assert!(back["gpu_jobs"][0].get("node").is_none(), "{back}");
     assert!(back.get("trigger").is_none(), "{back}");
     assert_eq!(back["gpu_jobs"][0]["job"], OPEN_A, "{back}");
+    assert!(back.get("next").is_none(), "an unknown field is dropped");
+    // On a server only this machine reaches, the same answer keeps the
+    // text, each `<`, `>` and `&` written as an escape, and still drops
+    // what blut-web does not know.
+    let local = fixture(Mode::Alone);
+    local.put("show.json", &shown.to_string());
+    let (status, text) = local
+        .call("GET", "/api/host/presence", None, Some(HEX))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        !text.contains('<') && !text.contains('>') && !text.contains('&'),
+        "{text}"
+    );
+    let back: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(back["why"], html, "{back}");
+    assert_eq!(back["gpu_jobs"][0]["node"], html, "{back}");
+    assert_eq!(back["trigger"]["profile"], "<b>game</b>", "{back}");
     assert!(back.get("next").is_none(), "an unknown field is dropped");
 
     let refused = [
@@ -1164,7 +1252,7 @@ async fn hostile_cli_output_is_refused_or_left_out() {
 async fn withheld_jobs_are_left_out_uncounted() {
     let mut answers = Vec::new();
     for clinical in [vec![CLINICAL_A], vec![CLINICAL_A, CLINICAL_B]] {
-        let fx = fixture(Mode::Alone);
+        let fx = fixture(Mode::Proxy);
         let mut jobs = vec![job(OPEN_A, "running", json!({}))];
         jobs.extend(
             clinical
@@ -1194,6 +1282,225 @@ async fn withheld_jobs_are_left_out_uncounted() {
         answers[0], answers[1],
         "the answer counts what it withholds"
     );
+}
+
+// ── who can reach the server (O18) ─────────────────────────────────
+
+/// What the CLI says in the tests of a server's reach: every kind of free
+/// text it prints, the host-wide count of frozen nodes, and a job the
+/// boundary withholds beside one it admits.
+fn everything() -> Value {
+    let mut shown = states()
+        .into_iter()
+        .find(|(n, _)| *n == "engine-p12")
+        .unwrap()
+        .1;
+    shown["trigger"] = json!({"trigger": "gamemode", "profile": "game",
+                              "since_unix_ms": NOW - 30_000,
+                              "why": "gamemoded reports a game"});
+    shown["frozen"] = json!(1);
+    shown["gpu_jobs"].as_array_mut().unwrap().push(job(
+        CLINICAL_A,
+        "draining",
+        json!({"release": "now"}),
+    ));
+    shown
+}
+
+/// The free text of [`everything`]: why the machine counts as present, who
+/// set the override and why, a profile's summary, a trigger's why, and a
+/// job's release fallback as the engine words it.
+const FREE_TEXT: [&str; 6] = [
+    "idle 2s, unlocked",
+    "brian",
+    "games",
+    "batch, ci: gpu 0",
+    "gamemoded reports a game",
+    "the command cannot drain",
+];
+
+/// The view and a change's answer of `mode`'s server for [`everything`].
+async fn reach(mode: Mode) -> (Value, Value) {
+    let fx = fixture(mode);
+    fx.put("show.json", &everything().to_string());
+    let (status, shown) = fx.show().await;
+    assert_eq!(status, StatusCode::OK, "{mode:?}: {shown}");
+    let (status, changed) = fx
+        .change(json!({"action": "take", "release": "now", "for_secs": 3600}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{mode:?}: {changed}");
+    assert_eq!(changed["ok"], true, "{mode:?}: {changed}");
+    assert_eq!(changed["state"], "present", "{mode:?}: {changed}");
+    (shown, changed)
+}
+
+/// The typed view only: no free text, no withheld job, no mark of a local
+/// view; names and fixed text where the local view has the CLI's words.
+fn assert_typed(mode: Mode, shown: &Value, changed: &Value) {
+    let text = shown.to_string();
+    assert!(shown.get("local").is_none(), "{mode:?}: {text}");
+    assert!(changed.get("local").is_none(), "{mode:?}: {changed}");
+    for free in FREE_TEXT {
+        assert!(!text.contains(free), "{mode:?}: {free:?} left: {text}");
+    }
+    assert!(!text.contains(CLINICAL_A), "{mode:?}: withheld job: {text}");
+    assert!(!text.contains("frozen"), "{mode:?}: {text}");
+    let jobs = shown["gpu_jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "{mode:?}: {text}");
+    assert_eq!(jobs[0]["job"], OPEN_A);
+    assert_eq!(
+        jobs[0]["release_fallback"],
+        "it cannot release the GPU as asked"
+    );
+    assert_eq!(
+        shown["trigger"],
+        json!({"trigger": "gamemode", "profile": "game", "since_unix_ms": NOW - 30_000})
+    );
+    assert_eq!(
+        shown["profiles"],
+        json!([{"name": "present", "caps_gpu": true}, {"name": "away", "caps_gpu": false}])
+    );
+}
+
+/// Owner decision O18: on a server no client on another machine can reach
+/// (a loopback bind without `--allow-remote-gui`), the page is a local view
+/// for the box owner, whether the controls are alone or with the GUI: why
+/// the machine counts as present, who set the override and why, each
+/// profile's summary, a trigger's why, a job's release fallback in the
+/// engine's words, and every GPU job, the one the boundary withholds
+/// included.
+#[tokio::test]
+async fn a_server_only_this_machine_reaches_shows_everything() {
+    for mode in [Mode::Alone, Mode::Gui] {
+        assert!(mode.local());
+        let (shown, changed) = reach(mode).await;
+        assert_eq!(shown["local"], true, "{mode:?}: {shown}");
+        assert_eq!(changed["local"], true, "{mode:?}: {changed}");
+        assert_eq!(shown["why"], "idle 2s, unlocked", "{mode:?}");
+        assert_eq!(shown["override"]["by"], "brian", "{mode:?}");
+        assert_eq!(shown["override"]["reason"], "games", "{mode:?}");
+        assert_eq!(
+            shown["profiles"][0]["summary"], "batch, ci: gpu 0",
+            "{mode:?}"
+        );
+        assert_eq!(
+            shown["trigger"]["why"], "gamemoded reports a game",
+            "{mode:?}"
+        );
+        let jobs: Vec<&str> = shown["gpu_jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["job"].as_str().unwrap())
+            .collect();
+        assert_eq!(jobs, [OPEN_A, CLINICAL_A], "{mode:?}");
+        assert_eq!(
+            shown["gpu_jobs"][0]["release_fallback"], "the command cannot drain",
+            "{mode:?}"
+        );
+        assert!(
+            shown["now_unix_ms"].as_u64().unwrap() > NOW - 86_400_000 * 365,
+            "blut-web's clock: {shown}"
+        );
+    }
+}
+
+/// The same request on a server with `--allow-remote-gui` behind a
+/// loopback bind (a TLS proxy on this machine, whose remote clients arrive
+/// as loopback peers) gets the typed view: the flag decides, not the bind
+/// or a request's headers. So do the controls alone with the flag.
+#[tokio::test]
+async fn a_remote_gui_behind_a_loopback_bind_gets_only_the_typed_view() {
+    for mode in [Mode::Proxy, Mode::AloneRemote] {
+        assert!(!mode.local());
+        let (shown, changed) = reach(mode).await;
+        assert_typed(mode, &shown, &changed);
+    }
+}
+
+/// A bind other machines reach gets the typed view, and so do the controls
+/// alone on loopback when they are served beside a GUI other machines may
+/// use: the listener is the GUI's.
+#[tokio::test]
+async fn a_bind_other_machines_reach_gets_only_the_typed_view() {
+    for mode in [Mode::Wide, Mode::AloneBesideRemote] {
+        assert!(!mode.local());
+        let (shown, changed) = reach(mode).await;
+        assert_typed(mode, &shown, &changed);
+    }
+}
+
+/// The page reads both answers: over the local view it shows the free text
+/// and every job, and says it shows everything; over the typed view it
+/// shows neither and says what it leaves out. The sentence of the typed
+/// view is the one the page starts with.
+#[tokio::test]
+async fn the_page_shows_what_each_view_holds_and_says_which() {
+    let html = blut_web::host::page::template();
+    assert!(html.contains("<p id=\"scope-typed\">"), "shown at first");
+    assert!(
+        html.contains("<p id=\"scope-local\" hidden>"),
+        "hidden at first"
+    );
+    for toggle in [
+        "el(\"scope-local\").hidden = !m.local;",
+        "el(\"scope-typed\").hidden = m.local;",
+    ] {
+        assert!(html.contains(toggle), "{toggle}");
+    }
+    let mut views = serde_json::Map::new();
+    for (name, mode) in [("local", Mode::Alone), ("typed", Mode::Proxy)] {
+        let fx = fixture(mode);
+        views.insert(name.into(), served(&fx, &everything()).await);
+    }
+    let Some(models) = node(&format!(
+        "const views = {};\nconst out = {{}};\n\
+         for (const k of Object.keys(views)) out[k] = model(views[k]);\n\
+         console.log(JSON.stringify(out));",
+        Value::Object(views)
+    )) else {
+        return;
+    };
+    let local = &models["local"];
+    assert_eq!(local["local"], true);
+    let facts = local["facts"].to_string();
+    for shown in [
+        "[\"why\",\"idle 2s, unlocked\"]",
+        ", set by brian: games",
+        "gamemode selects game: gamemoded reports a game",
+        // With no caps applied, the profile in force says its caps in words.
+        "[\"caps\",\"batch, ci: gpu 0\"]",
+    ] {
+        assert!(facts.contains(shown), "{shown}: {facts}");
+    }
+    let titles: Vec<&str> = local["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            format!("{OPEN_A} / node 0"),
+            format!("{CLINICAL_A} / train")
+        ]
+    );
+    assert!(
+        local["jobs"][0]["facts"]
+            .to_string()
+            .contains("instead: the command cannot drain"),
+        "{}",
+        local["jobs"][0]["facts"]
+    );
+
+    let typed = &models["typed"];
+    assert_eq!(typed["local"], false);
+    let text = typed.to_string();
+    for free in FREE_TEXT {
+        assert!(!text.contains(free), "{free:?} shown: {text}");
+    }
+    assert_eq!(typed["jobs"].as_array().unwrap().len(), 1, "{text}");
 }
 
 // ── on and off ─────────────────────────────────────────────────────
@@ -1243,13 +1550,16 @@ fn standalone_controls_refuse_an_address_that_is_not_loopback() {
             .join("audit.jsonl"),
         triggers: Default::default(),
     };
-    let why = blut_web::host::Computer::standalone(
-        &state,
-        "0.0.0.0:7838".parse().unwrap(),
-        LaunchToken::from_hex(HEX).unwrap(),
-    )
-    .unwrap_err();
-    assert!(why.contains("loopback"), "{why}");
+    for allow_remote in [false, true] {
+        let why = blut_web::host::Computer::standalone(
+            &state,
+            "0.0.0.0:7838".parse().unwrap(),
+            allow_remote,
+            LaunchToken::from_hex(HEX).unwrap(),
+        )
+        .unwrap_err();
+        assert!(why.contains("loopback"), "{why}");
+    }
 }
 
 // ── blut-web open ──────────────────────────────────────────────────

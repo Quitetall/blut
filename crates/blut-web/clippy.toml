@@ -1,5 +1,6 @@
 # The web sidecar is an export surface (docs/EXPORT_BOUNDARY.md §7.1): what
-# it serves is drawn from what `blut::export::ExportBoundary` admits. These
+# it serves is drawn from what `blut::export::ExportBoundary` admits, except
+# on a server only this machine reaches (its own local views, below). These
 # readers are local: they read every tenant's jobs, runs and records,
 # unfiltered, so a call to one fails clippy. The few admission sites that
 # read one and admit each row as it is read carry an `#[allow]` beside the
@@ -37,6 +38,12 @@ disallowed-methods = [
     { path = "blut::queue::waiting_order", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
     { path = "blut::experiment_registry::compare_latest", reason = "local-only: an unfiltered run diff (argument deltas, input hashes, metrics); export views go through blut::export::ExportBoundary" },
     { path = "blut::lineage_db::LocalOnly::box_owner", reason = "the capability of the unfiltered lineage walkers is a local view's (docs/EXPORT_BOUNDARY.md §11); export views go through blut::export::ExportBoundary" },
+    # This crate's own local views (docs/EXPORT_BOUNDARY.md §11, O18): only
+    # a server's start-up decides that no other machine can reach it, and
+    # each answer for the box owner alone carries an allow attribute saying
+    # why. (No closing bracket in this list's text: export_matrix reads it.)
+    { path = "blut_web::gui::ThisMachineOnly::of", reason = "only a server's start-up decides its reach, from its bind and --allow-remote-gui (GuiState::new, host::Computer::standalone), never a request" },
+    { path = "blut_web::stamp::LocalResponse::json", reason = "a local view (O18): answer it only where the server holds a ThisMachineOnly, with an allow attribute saying why" },
     # The off-box clients of the repository's clippy.toml, which this file
     # takes the place of here (docs/EXPORT_BOUNDARY.md §15).
     { path = "reqwest::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
