@@ -10,6 +10,8 @@
 //! output, which is how a test tells a worker's run from the submitter's.
 #![cfg(feature = "cloud")]
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -316,6 +318,38 @@ impl Host {
         }
     }
 
+    /// A host that launches: the checkout its processes run in (and launch
+    /// from, the project label resolving under it, docs/EXPORT_BOUNDARY.md
+    /// §3.1) is declared open in its stores. Only an Open launch is placed
+    /// on a cloud worker (§10), and nothing else here makes one Open.
+    fn submitter() -> Self {
+        let host = Self::new();
+        host.declare_open_roots(&[support::custody::checkout()]);
+        host
+    }
+
+    /// Declare each of `dirs` an open root in this host's stores, as its
+    /// owner does with `blut export open-root add` (§3.4, O3). A worker
+    /// judges each job by its own stores (§4.3), so a folder a stage reads
+    /// on it is declared there too.
+    fn declare_open_roots(&self, dirs: &[&Path]) {
+        // The registry lives in the data directory, which the CLI does not
+        // make for an owner act on a host that has run nothing yet.
+        std::fs::create_dir_all(self.path().join("data")).unwrap();
+        for dir in dirs {
+            let dir = dir.display().to_string();
+            let mut add = Proc::spawn(&mut self.command(
+                &["export", "open-root", "add", &dir, "--note", "test fixture"],
+                "open-root.log",
+            ));
+            assert!(
+                add.wait(PATIENCE).success(),
+                "{}",
+                self.log("open-root.log")
+            );
+        }
+    }
+
     fn path(&self) -> &Path {
         self.root.path()
     }
@@ -611,7 +645,7 @@ fn every_stage_runs_on_the_workers(submit_host: &Host, queue: &Path) {
 
 #[test]
 fn every_stage_runs_in_a_worker_process_not_the_submitter() {
-    let host = Host::new();
+    let host = Host::submitter();
     let queue = queue_for(&host);
     every_stage_runs_on_the_workers(&host, &queue);
     assert!(queue_jobs(&queue).is_empty(), "the queue is drained");
@@ -626,7 +660,7 @@ fn every_stage_runs_on_the_workers_over_an_s3_queue() {
         eprintln!("skipped: BLUT_TEST_S3_QUEUE is not set");
         return;
     };
-    let host = Host::new();
+    let host = Host::submitter();
     let queue = format!(
         "{}/e2e-{}",
         base.trim_end_matches('/'),
@@ -639,7 +673,7 @@ fn every_stage_runs_on_the_workers_over_an_s3_queue() {
 /// fails saying so. Nothing runs on the submitting machine instead.
 #[test]
 fn with_no_worker_the_run_fails_after_the_pickup_window() {
-    let host = Host::new();
+    let host = Host::submitter();
     let queue = queue_for(&host);
     let started = Instant::now();
     let mut run = Proc::spawn(
@@ -678,7 +712,7 @@ fn with_no_worker_the_run_fails_after_the_pickup_window() {
 /// submitter's failure carries that reason.
 #[test]
 fn a_worker_running_other_code_does_not_claim_the_stage() {
-    let submit_host = Host::new();
+    let submit_host = Host::submitter();
     let worker_host = Host::new();
     let queue = queue_for(&submit_host);
     let _other = worker_with(&worker_host, &queue, "stale", "stale.log", "10", true);
@@ -716,11 +750,10 @@ fn a_worker_running_other_code_does_not_claim_the_stage() {
 /// worker; afterwards nothing blocks the resume.
 #[test]
 fn blut_cancel_stops_a_running_cloud_stage_after_the_submitter_is_gone() {
-    let submit_host = Host::new();
+    let submit_host = Host::submitter();
     let worker_host = Host::new();
     let queue = queue_for(&submit_host);
-    let markers = submit_host.path().join("markers");
-    std::fs::create_dir_all(&markers).unwrap();
+    let markers = markers_dir(&submit_host, &[&worker_host]);
     let w1 = worker(&worker_host, &queue, "w1", "w1.log");
     let args = serde_json::json!({ "secs": 600, "marker_dir": markers }).to_string();
     let run = Proc::spawn(
@@ -798,11 +831,10 @@ fn blut_cancel_stops_a_running_cloud_stage_after_the_submitter_is_gone() {
 /// submitted again.
 #[test]
 fn plan_resume_finishes_a_cloud_job_whose_submitter_died() {
-    let submit_host = Host::new();
+    let submit_host = Host::submitter();
     let worker_host = Host::new();
     let queue = queue_for(&submit_host);
-    let markers = submit_host.path().join("markers");
-    std::fs::create_dir_all(&markers).unwrap();
+    let markers = markers_dir(&submit_host, &[&worker_host]);
     let w1 = worker(&worker_host, &queue, "w1", "w1.log");
     let args = serde_json::json!({ "secs": 4, "marker_dir": markers }).to_string();
     let run = Proc::spawn(
@@ -891,9 +923,16 @@ fn submit_hold(host: &Host, queue: &Path, secs: u64, markers: &Path) -> Proc {
     )
 }
 
-fn markers_dir(host: &Host) -> PathBuf {
+/// The folder the held stage writes its markers in, on `host`, declared
+/// open on it (the launch names it) and on each of `workers` (the stage
+/// writes in it there).
+fn markers_dir(host: &Host, workers: &[&Host]) -> PathBuf {
     let markers = host.path().join("markers");
     std::fs::create_dir_all(&markers).unwrap();
+    host.declare_open_roots(&[&markers]);
+    for worker in workers {
+        worker.declare_open_roots(&[&markers]);
+    }
     markers
 }
 
@@ -901,10 +940,10 @@ fn markers_dir(host: &Host) -> PathBuf {
 /// worker finishes it, long before the first worker's lease could run out.
 #[test]
 fn a_worker_given_sigterm_releases_its_stage_to_another_worker() {
-    let submit_host = Host::new();
+    let submit_host = Host::submitter();
     let worker_host = Host::new();
     let queue = queue_for(&submit_host);
-    let markers = markers_dir(&submit_host);
+    let markers = markers_dir(&submit_host, &[&worker_host]);
     let mut first = worker_with(&worker_host, &queue, "first", "first.log", "600", false);
     let first_pid = first.pid();
     let mut run = submit_hold(&submit_host, &queue, 3, &markers);
@@ -942,10 +981,10 @@ fn a_worker_given_sigterm_releases_its_stage_to_another_worker() {
 /// worker claims the stage under a newer generation, and the run succeeds.
 #[test]
 fn a_killed_workers_stage_is_requeued_when_its_lease_runs_out() {
-    let submit_host = Host::new();
+    let submit_host = Host::submitter();
     let worker_host = Host::new();
     let queue = queue_for(&submit_host);
-    let markers = markers_dir(&submit_host);
+    let markers = markers_dir(&submit_host, &[&worker_host]);
     let mut doomed = worker_with(&worker_host, &queue, "doomed", "doomed.log", "2", false);
     let doomed_pid = doomed.pid();
     let mut run = submit_hold(&submit_host, &queue, 3, &markers);
@@ -974,9 +1013,9 @@ fn a_killed_workers_stage_is_requeued_when_its_lease_runs_out() {
 /// queued stage is withdrawn: a worker that turns up later finds nothing.
 #[test]
 fn blut_cancel_withdraws_a_queued_stage_and_ends_the_run() {
-    let submit_host = Host::new();
+    let submit_host = Host::submitter();
     let queue = queue_for(&submit_host);
-    let markers = markers_dir(&submit_host);
+    let markers = markers_dir(&submit_host, &[]);
     let mut run = submit_hold(&submit_host, &queue, 600, &markers);
     wait_for("the seed stage to be queued", PATIENCE, || {
         queue_jobs(&queue).len() == 1
@@ -1025,10 +1064,10 @@ fn blut_cancel_withdraws_a_queued_stage_and_ends_the_run() {
 /// second run starts while the first is waiting on its worker.
 #[test]
 fn two_cloud_runs_share_one_submitting_machine() {
-    let submit_host = Host::new();
+    let submit_host = Host::submitter();
     let worker_host = Host::new();
     let queue = queue_for(&submit_host);
-    let markers = markers_dir(&submit_host);
+    let markers = markers_dir(&submit_host, &[&worker_host]);
     let holder = worker(&worker_host, &queue, "holder", "holder.log");
     let mut first = submit_hold(&submit_host, &queue, 5, &markers);
     let started = markers.join(format!("started-{}", holder.pid()));

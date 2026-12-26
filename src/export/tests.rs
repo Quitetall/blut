@@ -1875,6 +1875,52 @@ fn every_path_and_url_inside_a_leaf_is_judged_at_launch() {
     }
 }
 
+/// G9 (residual): `blut artifact inspect <prefix>` resolves a hash prefix
+/// against the artifact sidecars in the job directories
+/// (`lineage::find_by_hash_prefix`), a running job's included, and a
+/// running job's artifacts are in no index yet. A hex run of 12 to 63
+/// digits that begins the hash of a running Restricted job's sidecar is a
+/// read of that hash, so the launch is Restricted, and the answer is the
+/// same for every prefix length and either case. A hex run that begins no
+/// hash the stores or the sidecars hold stays inert (§3.3 item 3).
+#[test]
+fn a_hash_prefix_of_a_running_jobs_sidecar_restricts_a_launch() {
+    use crate::custody::Authorities;
+    let w = World::new();
+    let running = job(7);
+    w.clinical_job(&running);
+    let id = crate::framework::artifact::ArtifactContentId::from_bytes([0xc3; 32]);
+    let hash = id.to_hex();
+    let stage = w.job_dir(&running).join("stages/0-train");
+    std::fs::create_dir_all(&stage).unwrap();
+    crate::framework::artifact::ArtifactMetadata::new("ckpt", 1, id)
+        .write_to(&stage.join("output.metadata.json"))
+        .unwrap();
+    // The index does not know it: the job has not finished.
+    assert!(
+        w.db.hashes_known_with_prefix(&hash[..12])
+            .unwrap()
+            .is_empty()
+    );
+    let b = w.boundary();
+    assert_eq!(
+        b.hashes_known_with_prefix(&hash[..12]).unwrap(),
+        vec![hash.clone()]
+    );
+    for prefix in [
+        hash[..12].to_string(),
+        hash[..40].to_string(),
+        hash[..63].to_ascii_uppercase(),
+    ] {
+        let argv = serde_json::json!({ "argv": ["blut", "artifact", "inspect", prefix] });
+        assert!(launch_restricted(&w, &b, argv), "{prefix}");
+    }
+    for inert in ["0123456789ab", "c3c3c3c3c3c2"] {
+        let argv = serde_json::json!({ "argv": ["git", "checkout", inert] });
+        assert!(!launch_restricted(&w, &b, argv), "{inert}");
+    }
+}
+
 /// AL-G5..G9 and the STRUCTURAL rule: the launch judge that replaced
 /// `launch_legacy` extracts no "plausible" path from free text. Every `/`
 /// must lie inside an open span and every word must fit the word grammar

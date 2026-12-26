@@ -230,6 +230,9 @@ struct Memo {
     /// The directories in each spelling of the jobs root, read on first
     /// use of that root.
     job_dirs: HashMap<PathBuf, Vec<String>>,
+    /// The hash of every artifact sidecar in the job directories, read on
+    /// first use (`lineage::sidecar_hashes_under`).
+    sidecar_hashes: Option<Rc<Vec<String>>>,
     /// The run ledger's tenant of each run, read on first use.
     ledger: Option<HashMap<String, String>>,
     /// Every spelling of every withheld record, built on first use.

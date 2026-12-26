@@ -52,7 +52,9 @@ const BROKER: &str = "[queue]\nlegacy_gpu_lock = false\n\
 ///
 /// - `drain`: after each scheduled checkpoint it exits 75 when
 ///   `BLUT_DRAIN_FILE` exists, keeping a copy of it in `$2.drain`; on
-///   SIGTERM it checkpoints and exits 75;
+///   SIGTERM it checkpoints and exits 75, first waiting while `$2.hold`
+///   exists, so a test can read what the node was asked while its attempt
+///   still runs;
 /// - `ignore`: it ignores SIGTERM and the drain file.
 ///
 /// It writes its checkpoint status (`BLUT_CHECKPOINT_STATUS`) at the start
@@ -104,6 +106,7 @@ while [ "$step" -lt "$total" ]; do
     break
   fi
   if [ "$term" = 1 ]; then
+    while [ -f "$log.hold" ]; do sleep 0.05; done
     checkpoint sigterm
     exit 75
   fi
@@ -733,6 +736,15 @@ fn a_node_without_drain_gets_graceful_and_the_reports_say_why() {
         "{:?}",
         lines(&log)
     );
+    // A release request lasts only as long as the attempt it was written
+    // for: once the node has stopped and given its lease back, the next
+    // tick removes it as left over. The `blut run` under test ticks the
+    // host every second as well, so its tick may write the request, and
+    // the node stop on SIGTERM, before this test's own tick returns; the
+    // request was then gone when this test read it. The trainer holds its
+    // SIGTERM checkpoint until the request has been read.
+    let hold = PathBuf::from(format!("{}.hold", log.display()));
+    std::fs::write(&hold, b"").unwrap();
     presence(&["present"]);
     tick_until(&sb, "presence_preempt", 1);
     let preempt = &sb.events("presence_preempt")[0];
@@ -745,8 +757,12 @@ fn a_node_without_drain_gets_graceful_and_the_reports_say_why() {
             .contains("drain = true"),
         "{preempt}"
     );
-    let req = request(&sb).unwrap().1;
+    let req = request(&sb)
+        .expect("the request, while the node holds its SIGTERM checkpoint")
+        .1;
     assert_eq!(req["asked"], "next-checkpoint", "{req}");
+    assert_eq!(req["release"], "graceful", "{req}");
+    std::fs::remove_file(&hold).unwrap();
     wait_for("the SIGTERM checkpoint", Duration::from_secs(30), || {
         lines(&log).iter().any(|l| l.ends_with("why=sigterm"))
     });
