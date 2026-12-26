@@ -42,7 +42,6 @@ pub(super) async fn prepare_private(
     let input_hash = task.input_hash;
     let input_content_ids = task.input_content_ids.clone();
     let canon_args = task.canon_args.clone();
-    let key = task.key;
     let training_io = training_io_override.or_else(|| canonical_env.training_io_node(node_id));
     let training_io_profile = training_io
         .as_ref()
@@ -187,7 +186,11 @@ pub(super) async fn prepare_private(
         input_hash,
         input_content_ids,
         canon_args,
-        key,
+        // The key the private run ran under, salted by its reads as the
+        // node's own run salts it: the speculative output is published and
+        // rolled back under it, never under the key the node was planned
+        // with (docs/EXPORT_BOUNDARY.md §10).
+        key: outcome.key,
         output: outcome.output,
         elapsed,
         training_io_profile,

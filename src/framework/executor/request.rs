@@ -82,6 +82,8 @@ pub(super) fn build_local_request(
         data_class: local_class(env),
         deadline: execution_deadline(task, env),
         queue_class: Some(env.class),
+        // It never leaves this machine.
+        leave_check: None,
     }
 }
 
@@ -173,6 +175,12 @@ pub(super) fn build_remote_request(
         data_class: data_class.into(),
         deadline: execution_deadline(task, env),
         queue_class: Some(env.class),
+        // The adapter asks the job's custody again right before anything
+        // leaves: a wait for a peer or a queue can outlast this decision.
+        leave_check: env
+            .custody
+            .run()
+            .map(|run| run.clone() as Arc<dyn crate::custody::gate::LeaveCheck>),
     }))
 }
 

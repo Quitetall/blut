@@ -1538,3 +1538,58 @@ fn a_remote_entry_of_a_revoked_writer_is_never_taken() {
         "the copy is still the revoked writer's, not the reader's"
     );
 }
+
+/// CACHE-1: the remote write-through asked `is_open` alone, which reads the
+/// job's log and never the registry: a restriction that committed while the
+/// node ran (a registry write no sweep had reached) left the job Open
+/// there, and its output went to the shared remote tier. The job's custody
+/// is settled at the restriction epoch right before the write: a job no
+/// longer Open writes nothing through, and its entry goes to the restricted
+/// partition, naming no writer.
+#[test]
+fn a_restriction_the_log_never_saw_keeps_an_output_off_the_remote_tier() {
+    use crate::framework::object_store::{BlockingObjectStore, ObjectKey};
+    let td = tempfile::tempdir().unwrap();
+    let remote = BlockingObjectStore::filesystem(td.path().join("remote"));
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    let mut inputs = crate::custody::LaunchInputs::default();
+    inputs.push(
+        crate::custody::Origin::LaunchOptions,
+        serde_json::json!({ "data": "/srv/site/rec.edf" }),
+    );
+    let judged = crate::custody::gate::JudgedLaunch::judge_by(
+        judge.clone(),
+        "late",
+        &td.path().join("late"),
+        &crate::tenant::Tenant::default(),
+        inputs,
+        None,
+        &[],
+    );
+    judged
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap();
+    let run = judged.run_custody();
+    let handle = CacheHandle::job_local(td.path().join("late-cache"))
+        .with_remote(remote.clone())
+        .with_custody(run.clone());
+    // The registry restricts what the job read while its node ran.
+    judge.restrict("/srv/site");
+    judge.bump_epoch();
+    assert!(run.is_open(), "the job's log has no word of it");
+    let key = invocation(b"late");
+    let producer = td.path().join("producer");
+    let (artifact, _) = file_artifact(&producer, b"restricted after launch");
+    let content_id = handle
+        .insert(key, &FileStage, &artifact, &producer)
+        .unwrap();
+    assert!(
+        !remote.contains(ObjectKey::CacheInvocation(key)).unwrap(),
+        "no invocation record went through"
+    );
+    assert!(
+        !remote.contains(ObjectKey::Artifact(content_id)).unwrap(),
+        "no content object went through"
+    );
+    assert!(!run.is_open(), "the job was revoked");
+}

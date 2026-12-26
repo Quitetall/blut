@@ -82,6 +82,9 @@ pub struct SharedCacheRunner {
     objects: Option<Arc<MeshObjects>>,
     /// The worker host's admission (#144).
     admission: WorkerAdmission,
+    /// The judge of this host's own stores; `None` asks
+    /// [`launch_judge`](crate::custody::gate::launch_judge) at each task.
+    judge: Option<Arc<dyn crate::custody::gate::LaunchJudge>>,
 }
 
 impl SharedCacheRunner {
@@ -102,7 +105,15 @@ impl SharedCacheRunner {
             coordinator_verifying,
             objects: None,
             admission: WorkerAdmission::new(),
+            judge: None,
         }
+    }
+
+    /// Judge each task's work by `judge` instead of the judge of this
+    /// host's stores (tests).
+    pub fn with_judge(mut self, judge: Arc<dyn crate::custody::gate::LaunchJudge>) -> Self {
+        self.judge = Some(judge);
+        self
     }
 
     /// Fetch inputs that are not in the store from the dispatching peer, over
@@ -246,6 +257,45 @@ impl SharedCacheRunner {
             )));
         }
 
+        // 3a. The task judged by this host's own stores (docs/EXPORT_BOUNDARY.md
+        //     §4.3), as the stage-plane worker judges its work: the
+        //     coordinator judged it by its own, and a path open there may
+        //     name what is restricted here. Anything not Open fails before
+        //     its input is fetched or anything runs; the judgement is asked
+        //     again right before the output is published.
+        let judged = {
+            let judge = self
+                .judge
+                .clone()
+                .unwrap_or_else(crate::custody::gate::launch_judge);
+            let stage_name = task.stage_name.clone();
+            let args = task.args.clone();
+            let scope = crate::custody::JobScope {
+                job_id: task.task_id.clone(),
+                job_dir: self.work_root.join(&task.task_id),
+            };
+            tokio::task::spawn_blocking(move || {
+                Arc::new(crate::custody::gate::HostJudged::remote_node(
+                    judge,
+                    &stage_name,
+                    &args,
+                    &crate::tenant::Tenant::default(),
+                    &scope,
+                ))
+            })
+            .await
+            .map_err(|e| TrainError::other(format!("judge task {}: {e}", task.task_id)))?
+        };
+        let verdict = judged.verdict();
+        if verdict != crate::custody::Verdict::Open {
+            return Err(TrainError::other(format!(
+                "stage '{}' is not Open by this worker's own stores ({}), and restricted \
+                 data never leaves the host that holds it",
+                task.stage_name,
+                verdict.stderr_line(&task.task_id)
+            )));
+        }
+
         // 3b. The worker host's own admission (#144): its rules and ledger
         //     decide whether the task starts now. The lease lives until this
         //     function returns, after the output is published.
@@ -373,10 +423,27 @@ impl SharedCacheRunner {
             pack: out_pack,
         })
         .map_err(|e| TrainError::other(format!("serialize output bundle: {e}")))?;
+        // The store may be shared, off this machine, and the output is
+        // granted to the dispatcher next: the task must still be Open here.
+        if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(TrainError::other(format!(
+                "the output of stage '{}' is not Open by this worker's own stores ({}), and \
+                 restricted data never leaves the host that holds it",
+                task.stage_name,
+                judged.verdict().stderr_line(&task.task_id)
+            )));
+        }
         self.store
             .put(ObjectKey::Artifact(output_content_id), out_bytes)
             .await
             .map_err(|e| TrainError::other(format!("publish output bundle: {e}")))?;
+        // The dispatcher may read the output from this node only while the
+        // task is still Open here, asked before each read (the node's own
+        // grant, which has no check, does not replace this one).
+        if let (Some(origin), Some(objects)) = (origin, &self.objects) {
+            objects.grant_checked(&origin.peer, output_content_id, Some(judged.clone()));
+        }
         // The output is on the store: the task no longer holds the host.
         drop(host_lease);
 
@@ -443,6 +510,13 @@ pub struct MeshDispatch {
 /// (unless the store already holds it) and restore it under `out_dir`,
 /// verified. The worker must run a [`SharedCacheRunner`] that pins this node's
 /// key and has the mesh object plane attached.
+///
+/// `leave` says whether the input may leave this machine: it is asked right
+/// before the input is published (the store may be shared) and before the
+/// task is sent, and the worker's grant of the input is served only while
+/// it says so, and only until the dispatch ends (docs/EXPORT_BOUNDARY.md
+/// §4.2). The caller judged what the input holds (`p2p node
+/// --dispatch-stage` judges its `--input` file by this host's stores).
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_stage(
     node: &MeshNode,
@@ -457,6 +531,7 @@ pub async fn dispatch_stage(
     args: serde_json::Value,
     timeout: std::time::Duration,
     out_dir: &std::path::Path,
+    leave: Arc<dyn crate::custody::gate::LeaveCheck>,
 ) -> Result<MeshDispatch, TrainError> {
     use crate::framework::{CacheHandle, ContentHash};
     use crate::p2p::dispatch::{DefaultDispatchPolicy, DispatchPolicy};
@@ -477,13 +552,26 @@ pub async fn dispatch_stage(
         )));
     };
 
+    let refused = |when: &str| {
+        TrainError::other(format!(
+            "stage '{stage_name}' was not sent {when}: its input may not leave this machine \
+             (restricted data never leaves it)"
+        ))
+    };
+    if !crate::custody::gate::may_leave_off_thread(leave.clone()).await {
+        return Err(refused("before its input was published"));
+    }
     let started = std::time::Instant::now();
     let input_content_id =
         SharedCacheRunner::publish_input(objects.store(), registry, stage_name, input, src_root)
             .await?;
     let publish = started.elapsed();
     let worker_id = PeerId::from_pubkey(worker_key);
-    objects.grant(&worker_id, input_content_id);
+    if !crate::custody::gate::may_leave_off_thread(leave.clone()).await {
+        return Err(refused("to the worker"));
+    }
+    // Held for the dispatch: revoked when it ends, however it ends.
+    let _granted = objects.grant_while(&worker_id, input_content_id, Some(leave));
 
     let nonce = format!("{:016x}", rand::random::<u64>());
     let task_id = format!("mesh-{nonce}");
@@ -615,6 +703,15 @@ mod tests {
     use crate::p2p::smoke::{SMOKE_STAGE, SmokeText, expected_echo_hash};
     use crate::p2p::trust::DispatchMatrix;
 
+    /// A dispatch whose input may always leave: these tests judge nothing.
+    #[derive(Debug)]
+    struct MayLeave;
+    impl crate::custody::gate::LeaveCheck for MayLeave {
+        fn may_leave(&self) -> bool {
+            true
+        }
+    }
+
     /// End-to-end (single process): a scheduler publishes an echo input to a
     /// shared store, the runner executes `p2p-echo` sourcing/sinking through
     /// that store, and the signed result's output hash matches — and the output
@@ -688,7 +785,8 @@ mod tests {
             worker.clone(),
             policy,
             coordinator.verifying,
-        );
+        )
+        .with_judge(crate::custody::gate::testing::RuleJudge::new());
         let result = runner.run(task).await.expect("stage executes");
 
         assert_ne!(result.content_id, input_content_id);
@@ -760,9 +858,142 @@ mod tests {
             worker,
             policy,
             coordinator.verifying, // pins the real coordinator
-        );
+        )
+        .with_judge(crate::custody::gate::testing::RuleJudge::new());
         let err = runner.run(task).await.unwrap_err();
         assert!(format!("{err}").contains("signature invalid"));
+    }
+
+    /// LAUNCH-4: the legacy Task-frame runner ran whatever a pinned
+    /// coordinator sent it, judged by nothing of this host's own stores, and
+    /// published its output to the shared store. Each task is judged here
+    /// before its input is fetched, and again before its output is
+    /// published.
+    #[tokio::test]
+    async fn shared_cache_runner_judges_each_task_by_its_own_stores() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = ObjectStore::filesystem(store_dir.path());
+        let mut registry = Catalog::new();
+        crate::p2p::smoke::register(&mut registry);
+        let registry = Arc::new(registry);
+        let policy: Arc<dyn DispatchPolicy> =
+            Arc::new(DefaultDispatchPolicy::new(DispatchMatrix::default()));
+        let coordinator = Arc::new(KeyPair::generate());
+        let worker = Arc::new(KeyPair::generate());
+        let src_root = tempfile::tempdir().unwrap();
+        let in_path = src_root.path().join("p2p-echo-in.txt");
+        std::fs::write(&in_path, b"judged here").unwrap();
+        let input = SmokeText {
+            content_hash: ContentHash::hash_file(&in_path).unwrap(),
+            path: in_path,
+        };
+        let input_content_id = SharedCacheRunner::publish_input(
+            &store,
+            &registry,
+            SMOKE_STAGE,
+            ErasedArtifact::from_typed(&input).unwrap(),
+            src_root.path(),
+        )
+        .await
+        .unwrap();
+        let task = |id: &str, args: serde_json::Value| {
+            let mut task = TaskManifest {
+                protocol_version: crate::p2p::task::TASK_PROTOCOL_VERSION,
+                task_id: id.into(),
+                coordinator_id: PeerId::from_pubkey(&coordinator.verifying),
+                stage_name: SMOKE_STAGE.into(),
+                stage_schema: 1,
+                input_content_id,
+                invocation_key: InvocationKey::from_digest(ContentHash::of_bytes(id.as_bytes())),
+                args_hash: ContentHash::of_bytes(&serde_json::to_vec(&args).unwrap()),
+                expected_content_id: None,
+                args,
+                resources: crate::p2p::task::ResourceRequest::default(),
+                data_class: crate::p2p::trust::DataClass::Public,
+                timeout_secs: 30,
+                deadline: crate::framework::execution::ExecutionDeadline::from_now(
+                    None,
+                    std::time::Duration::from_secs(30),
+                ),
+                encrypted_input: None,
+                signature: coordinator.sign(b"placeholder"),
+                queue_class: None,
+            };
+            task.signature = coordinator.sign(&task.sign_payload());
+            task
+        };
+        let objects_in_store = || {
+            fn count(dir: &std::path::Path) -> usize {
+                std::fs::read_dir(dir).map_or(0, |entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| {
+                            let path = entry.path();
+                            if path.is_dir() { count(&path) } else { 1 }
+                        })
+                        .sum()
+                })
+            }
+            count(store_dir.path())
+        };
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        judge.restrict("/r-ward");
+        let work_root = tempfile::tempdir().unwrap();
+        let runner = SharedCacheRunner::new(
+            registry.clone(),
+            store.clone(),
+            work_root.path().to_path_buf(),
+            worker.clone(),
+            policy,
+            coordinator.verifying,
+        )
+        .with_judge(judge.clone());
+
+        // A task naming what this host holds restricted never runs.
+        let err = runner
+            .run(task(
+                "judged-ward",
+                serde_json::json!({ "data": "/r-ward/rec.edf" }),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("this worker's own stores"), "{err}");
+        assert!(
+            !work_root.path().join("judged-ward").exists(),
+            "nothing of it ran"
+        );
+
+        // One restricted here as its judgement ends ran, and its output was
+        // not published.
+        let before = objects_in_store();
+        judge.restrict_while_judging("/r-late");
+        let err = runner
+            .run(task(
+                "judged-late",
+                serde_json::json!({ "data": "/r-late/rec.edf" }),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the output of stage") && err.contains("this worker's own stores"),
+            "{err}"
+        );
+        assert_eq!(objects_in_store(), before, "nothing was published");
+
+        // One naming nothing restricted here runs.
+        runner
+            .run(task("judged-open", serde_json::json!({})))
+            .await
+            .expect("an Open task runs");
+        assert!(
+            judge
+                .judged()
+                .iter()
+                .any(|(origin, _)| matches!(origin, crate::custody::Origin::Node { .. })),
+            "judged here"
+        );
     }
 
     /// The multi-node loopback gate: four nodes with separate stores and no
@@ -805,7 +1036,8 @@ mod tests {
                     policy,
                     d_kp.verifying,
                 )
-                .with_mesh_objects(objects.clone()),
+                .with_mesh_objects(objects.clone())
+                .with_judge(crate::custody::gate::testing::RuleJudge::new()),
             );
             let node = MeshNode::bind(
                 "127.0.0.1:0".parse().unwrap(),
@@ -896,6 +1128,7 @@ mod tests {
                 serde_json::json!({}),
                 std::time::Duration::from_secs(60),
                 &out_dir,
+                Arc::new(MayLeave),
             ),
         )
         .await
@@ -954,7 +1187,8 @@ mod tests {
                 policy,
                 d_kp.verifying,
             )
-            .with_mesh_objects(w_objects.clone()),
+            .with_mesh_objects(w_objects.clone())
+            .with_judge(crate::custody::gate::testing::RuleJudge::new()),
         );
         let w = MeshNode::bind(
             "127.0.0.1:0".parse().unwrap(),

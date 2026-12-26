@@ -877,5 +877,6 @@ pub(super) fn publish_speculative_inner(
         content_id,
         logical,
         cache_hit: false,
+        key: prepared.key,
     })
 }

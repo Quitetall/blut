@@ -929,6 +929,31 @@ pub(super) async fn run_node_with_admission(
                     },
                     Some(content_id),
                 )),
+                // The adapter did not send it: the job's custody no longer
+                // lets it leave (a restriction committed while it waited for
+                // a peer, asked right before the send). It is placed again,
+                // as the gate above places a node whose job tightened before
+                // it started, and a job no longer Open runs here (§4.2). The
+                // attempt does not count; a second time is a fault (the arm
+                // below fails the node).
+                ExecutionResult::Failed(failure)
+                    if failure.is_custody() && !replaced_for_custody =>
+                {
+                    tracing::info!("node {idx} ({stage_name}): {failure}; placing it again");
+                    replaced_for_custody = true;
+                    attempt = attempt.saturating_sub(1);
+                    if let Some(owned) = owned_admission.as_mut() {
+                        owned.release_non_gpu_resources();
+                    }
+                    let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                    drop(stage_ctx);
+                    continue;
+                }
+                // Placed off this machine again after that: never run here
+                // in silence by the fallback below.
+                ExecutionResult::Failed(failure) if failure.is_custody() => {
+                    Err(failure.into_stage_error())
+                }
                 // No peer could take it. A library caller that installed an
                 // adapter without asking for a remote placement keeps the
                 // local fallback; `--launcher p2p` fails the stage instead
@@ -1580,6 +1605,7 @@ pub(super) async fn run_node_with_admission(
         content_id,
         logical,
         cache_hit: false,
+        key: task.key,
     })
 }
 

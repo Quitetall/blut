@@ -95,12 +95,14 @@ pub(super) struct NodeEnv {
 }
 
 impl NodeEnv {
-    /// Whether a node of this plan may leave the machine: the one custody
-    /// rule ([`blut_types::trust::custody_allows_off_box`]) over the tenant
-    /// and the launch custody. Every dispatch off the box (p2p, cloud, SSH)
-    /// asks it first.
+    /// Whether a node of this plan may leave the machine now: the one
+    /// custody rule ([`blut_types::trust::custody_allows_off_box`]) over the
+    /// tenant and the launch custody, settled at the restriction epoch as it
+    /// reads now. Every dispatch off the box (p2p, cloud, SSH) asks it
+    /// first, and the adapter asks the custody again right before each send
+    /// ([`ExecutionRequest::may_leave_now`](crate::framework::execution::ExecutionRequest::may_leave_now)).
     pub(super) fn may_leave_box(&self) -> bool {
-        self.custody.allows_off_box(&self.tenant)
+        self.custody.allows_leaving_now(&self.tenant)
     }
 
     /// The host-admission query of node `idx`: its label, needs and class,
@@ -272,6 +274,11 @@ pub(super) struct NodeOutcome {
     pub(super) content_id: ArtifactContentId,
     pub(super) logical: ContentHash,
     pub(super) cache_hit: bool,
+    /// The cache key the node ran under, once its reads salted it
+    /// (`cache::salted_with_reads`): a speculative run's output is
+    /// published under this key, as the node's own run would publish it,
+    /// never under the key it was planned with.
+    pub(super) key: InvocationKey,
 }
 
 pub(super) struct StageRunOutput {

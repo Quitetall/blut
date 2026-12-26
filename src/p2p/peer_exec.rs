@@ -800,6 +800,7 @@ pub async fn dispatch_to_peer(
             std::time::Duration::from_secs(timeout_secs.max(1)),
         ),
         queue_class: None,
+        leave_check: None,
     };
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs.max(1).saturating_add(30)),

@@ -456,6 +456,22 @@ impl P2pAttempt {
             );
             return;
         }
+        // The wait for the peer's gate can be long: the job's custody is
+        // asked again right before the task is sent (docs/EXPORT_BOUNDARY.md
+        // §4.2).
+        if !request.may_leave_now() {
+            let _ = lifecycle.finish(
+                None,
+                ExecutionTerminal::Failed {
+                    failure: ExecutionFailure::custody(format!(
+                        "stage '{}' was not sent to a peer: its job's custody no longer lets \
+                         it leave this machine",
+                        request.stage_name
+                    )),
+                },
+            );
+            return;
+        }
 
         let assignment = Assignment::new(
             peer.id.to_string(),

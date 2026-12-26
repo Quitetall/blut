@@ -406,8 +406,9 @@ where
     // environment values its stage is handed here, are judged by this
     // host's: a path or a variable that is open there may name what is
     // restricted here, and restricted data never leaves the host that
-    // holds it.
-    let verdict = {
+    // holds it. The judgement is asked again while the node's events go
+    // back and right before its output does.
+    let judged = {
         let judge = cfg.judge.clone();
         let stage_name = request.stage.clone();
         let args = request.args.clone();
@@ -421,11 +422,18 @@ where
             job_id: node_job,
         };
         tokio::task::spawn_blocking(move || {
-            crate::custody::gate::judge_remote_node(&*judge, &stage_name, &args, &tenant, &scope)
+            Arc::new(crate::custody::gate::HostJudged::remote_node(
+                judge,
+                &stage_name,
+                &args,
+                &tenant,
+                &scope,
+            ))
         })
         .await
         .map_err(|e| format!("judge the node on {}: {e}", cfg.host))?
     };
+    let verdict = judged.verdict();
     if verdict != crate::custody::Verdict::Open {
         return Err(format!(
             "stage '{}' of job {} is not Open by {}'s own stores ({}), and restricted data \
@@ -512,6 +520,10 @@ where
     let mut events_open = true;
     let mut writer_ok = true;
     let mut line = Vec::new();
+    // The node's events go back only while it is still Open by this host's
+    // stores, asked again at most every [`EVENT_RECHECK`]: one that is no
+    // longer Open is stopped, and nothing more of it goes back.
+    let mut still = Still::new(judged.clone());
     let result = loop {
         tokio::select! {
             result = &mut exec => break result,
@@ -525,6 +537,13 @@ where
                         continue;
                     }
                 };
+                if !still.open().await {
+                    if !cancel.is_cancelled() {
+                        tracing::info!("node-exec: the node is no longer Open here; cancelling it");
+                        cancel.cancel();
+                    }
+                    continue;
+                }
                 if writer_ok && write_line(writer, &ServerMsg::Event { event }).await.is_err() {
                     // The client is gone: nobody wants the result.
                     writer_ok = false;
@@ -551,6 +570,9 @@ where
             Err(TryRecvError::Lagged(dropped)) => StageEvent::StepGap { dropped },
             Err(_) => break,
         };
+        if !still.open().await {
+            break;
+        }
         if writer_ok
             && write_line(writer, &ServerMsg::Event { event })
                 .await
@@ -558,6 +580,19 @@ where
         {
             writer_ok = false;
         }
+    }
+    let withheld = || {
+        format!(
+            "the output of stage '{}' of job {} is not Open by {}'s own stores ({}), and \
+             restricted data never leaves the host that holds it",
+            request.stage,
+            request.job_id,
+            cfg.host,
+            judged.verdict().stderr_line(&request.job_id)
+        )
+    };
+    if still.withheld {
+        return Err(withheld());
     }
     let result = match result {
         Ok(result) => result,
@@ -585,8 +620,51 @@ where
         None,
     )
     .map_err(|e| format!("output of stage '{}': {e}", request.stage))?;
+    // Right before the output goes back (§4.3).
+    if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+        return Err(withheld());
+    }
     let content_id = stored.manifest.content_id;
     Ok((stored, content_id))
+}
+
+/// The longest a node's events go back on a judgement before it is asked
+/// again (§4.3): an event is sent only after a check this recent.
+const EVENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a remote node's events may still go back: its judgement by this
+/// host's stores, asked again at most every [`EVENT_RECHECK`]. Once not
+/// Open it stays withheld.
+struct Still {
+    judged: Arc<crate::custody::gate::HostJudged>,
+    checked: Option<std::time::Instant>,
+    withheld: bool,
+}
+
+impl Still {
+    fn new(judged: Arc<crate::custody::gate::HostJudged>) -> Self {
+        Self {
+            judged,
+            checked: None,
+            withheld: false,
+        }
+    }
+
+    async fn open(&mut self) -> bool {
+        if self.withheld {
+            return false;
+        }
+        if self
+            .checked
+            .is_some_and(|checked| checked.elapsed() < EVENT_RECHECK)
+        {
+            return true;
+        }
+        let open = crate::custody::gate::may_leave_off_thread(self.judged.clone()).await;
+        self.checked = Some(std::time::Instant::now());
+        self.withheld = !open;
+        open
+    }
 }
 
 #[cfg(test)]
@@ -1420,6 +1498,69 @@ mod tests {
                 }
                 && value["text"] == "hi"),
             "the node's args were judged here"
+        );
+    }
+
+    /// LAUNCH-2: the host judged the node by its own stores once, before
+    /// it ran, then streamed its events and returned its output with no
+    /// judgement again: a restriction that committed while it ran sent its
+    /// output all the same. The node is judged again as its events go back
+    /// and right before its output does; one no longer Open is stopped and
+    /// its output stays here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_node_restricted_while_it_runs_keeps_its_output_here() {
+        let sandbox = Sandbox::new();
+        let late = sandbox.dir.path().join("late");
+        std::fs::create_dir_all(&late).unwrap();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let mut cfg = sandbox.cfg(None);
+        cfg.judge = judge.clone();
+        let transport = LoopbackTransport::new(registry(), cfg);
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let named = |job: &str, stage: &str, under: &Path| {
+            open_request(
+                job,
+                0,
+                stage,
+                serde_json::json!({ "text": under.join("rec.edf").display().to_string() }),
+            )
+        };
+
+        // Restricted as the host's judgement of it ends: it ran, and its
+        // output did not go back.
+        judge.restrict_while_judging(late.display().to_string());
+        let request = named("job-late", "ssh-test.say", &late);
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, RemoteExecError::Remote { message, .. }
+                if message.contains("is not Open by loopback-host's own stores")),
+            "{err:?}"
+        );
+
+        // A node that would run on is stopped once it is no longer Open.
+        let later = sandbox.dir.path().join("later");
+        std::fs::create_dir_all(&later).unwrap();
+        judge.restrict_while_judging(later.display().to_string());
+        let request = named("job-later", "ssh-test.wait", &later);
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .expect("the node is stopped, not left to run")
+            .unwrap_err();
+        assert!(
+            matches!(&err, RemoteExecError::Remote { message, .. }
+                if message.contains("is not Open by loopback-host's own stores")),
+            "{err:?}"
+        );
+        // Stopped as its first event went back: before the stage started,
+        // or as it waited.
+        assert!(
+            !WAIT_STARTED.load(Ordering::SeqCst) || WAIT_STOPPED.load(Ordering::SeqCst),
+            "the remote stage is not left running"
         );
     }
 

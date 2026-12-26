@@ -1018,6 +1018,29 @@ impl RunCustody {
                 .is_ok_and(|bytes| faster_hex::hex_string(&Sha256::digest(&bytes)) == record)
     }
 
+    /// Whether the job's bytes may leave this machine now (§4.2, §10): its
+    /// effective custody is Open once the restriction epoch is settled.
+    /// Every point where bytes leave the box asks this right before it
+    /// sends, not [`is_open`](Self::is_open) alone: a restriction that
+    /// committed since the job was last judged (a registry write whose sweep
+    /// never ran or failed, a long wait for a peer) moves the epoch, and
+    /// everything judged so far is judged again. A job no longer Open is
+    /// revoked (`Revoked{epoch}` in its log) and the answer is false; a
+    /// revocation the log cannot record cancels the run.
+    pub fn check_before_leaving(&self) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let settled = self.settle(&LaunchInputs::default(), &stage_env(&self.run_env), false);
+        if let Some(reasons) = settled.restricted {
+            if let Err(error) = self.revoke(settled.epoch, reasons) {
+                tracing::error!("custody: {error}");
+            }
+            return false;
+        }
+        self.is_open()
+    }
+
     /// The class a dispatch obeys now: Internal when Open, else
     /// Restricted.
     pub fn class(&self) -> DataClass {
@@ -1527,6 +1550,173 @@ fn reads_digest(reads: &[Read], base: &LaunchBase, job_dir: &Path) -> [u8; 32] {
         digest.update(&item);
     }
     digest.finalize().into()
+}
+
+/// What a send off this machine asks right before the bytes leave (§4.2,
+/// §4.3): whether they still may. Every point where bytes leave the box asks
+/// it then, not once at the start. The answer reads the stores as they are
+/// now: a restriction that committed since the last judgement (the
+/// restriction epoch moved) is judged first. Anything that cannot be judged
+/// answers false.
+pub trait LeaveCheck: Send + Sync + std::fmt::Debug {
+    /// Whether the bytes may leave now.
+    fn may_leave(&self) -> bool;
+}
+
+impl LeaveCheck for RunCustody {
+    fn may_leave(&self) -> bool {
+        self.check_before_leaving()
+    }
+}
+
+/// [`LeaveCheck::may_leave`] on a blocking thread, for async code: a check
+/// that judges again reads the stores and the filesystem. A check that
+/// cannot run answers false.
+pub async fn may_leave_off_thread<C: LeaveCheck + ?Sized + 'static>(check: Arc<C>) -> bool {
+    tokio::task::spawn_blocking(move || check.may_leave())
+        .await
+        .unwrap_or(false)
+}
+
+/// How a [`HostJudged`] judges what it holds again.
+type Rejudge = Box<dyn Fn(&dyn LaunchJudge) -> Verdict + Send + Sync>;
+
+/// What this host sends off it for work that has no job here, judged by
+/// this host's own stores (§4.3): another host's node it ran (an SSH host,
+/// a mesh or cloud worker) before its output goes back, or a file the
+/// command line names before it is dispatched. It is judged once, reading
+/// the restriction epoch first. It is judged again before each send when
+/// the epoch moved since ([`check_before_leaving`](Self::check_before_leaving)).
+/// Once not Open it stays so.
+pub struct HostJudged {
+    judge: Arc<dyn LaunchJudge>,
+    rejudge: Rejudge,
+    /// The epoch read before the last judgement, and its verdict.
+    state: Mutex<(u64, Verdict)>,
+}
+
+impl std::fmt::Debug for HostJudged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_struct("HostJudged")
+            .field("epoch", &state.0)
+            .field("verdict", &state.1.word())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostJudged {
+    /// Judge with `rejudge`, by `judge`: the epoch is read first, so a
+    /// restriction that commits while it runs is newer than this judgement
+    /// and the next check judges again.
+    fn by(judge: Arc<dyn LaunchJudge>, rejudge: Rejudge) -> Self {
+        let epoch = judge.restriction_epoch();
+        let verdict = rejudge(judge.as_ref());
+        Self {
+            judge,
+            rejudge,
+            state: Mutex::new((epoch, verdict)),
+        }
+    }
+
+    /// A node another host asked this one to run, judged as
+    /// [`judge_remote_node`] judges it.
+    pub fn remote_node(
+        judge: Arc<dyn LaunchJudge>,
+        node: &str,
+        args: &serde_json::Value,
+        tenant: &Tenant,
+        scope: &JobScope,
+    ) -> Self {
+        let (node, args, tenant, scope) = (
+            node.to_string(),
+            args.clone(),
+            tenant.clone(),
+            scope.clone(),
+        );
+        Self::by(
+            judge,
+            Box::new(move |judge| judge_remote_node(judge, &node, &args, &tenant, &scope)),
+        )
+    }
+
+    /// A value this process's command line names (origin
+    /// [`Origin::LaunchOptions`]), which leaves the box with no job: a path
+    /// is a read of what it names, resolved against this process's bases,
+    /// in `scope`.
+    pub fn launch_option(
+        judge: Arc<dyn LaunchJudge>,
+        value: &serde_json::Value,
+        tenant: &Tenant,
+        scope: &JobScope,
+    ) -> Self {
+        let (value, tenant, scope) = (value.clone(), tenant.clone(), scope.clone());
+        Self::by(
+            judge,
+            Box::new(move |judge| {
+                let env = stage_env(&[]);
+                let base = launch_base(None, &env);
+                let mut inputs = LaunchInputs::default();
+                inputs.push(Origin::LaunchOptions, value.clone());
+                judge
+                    .judge(
+                        &JudgeBase {
+                            launch: &base,
+                            env: &env,
+                            scope: &scope,
+                            bounds: Bounds::DEFAULT,
+                        },
+                        &inputs,
+                        &tenant,
+                    )
+                    .verdict
+            }),
+        )
+    }
+
+    /// The verdict of the last judgement, without reading the stores.
+    pub fn verdict(&self) -> Verdict {
+        self.lock().1.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Verdict)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether what was judged may leave this machine now: Open, judged
+    /// again first when the restriction epoch moved since the last
+    /// judgement, at one epoch (a registry that keeps moving leaves it
+    /// unjudgeable). Once not Open it stays so.
+    pub fn check_before_leaving(&self) -> bool {
+        let mut state = self.lock();
+        if !matches!(state.1, Verdict::Open) {
+            return false;
+        }
+        for _ in 0..SETTLE_ROUNDS {
+            let epoch = self.judge.restriction_epoch();
+            if epoch == state.0 {
+                return matches!(state.1, Verdict::Open);
+            }
+            let verdict = (self.rejudge)(self.judge.as_ref());
+            if self.judge.restriction_epoch() == epoch {
+                *state = (epoch, verdict);
+                return matches!(state.1, Verdict::Open);
+            }
+        }
+        state.1 = Verdict::Restricted(vec![reason(ReasonCode::Unjudgeable)]);
+        false
+    }
+}
+
+impl LeaveCheck for HostJudged {
+    fn may_leave(&self) -> bool {
+        self.check_before_leaving()
+    }
 }
 
 /// What a host that runs another host's node records beside it

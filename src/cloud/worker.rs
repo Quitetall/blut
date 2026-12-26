@@ -296,8 +296,9 @@ async fn execute_claimed(
     // Gate 3: the job judged by this host's own stores (§4.3, G10). The
     // submitter judged it by its own; a path or a variable open there may
     // name what is restricted here, and restricted data never leaves the
-    // host that holds it.
-    let verdict = {
+    // host that holds it. The judgement is asked again right before the
+    // output is uploaded.
+    let judged = {
         let judge = execution.judge.clone();
         let stage_name = job.stage_name.clone();
         let args = job.args.clone();
@@ -307,26 +308,39 @@ async fn execute_claimed(
             job_dir: execution.work_root.join(&job.id),
         };
         tokio::task::spawn_blocking(move || {
-            crate::custody::gate::judge_remote_node(&*judge, &stage_name, &args, &tenant, &scope)
+            Arc::new(crate::custody::gate::HostJudged::remote_node(
+                judge,
+                &stage_name,
+                &args,
+                &tenant,
+                &scope,
+            ))
         })
         .await
-        .unwrap_or_else(|_| {
+        .ok()
+    };
+    let verdict = judged.as_ref().map_or_else(
+        || {
             crate::custody::Verdict::Restricted(vec![crate::custody::Reason {
                 code: crate::custody::ReasonCode::Unjudgeable,
                 origin: None,
                 pointer: String::new(),
             }])
-        })
+        },
+        |judged| judged.verdict(),
+    );
+    let judged = match judged {
+        Some(judged) if verdict == crate::custody::Verdict::Open => judged,
+        _ => {
+            return Err(ExecutionFailure::protocol(format!(
+                "stage '{}' is not Open by this cloud worker's own stores ({}), and restricted \
+                 data never leaves the host that holds it",
+                job.stage_name,
+                verdict.stderr_line(&job.id)
+            ))
+            .into());
+        }
     };
-    if verdict != crate::custody::Verdict::Open {
-        return Err(ExecutionFailure::protocol(format!(
-            "stage '{}' is not Open by this cloud worker's own stores ({}), and restricted \
-             data never leaves the host that holds it",
-            job.stage_name,
-            verdict.stderr_line(&job.id)
-        ))
-        .into());
-    }
 
     let stage_dir = execution.work_root.join(&job.id);
     std::fs::create_dir_all(&stage_dir).map_err(|e| {
@@ -339,7 +353,7 @@ async fn execute_claimed(
 
     // Do the fs-touching work, then clean the dir up regardless of outcome — the
     // output bytes now live in the object store, so the local dir is disposable.
-    let out = run_in_dir(execution.store, &*stage, &stage_dir, job, cancel).await;
+    let out = run_in_dir(execution.store, &*stage, &stage_dir, job, cancel, &judged).await;
     let _ = std::fs::remove_dir_all(&stage_dir);
     out
 }
@@ -393,6 +407,7 @@ async fn run_in_dir(
     stage_dir: &Path,
     job: &CloudJob,
     cancel: &CancellationToken,
+    judged: &Arc<crate::custody::gate::HostJudged>,
 ) -> Result<(ContentHash, BundleManifest, u64), WorkerFailure> {
     let cache = Arc::new(CacheHandle::job_local(stage_dir.join(".cache")));
     let input_content_id = job.input_manifest.content_id;
@@ -471,6 +486,17 @@ async fn run_in_dir(
     )
     .map_err(|e| WorkerFailure::from(ExecutionFailure::artifact(format!("bundle output: {e}"))))?;
     let out_blob_key = ContentHash::of_bytes(&out_pack);
+    // The object store is off this machine: the job must still be Open by
+    // this host's stores, asked right before the upload (§4.3).
+    if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+        return Err(ExecutionFailure::withheld(format!(
+            "the output of stage '{}' is not Open by this cloud worker's own stores ({}), and \
+             restricted data never leaves the host that holds it",
+            job.stage_name,
+            judged.verdict().stderr_line(&job.id)
+        ))
+        .into());
+    }
     bounded(
         async {
             store
@@ -996,6 +1022,32 @@ mod tests {
             panic!("the open job ends");
         };
         assert_eq!(ran.outcome, JobOutcome::Succeeded, "{ran:?}");
+
+        // LAUNCH-2: a job this host took Open, and whose arg its registry
+        // restricted while it ran, uploaded its output all the same: it was
+        // judged only as it was taken. It is judged again right before the
+        // upload, and its output stays here.
+        judge.restrict_while_judging("/g10-late");
+        submit(
+            "g10-late",
+            serde_json::json!({ "data": "/g10-late/rec.edf" }),
+        )
+        .await
+        .expect("submit");
+        assert_eq!(drain().await.unwrap().as_deref(), Some("g10-late"));
+        let JobStatus::Done(kept) = queue.status("g10-late").await.unwrap() else {
+            panic!("the late-restricted job ends");
+        };
+        assert_eq!(kept.outcome, JobOutcome::Failed, "{kept:?}");
+        let message = kept.failure.as_ref().map(|f| f.message.clone());
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("the output of stage")
+                    && m.contains("this cloud worker's own stores")),
+            "{message:?}"
+        );
+        assert!(kept.output_blob_key.is_none(), "nothing was uploaded");
     }
 
     #[tokio::test]

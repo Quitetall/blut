@@ -153,6 +153,24 @@ impl LaunchCustody {
     pub fn allows_off_box(&self, tenant: &crate::tenant::Tenant) -> bool {
         !tenant.is_restricted() && blut_types::trust::custody_allows_off_box(tenant, self.class())
     }
+
+    /// [`allows_off_box`](Self::allows_off_box), asked right before
+    /// something leaves: a recorded custody is settled first
+    /// ([`check_before_leaving`](crate::custody::gate::RunCustody::check_before_leaving):
+    /// the restriction epoch is read, and the job judged again when it
+    /// moved), so a registry change since the job was last judged withholds
+    /// it (docs/EXPORT_BOUNDARY.md §4.2).
+    pub fn allows_leaving_now(&self, tenant: &crate::tenant::Tenant) -> bool {
+        if tenant.is_restricted() {
+            return false;
+        }
+        if let Custody::Recorded(run) = &self.0
+            && !run.check_before_leaving()
+        {
+            return false;
+        }
+        self.allows_off_box(tenant)
+    }
 }
 
 impl std::fmt::Debug for LaunchCustody {
@@ -315,11 +333,13 @@ impl StageContext {
         crate::jobs::slurm_job_name(&self.job_dir, self.node_idx)
     }
 
-    /// Whether this stage may send its job's bytes off the machine: the one
-    /// custody rule ([`blut_types::trust::custody_allows_off_box`]) over the
-    /// tenant and the launch custody, as the executor's dispatch asks it.
+    /// Whether this stage may send its job's bytes off the machine now: the
+    /// one custody rule ([`blut_types::trust::custody_allows_off_box`]) over
+    /// the tenant and the launch custody, settled at the restriction epoch
+    /// as it reads now ([`LaunchCustody::allows_leaving_now`]), as the
+    /// executor's dispatch asks it. Ask it right before each send.
     pub fn may_leave_box(&self) -> bool {
-        self.custody.allows_off_box(&self.tenant)
+        self.custody.allows_leaving_now(&self.tenant)
     }
 
     /// Test-friendly constructor. `node_idx` defaults to 0 since

@@ -328,6 +328,20 @@ impl CacheHandle {
         }
     }
 
+    /// The remote tier a write sends to: [`remote_view`](Self::remote_view),
+    /// after the job's custody is asked again right before anything leaves
+    /// ([`check_before_leaving`](crate::custody::gate::RunCustody::check_before_leaving)):
+    /// the restriction epoch is read and the job judged again when it moved,
+    /// so a registry change since the node started withholds the write
+    /// (docs/EXPORT_BOUNDARY.md §4.2, §10).
+    fn remote_write_view(&self) -> Option<&dyn RemoteTier> {
+        self.remote_view()?;
+        if !self.custody.as_deref()?.check_before_leaving() {
+            return None;
+        }
+        self.remote_view()
+    }
+
     /// The writer this job names in what it writes now: `None` unless it is
     /// effectively Open with a custody record.
     fn own_writer(&self) -> Option<CacheWriter> {
@@ -751,9 +765,12 @@ impl CacheHandle {
         stored: StoredArtifact,
     ) -> std::io::Result<ArtifactContentId> {
         let content_id = stored.manifest.content_id;
+        // Settled first, so a job withheld by a registry change since it
+        // started writes to the restricted partition, naming no writer.
+        let _ = self.remote_write_view();
         let prepared = self.prepare(key, stored)?;
-        if let Some(remote) = self.remote_view()
-            && let Some(record_bytes) = &prepared.remote_record_bytes
+        if let Some(record_bytes) = &prepared.remote_record_bytes
+            && let Some(remote) = self.remote_write_view()
         {
             let object_bytes = &prepared.object_bytes;
             match remote.put_if_absent(
@@ -854,8 +871,8 @@ impl CacheHandle {
     /// Plugin panics and remote errors remain contained; the committed local
     /// entry is already sufficient for correctness.
     pub(crate) fn replicate_optional(&self, write: &OptionalCacheWrite) {
-        if let Some(remote) = self.remote_view()
-            && let Some(record_bytes) = &write.remote_record_bytes
+        if let Some(record_bytes) = &write.remote_record_bytes
+            && let Some(remote) = self.remote_write_view()
         {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 remote.put_if_absent(

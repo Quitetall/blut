@@ -480,6 +480,39 @@ pub(super) async fn resolve_dispatch_target(
     Ok((peer.id.clone(), conn, key))
 }
 
+/// The job a `--dispatch-stage` input is judged as: it has none, and no job
+/// id is spelled so.
+#[cfg(feature = "p2p")]
+const DISPATCH_INPUT_SCOPE: &str = "p2p-node-dispatch-input";
+
+/// Judge the file `input` that `p2p node --dispatch-stage` sends off this
+/// machine, by this host's stores, as a value the command line names: a
+/// read of the file. `staging` is the private folder its copy is bundled
+/// from, the only folder of the dispatch's own.
+#[cfg(feature = "p2p")]
+pub(super) async fn judge_dispatch_input(
+    input: &std::path::Path,
+    staging: &std::path::Path,
+) -> Result<std::sync::Arc<crate::custody::gate::HostJudged>> {
+    let input = std::path::absolute(input)
+        .with_context(|| format!("resolve --input {}", input.display()))?;
+    let scope = crate::custody::JobScope {
+        job_id: DISPATCH_INPUT_SCOPE.to_string(),
+        job_dir: staging.to_path_buf(),
+    };
+    let judge = crate::custody::gate::launch_judge();
+    tokio::task::spawn_blocking(move || {
+        std::sync::Arc::new(crate::custody::gate::HostJudged::launch_option(
+            judge,
+            &serde_json::Value::String(input.to_string_lossy().into_owned()),
+            &crate::tenant::Tenant::default(),
+            &scope,
+        ))
+    })
+    .await
+    .map_err(|e| anyhow!("judge --input: {e}"))
+}
+
 /// `p2p node --dispatch-stage`: one real stage over the mesh, data included.
 #[cfg(feature = "p2p")]
 pub(super) async fn run_node_dispatch(
@@ -500,12 +533,36 @@ pub(super) async fn run_node_dispatch(
             d.stage
         ));
     }
-    let text = std::fs::read_to_string(&d.input)
-        .with_context(|| format!("read --input {} (UTF-8 text)", d.input.display()))?;
-    let (peer, conn, key) = resolve_dispatch_target(node, &d.to).await?;
-
+    let read = |path: &std::path::Path| {
+        std::fs::read(path).with_context(|| format!("read --input {}", path.display()))
+    };
+    let bytes = read(&d.input)?;
     // Bundle from a private copy so the artifact root holds only the input.
     let src = tempfile::tempdir().context("dispatch src dir")?;
+    // The file leaves this machine: it must be Open by this host's stores
+    // (docs/EXPORT_BOUNDARY.md §4.2), asked again before each send. Its
+    // bytes are read again after the judgement and must not have changed.
+    let judged = judge_dispatch_input(&d.input, src.path()).await?;
+    let verdict = judged.verdict();
+    if verdict != crate::custody::Verdict::Open {
+        return Err(anyhow!(
+            "--input {} is not Open by this host's stores ({}): restricted data never leaves \
+             this machine. Register it open, or put it under an open root \
+             (`blut export open-root add`)",
+            d.input.display(),
+            verdict.stderr_line(DISPATCH_INPUT_SCOPE)
+        ));
+    }
+    if read(&d.input)? != bytes {
+        return Err(anyhow!(
+            "--input {} changed while it was judged; nothing was sent",
+            d.input.display()
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow!("--input {} is not UTF-8 text", d.input.display()))?;
+    let (peer, conn, key) = resolve_dispatch_target(node, &d.to).await?;
+
     let in_path = src.path().join("p2p-echo-in.txt");
     std::fs::write(&in_path, text.as_bytes()).context("stage input copy")?;
     let input = SmokeText {
@@ -533,6 +590,7 @@ pub(super) async fn run_node_dispatch(
         serde_json::json!({}),
         d.timeout,
         out_dir.path(),
+        judged,
     )
     .await
     .map_err(|e| anyhow!("dispatch to {peer}: {e}"))?;
@@ -574,4 +632,98 @@ pub(super) async fn run_node_dispatch(
     }
     println!("verified: output == uppercase(input), signed by {peer}");
     Ok(())
+}
+
+#[cfg(all(test, feature = "p2p"))]
+mod tests {
+    use super::*;
+    use crate::p2p::smoke::SMOKE_STAGE;
+
+    /// LAUNCH-3: `p2p node --dispatch-stage --input FILE` read any file it
+    /// was named and sent it to a peer and the shared store, judged by
+    /// nothing. The file is judged by this host's stores, as a value the
+    /// command line names, before anything is published or dialled: one not
+    /// Open never leaves.
+    #[tokio::test]
+    async fn a_dispatch_input_is_judged_by_this_hosts_stores_before_it_is_sent() {
+        let td = tempfile::tempdir().unwrap();
+        let ward = td.path().join("ward");
+        let open = td.path().join("open");
+        for (dir, text) in [(&ward, "restricted"), (&open, "open")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("in.txt"), text).unwrap();
+        }
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        judge.restrict(ward.display().to_string());
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let key = std::sync::Arc::new(crate::p2p::crypto::KeyPair::generate());
+        let node = crate::p2p::node::MeshNode::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            key.clone(),
+            crate::p2p::registry::PeerRegistry::load(&td.path().join("peers.json")).unwrap(),
+            crate::p2p::node::NodeCapabilities {
+                worker: false,
+                scheduler: true,
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let store = td.path().join("store");
+        let objects = crate::p2p::objects::MeshObjects::new(
+            crate::framework::object_store::ObjectStore::filesystem(&store),
+            td.path().join("chunks"),
+        );
+        let mut registry = crate::framework::Catalog::new();
+        crate::p2p::smoke::register(&mut registry);
+        let dispatch = |input: std::path::PathBuf| NodeDispatch {
+            stage: SMOKE_STAGE.into(),
+            input,
+            to: "no-such-peer".into(),
+            out: None,
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        let err = run_node_dispatch(
+            &node,
+            &objects,
+            &registry,
+            &key,
+            &dispatch(ward.join("in.txt")),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("is not Open by this host's stores"), "{err}");
+        assert!(
+            std::fs::read_dir(&store).map_or(true, |mut entries| entries.next().is_none()),
+            "nothing was published"
+        );
+
+        // An open file gets past the judge (and fails on the peer it names,
+        // which is not there).
+        let err = run_node_dispatch(
+            &node,
+            &objects,
+            &registry,
+            &key,
+            &dispatch(open.join("in.txt")),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("not Open"), "{err}");
+        assert!(
+            judge.judged().iter().any(|(origin, value)| {
+                *origin == crate::custody::Origin::LaunchOptions
+                    && value
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("open/in.txt"))
+            }),
+            "the input was judged: {:?}",
+            judge.judged()
+        );
+        node.shutdown(std::time::Duration::from_secs(1)).await;
+    }
 }
