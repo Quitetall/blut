@@ -73,9 +73,10 @@ pub(super) struct LeaseGuard {
     pub(super) capacity: ResourceNeeds,
     /// The node's stage, whose logs hold its `usage.json`.
     pub(super) stage: String,
-    /// The node's step and the RAM it was billed (P14), when it holds its
-    /// own: its measured peak is recorded for the step on release.
-    pub(super) step: Option<(String, u64)>,
+    /// The node's step, the RAM it was billed and the RAM it declared
+    /// (P14), when it holds its own: its peak is recorded for the step on
+    /// release.
+    pub(super) step: Option<(String, u64, u64)>,
 }
 
 impl LeaseGuard {
@@ -99,12 +100,13 @@ impl LeaseGuard {
 }
 
 impl LeaseGuard {
-    /// Record the node's measured peak for its step, so its next run is
-    /// billed what it used (P14): a clean peak as measured, an OOM kill as a
-    /// bound the next run is billed above. Nothing for a node that wrote no
+    /// Record the node's peak for its step, so its next run is billed what
+    /// it used (P14, `mem_admit::record_step`): a successful run's peak as
+    /// measured, an OOM kill or a failed run's higher peak as a bound the
+    /// next run is billed above. Nothing for a node that wrote no
     /// `usage.json` (a library stage) or measured nothing.
     fn learn_footprint(&self) {
-        let Some((key, billed)) = &self.step else {
+        let Some((key, billed, declared)) = &self.step else {
             return;
         };
         let Ok(job_dir) = crate::paths::job_dir(&self.job_id) else {
@@ -120,6 +122,7 @@ impl LeaseGuard {
             crate::config::footprint_store_path(),
             key,
             *billed,
+            *declared,
             usage,
         ) {
             Ok(Learned::Peak(peak)) if peak > *billed => tracing::info!(
@@ -127,6 +130,11 @@ impl LeaseGuard {
                  its next run is billed the peak",
                 peak >> 20,
                 billed >> 20
+            ),
+            Ok(Learned::Bound(bound)) => tracing::info!(
+                "host ledger: {key} peaked at {} MiB without a clean measurement (it \
+                 failed, or rode its cap); its next run is billed more than that",
+                bound >> 20
             ),
             Ok(Learned::Oom(bound)) => tracing::warn!(
                 "host ledger: {key} was killed for memory at {} MiB; its next run is \

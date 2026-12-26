@@ -615,6 +615,10 @@ impl Ledger {
             fair: &fair,
             now_ms: now,
         };
+        // This ledger admits the node's memory (P14) when its class gates
+        // ram, it holds its own and the host's RAM is known.
+        let ram_admitted =
+            !me.nested && policy.gates.of(Some(me.class)).ram && capacity.ram_bytes != u64::MAX;
         let holds = match queue_policy::decide(&ctx, &me, &policy) {
             Decision::Refuse(message) => {
                 return Ok(HostVerdict::Refuse(format!("host ledger: {message}")));
@@ -633,7 +637,10 @@ impl Ledger {
                     if let Some(ticket) = tickets.remove(&key) {
                         remove_entry_files(&ticket.json);
                     }
-                    let mut lease = HostLease::new(LAYER).with_grant(grant).with_guard(guard);
+                    let mut lease = HostLease::new(LAYER)
+                        .with_grant(grant)
+                        .with_ram_admitted(ram_admitted)
+                        .with_guard(guard);
                     // The run history keys the node's run by the profile it
                     // was admitted under (PT-EST).
                     if let Some(profile) =
@@ -720,6 +727,7 @@ impl Ledger {
                         &ticket.entry.stage,
                     ),
                     billed,
+                    ticket.entry.needs.ram_bytes,
                 )
             }),
         };

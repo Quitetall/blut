@@ -541,11 +541,15 @@ release has had.
 
 ### Fixed
 - **A launch is no longer refused or held for the box's free RAM.** `blut
-  run`, `plan run`, `recipe run`, `plan resume`, `hpo run`, a partition
-  backfill and a p2p worker's stage read the box as a whole: the executor's
-  memory budget is the tenant's share of `MemTotal` less
-  `[queue.admission] reserve`, and only a footprint larger than that is
-  refused, with a message that says it can never run there. Before, a launch
+  run`, `plan run`, `recipe run`, `plan resume`, `hpo run` and a partition
+  backfill read the box as a whole: the executor's memory budget is the
+  tenant's share of `MemTotal` less `[queue.admission] reserve`, and only a
+  footprint larger than that is refused, with a message that says it can
+  never run there. A p2p worker does the same for a peer's stage whose
+  memory its host ledger admitted (`HostLease::ram_admitted`, new); one no
+  ledger looked at cannot wait there, and is still checked against the
+  memory free now and refused (`no_memory`) for its submitter to place
+  elsewhere (`TenantAdmission::reserve_now`, new). Before, a launch
   that arrived while other jobs held the box failed with exit 1 ("effective
   RAM ceiling 0.000 GiB ... live 0.000 GiB": jobs p11 to p13 of the recorded
   trace13 bake-off of 2026-12-20, at 1.5 GiB free; `tests/command_cache.rs`
@@ -558,8 +562,12 @@ release has had.
   memory pressure the kernel's OOM killer picks a BLUT unit first and takes
   the whole unit. When a node's lease is released, the peak its command
   stage measured (`usage.json`) is recorded for its step in
-  `footprints.json`, an OOM kill as a bound the next run is billed a quarter
-  above, so the next run is admitted with room for it.
+  `footprints.json`, so the next run is admitted with room for it: a
+  successful run's peak, when it stayed below 90% of its declared cap, as
+  the step's footprint; an OOM kill as a bound the next run is billed a
+  quarter above; a run that failed, or rode its cap, only as a bound above
+  what it was billed, so a crash or an early exit never lowers a step below
+  the default or an earlier bound.
 - **A launch that supersedes others finishes cancelling them before it
   ends.** The cancel ran as a task on the launch's own runtime, so a launch
   whose job ended first (a quick job, or one that failed) took it down: the

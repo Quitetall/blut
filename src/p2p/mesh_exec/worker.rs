@@ -457,9 +457,8 @@ impl MeshStageWorker {
             }
         };
         let gpu_devices = granted_gpu_devices(host_lease.as_ref(), &needs);
-        // Memory admission, as for a local run of the same stage: the host
-        // ledger above waited for its footprint to fit (P14); this refuses
-        // only a footprint the host less its reserve could never hold.
+        // Memory admission (P14), as `reserve_stage_memory` says.
+        let ram_admitted = host_lease.as_ref().is_some_and(|lease| lease.ram_admitted);
         let envelope = stage.resource_envelope(&manifest.args);
         let footprint = crate::broker::Footprint {
             ram_bytes: envelope.ram_bytes.max(crate::broker::GIB),
@@ -469,7 +468,7 @@ impl MeshStageWorker {
         // stays off the task that serves this connection's other streams.
         let admitted = tokio::task::spawn_blocking(move || {
             crate::broker::tenant_quota::TenantAdmission::prepare(crate::tenant::Tenant::default())
-                .and_then(|admission| admission.reserve(&footprint))
+                .and_then(|admission| reserve_stage_memory(&admission, &footprint, ram_admitted))
         })
         .await;
         let admitted = admitted
@@ -761,4 +760,59 @@ pub(super) async fn read_stored(
 ) -> Option<StoredArtifact> {
     let bytes = objects.store().get(ObjectKey::Artifact(id)).await.ok()??;
     bincode::deserialize(&bytes).ok()
+}
+
+/// Reserve a peer's stage's memory on this worker (docs/PARTICIPATION.md
+/// P14). When this host's ledger admitted its memory (`ram_admitted`), the
+/// stage waited there until its footprint fit beside what was committed, so
+/// only a footprint the box can never hold is refused. Otherwise nothing
+/// here looked at memory (no ledger, or a class with `ram = false`), and a
+/// peer's stage cannot wait on this host: it is checked against what is
+/// free now, and refused (`NoMemory`) for its submitter to place elsewhere
+/// rather than started on a box that cannot hold it.
+fn reserve_stage_memory(
+    admission: &crate::broker::tenant_quota::TenantAdmission,
+    footprint: &crate::broker::Footprint,
+    ram_admitted: bool,
+) -> crate::error::Result<crate::broker::tenant_quota::TenantQuotaReservation> {
+    if ram_admitted {
+        admission.reserve(footprint)
+    } else {
+        admission.reserve_now(footprint)
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::reserve_stage_memory;
+    use crate::broker::tenant_quota::TenantAdmission;
+    use crate::broker::{Footprint, GIB, ResourceSnapshot};
+
+    /// A box with 6 of 62.5 GiB free: a stage whose memory this host's
+    /// ledger admitted starts (it waited for room there); one no ledger
+    /// looked at is refused, to be placed elsewhere.
+    #[test]
+    fn a_stage_no_ledger_admitted_is_checked_against_free_ram() {
+        let busy = TenantAdmission::from_snapshot_for_test(
+            crate::tenant::Tenant::default(),
+            1.0,
+            ResourceSnapshot {
+                mem_total_gb: 62.5,
+                mem_avail_gb: 6.0,
+                ..Default::default()
+            },
+        );
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        drop(reserve_stage_memory(&busy, &fp, true).expect("the ledger admitted it"));
+        assert!(reserve_stage_memory(&busy, &fp, false).is_err());
+        // Never fits: refused either way.
+        let huge = Footprint {
+            ram_bytes: 100 * GIB,
+            vram_mib: 0,
+        };
+        assert!(reserve_stage_memory(&busy, &huge, true).is_err());
+    }
 }

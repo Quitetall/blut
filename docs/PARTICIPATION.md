@@ -65,8 +65,14 @@ as possible when you're not online."
 - **Without `broker.toml`** there is no host queue, so nothing waits: a
   launch is refused only when its footprint could never fit the box less the
   reserve, and the backstop below is what stands between an overrun and the
-  desktop. The launch-wide gates never read the free RAM, with or without
-  the queue.
+  desktop. The launch-wide gates of a local launch never read the free RAM,
+  with or without the queue.
+- **A peer's stage on a mesh worker** cannot wait on the worker's host. When
+  the worker's ledger admitted its memory (`HostLease::ram_admitted`), only
+  a footprint the box can never hold is refused, as for a local launch.
+  Otherwise (no `broker.toml`, or its class has `ram = false`) nothing there
+  looked at memory, so the worker checks the stage against what is free now
+  and refuses it (`no_memory`) for its submitter to place elsewhere.
 - **Present.** The same, and, for a class the profile in force caps, the
   footprints of that profile's classes plus the node's must fit the
   profile's `ram` cap (the 2026-12-24 decision): a `presence.ram` hold until
@@ -88,9 +94,14 @@ as possible when you're not online."
   own, so the kernel picks a BLUT unit first and takes the whole unit. A
   node that declares `ram=` is also capped at it (`MemoryMax=`, as before).
   When the node's lease is released, the peak its command stage measured
-  (`usage.json`) is recorded for its step, an OOM kill as a bound the next
-  run is billed a quarter above, so the next run is admitted with room for
-  it. The store is `footprints.json` (`blut queue footprint list`).
+  (`usage.json`) is recorded for its step, so the next run is admitted with
+  room for it. Only a successful run (exit 0, no OOM kill) that peaked below
+  90% of its declared cap is a measurement, the step's footprint from then
+  on (the largest such peak; it may be below the default). An OOM kill is a
+  bound the next run is billed a quarter above. A run that failed, or rode
+  its cap, is a bound only when it peaked above what it was billed: a crash
+  or an early exit never lowers a step below the default or an earlier
+  bound. The store is `footprints.json` (`blut queue footprint list`).
 
 ## 1. The owner's goal
 
@@ -562,7 +573,7 @@ lower the old key on each of them before the new one could rebind.
 | PT-PROOF2 | Two-machine evidence: CI spread across the desktop and a second machine, each under its own profile, against the same CI on one machine. | PT-PLACE | 0.5 |
 | PT-REL | GPU release modes (P12): `release` on `[presence]`, profiles and triggers, `drain_max_secs`, the `drain = true` node declaration with `BLUT_DRAIN_FILE` and `BLUT_CHECKPOINT_STATUS` (CONTRACT.md §13), library stages (`Stage::drains`, `StageContext::handoff` and `release`, `StageRelease`, `StageError::Preempted`), exit 75 as preempted, the run ledger outcome `preempted`, escalation and drain cancellation by the presence tick, SIGKILL for `now`, `gpu_jobs` in `blut host presence show --json`, and `blut host presence set --profile --release`. | PT-GPU | 0.5 |
 | PT-PIN | Off the desktop's cores while present (P13): `cpuset` in a profile (`"auto"`, a CPU list or `"off"`; `"auto"` by default where the slice is capped) as `AllowedCPUs=` on BLUT's slice, the efficiency cores from `/sys/devices/cpu_atom/cpus`, the cpuset delegation check (`participation.cpuset` in `blut host show`, `presence.cpuset` in `blut doctor`), and the bake-off's `away` arm failing on a pin left in force. | PT-CAP | unreleased |
-| PT-MEM | Memory admission (P14): `[queue.admission] ram` on by default with `reserve` and `default_ram`; footprints billed at filing (declared, measured per step, default) and recorded at release from the node's `usage.json` (an OOM kill as a bound); committed memory from `/proc/meminfo` and the units' cgroups in the ledger; the `presence.ram` hold; the launch-wide gates without the free-RAM reading; `OOMScoreAdjust=500` and `OOMPolicy=kill` on every unit by default; the simulator billing the default footprint. | PT-ADM, PT-CAP | unreleased |
+| PT-MEM | Memory admission (P14): `[queue.admission] ram` on by default with `reserve` and `default_ram`; footprints billed at filing (declared, measured per step, default) and recorded at release from the node's `usage.json` (a successful run below its cap as measured, an OOM kill or a failed run's higher peak as a bound); committed memory from `/proc/meminfo` and the units' cgroups in the ledger; the `presence.ram` hold; the launch-wide gates without the free-RAM reading, except a mesh worker's for a peer's stage no ledger admitted; `OOMScoreAdjust=500` and `OOMPolicy=kill` on every unit by default; the simulator billing the default footprint. | PT-ADM, PT-CAP | unreleased |
 | PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys that no statement rewrites, refused keys in `cluster status` and `doctor` (a command offered only for a registered key's hand-over that the node's key signed), `blut p2p peers rotate --fingerprint` by hand, and `p2p::peer_text` for every string a peer supplies. | PT-JOIN | 0.5 |
 
 PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF

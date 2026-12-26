@@ -134,6 +134,23 @@ impl TenantAdmission {
             self.fraction,
         )
     }
+
+    /// Reserve `footprint` against what the box has free now (this
+    /// admission's `MemAvailable` less the reserve) as well as the tenant's
+    /// ceiling. Only for work that cannot wait on the host queue and whose
+    /// memory no ledger admitted (`HostLease::ram_admitted`): a remote
+    /// peer's stage on a mesh worker is refused, so its submitter places it
+    /// elsewhere, rather than started on a box that cannot hold it. A local
+    /// launch never uses this: the host queue waits for its memory (P14).
+    pub fn reserve_now(&self, footprint: &Footprint) -> Result<TenantQuotaReservation> {
+        process_tracker().reserve(
+            &self.snapshot,
+            footprint,
+            self.reserve_gib,
+            &self.tenant,
+            self.fraction,
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -427,6 +444,21 @@ mod tests {
         // A box too small for the 1 GiB quantum is refused.
         let tiny = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(2.5, 2.5));
         assert!(tiny.executor_budget_gib().is_err());
+    }
+
+    /// Work that cannot wait and whose memory no ledger admitted (a remote
+    /// peer's stage on a mesh worker) is checked against what is free now.
+    #[test]
+    fn reserving_now_reads_free_ram() {
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let busy = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(62.5, 6.0));
+        let err = busy.reserve_now(&fp).unwrap_err().to_string();
+        assert!(err.contains("8.0G"), "{err}");
+        let idle = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(62.5, 40.0));
+        drop(idle.reserve_now(&fp).expect("8G of 40G free fits"));
     }
 
     #[test]

@@ -90,6 +90,8 @@ pub(crate) struct Usage {
     pub(crate) peak: Option<u64>,
     /// OOM kills in the contained tree, when known.
     pub(crate) oom_kills: Option<u64>,
+    /// The command's exit code, when it wrote one: 0 is a successful run.
+    pub(crate) exit_code: Option<i64>,
 }
 
 /// The `usage.json` of the last attempt of node `node_idx` (`stage`) under
@@ -113,37 +115,63 @@ pub(crate) fn last_usage(job_dir: &Path, node_idx: u32, stage: &str) -> Option<U
     Some(Usage {
         peak: usage.get("peak_ram_bytes").and_then(|v| v.as_u64()),
         oom_kills: usage.get("oom_kills").and_then(|v| v.as_u64()),
+        exit_code: usage.get("exit_code").and_then(|v| v.as_i64()),
     })
 }
 
 /// What [`record_step`] wrote, for the caller's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Learned {
-    /// Nothing: no peak and no OOM kill was measured.
+    /// Nothing: no peak was measured, or a run that proves nothing peaked
+    /// no higher than it was billed.
     Nothing,
-    /// A clean run's peak.
+    /// A successful run's peak, with room below its cap: the step's
+    /// footprint.
     Peak(u64),
+    /// A run that failed, or succeeded at its cap, peaked here: the step
+    /// needs at least this, and its next run is billed above it.
+    Bound(u64),
     /// An OOM kill: the bound the next run is billed above.
     Oom(u64),
 }
 
-/// Record what a node of step `key`, billed `billed` bytes, used: an OOM
-/// kill as an OOM bound at the larger of its peak and its footprint, a clean
-/// peak as measured (the store keeps the largest clean peak, and a clean
-/// peak replaces an OOM bound). The store at `path` is read again first, so
-/// a record from another process since is kept.
+/// The share of its cap (its declared `ram=`, the unit's `MemoryMax=`) a
+/// successful run may peak at and still count as measured: one that rode
+/// its cap was squeezed (the cookbooks' training footprints use the same
+/// 90%).
+const RODE_CAP: (u64, u64) = (9, 10);
+
+/// Record what a node of step `key`, billed `billed` bytes and declaring
+/// `declared` (0: none), used. Only a successful run (exit 0, no OOM kill)
+/// that peaked below 90% of its declared cap is a measurement: the store
+/// keeps the largest one, and one replaces an OOM bound. Anything else only
+/// raises what the step is billed: an OOM kill as a bound at the larger of
+/// its peak and its footprint; a run that failed, or succeeded at its cap,
+/// as a bound at its peak when that is above what it was billed. So a run
+/// that crashed early, or was killed for another reason, never lowers a
+/// step below the default or an earlier bound. The store at `path` is read
+/// again first, so a record from another process since is kept.
 pub(crate) fn record_step(
     path: PathBuf,
     key: &str,
     billed: u64,
+    declared: u64,
     usage: Usage,
 ) -> std::io::Result<Learned> {
     let peak = usage.peak.unwrap_or(0);
-    let (learned, ram, source) = if usage.oom_kills.unwrap_or(0) > 0 {
+    let oom = usage.oom_kills.unwrap_or(0) > 0;
+    let rode_cap =
+        declared > 0 && peak.saturating_mul(RODE_CAP.1) >= declared.saturating_mul(RODE_CAP.0);
+    let measured = usage.exit_code == Some(0) && !oom && !rode_cap;
+    let (learned, ram, source) = if oom {
         let bound = peak.max(billed);
         (Learned::Oom(bound), bound, FootprintSource::OomCorrected)
-    } else if peak > 0 {
+    } else if measured && peak > 0 {
         (Learned::Peak(peak), peak, FootprintSource::Measured)
+    } else if !measured && (peak > billed || (rode_cap && peak > 0)) {
+        // A bound only ever raises: the store max-merges bounds, and ranks
+        // a bound above a measurement.
+        (Learned::Bound(peak), peak, FootprintSource::OomCorrected)
     } else {
         return Ok(Learned::Nothing);
     };
@@ -384,9 +412,11 @@ mod tests {
                 path.clone(),
                 &key,
                 2 * G,
+                0,
                 Usage {
                     peak: Some(5 * G),
-                    oom_kills: Some(0)
+                    oom_kills: Some(0),
+                    exit_code: Some(0),
                 }
             )
             .unwrap(),
@@ -398,9 +428,11 @@ mod tests {
             path.clone(),
             &key,
             5 * G,
+            0,
             Usage {
                 peak: Some(G),
                 oom_kills: Some(0),
+                exit_code: Some(0),
             },
         )
         .unwrap();
@@ -411,9 +443,11 @@ mod tests {
                 path.clone(),
                 &key,
                 5 * G,
+                0,
                 Usage {
                     peak: Some(6 * G),
-                    oom_kills: Some(1)
+                    oom_kills: Some(1),
+                    exit_code: Some(137),
                 }
             )
             .unwrap(),
@@ -429,9 +463,11 @@ mod tests {
                 path.clone(),
                 &key,
                 G,
+                0,
                 Usage {
                     peak: None,
-                    oom_kills: None
+                    oom_kills: None,
+                    exit_code: None,
                 }
             )
             .unwrap(),
@@ -456,10 +492,59 @@ mod tests {
             last_usage(td.path(), 3, "command"),
             Some(Usage {
                 peak: Some(1000),
-                oom_kills: Some(0)
+                oom_kills: Some(0),
+                exit_code: Some(0),
             })
         );
         assert_eq!(last_usage(td.path(), 4, "command"), None);
+    }
+
+    #[test]
+    fn a_run_that_failed_or_rode_its_cap_only_raises_its_steps_footprint() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("footprints.json");
+        let key = step_key(None, Some("build"), "command");
+        let load = || FootprintStore::load_from(path.clone());
+        let run = |billed: u64, declared: u64, peak: u64, exit: Option<i64>| {
+            record_step(
+                path.clone(),
+                &key,
+                billed,
+                declared,
+                Usage {
+                    peak: Some(peak),
+                    oom_kills: Some(0),
+                    exit_code: exit,
+                },
+            )
+            .unwrap()
+        };
+        // Failed early, or with no exit code, below the 2G default: nothing
+        // is recorded, so the next run is still billed the default.
+        assert_eq!(run(2 * G, 0, G / 4, Some(1)), Learned::Nothing);
+        assert_eq!(run(2 * G, 0, G / 4, None), Learned::Nothing);
+        assert_eq!(measured(&load(), &key), None);
+        assert_eq!(billed_ram(0, measured(&load(), &key), 2 * G, 60 * G), 2 * G);
+        // Failed above what it was billed: a bound the next run is billed
+        // above.
+        assert_eq!(run(2 * G, 0, 3 * G, Some(1)), Learned::Bound(3 * G));
+        let bound = measured(&load(), &key).unwrap();
+        assert!(bound > 3 * G, "{bound}");
+        // A later failure lower down does not lower it.
+        assert_eq!(run(bound, 0, G, Some(2)), Learned::Nothing);
+        assert_eq!(measured(&load(), &key), Some(bound));
+        // A successful run at its cap (declared 4G, peak 3.8G) was squeezed:
+        // a bound, never a measurement that replaces the one above.
+        let squeezed = 4 * G - G / 5;
+        assert_eq!(
+            run(bound, 4 * G, squeezed, Some(0)),
+            Learned::Bound(squeezed)
+        );
+        assert!(measured(&load(), &key).unwrap() >= bound);
+        // A successful run with room below its cap is the measurement, and
+        // it may bring the step down from a bound.
+        assert_eq!(run(bound, 4 * G, G, Some(0)), Learned::Peak(G));
+        assert_eq!(measured(&load(), &key), Some(G));
     }
 
     #[test]

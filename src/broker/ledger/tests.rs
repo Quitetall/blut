@@ -386,6 +386,7 @@ fn memory_admission_bills_the_default_and_waits_rather_than_refuses() {
     else {
         panic!("2G of 5G fits");
     };
+    assert!(a.ram_admitted, "the ledger admitted its memory");
     let HostVerdict::Admit(_b) = ledger.try_admit(&query("b", "cpu=1", QueueClass::Ci), &[]) else {
         panic!("4G of 5G fits");
     };
@@ -421,6 +422,10 @@ fn memory_admission_bills_the_default_and_waits_rather_than_refuses() {
         })
         .collect();
     assert_eq!(leases.len(), 4);
+    assert!(
+        leases.iter().all(|l| !l.ram_admitted),
+        "a class with ram = false has its memory admitted by no one"
+    );
 }
 
 /// With the RAM capacity probed, what is in use outside BLUT's leases
@@ -500,7 +505,7 @@ fn a_released_lease_teaches_its_step_its_footprint() {
     let ledger = sb.ledger();
     let step =
         |job: &str| query(job, "cpu=1", QueueClass::Batch).with_label(Some("build".to_string()));
-    let usage = |job: &str, peak: u64, ooms: u64| {
+    let usage = |job: &str, peak: u64, ooms: u64, exit: i32| {
         let dir = crate::paths::job_dir(job)
             .unwrap()
             .join("logs/0-stage/attempt-1");
@@ -508,7 +513,7 @@ fn a_released_lease_teaches_its_step_its_footprint() {
         std::fs::write(
             dir.join("usage.json"),
             serde_json::json!({
-                "peak_ram_bytes": peak, "oom_kills": ooms, "exit_code": 0, "wall_ms": 1
+                "peak_ram_bytes": peak, "oom_kills": ooms, "exit_code": exit, "wall_ms": 1
             })
             .to_string(),
         )
@@ -524,20 +529,27 @@ fn a_released_lease_teaches_its_step_its_footprint() {
         panic!("admitted");
     };
     assert_eq!(billed("j1"), Some(2 * GIB), "nothing known: the default");
-    usage("j1", 5 * GIB, 0);
+    usage("j1", 5 * GIB, 0, 0);
     drop(first);
     let HostVerdict::Admit(second) = ledger.try_admit(&step("j2"), &[]) else {
         panic!("admitted");
     };
     assert_eq!(billed("j2"), Some(5 * GIB), "the measured peak");
-    usage("j2", 6 * GIB, 1);
+    usage("j2", 6 * GIB, 1, 137);
     drop(second);
     let HostVerdict::Admit(third) = ledger.try_admit(&step("j3"), &[]) else {
         panic!("admitted");
     };
     let after_oom = billed("j3").unwrap();
     assert!(after_oom > 6 * GIB, "above where it died: {after_oom}");
+    // j3 failed early, at 1G: that proves nothing, and lowers nothing.
+    usage("j3", GIB, 0, 1);
     drop(third);
+    let HostVerdict::Admit(fourth) = ledger.try_admit(&step("j4"), &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(billed("j4"), Some(after_oom), "a failed run lowers nothing");
+    drop(fourth);
     // Another step learns nothing from this one.
     let other = query("o", "cpu=1", QueueClass::Batch).with_label(Some("lint".to_string()));
     let HostVerdict::Admit(_o) = ledger.try_admit(&other, &[]) else {
