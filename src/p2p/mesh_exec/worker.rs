@@ -381,8 +381,9 @@ impl MeshStageWorker {
         // The coordinator judged the work by its own stores. What it names
         // is judged by this host's (docs/EXPORT_BOUNDARY.md §4.3, §14): a
         // path open there may name what is restricted here, and restricted
-        // data never leaves the host that holds it.
-        let verdict = {
+        // data never leaves the host that holds it. The judgement is asked
+        // again right before the output is stored, granted and announced.
+        let judged = {
             let judge = self
                 .judge
                 .clone()
@@ -394,37 +395,44 @@ impl MeshStageWorker {
                 job_dir: self.work_root.join(&manifest.task_id),
             };
             tokio::task::spawn_blocking(move || {
-                crate::custody::gate::judge_remote_node(
-                    &*judge,
+                Arc::new(crate::custody::gate::HostJudged::remote_node(
+                    judge,
                     &stage_name,
                     &args,
                     &crate::tenant::Tenant::default(),
                     &scope,
-                )
+                ))
             })
             .await
-            .unwrap_or_else(|_| {
+            .ok()
+        };
+        let verdict = judged.as_ref().map_or_else(
+            || {
                 crate::custody::Verdict::Restricted(vec![crate::custody::Reason {
                     code: crate::custody::ReasonCode::Unjudgeable,
                     origin: None,
                     pointer: String::new(),
                 }])
-            })
-        };
-        if verdict != crate::custody::Verdict::Open {
-            let refusal = refuse(StageRefusal::new(
-                RefusalCode::StaysLocal,
-                format!(
-                    "stage '{}' is not Open by this worker's own stores ({}), and restricted \
+            },
+            |judged| judged.verdict(),
+        );
+        let judged = match judged {
+            Some(judged) if verdict == crate::custody::Verdict::Open => judged,
+            _ => {
+                let refusal = refuse(StageRefusal::new(
+                    RefusalCode::StaysLocal,
+                    format!(
+                        "stage '{}' is not Open by this worker's own stores ({}), and restricted \
                      data never leaves the host that holds it",
-                    manifest.stage_name,
-                    verdict.stderr_line(&manifest.task_id)
-                ),
-            ));
-            let _ = write_msg(&mut send, &StageReply::Refused(refusal)).await;
-            let _ = send.finish();
-            return None;
-        }
+                        manifest.stage_name,
+                        verdict.stderr_line(&manifest.task_id)
+                    ),
+                ));
+                let _ = write_msg(&mut send, &StageReply::Refused(refusal)).await;
+                let _ = send.finish();
+                return None;
+            }
+        };
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             let refusal = refuse(StageRefusal::new(
                 RefusalCode::Busy,
@@ -530,6 +538,7 @@ impl MeshStageWorker {
             cancel.clone(),
             progress_tx,
             gpu_devices,
+            &judged,
         );
         tokio::pin!(run);
         let outcome = loop {
@@ -551,9 +560,19 @@ impl MeshStageWorker {
             watcher.abort();
             None
         };
+        // The output goes back only while the work is still Open by this
+        // host's stores, asked right before it is granted and announced, and
+        // again before each read of it (docs/EXPORT_BOUNDARY.md §4.3).
+        let outcome = match outcome {
+            Ok(_) if !crate::custody::gate::may_leave_off_thread(judged.clone()).await => {
+                Err(withheld(&manifest, &judged))
+            }
+            outcome => outcome,
+        };
         let (reply, signal) = match outcome {
             Ok(result) => {
-                self.objects.grant(peer, result.content_id);
+                self.objects
+                    .grant_checked(peer, result.content_id, Some(judged.clone()));
                 tracing::info!(
                     "mesh worker: stage '{}' ({}) done in {} ms, output {}",
                     manifest.stage_name,
@@ -586,7 +605,8 @@ impl MeshStageWorker {
         signal
     }
 
-    /// Fetch the input, run the stage, publish the output.
+    /// Fetch the input, run the stage, publish the output while the work
+    /// is still Open by `judged`, this host's judgement of it.
     #[allow(clippy::result_large_err)] // Canonical adapter trait fixes ExecutionFailure by value.
     #[allow(clippy::too_many_arguments)]
     async fn execute(
@@ -598,6 +618,7 @@ impl MeshStageWorker {
         cancel: CancellationToken,
         progress: tokio::sync::mpsc::Sender<()>,
         gpu_devices: Vec<usize>,
+        judged: &Arc<crate::custody::gate::HostJudged>,
     ) -> Result<TaskResult, ExecutionFailure> {
         let stage_dir = self.work_root.join(&manifest.task_id);
         let _cleanup = RemoveOnDrop(stage_dir.clone());
@@ -722,6 +743,11 @@ impl MeshStageWorker {
             pack: out_pack,
         })
         .map_err(|e| ExecutionFailure::artifact(format!("encode output: {e}")))?;
+        // The store may be shared, off this machine: the work must still be
+        // Open here (§4.3).
+        if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+            return Err(withheld(manifest, judged));
+        }
         self.objects
             .store()
             .put(ObjectKey::Artifact(output_id), bytes)
@@ -745,6 +771,20 @@ impl MeshStageWorker {
         result.signature = self.keypair.sign(&result.sign_payload());
         Ok(result)
     }
+}
+
+/// The refusal of the output of `manifest`'s stage, which `judged` (this
+/// host's judgement of the work, asked again) no longer holds Open.
+fn withheld(
+    manifest: &TaskManifest,
+    judged: &crate::custody::gate::HostJudged,
+) -> ExecutionFailure {
+    ExecutionFailure::withheld(format!(
+        "the output of stage '{}' is not Open by this worker's own stores ({}), and \
+         restricted data never leaves the host that holds it",
+        manifest.stage_name,
+        judged.verdict().stderr_line(&manifest.task_id)
+    ))
 }
 
 struct RemoveOnDrop(PathBuf);

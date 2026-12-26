@@ -386,6 +386,16 @@ struct CloudAttempt {
 }
 
 impl CloudAttempt {
+    /// The attempt was not sent `when`: its job's custody no longer lets it
+    /// leave this machine.
+    fn refused_for_custody(&self, when: &str) -> ExecutionFailure {
+        ExecutionFailure::custody(format!(
+            "stage '{}' was not sent {when}: its job's custody no longer lets it leave this \
+             machine",
+            self.request.stage_name
+        ))
+    }
+
     async fn run(self) {
         let _guard = CloudAttemptGuard {
             lifecycle: self.lifecycle.clone(),
@@ -413,6 +423,12 @@ impl CloudAttempt {
             ));
         }
 
+        // Each send asks the job's custody again right before it goes
+        // (docs/EXPORT_BOUNDARY.md §4.2): the object store and the queue
+        // are off this machine.
+        if !self.request.may_leave_now() {
+            return Err(self.refused_for_custody("before its input was uploaded"));
+        }
         let upload = self
             .store
             .put(ObjectKey::DispatchBundle(input_key), input.pack.clone());
@@ -479,6 +495,9 @@ impl CloudAttempt {
                     ),
                 )
             })?;
+        }
+        if !self.request.may_leave_now() {
+            return Err(self.refused_for_custody("to the queue"));
         }
         let enqueue = self.queue.enqueue(job);
         tokio::pin!(enqueue);

@@ -96,8 +96,22 @@ pub(super) async fn run_dispatch(
     let stage_name = request.stage_name.clone();
     let input = request.input.take().expect("checked in submit");
     let input_id = input.manifest.content_id;
+    // Every send below asks the job's custody again right before it goes
+    // (docs/EXPORT_BOUNDARY.md §4.2): the wait for a peer can last as long
+    // as the stage's deadline, and a restriction that commits meanwhile
+    // keeps the stage here.
+    let refused_for_custody = |when: &str| {
+        ExecutionFailure::custody(format!(
+            "stage '{stage_name}' was not sent {when}: its job's custody no longer lets it \
+             leave this machine"
+        ))
+    };
 
-    // Publish the input where the chosen worker can pull it.
+    // Publish the input where the chosen worker can pull it (a shared store
+    // may be off this machine).
+    if !request.may_leave_now() {
+        return finish_failed(refused_for_custody("before its input was published"));
+    }
     let _ = lifecycle.transition(ExecutionPhase::UploadingInput, None);
     let bytes = match bincode::serialize(&input) {
         Ok(bytes) => bytes,
@@ -159,6 +173,10 @@ pub(super) async fn run_dispatch(
     let waited = Instant::now();
     let mut excluded: HashMap<PeerId, String> = HashMap::new();
     let mut announced = false;
+    // The input is granted to the peer it is offered to, served only while
+    // the job's custody lets it leave, and revoked when that peer refuses
+    // it or the dispatch ends (LAUNCH-5).
+    let mut _held_input = None;
     let (chosen, mut send, mut recv) = loop {
         if cancel.is_cancelled() {
             let _ = lifecycle.finish(
@@ -169,6 +187,9 @@ pub(super) async fn run_dispatch(
             );
             return;
         }
+        if !request.may_leave_now() {
+            return finish_failed(refused_for_custody("while it waited for a peer"));
+        }
         let (mut candidates, mut passed_over, busy) =
             inner.candidates(&request, &excluded, &work).await;
         let mut accepted = None;
@@ -176,9 +197,19 @@ pub(super) async fn run_dispatch(
         // stages placed concurrently each see the others' reservations, so
         // they spread instead of all picking the peer that looked idlest.
         while let Some((candidate, why)) = inner.reserve_best(&mut candidates, &work, input_id) {
-            inner.objects.grant(&candidate.id, input_id);
+            // Right before the offer: the peer's hello and advert, asked
+            // just now, can take a while.
+            if !request.may_leave_now() {
+                inner.release(&candidate.id, true);
+                return finish_failed(refused_for_custody("to a peer"));
+            }
+            let grant =
+                inner
+                    .objects
+                    .grant_while(&candidate.id, input_id, request.leave_check.clone());
             match offer(&candidate, &dispatch, &cancel).await {
                 Offer::Accepted(send, recv) => {
+                    _held_input = Some(grant);
                     tracing::info!(
                         "stage {stage_name}: placed on {} ({}): {why}",
                         candidate.id.short(),

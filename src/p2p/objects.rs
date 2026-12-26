@@ -18,7 +18,11 @@
 //! worker grants a task's output to the peer that dispatched it. Knowing a
 //! content id is not enough to read an object, and an ungranted request is
 //! refused with nothing sent. Grants expire ([`GRANT_TTL`]) and are capped per
-//! peer.
+//! peer. A grant may carry a [`LeaveCheck`]: the object is served under it
+//! only while the check, asked right before the send, says the bytes may
+//! still leave this machine (docs/EXPORT_BOUNDARY.md §4.2, §4.3). A
+//! dispatcher's grant of a task's input is held ([`MeshObjects::grant_while`])
+//! for as long as the dispatch to that peer lasts, and revoked when it ends.
 //!
 //! **Verification.** Every chunk is hash-checked as it lands (the
 //! [`ChunkStore`]); the reassembled object must decode as a stored artifact
@@ -46,6 +50,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::custody::gate::LeaveCheck;
 use crate::error::TrainError;
 use crate::framework::artifact::{ArtifactContentId, ContentHash};
 use crate::framework::artifact_store::StoredArtifact;
@@ -89,8 +94,50 @@ pub struct MeshObjects {
     chunks: ChunkStore,
     max_object_bytes: u64,
     stall: Duration,
-    grants: std::sync::Mutex<HashMap<PeerId, HashMap<ArtifactContentId, Instant>>>,
+    grants: std::sync::Mutex<HashMap<PeerId, HashMap<ArtifactContentId, TimedGrant>>>,
+    /// Grants held while a dispatch lasts ([`grant_while`](Self::grant_while)),
+    /// each by its token.
+    held: std::sync::Mutex<HashMap<(PeerId, ArtifactContentId), Vec<(u64, HeldCheck)>>>,
+    next_token: std::sync::atomic::AtomicU64,
     sends: tokio::sync::Semaphore,
+}
+
+/// What a grant is served under: its check, when it has one.
+type HeldCheck = Option<std::sync::Arc<dyn LeaveCheck>>;
+
+/// A grant that lasts until it expires.
+struct TimedGrant {
+    expires: Instant,
+    check: HeldCheck,
+}
+
+/// Whether the bytes a grant covers may leave now: they may when it has
+/// no check, else when its check says so, asked now.
+fn may_leave(check: &HeldCheck) -> bool {
+    check.as_ref().is_none_or(|check| check.may_leave())
+}
+
+/// A grant held by a dispatch ([`MeshObjects::grant_while`]): revoked when
+/// it drops.
+#[must_use = "the grant is revoked when this drops"]
+pub struct HeldGrant<'a> {
+    objects: &'a MeshObjects,
+    peer: PeerId,
+    id: ArtifactContentId,
+    token: u64,
+}
+
+impl Drop for HeldGrant<'_> {
+    fn drop(&mut self) {
+        let mut held = self.objects.held.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (self.peer.clone(), self.id);
+        if let Some(entries) = held.get_mut(&key) {
+            entries.retain(|(token, _)| *token != self.token);
+            if entries.is_empty() {
+                held.remove(&key);
+            }
+        }
+    }
 }
 
 impl MeshObjects {
@@ -103,6 +150,8 @@ impl MeshObjects {
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
             stall: DEFAULT_STALL_TIMEOUT,
             grants: std::sync::Mutex::new(HashMap::new()),
+            held: std::sync::Mutex::new(HashMap::new()),
+            next_token: std::sync::atomic::AtomicU64::new(1),
             sends: tokio::sync::Semaphore::new(MAX_CONCURRENT_SENDS),
         }
     }
@@ -131,31 +180,94 @@ impl MeshObjects {
 
     /// Let `peer` read artifact `id` from this node for [`GRANT_TTL`].
     pub fn grant(&self, peer: &PeerId, id: ArtifactContentId) {
+        self.grant_checked(peer, id, None);
+    }
+
+    /// Let `peer` read artifact `id` from this node for [`GRANT_TTL`], each
+    /// time only while `check`, asked right before the send, says the bytes
+    /// may leave this machine (a worker's output: the judgement of the node
+    /// by this host's stores). A grant with no check never replaces a live
+    /// one with a check: the bytes are the same, and the check stays.
+    pub fn grant_checked(&self, peer: &PeerId, id: ArtifactContentId, check: HeldCheck) {
         let now = Instant::now();
         let mut grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
         let per_peer = grants.entry(peer.clone()).or_default();
-        per_peer.retain(|_, expires| *expires > now);
+        per_peer.retain(|_, grant| grant.expires > now);
+        let check = match (check, per_peer.get(&id)) {
+            (None, Some(live)) => live.check.clone(),
+            (check, _) => check,
+        };
         if per_peer.len() >= MAX_GRANTS_PER_PEER && !per_peer.contains_key(&id) {
             // Drop the grant closest to expiry to make room: the newest task's
             // objects matter more than the oldest.
             if let Some(oldest) = per_peer
                 .iter()
-                .min_by_key(|(_, expires)| **expires)
+                .min_by_key(|(_, grant)| grant.expires)
                 .map(|(k, _)| *k)
             {
                 per_peer.remove(&oldest);
             }
         }
-        per_peer.insert(id, now + GRANT_TTL);
+        per_peer.insert(
+            id,
+            TimedGrant {
+                expires: now + GRANT_TTL,
+                check,
+            },
+        );
     }
 
-    /// Whether `peer` currently holds a grant for `id`.
+    /// Let `peer` read artifact `id` from this node while the returned
+    /// grant lives (a dispatch to that peer), each time only while `check`,
+    /// asked right before the send, says the bytes may leave this machine
+    /// (the dispatching job's custody). Dropping it revokes it: a peer that
+    /// refused the dispatch, or whose dispatch ended, reads nothing more.
+    pub fn grant_while(
+        &self,
+        peer: &PeerId,
+        id: ArtifactContentId,
+        check: HeldCheck,
+    ) -> HeldGrant<'_> {
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry((peer.clone(), id))
+            .or_default()
+            .push((token, check));
+        HeldGrant {
+            objects: self,
+            peer: peer.clone(),
+            id,
+            token,
+        }
+    }
+
+    /// Whether `peer` may read `id` now: a grant covers it that has not
+    /// expired or been revoked, and whose check, asked now, lets the bytes
+    /// leave.
     pub fn is_granted(&self, peer: &PeerId, id: ArtifactContentId) -> bool {
-        let grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
-        grants
-            .get(peer)
-            .and_then(|m| m.get(&id))
-            .is_some_and(|expires| *expires > Instant::now())
+        let timed = {
+            let grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+            grants
+                .get(peer)
+                .and_then(|m| m.get(&id))
+                .filter(|grant| grant.expires > Instant::now())
+                .map(|grant| grant.check.clone())
+        };
+        if timed.is_some_and(|check| may_leave(&check)) {
+            return true;
+        }
+        let held: Vec<HeldCheck> = self
+            .held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(peer.clone(), id))
+            .map(|entries| entries.iter().map(|(_, check)| check.clone()).collect())
+            .unwrap_or_default();
+        held.iter().any(may_leave)
     }
 
     /// Fetch artifact `id` from the peer at the other end of `conn`, verify it,
@@ -607,5 +719,53 @@ mod tests {
             .count();
         assert_eq!(held, MAX_GRANTS_PER_PEER);
         assert!(objects.is_granted(&a, id(MAX_GRANTS_PER_PEER as u32 + 10)));
+    }
+
+    /// A check a test turns off.
+    #[derive(Debug)]
+    struct Leaves(std::sync::atomic::AtomicBool);
+    impl LeaveCheck for Leaves {
+        fn may_leave(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// LAUNCH-5: a grant lasted six hours whatever became of the work it
+    /// served. A checked grant serves only while its check, asked at each
+    /// read, lets the bytes leave; a held grant ends when its holder drops
+    /// it, and only its own; a grant with no check never lifts a check.
+    #[test]
+    fn checked_grants_ask_each_time_and_held_grants_end_with_their_holder() {
+        use std::sync::atomic::Ordering;
+        let t = TestDirs::default();
+        let objects = MeshObjects::new(ObjectStore::filesystem(t.dir()), t.dir());
+        let peer = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let other = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let id = |i: u32| ArtifactContentId::from_digest(ContentHash::of_bytes(&i.to_le_bytes()));
+        let check = Arc::new(Leaves(std::sync::atomic::AtomicBool::new(true)));
+        let as_check = || Some(check.clone() as Arc<dyn LeaveCheck>);
+
+        // Timed, with a check: asked at each read.
+        objects.grant_checked(&peer, id(0), as_check());
+        assert!(objects.is_granted(&peer, id(0)));
+        check.0.store(false, Ordering::SeqCst);
+        assert!(!objects.is_granted(&peer, id(0)), "the check says no");
+        // A grant with no check of the same bytes does not lift it.
+        objects.grant(&peer, id(0));
+        assert!(!objects.is_granted(&peer, id(0)), "the check stays");
+        check.0.store(true, Ordering::SeqCst);
+
+        // Held: until its holder drops it, and only for its peer.
+        let first = objects.grant_while(&peer, id(1), as_check());
+        let second = objects.grant_while(&peer, id(1), None);
+        assert!(objects.is_granted(&peer, id(1)));
+        assert!(!objects.is_granted(&other, id(1)), "grants are per peer");
+        drop(second);
+        assert!(objects.is_granted(&peer, id(1)), "the other holder's stays");
+        check.0.store(false, Ordering::SeqCst);
+        assert!(!objects.is_granted(&peer, id(1)), "the check says no");
+        check.0.store(true, Ordering::SeqCst);
+        drop(first);
+        assert!(!objects.is_granted(&peer, id(1)), "revoked with its holder");
     }
 }

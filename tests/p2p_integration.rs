@@ -567,6 +567,7 @@ mod e2e {
             data_class: DataClassification::Public,
             deadline: ExecutionDeadline::from_now(None, Duration::from_secs(5)),
             queue_class: None,
+            leave_check: None,
         };
         let output_root = tempfile::tempdir().unwrap();
         let result = tokio::time::timeout(

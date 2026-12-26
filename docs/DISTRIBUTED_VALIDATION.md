@@ -204,7 +204,14 @@ line whenever its view changes.
   content id, runs the stage and returns a signed result. The dispatcher then
   fetches and verifies the output.
 - **Access:** an object is served only to the peer it was granted to (the
-  task's worker, or the dispatching peer for an output).
+  task's worker, or the dispatching peer for an output). The input's grant
+  ends with the dispatch, and the worker judges the task by its own stores
+  before it fetches the input and again before it publishes the output
+  (docs/EXPORT_BOUNDARY.md §4.3).
+- **Custody:** the `--input` file leaves this machine, so it is judged by
+  this host's stores first (docs/EXPORT_BOUNDARY.md §10): it must lie under
+  an open root (`blut export open-root add <dir>`) or be a registered open
+  record. Anything else is refused before anything is published or dialled.
 - **Verification:** every chunk and the whole object are hash-checked before
   anything is used or stored.
 - **Limits:** `--max-object-mb` (default 2048) caps what a node fetches.
@@ -214,7 +221,8 @@ line whenever its view changes.
 
 `--dispatch-stage` builds its input from a file, which only the built-in
 `p2p-echo` stage (UTF-8 text in, uppercase out) accepts. Library callers
-dispatch any stage with `blut::p2p::dispatch_stage`.
+dispatch any stage with `blut::p2p::dispatch_stage`, passing the
+`LeaveCheck` its input is sent under.
 
 **Running a recipe on the mesh.** `recipe run <name> --launcher p2p` and
 `recipe declare <file> --run --launcher p2p` hand a run's stages to peers:

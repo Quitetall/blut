@@ -24,6 +24,10 @@ use crate::framework::stage::{ErasedArtifact, StageDyn};
 /// Version of the transport-neutral execution request/outcome contract.
 pub const EXECUTION_PROTOCOL_VERSION: u16 = 2;
 
+/// The code of an attempt an adapter did not send because its job's custody
+/// no longer lets it leave this machine ([`ExecutionFailure::custody`]).
+pub const EXECUTION_CUSTODY: &str = "EXECUTION_CUSTODY";
+
 /// Default hard ceiling for a remote attempt whose stage and plan set no bound.
 pub const DEFAULT_REMOTE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -203,6 +207,33 @@ pub struct ExecutionRequest {
     /// Additive: absent on the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_class: Option<blut_types::admission::QueueClass>,
+    /// What the adapter asks right before anything of the attempt leaves
+    /// this machine (docs/EXPORT_BOUNDARY.md §4.2): the job's recorded
+    /// custody ([`RunCustody`](crate::custody::gate::RunCustody)), which a
+    /// wait for a peer or a queue can outlast. `None` when the attempt's
+    /// class is all there is (no launch recorded a custody: a test's, a
+    /// library caller's). Never on the wire.
+    #[serde(skip)]
+    pub leave_check: Option<Arc<dyn crate::custody::gate::LeaveCheck>>,
+}
+
+impl ExecutionRequest {
+    /// Whether the attempt may leave this machine now: its tenant and class
+    /// allow it, and its [`leave_check`](Self::leave_check), asked now
+    /// (the restriction epoch settled), does. Every adapter asks it right
+    /// before each send: an input upload, an offer to a peer, an enqueue.
+    pub fn may_leave_now(&self) -> bool {
+        let class = match self.data_class {
+            DataClassification::Public => blut_types::trust::DataClass::Public,
+            DataClassification::Internal => blut_types::trust::DataClass::Internal,
+            DataClassification::Restricted => blut_types::trust::DataClass::Restricted,
+        };
+        blut_types::trust::custody_allows_off_box(&self.tenant, class)
+            && self
+                .leave_check
+                .as_ref()
+                .is_none_or(|check| check.may_leave())
+    }
 }
 
 /// Stable failure category used by retry, telemetry, and cross-host decoding.
@@ -257,6 +288,34 @@ impl ExecutionFailure {
             "EXECUTION_UNAVAILABLE",
             message,
         )
+    }
+
+    /// The attempt was not sent because its job's custody no longer lets
+    /// it leave this machine ([`ExecutionRequest::may_leave_now`]): the
+    /// executor places the node again, here (docs/EXPORT_BOUNDARY.md §4.2).
+    /// Not retryable as it stands.
+    pub fn custody(message: impl Into<String>) -> Self {
+        let mut failure = Self::new(
+            ExecutionFailureKind::Unavailable,
+            EXECUTION_CUSTODY,
+            message,
+        );
+        failure.retryable = false;
+        failure
+    }
+
+    /// Whether this is a [`custody`](Self::custody) refusal.
+    pub fn is_custody(&self) -> bool {
+        self.code == EXECUTION_CUSTODY
+    }
+
+    /// A host that ran another host's node keeps its output: judged again
+    /// by this host's own stores right before it would leave, it is no
+    /// longer Open (docs/EXPORT_BOUNDARY.md §4.3). Not retryable.
+    pub fn withheld(message: impl Into<String>) -> Self {
+        let mut failure = Self::new(ExecutionFailureKind::Stage, "EXECUTION_WITHHELD", message);
+        failure.retryable = false;
+        failure
     }
 
     pub fn transport(message: impl Into<String>) -> Self {

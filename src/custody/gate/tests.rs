@@ -1375,3 +1375,164 @@ fn a_resume_is_judged_with_what_it_is_handed_beside_its_plan() {
         "{restricted:?}"
     );
 }
+
+/// LAUNCH-1, CACHE-1: what sends a job's bytes off this machine asked
+/// `is_open` alone, which reads the job's log and never the registry: a
+/// restriction that committed while a dispatch waited for a peer (or a
+/// sweep that never ran) left the job Open there. `check_before_leaving`
+/// settles the restriction epoch first: a job no longer Open is revoked,
+/// and nothing of it leaves.
+#[test]
+fn a_check_before_leaving_settles_a_restriction_the_log_never_saw() {
+    let td = tempfile::tempdir().unwrap();
+    let judge = RuleJudge::new();
+    let mut inputs = LaunchInputs::of_plan(&plan(vec![json!({ "lr": 1 })]));
+    inputs.push(
+        Origin::LaunchOptions,
+        json!({ "data": "/srv/site/rec.edf" }),
+    );
+    let (_, run) = launched(judge.clone(), td.path(), "leaving", inputs, None);
+    assert!(
+        run.check_before_leaving(),
+        "Open, and the epoch has not moved"
+    );
+
+    // A restriction with no epoch (no registry change) is not seen.
+    judge.restrict("/srv/site");
+    assert!(run.check_before_leaving());
+
+    // The registry moves. The log has no word of it, so `is_open` still
+    // says Open; the check before leaving judges the job again.
+    judge.bump_epoch();
+    assert!(run.is_open(), "the log alone has not seen the restriction");
+    assert!(!run.check_before_leaving());
+    assert!(!run.is_open(), "revoked");
+    let log = log(&run, td.path());
+    assert!(
+        log.iter()
+            .any(|entry| matches!(entry, LogEntry::Revoked { epoch: 2, .. })),
+        "{log:?}"
+    );
+
+    // An epoch that moved for another record leaves the job Open.
+    let judge = RuleJudge::new();
+    let mut inputs = LaunchInputs::of_plan(&plan(vec![json!({ "lr": 1 })]));
+    inputs.push(
+        Origin::LaunchOptions,
+        json!({ "data": "/srv/open/rec.edf" }),
+    );
+    let (_, run) = launched(judge.clone(), td.path(), "unrelated", inputs, None);
+    judge.restrict("/srv/site");
+    judge.bump_epoch();
+    assert!(run.check_before_leaving());
+    assert!(run.is_open());
+}
+
+/// LAUNCH-2, LAUNCH-3: a host judged another host's node (or a file its
+/// command line names) once, then sent its output back with no judgement
+/// again. A `HostJudged` judges again before each send when the epoch
+/// moved since, and once not Open stays so.
+#[test]
+fn a_host_judgement_is_judged_again_when_the_registry_moves() {
+    let td = tempfile::tempdir().unwrap();
+    let scope = JobScope {
+        job_id: "remote".into(),
+        job_dir: td.path().join("remote"),
+    };
+    let args = json!({ "data": "/srv/site/rec.edf" });
+
+    // A restriction that commits as the first judgement ends.
+    let judge = RuleJudge::new();
+    judge.restrict_while_judging("/srv/site");
+    let judged = HostJudged::remote_node(judge.clone(), "n", &args, &Tenant::default(), &scope);
+    assert_eq!(judged.verdict(), Verdict::Open, "the judge saw it open");
+    assert!(!judged.check_before_leaving(), "judged again: restricted");
+    assert!(matches!(judged.verdict(), Verdict::Restricted(_)));
+
+    // An epoch that does not move is not judged again.
+    let judge = RuleJudge::new();
+    let judged = HostJudged::remote_node(judge.clone(), "n", &args, &Tenant::default(), &scope);
+    let seen = judge.judged().len();
+    judge.restrict("/srv/site");
+    assert!(judged.check_before_leaving());
+    assert_eq!(judge.judged().len(), seen, "nothing judged again");
+    // It moves for another record: judged again, still Open.
+    judge.bump_epoch();
+    let unrelated = HostJudged::remote_node(
+        judge.clone(),
+        "n",
+        &json!({ "data": "/srv/open/rec.edf" }),
+        &Tenant::default(),
+        &scope,
+    );
+    judge.bump_epoch();
+    assert!(unrelated.check_before_leaving());
+    // And once restricted it stays so, whatever the epoch does next.
+    assert!(!judged.check_before_leaving());
+    judge.bump_epoch();
+    assert!(!judged.check_before_leaving());
+
+    // A launch option is judged as a read of what it names.
+    let judge = RuleJudge::new();
+    let open = HostJudged::launch_option(
+        judge.clone(),
+        &json!("/srv/open/in.txt"),
+        &Tenant::default(),
+        &scope,
+    );
+    assert_eq!(open.verdict(), Verdict::Open);
+    assert!(
+        judge
+            .judged()
+            .iter()
+            .any(|(origin, value)| *origin == Origin::LaunchOptions
+                && *value == json!("/srv/open/in.txt"))
+    );
+    judge.restrict("/srv/site");
+    let restricted = HostJudged::launch_option(
+        judge.clone(),
+        &json!("/srv/site/in.txt"),
+        &Tenant::default(),
+        &scope,
+    );
+    assert!(matches!(restricted.verdict(), Verdict::Restricted(_)));
+    assert!(!restricted.check_before_leaving());
+}
+
+/// CACHE-1: `connector_store` and every dispatch asked whether a stage may
+/// leave by the job's log alone, never the registry. Asked right before a
+/// send, a recorded custody is settled at the restriction epoch first.
+#[test]
+fn a_stage_asked_right_before_it_sends_sees_a_restriction_the_log_never_saw() {
+    let td = tempfile::tempdir().unwrap();
+    let judge = RuleJudge::new();
+    let run = |id: &str| {
+        let mut inputs = LaunchInputs::default();
+        inputs.push(
+            Origin::LaunchOptions,
+            json!({ "data": "/srv/site/rec.edf" }),
+        );
+        launched(judge.clone(), td.path(), id, inputs, None).1
+    };
+    let tenant = Tenant::default();
+    let custody = crate::framework::stage::LaunchCustody::recorded(run("asks"));
+    let mut ctx = crate::framework::stage::StageContext::for_test(
+        td.path().join("in-stage"),
+        td.path().join("in-stage").join("stage"),
+    );
+    ctx.custody = crate::framework::stage::LaunchCustody::recorded(run("in-stage"));
+    assert!(custody.allows_leaving_now(&tenant));
+    assert!(ctx.may_leave_box());
+
+    judge.restrict("/srv/site");
+    judge.bump_epoch();
+    assert!(custody.allows_off_box(&tenant), "the log alone says Open");
+    assert!(!custody.allows_leaving_now(&tenant));
+    assert!(!custody.allows_off_box(&tenant), "revoked");
+    // As `connector_store` asks before its put.
+    assert!(
+        ctx.custody.allows_off_box(&tenant),
+        "the log alone says Open"
+    );
+    assert!(!ctx.may_leave_box());
+}

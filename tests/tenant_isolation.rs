@@ -425,6 +425,7 @@ async fn restricted_tenant_is_refused_by_real_coordinator_submit() {
         data_class: DataClassification::Public,
         deadline: ExecutionDeadline::from_now(None, std::time::Duration::from_secs(1)),
         queue_class: None,
+        leave_check: None,
     };
     let refusal = match ExecutionAdapter::submit(&coordinator, request).await {
         Ok(_) => panic!("clinical work reached the real coordinator dispatch path"),
@@ -451,6 +452,7 @@ async fn restricted_tenant_is_refused_by_real_coordinator_submit() {
         data_class: DataClassification::Restricted,
         deadline: ExecutionDeadline::from_now(None, std::time::Duration::from_secs(1)),
         queue_class: None,
+        leave_check: None,
     };
     let refusal = match ExecutionAdapter::submit(&coordinator, restricted_request).await {
         Ok(_) => panic!("Restricted data reached the real coordinator dispatch path"),
