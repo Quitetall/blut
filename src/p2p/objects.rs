@@ -97,13 +97,17 @@ pub struct MeshObjects {
     grants: std::sync::Mutex<HashMap<PeerId, HashMap<ArtifactContentId, TimedGrant>>>,
     /// Grants held while a dispatch lasts ([`grant_while`](Self::grant_while)),
     /// each by its token.
-    held: std::sync::Mutex<HashMap<(PeerId, ArtifactContentId), Vec<(u64, HeldCheck)>>>,
+    held: std::sync::Mutex<HeldGrants>,
     next_token: std::sync::atomic::AtomicU64,
     sends: tokio::sync::Semaphore,
 }
 
 /// What a grant is served under: its check, when it has one.
 type HeldCheck = Option<std::sync::Arc<dyn LeaveCheck>>;
+
+/// The grants held while dispatches last: per peer and object, each
+/// holder's token and check.
+type HeldGrants = HashMap<(PeerId, ArtifactContentId), Vec<(u64, HeldCheck)>>;
 
 /// A grant that lasts until it expires.
 struct TimedGrant {
