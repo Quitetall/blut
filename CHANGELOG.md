@@ -705,26 +705,36 @@ release has had.
   fixed text. Where the stores refuse, a change is refused (503) before the
   CLI runs, as the view is (docs/GUI.md §8, docs/EXPORT_BOUNDARY.md §8,
   `crates/blut-web/src/host/cloud.rs`).
-- **The Computer page shows everything on a server only this machine
-  reaches, and the typed view anywhere else** (owner decision O18,
-  2026-12-26). On a loopback bind without `--allow-remote-gui` (`blut-web
-  open`, `--computer`, `--workspace` on loopback), `/api/host/presence`
-  serves the whole view and a change's answer, marked `"local": true`,
-  without asking the stores: why you count as present or away, a trigger's
-  why, who set the override and why, each profile's summary, a job's release
-  fallback in the engine's words, and every GPU job, one the export
-  boundary withholds included; the page shows them and says it shows
-  everything. Wherever remote clients are allowed (any other bind, the
-  flag, a TLS proxy) every answer is the typed export, as before. Each
-  server decides once at start-up from its bind and the flag
-  (`gui::remote_clients`), never from a request's headers, and holds the
-  decision as a capability (`gui::ThisMachineOnly`) that the local answer
-  (`stamp::LocalResponse`) takes; both are in blut-web's
-  `disallowed-methods`. `blut-web --computer --allow-remote-gui` now counts
-  as remote, and the controls alone served beside a GUI that other machines
-  may use are typed too. `host::Computer::standalone` takes the flag
+- **The Computer page shows its owner everything on a server only this
+  machine reaches, and the typed view to anyone else** (owner decision O18,
+  2026-12-26). Opened with its launch token on a loopback bind without
+  `--allow-remote-gui` (`blut-web open`, `--computer`, `--workspace` on
+  loopback), `/api/host/presence` serves the whole view and a change's
+  answer, marked `"local": true`, without asking the stores: why you count
+  as present or away, a trigger's why, who set the override and why, each
+  profile's summary, a job's release fallback in the engine's words, and
+  every GPU job, one the export boundary withholds included; the page shows
+  them and says it shows everything. Everyone else gets the typed export,
+  as before: every client of a server remote clients may reach (any other
+  bind, the flag), a store token on any server (whatever its id: the guard
+  marks the launch token itself, `gui::security::ByLaunchToken`, rather
+  than trust a token id a store can share), and a request with a proxy's
+  header (`Forwarded`, `X-Forwarded-For`, `-Host`, `-Proto`, `X-Real-IP`,
+  `Via`; headers only narrow). Each server decides its reach once at
+  start-up from its bind and the flag (`gui::remote_clients`) and holds it
+  as a capability (`gui::ThisMachineOnly`); the local answer
+  (`stamp::LocalResponse`) takes both capabilities, and it and
+  `ThisMachineOnly::of` are in blut-web's `disallowed-methods`. The controls
+  alone served beside a GUI that other machines may use are typed too
   (docs/GUI.md §8, docs/EXPORT_BOUNDARY.md §8, §11,
   `crates/blut-web/src/host/local.rs`).
+- **`--allow-remote-gui` without `--workspace` is refused with a reason.**
+  The Computer page alone (`--computer`) serves this machine only: its
+  guard takes loopback names only, which a proxy on this machine would get
+  round. `blut-web --computer --allow-remote-gui` stops before it
+  listens and says to serve other machines through the editor
+  (`--workspace --allow-remote-gui --tokens --public-origin`) instead;
+  `host::Computer::standalone` no longer takes the flag (docs/GUI.md §8).
 - **A GUI run's plan is parsed and judged on the allowlist in an editor
   `work` slot.** `POST /api/plan/run`, a dry run's answer and
   `GET /api/plan/runs/{launch}` parse the plan (`stamp::json_document`)

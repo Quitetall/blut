@@ -4,9 +4,10 @@
 //! §8): `GET /api/host/presence` and `POST /api/host/presence` are an export
 //! route, so what they serve is a cloud value, built here from the typed
 //! [`view`](super::view) the CLI's answer was read into, on the boundary.
-//! Every server that a client on another machine may reach serves these; a
-//! server only this machine reaches serves the local view instead (`local`,
-//! O18).
+//! Every server that a client on another machine may reach serves these, and
+//! so does every other server to anyone but its launch token (a store
+//! token, a request a proxy forwarded); the launch token on a server only
+//! this machine reaches gets the local view instead (`local`, O18).
 //!
 //! - A GPU job leaves only when the boundary admits its job: its id as an
 //!   [`Open`] job, its numbers drawn from its admitted row. A job it
