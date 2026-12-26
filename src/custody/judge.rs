@@ -720,6 +720,15 @@ impl<'a> Judge<'a> {
                     codes.push(ReasonCode::Unjudgeable);
                 }
             }
+            // A shell runs code or takes options from its environment
+            // before the script (`BASH_ENV`, `BASH_FUNC_name%%`,
+            // `SHELLOPTS`, zsh's `$HOME/.zshenv`): a script whose command
+            // starts with such a variable the launch set, at any depth (a
+            // `HOME` the outer node sets for a DAG file it runs), is not
+            // read as its shell reads it.
+            if self.stage.sets_shell_reads(&self.envs[leaf.env]) {
+                codes.push(ReasonCode::Unjudgeable);
+            }
             // A reading the environment filled may run a runner that
             // replaces the environment where the leaf names none (`$RUN
             // 'cat $X'`, `RUN` being `sudo sh -c`): the `$` the leaf holds
