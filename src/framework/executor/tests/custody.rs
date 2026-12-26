@@ -769,3 +769,135 @@ async fn a_node_placed_off_box_is_placed_again_when_its_job_tightens_before_it_s
     assert_eq!(submits.load(Ordering::SeqCst), 0, "the node was sent");
     assert_eq!(out.n, 1000, "the node ran here");
 }
+
+/// What [`RestrictsWhileItWaits`] saw: whether the request carried the
+/// job's custody, and whether it could leave once the restriction
+/// committed.
+#[cfg(feature = "p2p")]
+#[derive(Default)]
+struct Waited {
+    carried: std::sync::atomic::AtomicBool,
+    left: std::sync::atomic::AtomicBool,
+}
+
+/// An adapter that waits for a peer while a registry restriction of what
+/// the job reads commits (the epoch moves; the job's log has no word of
+/// it), then asks the request whether it may still leave, as the mesh and
+/// cloud adapters do right before each send. It sends nothing it may not.
+#[cfg(feature = "p2p")]
+struct RestrictsWhileItWaits {
+    judge: Arc<crate::custody::gate::testing::RuleJudge>,
+    sends: super::lifecycle::MockExecutionAdapter,
+    waited: Arc<Waited>,
+}
+
+#[cfg(feature = "p2p")]
+#[async_trait]
+impl crate::framework::execution::ExecutionAdapter for RestrictsWhileItWaits {
+    fn mode(&self) -> crate::framework::execution::ExecutionMode {
+        crate::framework::execution::ExecutionMode::P2p
+    }
+
+    async fn submit(
+        &self,
+        request: crate::framework::execution::ExecutionRequest,
+    ) -> Result<
+        Box<dyn crate::framework::execution::ExecutionHandle>,
+        crate::framework::execution::ExecutionFailure,
+    > {
+        self.waited
+            .carried
+            .store(request.leave_check.is_some(), Ordering::SeqCst);
+        self.judge.restrict("/srv/site");
+        self.judge.bump_epoch();
+        let left = request.may_leave_now();
+        self.waited.left.store(left, Ordering::SeqCst);
+        if !left {
+            return Err(crate::framework::execution::ExecutionFailure::custody(
+                "the job's custody no longer lets it leave",
+            ));
+        }
+        self.sends.submit(request).await
+    }
+}
+
+/// LAUNCH-1: under `--launcher p2p` a node placed on a peer while its job
+/// was Open waited for a busy peer for up to an hour, and nothing on that
+/// path asked the job's custody again: a restriction that committed
+/// meanwhile (a registry write the job's log never saw) was sent all the
+/// same. The request carries the job's custody, the adapter asks it right
+/// before it sends, it settles the restriction epoch (the job is revoked),
+/// and the node is placed again and runs here.
+#[cfg(feature = "p2p")]
+#[tokio::test]
+async fn a_node_whose_job_is_restricted_while_it_waits_for_a_peer_runs_here() {
+    use super::lifecycle::{CanonicalAdapterOutcome, MockExecutionAdapter};
+    use super::seeded::SeededDispatchable;
+    let td = tempfile::tempdir().unwrap();
+    let _stores = Stores::under(td.path());
+    let judge = crate::custody::gate::testing::RuleJudge::new();
+    let mut inputs = crate::custody::LaunchInputs::default();
+    inputs.push(
+        crate::custody::Origin::LaunchOptions,
+        serde_json::json!({ "data": "/srv/site/rec.edf" }),
+    );
+    let judged = crate::custody::gate::JudgedLaunch::judge_by(
+        judge.clone(),
+        "waited",
+        &td.path().join("waited"),
+        &crate::tenant::Tenant::default(),
+        inputs,
+        None,
+        &[],
+    );
+    judged
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap();
+    let run = judged.run_custody();
+    assert!(run.is_open());
+    let submits = Arc::new(AtomicU32::new(0));
+    let waited = Arc::new(Waited::default());
+    let ctx = ExecCtx::new(td.path().join("waited"))
+        .with_run_custody(run.clone())
+        .with_launch_target(crate::config::launcher::LaunchTarget::P2P)
+        .with_execution_adapter(
+            Arc::new(super::lifecycle::MockDispatchPolicy {
+                dispatchable: "seeded_dispatchable",
+            }),
+            Arc::new(RestrictsWhileItWaits {
+                judge: judge.clone(),
+                sends: MockExecutionAdapter {
+                    outcome: CanonicalAdapterOutcome::Succeeded(Counter { n: 42 }),
+                    submit_count: submits.clone(),
+                },
+                waited: waited.clone(),
+            }),
+        );
+    let plan = Plan::<(), LamuTrainerBackend>::new("custody_waited", serde_json::json!({}))
+        .start(SeededDispatchable, EmptyArgs)
+        .finish()
+        .into_compiled();
+    let result = tokio::time::timeout(crate::TEST_HANG_GUARD, execute_plan(plan, ctx))
+        .await
+        .expect("the run ends")
+        .unwrap();
+    let out: Counter = result.final_output.unwrap().into_typed().unwrap();
+    assert!(
+        waited.carried.load(Ordering::SeqCst),
+        "the request carried the job's custody"
+    );
+    assert!(
+        !waited.left.load(Ordering::SeqCst),
+        "it could not leave once restricted"
+    );
+    assert_eq!(submits.load(Ordering::SeqCst), 0, "nothing was sent");
+    assert!(!run.is_open(), "the job was revoked");
+    assert!(
+        crate::custody::record::read_log(&td.path().join("waited"))
+            .unwrap()
+            .iter()
+            .any(|entry| matches!(entry, crate::custody::LogEntry::Revoked { .. })),
+        "the revocation is in the job's log"
+    );
+    assert_eq!(out.n, 1000, "the node ran here");
+}

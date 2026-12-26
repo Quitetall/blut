@@ -61,6 +61,16 @@ mod support;
 /// Bound on anything a test waits for.
 const HANG_GUARD: Duration = Duration::from_secs(120);
 
+/// A dispatch whose input may always leave: these tests judge their inputs
+/// by nothing (the worker judges the work by its own stores).
+#[derive(Debug)]
+struct MayLeave;
+impl blut::custody::gate::LeaveCheck for MayLeave {
+    fn may_leave(&self) -> bool {
+        true
+    }
+}
+
 // ── one environment per test binary ────────────────────────────────────────
 
 /// Every test holds this for its whole run: the environment is the process's,
@@ -507,6 +517,7 @@ impl Submitter {
             data_class: DataClassification::Public,
             deadline: ExecutionDeadline::from_now(None, Duration::from_secs(90)),
             queue_class: None,
+            leave_check: None,
         }
     }
 
@@ -830,6 +841,7 @@ fn the_task_runner_fails_a_held_task_and_runs_an_admitted_one() {
                     serde_json::to_value(&args).unwrap(),
                     Duration::from_secs(60),
                     &out,
+                    Arc::new(MayLeave),
                 )
                 .await
             }

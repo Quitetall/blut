@@ -35,6 +35,13 @@ release has had.
   error. The run ledger's `outcome` gains `"preempted"`: binaries at or
   before 0.4.0-alpha.1 count such a line as malformed and refuse
   `mark-canonical` and `gc` while it is there (docs/EXPERIMENTS.md D5).
+- **`ExecutionRequest` gains `leave_check`, and `p2p::mesh_runner::dispatch_stage`
+  takes a `LeaveCheck`.** The request carries the job's custody, which an
+  adapter asks right before each send (`ExecutionRequest::may_leave_now`);
+  it is not serialized. Code that builds a request names it, usually
+  `leave_check: None` (a request with none is judged by its class alone).
+  A caller of `dispatch_stage` passes the check its input is sent under
+  (docs/EXPORT_BOUNDARY.md §4.2).
 - **`StageContext` gains `handoff` and `release`.** It is
   `#[non_exhaustive]`; code that builds one uses `StageContext::for_test`.
 - **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
@@ -753,6 +760,7 @@ release has had.
     the cursor kept; it catches up once the engine answers). A job whose
     custody is not open sends nothing off the box and asks nothing.
     Loopback sinks are unchanged.
+- **Every point where a job's bytes leave this machine asks its custody again right before it sends (LAUNCH-1..5, CACHE-1, CACHE-2).** Custody was asked once, at node start, and by `is_open`, which reads only the job's log: a `--launcher p2p` stage that waited for a busy peer (up to an hour), a cloud stage's upload, the remote cache write-through and `connector_store`'s put sent a job whose arguments a registry change had restricted meanwhile. `RunCustody::check_before_leaving` settles the restriction epoch (everything judged so far is judged again when it moved, and a job no longer Open is revoked) and is asked by placement (`NodeEnv::may_leave_box`), `StageContext::may_leave_box`, the remote cache's writes, and by the mesh, cloud and legacy p2p adapters right before each publish, upload, enqueue, grant and offer, through the job's custody the request now carries (`ExecutionRequest::leave_check`, `ExecutionRequest::may_leave_now`). An adapter that refuses answers `EXECUTION_CUSTODY`; the executor places the node again, so it runs here. A mesh dispatch grants its input only to the peer it offers it to, serves it only while the custody still lets it leave, and revokes the grant when that peer refuses or the dispatch ends (it lasted six hours, to every peer offered). A host that runs another host's work (a cloud worker, a mesh worker, the Task-frame `SharedCacheRunner`, which now judges each task by its own stores before it fetches anything, and an SSH host) holds its judgement (`custody::gate::HostJudged`) and asks it again before the output, or an SSH node's events, leave; one no longer Open is stopped and its output stays there (`EXECUTION_WITHHELD`). `p2p node --dispatch-stage` judges its `--input` file by this host's stores and sends nothing not Open, and `mesh_runner::dispatch_stage` takes the `LeaveCheck` its input is sent under. A speculative node publishes under the key its reads salted, not the key it was planned with (docs/EXPORT_BOUNDARY.md §4.2, §4.3, §10).
 - **The Computer page is served on the export boundary's allowlist.**
   `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
   export route, so every answer of theirs, each refusal included, is now a

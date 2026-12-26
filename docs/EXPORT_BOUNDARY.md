@@ -842,6 +842,33 @@ the launch is Restricted, so it is refused.
   (slurm, ray: a stage placed here submits itself to the cluster), a node of
   a job no longer Open is not run: it fails, as the last check before each
   attempt starts.
+- **Right before bytes leave.** The node-start gate runs once per attempt,
+  and a send can come long after it: a `--launcher p2p` stage waits for a
+  busy peer up to its deadline, and a cloud stage's upload follows a queue.
+  So every point where a job's bytes leave this machine asks the job's
+  custody again right before it sends
+  (`RunCustody::check_before_leaving`): the restriction epoch is read, and
+  when it moved everything judged so far is judged again, as the
+  node-start gate does. A job no longer Open is revoked (`Revoked{epoch}`)
+  and nothing is sent. `is_open` alone reads only the job's log, which has
+  no word of a registry change no sweep has reached. The points:
+  - placement off the box (`NodeEnv::may_leave_box`) and
+    `connector_store`'s put (`StageContext::may_leave_box`);
+  - the mesh adapter: before it publishes the input, at each turn of its
+    wait for a peer, and right before each grant and offer. The request
+    carries the job's custody (`ExecutionRequest::leave_check`); the input
+    is granted only to the peer it is offered to, served only while the
+    custody still lets it leave (asked again at each read), and revoked when
+    that peer refuses it or the dispatch ends;
+  - the cloud submitter, before the input upload and before the enqueue;
+    the legacy coordinator, after it waits for a peer's gate;
+  - the remote cache write-through and the optional replication of a
+    speculative node's output (§10).
+
+  An adapter that refuses to send for this answers a custody refusal
+  (`EXECUTION_CUSTODY`): the node is placed again, as a node whose job
+  tightened before it started is, and runs here (under a launcher that runs
+  the plan off the box it fails). A second refusal fails the node.
 - **A tightening the log cannot record.** The log is the only durable carrier
   of a tightening: every reader off the process (exports, sidecars, another
   job's cache lookup) sees the job Open without it. When a `Tightened`,
@@ -887,7 +914,18 @@ the launch is Restricted, so it is refused.
   the effective custody (the job's class at dispatch) and refuse anything
   that is not Open, and a `blut cloud worker` judges the job by its own
   stores the same way before it makes a stage directory: anything not Open
-  there fails, and nothing of it runs or is uploaded. Carrying the record
+  there fails, and nothing of it runs or is uploaded. The legacy Task-frame
+  mesh runner (`SharedCacheRunner`) judges each task the same way before it
+  fetches its input. Each of them holds that judgement
+  (`custody::gate::HostJudged`, which reads the restriction epoch before it
+  judges) and asks it again right before the output leaves: the cloud
+  worker before the upload, a mesh worker before it stores, grants and
+  announces the output (its grant is served only while the work is still
+  Open here, asked at each read), the Task-frame runner before it publishes,
+  and an SSH host as the node's events go back (at most a second apart) and
+  before its output does. When the epoch moved since, the work is judged
+  again; one no longer Open is stopped, and its output stays on the worker
+  (`EXECUTION_WITHHELD`, not retryable). Carrying the record
   digest to them needs a field on `ExecutionRequest` and `CloudJob`, so they
   write no `custody.remote.json` yet. A worker's stage directory is not a job directory: no export reads
   it, and it is removed when the stage ends.
@@ -1908,9 +1946,11 @@ never stale: they revalidate on every request (§6.2).
 ## 10. Dispatch and the stage cache
 
 Every way bytes leave by dispatch obeys the job's effective custody, by the
-one rule `custody_allows_off_box(tenant, custody)`:
+one rule `custody_allows_off_box(tenant, custody)`, settled at the
+restriction epoch right before the bytes are sent (§4.2):
 
-- p2p and cloud placement, and SSH hosts (`NodeEnv::may_leave_box`);
+- p2p and cloud placement, and SSH hosts (`NodeEnv::may_leave_box`), and
+  each send of a p2p or cloud adapter (`ExecutionRequest::may_leave_now`);
 - slurm, ray, k8s and cloud launchers, which are refused before minting
   (§4.1);
 - `node-exec`;
@@ -1924,7 +1964,12 @@ one rule `custody_allows_off_box(tenant, custody)`:
   prompt to a ComfyUI server on another machine only then, and otherwise
   only to a loopback address or `localhost` (connected to at its loopback
   addresses only), refusing any other with exit 77 before a connection
-  opens (EMIT-3). A program the user wrote is the user's (§14).
+  opens (EMIT-3). A program the user wrote is the user's (§14);
+- `p2p node --dispatch-stage`, which has no job: the `--input` file is
+  judged by this host's stores as a value the command line names (a read
+  of the file), and is sent only when Open, asked again before it is
+  published and before the task is sent. Its bytes are read again after the
+  judgement and must not have changed.
 
 `connector_fetch` URIs are reads, judged at launch (§3.3).
 
@@ -1935,7 +1980,10 @@ work:
   `custody-v2/open/` (after the tenant's `cache/<tenant>/`). Entries written
   before this prefix existed are never read. A job that tightens stops
   reading and writing it, and a cache with no custody record (a library
-  caller of `execute_plan`) never uses it. Each entry's invocation record
+  caller of `execute_plan`) never uses it. A write to it settles the job's
+  custody at the restriction epoch first (§4.2): a job a registry change
+  withheld writes its entry to the restricted partition and nothing
+  through. Each entry's invocation record
   names its writer, as an `open` entry's does, and a lookup takes it only
   on the same terms: an entry of another host is a miss, since only the
   writer's host can tell whether it is still Open. A hit copied into a local
@@ -1972,7 +2020,9 @@ work:
   already, and the files a node writes (its outputs, a log it appends to)
   would otherwise change the digest of its next run, which would never meet
   its own entry again. The digest is the one the gate found just before the
-  attempt that produced the entry started (§4.2).
+  attempt that produced the entry started (§4.2). A speculative node's
+  output is published (and rolled back) under the key its private run was
+  salted to, the key the node's own run would write.
 
 ## 11. Local views
 
@@ -2109,6 +2159,10 @@ These risks remain:
 - **Attested legacy jobs.** Their reads were never judged; the attestation is
   the owner's word.
 - **Peer hosts** cannot judge another host's registry.
+- **Sends under way.** Custody is asked right before each send (§4.2,
+  §4.3). A restriction that commits after that, while an upload runs or a
+  peer runs the stage it was sent, cannot recall what already left. A peer's
+  reads of a granted input stop at its next read.
 - **Launch refusals.** A caller of a remote launch (`POST /api/jobs`, the
   `POST /api/plan/run`) learns from the `LAUNCH_REFUSED` answer that a word it
   sent names withheld data: a free word may spell a withheld record's name,

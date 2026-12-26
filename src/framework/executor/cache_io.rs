@@ -329,5 +329,6 @@ pub(super) async fn serve_cache_hit(
         content_id: hit.content_id,
         logical,
         cache_hit: true,
+        key: task.key,
     })
 }
