@@ -32,6 +32,8 @@ use std::ffi::OsString;
 
 use serde_json::{Map, Value};
 
+use super::shell;
+
 /// The environment a launch's stages start with: the launching process's
 /// own (or, for a node another host runs, that host's), with the run-facts
 /// variables every process of the run is handed, which win.
@@ -177,6 +179,24 @@ impl StageEnv {
         }
         env
     }
+
+    /// Whether `env`, the environment a command node starts with
+    /// ([`Self::command`], [`Self::nested`]), holds a variable a shell reads
+    /// itself (`shell::assignable`: `BASH_ENV`, `BASH_FUNC_name%%`,
+    /// `SHELLOPTS`, `HOME`, …) that the launch gave it: any such name but a
+    /// base variable with the launching process's own value. A shell runs
+    /// code or takes options from these before its script (bash sources
+    /// `$BASH_ENV`, zsh `$HOME/.zshenv`), so a script read in such an
+    /// environment is not read as its shell reads it. A `HOME` reaches a
+    /// DAG file's nodes from the outer node that runs it, where it is
+    /// another base (docs/EXPORT_BOUNDARY.md §3.3).
+    pub(crate) fn sets_shell_reads(&self, env: &BTreeMap<String, String>) -> bool {
+        env.iter().any(|(name, value)| {
+            !shell::assignable(name)
+                && !(crate::commands::stage::BASE_ENV.contains(&name.as_str())
+                    && self.vars.get(name) == Some(value))
+        })
+    }
 }
 
 /// The environment `commands::stage` gives the command node `node` from a
@@ -321,5 +341,52 @@ mod tests {
         assert!(is_command(node.as_object().unwrap()));
         let node = env.command(node.as_object().unwrap());
         assert_eq!(node.keys().collect::<Vec<_>>(), ["BLUT_SEED"]);
+    }
+
+    /// Review round 3: a command's environment sets a variable a shell
+    /// reads itself when it holds one but a base variable with the
+    /// launching process's own value: the process's `HOME` is the host's,
+    /// a `HOME` an outer node set, `BASH_ENV`, `BASH_FUNC_name%%`,
+    /// `SHELLOPTS` and `BASHOPTS` are the launch's.
+    #[test]
+    fn a_shell_read_name_is_the_launchs_unless_it_is_the_processs_base() {
+        let env = StageEnv::new(
+            [
+                ("HOME".to_string(), "/home/u".to_string()),
+                ("PATH".to_string(), "/bin".to_string()),
+                ("BASH_ENV".to_string(), "/srv/f".to_string()),
+            ],
+            &[("BLUT_SEED".to_string(), "7".to_string())],
+        );
+        let of = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect()
+        };
+        let node = json!({"shell": "x"});
+        assert!(!env.sets_shell_reads(&env.command(node.as_object().unwrap())));
+        assert!(!env.sets_shell_reads(&of(&[("HOME", "/home/u"), ("PATH", "/srv/bin")])));
+        assert!(!env.sets_shell_reads(&of(&[("SEED", "1"), ("BLUT_SEED", "7")])));
+        for set in [
+            ("HOME", "/srv/pub"),
+            ("BASH_ENV", "/srv/f"),
+            ("BASH_FUNC_cat%%", "() { true; }"),
+            ("SHELLOPTS", "xtrace"),
+            ("BASHOPTS", "extdebug"),
+            ("ENV", "/srv/f"),
+            ("ZDOTDIR", "/srv"),
+            ("XDG_CONFIG_HOME", "/srv"),
+        ] {
+            assert!(env.sets_shell_reads(&of(&[set])), "{set:?}");
+        }
+        // A nested node's `HOME` is the outer node's.
+        let outer = env.command(
+            json!({"argv": ["blut"], "env": {"HOME": "/srv/pub"}})
+                .as_object()
+                .unwrap(),
+        );
+        let inner = env.nested(&outer, node.as_object().unwrap());
+        assert!(env.sets_shell_reads(&inner));
     }
 }

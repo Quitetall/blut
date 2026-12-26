@@ -304,6 +304,25 @@ nested readings included; past that it is outside the grammar.
 
 A command that runs a script may not set a variable the shell reads itself
 (those above) through its `env` or `env_pass` (`"env": {"BASH_ENV": …}`).
+A script is judged only when every such name in the environment its
+command starts with (§3.2) is a base variable that has the launching
+process's own value. These names run code or change the shell before the
+script:
+
+- bash sources `$BASH_ENV` and imports each `BASH_FUNC_name%%` as a
+  function, and so does `/bin/sh` where it is bash;
+- bash takes `SHELLOPTS` and `BASHOPTS` (`xtrace` runs `$PS4`'s
+  substitutions, `extdebug` a debugger file);
+- zsh reads `$HOME/.zshenv`, and fish reads
+  `$HOME/.config/fish/config.fish`.
+
+A DAG file that a command node hands to `blut run` takes its base
+variables from that node's environment. A `HOME` the outer node sets
+therefore makes every script in the file unjudgeable. A variable of the
+launching process that a command node is not handed never reaches it
+(§3.2), whatever its name, and a program that is not a shell may be handed
+one.
+
 Each quoted part of a word is read as a script of its own as well, since a
 program may hand it to a shell (`sh -c 'cd x'`), four levels deep at most.
 An `argv` that runs a shell is read whole as well, each entry one quoted

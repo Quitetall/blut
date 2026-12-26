@@ -9,7 +9,9 @@
 //! five findings of the security review of that round: `env` flags read
 //! exactly, a `$` anywhere in a script that replaces the environment,
 //! launchers, configs in the job's own directory, and the environment of
-//! a DAG file a command node runs.
+//! a DAG file a command node runs; and the shell startup variables
+//! (`BASH_ENV`, `BASH_FUNC_name%%`, `SHELLOPTS`, a `HOME` an outer node
+//! sets).
 
 use std::time::Duration;
 
@@ -690,5 +692,136 @@ sh = "cat $PUB/y.edf > out.txt"
         &w,
         &[json!({"argv": ["blut", "run", "pub.toml"], "env_pass": ["PUB"]})],
     );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review round 3: a shell runs code and takes options from its
+/// environment before the script. bash sources `$BASH_ENV` and imports each
+/// `BASH_FUNC_name%%` as a function (`/bin/sh` too, where it is bash), and
+/// it takes `SHELLOPTS` and `BASHOPTS` (`xtrace` runs `$PS4`'s
+/// substitutions, `extdebug` a debugger file); zsh reads `$HOME/.zshenv` and
+/// fish `$HOME/.config/fish/config.fish`. A command node's own `env` and
+/// `env_pass`, and a DAG file's `[defaults]`, could already not set one for
+/// a script, and a script could not assign one. A variable of the launching
+/// process never reaches a command node, which starts with only what it is
+/// handed (§3.2). But a DAG file a command node hands to `blut run` takes
+/// its base variables from that node's environment, so a `HOME` the outer
+/// node set reached the inner node's shell unjudged. Now a script is read
+/// only in an environment where every name a shell reads is a base variable
+/// that has the launching process's own value.
+#[test]
+fn a_shells_startup_variables_reach_no_script_unjudged() {
+    let mut w = world();
+    for (name, value) in [
+        ("HOME", "{T}/srv/pub"),
+        ("BASH_ENV", "{T}/srv/pub/y.edf"),
+        ("ENV", "{T}/srv/pub/y.edf"),
+        ("BASH_FUNC_cat%%", "() { true; }"),
+        ("SHELLOPTS", "xtrace"),
+        ("BASHOPTS", "extdebug"),
+    ] {
+        let value = w.fill(value);
+        w.env.insert(name.into(), value);
+    }
+    std::fs::create_dir(w.t.join("srv/pub/h")).expect("a directory");
+    write(
+        &w,
+        "r3pass.toml",
+        r#"version = 1
+
+[[node]]
+id = "a"
+env_pass = ["PUB"]
+sh = "cat $PUB/y.edf > out.txt"
+"#,
+    );
+    write(
+        &w,
+        "r3zsh.toml",
+        r#"version = 1
+
+[[node]]
+id = "a"
+sh = "zsh -c 'cat {T}/srv/pub/y.edf > out.txt'"
+"#,
+    );
+    write(
+        &w,
+        "r3fish.toml",
+        r#"version = 1
+
+[[node]]
+id = "a"
+run = ["fish", "-c", "cat {T}/srv/pub/y.edf > out.txt"]
+"#,
+    );
+    write(
+        &w,
+        "r3bashenv.toml",
+        r#"version = 1
+
+[defaults]
+env = { BASH_ENV = "{T}/srv/pub/y.edf" }
+env_pass = ["PUB"]
+
+[[node]]
+id = "a"
+sh = "cat $PUB/y.edf > out.txt"
+"#,
+    );
+    write(
+        &w,
+        "r3opts.toml",
+        r#"version = 1
+
+[defaults]
+env_pass = ["PUB", "BASHOPTS"]
+
+[[node]]
+id = "a"
+sh = "cat $PUB/y.edf > out.txt"
+"#,
+    );
+    let mut failures = opened(
+        &w,
+        &[
+            // A command node's own environment (refused before).
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB"],
+                   "env": {"BASH_FUNC_cat%%": "() { true; }"}}),
+            json!({"argv": ["sh", "-c", "cat $PUB/y.edf"],
+                   "env_pass": ["PUB", "BASH_FUNC_cat%%"]}),
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB"],
+                   "env": {"SHELLOPTS": "xtrace", "PS4": "+"}}),
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB", "BASHOPTS"]}),
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB", "ENV"]}),
+            // A DAG file's `[defaults]` (refused before).
+            json!({"argv": ["blut", "run", "r3bashenv.toml"], "env_pass": ["PUB"]}),
+            json!({"argv": ["blut", "run", "r3opts.toml"], "env_pass": ["PUB", "BASHOPTS"]}),
+            // Assigned in the script (refused before).
+            json!({"shell": "BASH_ENV={T}/srv/pub/y.edf sh -c 'cat {T}/srv/pub/y.edf'"}),
+            json!({"shell": "env 'BASH_FUNC_cat%%=() { true; }' sh -c 'cat {T}/srv/pub/y.edf'"}),
+            // A `HOME` an outer node sets for the DAG file it runs.
+            json!({"argv": ["blut", "run", "r3pass.toml"], "env_pass": ["PUB"],
+                   "env": {"HOME": "{T}/srv/pub/h"}}),
+            json!({"argv": ["blut", "run", "r3zsh.toml"], "env": {"HOME": "{T}/srv/pub/h"}}),
+            json!({"argv": ["blut", "run", "r3fish.toml"], "env": {"HOME": "{T}/srv/pub/h"}}),
+        ],
+    );
+    failures.extend(closed(
+        &w,
+        &[
+            // The launching process's own never reach a command node.
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB"]}),
+            json!({"argv": ["blut", "run", "r3pass.toml"], "env_pass": ["PUB"]}),
+            // A program that is not a shell may be handed them; the DAG
+            // file it runs is not.
+            json!({"argv": ["blut", "run", "r3pass.toml"], "env_pass": ["PUB", "BASHOPTS"],
+                   "env": {"BASH_ENV": "{T}/srv/pub/y.edf", "SEED": "1"}}),
+            // The base `HOME`, with the launching process's own value.
+            json!({"argv": ["blut", "run", "r3zsh.toml"]}),
+            json!({"argv": ["blut", "run", "r3fish.toml"]}),
+            json!({"argv": ["blut", "run", "r3zsh.toml"], "env": {"HOME": "{T}/srv/pub"}}),
+        ],
+    ));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
