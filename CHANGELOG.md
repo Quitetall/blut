@@ -655,6 +655,28 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **The launch judge holds to its spec where a review found it Open.**
+  (1) A `node` or `node_gpu` stage whose program is a Python function
+  (`call`, with no `run` list) runs with a command node's environment, but
+  the judge read its args in the launch's: `${X}` read the launch's value
+  where the program, not handed `X`, reads none (the clinical `icu` beside
+  an absent `izzcu`), and a variable the stage sets (`VIRTUAL_ENV`) read as
+  unset. Any object with a string `id` and `code` is now read as a node
+  stage's args. (2) A command node handed every variable of the launch was
+  given the stage environment's own id, so its leaves could read a
+  variable it is not handed (`${NOPE}` as empty) and a DAG file it runs was
+  read with the run facts the inner run sets anew; a command node is now
+  one whatever its environment holds. (3) The forms of a leaf composed in
+  one order, so text an expansion, the shell or a JSON escape produced was
+  never percent-decoded (`$P` holding `…/%69cu`, `%6'9'cu`, `\u002569cu`,
+  `%2569cu`); every reading now applies to every form until none adds one,
+  within the 16-form bound. (4) A carriage return that does not end a line
+  makes a leaf unjudgeable (a tab and a line break still separate words),
+  and `compgen` and `complete`, which run a command or a function they are
+  given, are not commands in a script. The spec now says the judge starts over for a
+  config's new directory at most three times, as it does, and a directory
+  that matches without case is found by a cased letter of any script, not
+  only an ASCII one (docs/EXPORT_BOUNDARY.md §3.2, §3.3).
 - **The Computer page is served on the export boundary's allowlist.**
   `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
   export route, so every answer of theirs, each refusal included, is now a

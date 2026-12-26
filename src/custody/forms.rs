@@ -3,7 +3,9 @@
 //! The forms of a leaf (docs/EXPORT_BOUNDARY.md §3.3): every reading a stage
 //! might give its text. Each form is judged, and every form must pass.
 //!
-//! In order, each applied to every form so far when it applies:
+//! Each reading below applies to every form, one another reading produced
+//! included, until no reading adds a form (text an expansion, the shell or
+//! a JSON escape produced is percent-decoded too, D3):
 //!
 //! 1. percent-decoded, when a form holds `%XX`;
 //! 2. JSON-unescaped, when it holds a JSON escape (`\"`, `\\`, `\/`, `\b`,
@@ -112,8 +114,11 @@ pub(super) fn forms(
             Ok(())
         }
     };
-    for step in Step::ALL {
-        for i in 0..forms.len() {
+    // Every form, those a reading adds included, is read by every reading
+    // until none adds one; `add` keeps each text once and holds the bound.
+    let mut i = 0;
+    while i < forms.len() {
+        for step in Step::ALL {
             let Form {
                 text: form,
                 from_env,
@@ -158,6 +163,7 @@ pub(super) fn forms(
                 add(&mut forms, Form { text, from_env })?;
             }
         }
+        i += 1;
     }
     Ok(forms)
 }

@@ -310,8 +310,10 @@ const ANYWHERE: [&str; 9] = [
 ];
 
 /// The builtins that bind a variable, run code or change the shell, which
-/// may not be a command: `fc` re-runs a command its history holds, edited.
-const NOT_COMMANDS: [&str; 24] = [
+/// may not be a command: `fc` re-runs a command its history holds, edited;
+/// `compgen -C`/`-F` runs a command or a function it is given, and
+/// `complete` registers one.
+const NOT_COMMANDS: [&str; 26] = [
     ".",
     "declare",
     "typeset",
@@ -336,6 +338,8 @@ const NOT_COMMANDS: [&str; 24] = [
     "hash",
     "fc",
     "history",
+    "compgen",
+    "complete",
 ];
 
 /// The flags of `set` a script may use, alone or together (`-euo`).

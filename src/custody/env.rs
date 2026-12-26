@@ -145,8 +145,8 @@ impl StageEnv {
         &self.not_utf8
     }
 
-    /// The environment the command node `node` (an object with a `shell`,
-    /// an `argv`, or a node stage's `run`: [`is_command`]) starts with: the
+    /// The environment the command node `node` (an object with a `shell`
+    /// or an `argv`, or a node stage's args: [`is_command`]) starts with: the
     /// base variables of the launching process, its `env_pass` names, its
     /// literal `env`, then the run-facts variables, as `commands::stage`
     /// builds it. Nothing else of the launching process reaches it, and
@@ -248,24 +248,28 @@ impl From<BTreeMap<String, String>> for StageEnv {
 }
 
 /// Whether `object` is a command node's: it holds a `shell` or an `argv`,
-/// or it is a `node` or `node_gpu` stage's args, whose `run` is an argv.
+/// or it is a `node` or `node_gpu` stage's args, which run a `run` argv or
+/// a `call` ([`is_node_args`]).
 pub(crate) fn is_command(object: &Map<String, Value>) -> bool {
     object.contains_key("shell") || object.contains_key("argv") || is_node_args(object)
 }
 
-/// Whether `object` is a `node` or `node_gpu` stage's args (`NodeArgs`):
-/// an `id`, a `code` snapshot and a `run` list. Its `run` is an argv, which
-/// the stage runs with a command node's environment.
+/// Whether `object` may be a `node` or `node_gpu` stage's args
+/// (`NodeArgs`): any object with a string `id` and a string `code`
+/// snapshot. Its program is a `run` list (an argv) or a Python function
+/// (`call`, handed its `args`, with no `run`), and the stage runs either
+/// with a command node's environment, so the judge reads every such
+/// object as a command node's, whichever it names (D1).
 pub(crate) fn is_node_args(object: &Map<String, Value>) -> bool {
-    object.get("run").is_some_and(Value::is_array)
-        && object.get("id").is_some_and(Value::is_string)
+    object.get("id").is_some_and(Value::is_string)
         && object.get("code").is_some_and(Value::is_string)
 }
 
 /// Whether the member `key` of `object` is a command's argv: an `argv`, or
-/// a node stage's `run` ([`is_node_args`]).
+/// a node stage's `run` list ([`is_node_args`]).
 pub(crate) fn is_argv(object: &Map<String, Value>, key: &str) -> bool {
-    key == "argv" || (key == "run" && is_node_args(object))
+    key == "argv"
+        || (key == "run" && is_node_args(object) && object.get("run").is_some_and(Value::is_array))
 }
 
 #[cfg(test)]

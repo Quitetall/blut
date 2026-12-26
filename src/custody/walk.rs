@@ -733,16 +733,7 @@ fn list(dir: &Path) -> Listing {
         }
     }
     let insensitive = names.iter().find_map(|name| {
-        let flipped: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_lowercase() {
-                    c.to_ascii_uppercase()
-                } else {
-                    c.to_ascii_lowercase()
-                }
-            })
-            .collect();
+        let flipped = flip_case(name);
         (flipped != *name).then(|| {
             !names.contains(&flipped) && std::fs::symlink_metadata(dir.join(&flipped)).is_ok()
         })
@@ -771,6 +762,29 @@ fn list(dir: &Path) -> Listing {
         folded,
         opaque,
     }
+}
+
+/// `name` with each letter that has a one-to-one case pair, in any script,
+/// in its other case (`Ärzte` → `äRZTE`): the name a directory that matches
+/// without case answers to, and one that matches by case does not (T9). A
+/// letter whose other case is more than one character (`ß`) is kept.
+pub(super) fn flip_case(name: &str) -> String {
+    fn single(mut chars: impl Iterator<Item = char>) -> Option<char> {
+        let c = chars.next()?;
+        chars.next().is_none().then_some(c)
+    }
+    name.chars()
+        .map(|c| {
+            let other = if c.is_lowercase() {
+                single(c.to_uppercase())
+            } else if c.is_uppercase() {
+                single(c.to_lowercase())
+            } else {
+                None
+            };
+            other.unwrap_or(c)
+        })
+        .collect()
 }
 
 /// What scanning a directory read for symlinks found.
