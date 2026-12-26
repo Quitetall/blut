@@ -968,6 +968,11 @@ impl RunCustody {
         &self.scope.job_id
     }
 
+    /// The job's directory.
+    pub(crate) fn job_dir(&self) -> &Path {
+        &self.scope.job_dir
+    }
+
     /// The job's tenant.
     pub fn tenant(&self) -> &Tenant {
         &self.tenant

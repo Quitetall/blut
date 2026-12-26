@@ -22,7 +22,69 @@ pub struct RayLauncher {
     pub extra: Vec<String>,
 }
 
+/// The runtime-environment fields whose entries name what Ray zips and
+/// uploads from the submitting host (a directory, a module, a jar).
+const RAY_UPLOAD_FIELDS: &[&str] = &["working_dir", "py_modules", "java_jars"];
+
+/// Check and parse a Ray runtime environment (`BLUT_RAY_RUNTIME_ENV`, given
+/// to `ray job submit --runtime-env-json`): a JSON object whose upload
+/// fields (`working_dir`, each `py_modules` and `java_jars` entry) are
+/// absolute paths or remote URIs (`scheme://…`). Ray resolves a relative
+/// one against the working directory of the `ray` process that submits the
+/// job, which the stage chose and the launch judge never saw, and uploads
+/// what it names to the cluster (docs/EXPORT_BOUNDARY.md §4.4). The parsed
+/// object is what the launch judge judges, every leaf of it (`Cluster`):
+/// an upload path is a read that must be Open, an `env_vars` value text
+/// that must be. `Err` for anything else; nothing is submitted.
+pub fn check_ray_runtime_env(text: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        TrainError::other(format!(
+            "BLUT_RAY_RUNTIME_ENV is not JSON ({e}); fix or unset it. Nothing was submitted"
+        ))
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(TrainError::other(
+            "BLUT_RAY_RUNTIME_ENV must be a JSON object (Ray's runtime_env). Nothing was \
+             submitted",
+        ));
+    };
+    for field in RAY_UPLOAD_FIELDS {
+        let entries: Vec<&serde_json::Value> = match object.get(*field) {
+            None | Some(serde_json::Value::Null) => continue,
+            Some(serde_json::Value::Array(entries)) => entries.iter().collect(),
+            Some(entry) => vec![entry],
+        };
+        for entry in entries {
+            let Some(text) = entry.as_str() else {
+                return Err(TrainError::other(format!(
+                    "BLUT_RAY_RUNTIME_ENV {field}: {entry} is not a path or a URI. Nothing \
+                     was submitted"
+                )));
+            };
+            let absolute = std::path::Path::new(text).is_absolute();
+            if !absolute && !text.contains("://") {
+                return Err(TrainError::other(format!(
+                    "BLUT_RAY_RUNTIME_ENV {field} {text:?} is relative: Ray would upload what \
+                     it names from whatever folder the stage submits from, which the launch \
+                     was not judged with. Give an absolute path or a URI. Nothing was \
+                     submitted"
+                )));
+            }
+        }
+    }
+    Ok(value)
+}
+
 impl RayLauncher {
+    /// [`check_ray_runtime_env`] of [`runtime_env`](Self::runtime_env), when
+    /// one is set.
+    pub(super) fn check_runtime_env(&self) -> Result<()> {
+        match &self.runtime_env {
+            Some(text) => check_ray_runtime_env(text).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
     /// `ray job submit` arguments, shared by the blocking [`Launcher::wrap`]
     /// path and [`RayLauncher::submit_async`] so the two cannot drift: the
     /// async path used to omit `--entrypoint-num-gpus`, so a job submitted
@@ -61,6 +123,7 @@ impl Launcher for RayLauncher {
         if inner.is_empty() {
             return Err(TrainError::other("ray launcher: empty inner command"));
         }
+        self.check_runtime_env()?;
         let args = self.job_submit_args(unit, inner, false);
         Ok(WrappedCommand {
             program: "ray".to_string(),
@@ -233,6 +296,7 @@ impl RayLauncher {
         if inner.is_empty() {
             return Err(TrainError::other("ray submit_async: empty inner command"));
         }
+        self.check_runtime_env()?;
         let args = self.job_submit_args(unit, inner, true);
         let output = Command::new("ray")
             .args(&args)

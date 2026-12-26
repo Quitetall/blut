@@ -97,8 +97,14 @@ fn numeric_launcher_env(target: LaunchTarget) -> &'static [&'static str] {
 /// Reject launcher env vars [`launcher_for`] would otherwise drop: a numeric
 /// setting that is not a positive integer (`BLUT_SLURM_NODES=two`,
 /// `BLUT_SLURM_GPUS=4x`) would silently fall back to the default allocation.
-/// Call it before any work starts.
+/// A Ray runtime environment that [`check_ray_runtime_env`] refuses is
+/// refused here too. Call it before any work starts.
 pub fn check_launcher_env(target: LaunchTarget) -> Result<()> {
+    if target == LaunchTarget::Ray
+        && let Some(text) = launcher_setting("BLUT_RAY_RUNTIME_ENV")
+    {
+        check_ray_runtime_env(&text)?;
+    }
     for key in numeric_launcher_env(target) {
         // Empty is unset, as in `launcher_for`.
         if let Ok(value) = std::env::var(key).map(|v| v.trim().to_string())
@@ -230,6 +236,45 @@ pub fn check_cloud_launch(surface: &str) -> Result<()> {
         )));
     }
     cloud_pickup_window().map(|_| ())
+}
+
+/// A launcher setting from the environment, as [`launcher_for`] reads it:
+/// an empty value is unset.
+fn launcher_setting(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// The text settings a launcher that runs the plan on a Slurm or Ray
+/// cluster hands the cluster from this process's environment, for the
+/// launch judge to judge with the launch (docs/EXPORT_BOUNDARY.md §3.1 and
+/// §4.4, origin `Cluster`): Slurm's partition, memory and time strings
+/// (`BLUT_SLURM_PARTITION`, `BLUT_SLURM_MEM`, `BLUT_SLURM_TIME`), and Ray's
+/// runtime environment (`BLUT_RAY_RUNTIME_ENV`, parsed and checked by
+/// [`check_ray_runtime_env`]: what it would upload is a read the launch
+/// judges). `None` when there are none, or for another target. A launch
+/// that is not Open is refused, as for any off-box launcher. `Err` for a
+/// runtime environment that cannot be judged.
+///
+/// Numbers are inert. Where the job goes (`RAY_ADDRESS`, the Slurm
+/// controller) is not sent as data and is not judged.
+pub fn cluster_launch_inputs(target: LaunchTarget) -> Result<Option<serde_json::Value>> {
+    match target {
+        LaunchTarget::Slurm => {
+            let texts: Vec<serde_json::Value> =
+                ["BLUT_SLURM_PARTITION", "BLUT_SLURM_MEM", "BLUT_SLURM_TIME"]
+                    .iter()
+                    .filter_map(|name| launcher_setting(name))
+                    .map(serde_json::Value::String)
+                    .collect();
+            Ok((!texts.is_empty()).then_some(serde_json::Value::Array(texts)))
+        }
+        LaunchTarget::Ray => launcher_setting("BLUT_RAY_RUNTIME_ENV")
+            .map(|text| check_ray_runtime_env(&text))
+            .transpose(),
+        LaunchTarget::Local | LaunchTarget::P2P | LaunchTarget::K8s | LaunchTarget::Cloud => {
+            Ok(None)
+        }
+    }
 }
 
 /// The configured [`Launcher`] for a target. Slurm/Ray read their cluster

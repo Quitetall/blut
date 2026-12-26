@@ -93,14 +93,52 @@ pub struct WrappedCommand {
 /// `std::process::Command` + spawn conveniences from it.
 pub trait Launcher {
     /// The launcher prefix + env wrapping `inner` (program + args), under the
-    /// named `unit`. The backend-agnostic core.
+    /// named `unit`. The backend-agnostic core. The same as
+    /// [`wrap_env`](Self::wrap_env) with no variables handed: a launcher
+    /// that runs the job elsewhere hands it none of the caller's.
     fn wrap(&self, unit: &str, inner: &[String]) -> Result<WrappedCommand>;
+
+    /// [`wrap`](Self::wrap) for a job the caller hands `env`: the variables
+    /// it sets for the job, which come back first in
+    /// [`WrappedCommand::env`] (the launcher's own follow and win), for the
+    /// caller to set on the launcher's process. A launcher that runs the job
+    /// on a cluster hands the job these and no other variable of the
+    /// caller's that it can withhold (docs/EXPORT_BOUNDARY.md §4.4): Slurm
+    /// exports `PATH`, `HOME` and these names only (`srun --export`), and
+    /// starts the job in the BLUT job's directory (`BLUT_JOB_DIR` among
+    /// them). Ray's client forwards no variable at all; a Ray job gets only
+    /// its runtime environment. Setting a variable on the launcher's process
+    /// without handing it here does not reach a cluster job.
+    fn wrap_env(
+        &self,
+        unit: &str,
+        inner: &[String],
+        env: &[(String, String)],
+    ) -> Result<WrappedCommand> {
+        let mut wrapped = self.wrap(unit, inner)?;
+        let own = std::mem::take(&mut wrapped.env);
+        wrapped.env = env.to_vec();
+        wrapped.env.extend(own);
+        Ok(wrapped)
+    }
 
     /// A `std::process::Command` from [`wrap`](Self::wrap), for callers that
     /// inspect/spawn directly. The async backends build a `tokio` command from
     /// `wrap` instead (so they can stream status + classify OOM per `kind`).
     fn build_command(&self, unit: &str, inner: &[String]) -> Result<Command> {
-        let w = self.wrap(unit, inner)?;
+        self.build_command_env(unit, inner, &[])
+    }
+
+    /// [`build_command`](Self::build_command) from
+    /// [`wrap_env`](Self::wrap_env): the variables `env` are set on the
+    /// command, and a cluster job is handed them.
+    fn build_command_env(
+        &self,
+        unit: &str,
+        inner: &[String],
+        env: &[(String, String)],
+    ) -> Result<Command> {
+        let w = self.wrap_env(unit, inner, env)?;
         let mut c = Command::new(&w.program);
         c.args(&w.args);
         for (k, v) in &w.env {

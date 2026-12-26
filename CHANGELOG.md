@@ -761,6 +761,43 @@ release has had.
     custody is not open sends nothing off the box and asks nothing.
     Loopback sinks are unchanged.
 - **Every point where a job's bytes leave this machine asks its custody again right before it sends (LAUNCH-1..5, CACHE-1, CACHE-2).** Custody was asked once, at node start, and by `is_open`, which reads only the job's log: a `--launcher p2p` stage that waited for a busy peer (up to an hour), a cloud stage's upload, the remote cache write-through and `connector_store`'s put sent a job whose arguments a registry change had restricted meanwhile. `RunCustody::check_before_leaving` settles the restriction epoch (everything judged so far is judged again when it moved, and a job no longer Open is revoked) and is asked by placement (`NodeEnv::may_leave_box`), `StageContext::may_leave_box`, the remote cache's writes, and by the mesh, cloud and legacy p2p adapters right before each publish, upload, enqueue, grant and offer, through the job's custody the request now carries (`ExecutionRequest::leave_check`, `ExecutionRequest::may_leave_now`). An adapter that refuses answers `EXECUTION_CUSTODY`; the executor places the node again, so it runs here. A mesh dispatch grants its input only to the peer it offers it to, serves it only while the custody still lets it leave, and revokes the grant when that peer refuses or the dispatch ends (it lasted six hours, to every peer offered). A host that runs another host's work (a cloud worker, a mesh worker, the Task-frame `SharedCacheRunner`, which now judges each task by its own stores before it fetches anything, and an SSH host) holds its judgement (`custody::gate::HostJudged`) and asks it again before the output, or an SSH node's events, leave; one no longer Open is stopped and its output stays there (`EXECUTION_WITHHELD`). `p2p node --dispatch-stage` judges its `--input` file by this host's stores and sends nothing not Open, and `mesh_runner::dispatch_stage` takes the `LeaveCheck` its input is sent under. A speculative node publishes under the key its reads salted, not the key it was planned with (docs/EXPORT_BOUNDARY.md §4.2, §4.3, §10).
+- **What a cluster launcher hands the cluster is judged or withheld**
+  (docs/EXPORT_BOUNDARY.md §4.4).
+  - Slurm: `srun` and `sbatch` forwarded the submitting process's whole
+    environment (`--export=ALL`) to the controller and every task. A job
+    is now handed `PATH`, `HOME` and the variables its caller hands the new
+    `Launcher::wrap_env` (`SlurmLauncher::submit_async_env`), named with
+    `--export=` on the command line; a job step of a multi-task batch job
+    the same, with its rendezvous. An `--export` in `extra`, and a name
+    `--export` cannot carry, are refused. **Breaking for Slurm users:** a
+    variable exported in your shell, or set on `srun` but not handed to
+    `wrap_env`, no longer reaches the job (docs/SLURM.md).
+  - Slurm: a job started, and logged, in the directory it was submitted
+    from, whose path went to the controller. It now starts in its BLUT
+    job's directory (`BLUT_JOB_DIR`), else `HOME` (`--chdir`); a batch
+    job's `slurm-<id>.out` is written there. `BLUT_SLURM_PARTITION`, `_MEM`
+    and `_TIME` are judged with the launch.
+  - Ray: `BLUT_RAY_RUNTIME_ENV` went to `ray job submit` unjudged. It must
+    be a JSON object whose `working_dir`, `py_modules` and `java_jars`
+    entries are absolute paths or URIs, or the launch is refused, and it is
+    judged with the launch (origin `Cluster`).
+  - K8s: a recipe file's name and stem went to the cluster in the manifest.
+    It is shipped as `plan.<ext>` in a plan named `plan-<job>`, and the
+    words of the settings the manifest carries (image, command, namespace,
+    store, store Secret) are judged with the launch; an `s3://` store needs
+    an owner-declared open URL prefix.
+  - K8s: a plan kept running after its job was tightened or revoked. The
+    plan is created only while the job is Open, and the follower deletes
+    it as soon as the job is not; the job ends `cancelled`. A plan whose
+    follower is gone is still deleted only by `blut cancel` (§14).
+- **A cache entry's writer is sealed by its host.** A writer (host name,
+  job id, custody record SHA-256) is in every entry a host writes to a
+  shared tier, so anyone who could write the tier could name one of its
+  Open jobs over content of their own. A record that names a writer is now
+  version 3, sealed by a keyed BLAKE3 under a key kept beside the jobs
+  directory (`<jobs>.cache-seal.key`); an entry is taken only under this
+  host's seal. Version 2 entries are misses and are replaced on insert
+  (docs/EXPORT_BOUNDARY.md §10).
 - **The Computer page is served on the export boundary's allowlist.**
   `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
   export route, so every answer of theirs, each refusal included, is now a

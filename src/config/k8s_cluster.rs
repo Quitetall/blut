@@ -225,6 +225,56 @@ impl ClusterSettings {
     }
 }
 
+impl ClusterSettings {
+    /// The text of these settings that the manifest carries, as the words
+    /// the launch judge judges with the launch (docs/EXPORT_BOUNDARY.md
+    /// §4.4, origin `Cluster`). The image, the command and a store path in
+    /// the pod are split at `/` (and the image at `@`): their segments name
+    /// a registry, a repository or a folder in the pod, nothing on this
+    /// machine, and each is judged as a word. An image digest
+    /// (`sha256:` and 64 lowercase hex digits) is the registry's address of
+    /// the image's bytes, chosen by no local text, and is left out. An
+    /// `s3://` store is judged whole, as the remote URL it is: it is Open
+    /// only under an owner-declared open URL prefix. The configured
+    /// namespace and the store Secret's name are words. The kubectl context
+    /// and binary select the cluster here and are not sent.
+    pub(crate) fn manifest_words(&self) -> Vec<Value> {
+        let split = |text: &str, at: &[char]| -> Vec<String> {
+            text.split(at)
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let image = match self.image.rsplit_once('@') {
+            Some((name, digest)) if is_image_digest(digest) => name,
+            _ => self.image.as_str(),
+        };
+        let mut words = split(image, &['/', '@']);
+        if let Some(command) = &self.command {
+            words.extend(split(command, &['/']));
+        }
+        match &self.store_url {
+            Some(url) if url.starts_with("s3://") => words.push(url.clone()),
+            Some(path) => words.extend(split(path, &['/'])),
+            None => {}
+        }
+        words.extend(self.namespace.iter().cloned());
+        words.extend(self.store_secret.iter().cloned());
+        words.into_iter().map(Value::String).collect()
+    }
+}
+
+/// Whether `digest` is an image digest: `sha256:` and 64 lowercase hex
+/// digits, nothing else.
+fn is_image_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// A plan name for a recipe run: `<recipe>-<job id>`, lowercased, at most 59
 /// characters, a valid DNS label. Unique per local job id.
 pub(crate) fn plan_name(recipe: &str, job_id: &str) -> String {
@@ -257,12 +307,36 @@ pub(crate) enum ClusterSource {
     /// A recipe compiled into the cookbook binary: `recipe run <name> --args`.
     Recipe { name: String, args: Value },
     /// A recipe file (`.json`, `.toml`, `.star`) shipped inline:
-    /// `recipe declare /blut/plan/<filename> --run [--args]`.
+    /// `recipe declare /blut/plan/<filename> --run [--args]`. The
+    /// `filename` is the one it is shipped under ([`inline_file_name`]),
+    /// never the local file's.
     File {
         filename: String,
         content: String,
         args: Option<String>,
     },
+}
+
+impl ClusterSource {
+    /// What names the plan in the cluster, before the job id
+    /// ([`plan_name`]): a named recipe's name, which the cookbook image
+    /// holds too; for a recipe file, `plan`. The name of a local file never
+    /// leaves (docs/EXPORT_BOUNDARY.md §4.4).
+    pub(crate) fn plan_label(&self) -> &str {
+        match self {
+            Self::Recipe { name, .. } => name,
+            Self::File { .. } => "plan",
+        }
+    }
+}
+
+/// The name a recipe file is shipped to the cluster under
+/// (`planSource.inline.filename`): `plan.<ext>`, the extension telling the
+/// pod how to read it. The local file's name is not judged, so it never
+/// leaves; [`check_inline_file`] checks it first.
+pub(crate) fn inline_file_name(filename: &str) -> String {
+    let ext = filename.rsplit_once('.').map_or("json", |(_, ext)| ext);
+    format!("plan.{ext}")
 }
 
 /// The `BlutPlan` manifest for `source`.
