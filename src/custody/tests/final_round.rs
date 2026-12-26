@@ -825,3 +825,69 @@ sh = "cat $PUB/y.edf > out.txt"
     ));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Debian's bash sources `~/.bashrc` when `SSH_CLIENT` or `SSH2_CLIENT` is
+/// set, even for a non-interactive `bash -c` (its `SSH_SOURCE_BASHRC`
+/// build): that is a startup read like `BASH_ENV`'s. A launch that hands a
+/// command node either one, in its `env`, its `env_pass`, a DAG file's
+/// `[defaults]` or a script's own assignment, leaves its shell's startup
+/// reads unjudgeable, so the launch is not Open. Without them the same
+/// script stays Open.
+#[test]
+fn an_ssh_variable_makes_the_shells_startup_reads_unjudgeable() {
+    let mut w = world();
+    w.env.insert("SSH_CLIENT".into(), "10.0.0.1 5022 22".into());
+    w.env
+        .insert("SSH2_CLIENT".into(), "10.0.0.1 5022 22".into());
+    write(
+        &w,
+        "sshdefaults.toml",
+        r#"version = 1
+
+[defaults]
+env = { SSH_CLIENT = "10.0.0.1 5022 22" }
+env_pass = ["PUB"]
+
+[[node]]
+id = "a"
+sh = "cat $PUB/y.edf > out.txt"
+"#,
+    );
+    write(
+        &w,
+        "sshplain.toml",
+        r#"version = 1
+
+[defaults]
+env_pass = ["PUB"]
+
+[[node]]
+id = "a"
+sh = "cat $PUB/y.edf > out.txt"
+"#,
+    );
+    let mut failures = opened(
+        &w,
+        &[
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB"],
+                   "env": {"SSH_CLIENT": "10.0.0.1 5022 22"}}),
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB"],
+                   "env": {"SSH2_CLIENT": "10.0.0.1 5022 22"}}),
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB", "SSH_CLIENT"]}),
+            json!({"argv": ["bash", "-c", "cat $PUB/y.edf"],
+                   "env_pass": ["PUB", "SSH2_CLIENT"]}),
+            json!({"argv": ["blut", "run", "sshdefaults.toml"], "env_pass": ["PUB"]}),
+            json!({"shell": "SSH_CLIENT=x bash -c 'cat {T}/srv/pub/y.edf'"}),
+            json!({"shell": "env SSH2_CLIENT=x bash -c 'cat {T}/srv/pub/y.edf'"}),
+        ],
+    );
+    failures.extend(closed(
+        &w,
+        &[
+            // The launching process's own never reach a command node.
+            json!({"shell": "cat $PUB/y.edf", "env_pass": ["PUB"]}),
+            json!({"argv": ["blut", "run", "sshplain.toml"], "env_pass": ["PUB"]}),
+        ],
+    ));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

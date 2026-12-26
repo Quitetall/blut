@@ -1277,7 +1277,7 @@ mod tests {
                     subject,
                     "suite",
                     Default::default(),
-                    ScoreProvenance::new(eval, Vec::new()),
+                    ScoreProvenance::new(eval, Vec::new()).with_restricted(false),
                 ),
             )))
         };

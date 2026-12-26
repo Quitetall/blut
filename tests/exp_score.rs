@@ -604,6 +604,55 @@ fn without_a_block_the_final_metrics_are_opaque() {
     assert!(card.provenance.eval_report_hashes.is_empty());
 }
 
+/// A scorecard computed from the job's final metric values, for an eval job
+/// without a scorecard block, carries the restricted mark when any status
+/// line it folds is marked restricted (docs/EXPORT_BOUNDARY.md §9): the last
+/// one, an earlier one, or one whose mark does not read. A job whose lines
+/// carry no mark gives a scorecard marked open; so does one computed from a
+/// block, whose values are its reports'.
+#[test]
+fn a_scorecard_from_marked_final_metrics_carries_the_mark() {
+    let sb = Sandbox::new();
+    eval_ledger(&sb);
+    let mark = |card: &blut_types::experiment::Scorecard| {
+        serde_json::to_value(card).unwrap()["provenance"]["restricted"].clone()
+    };
+    sb.copy_job(PLAIN_JOB, PLAIN_JOB);
+    let open = scorecard::from_eval_job(PLAIN_JOB).unwrap();
+    assert_eq!(mark(&open), json!(false), "unmarked lines");
+    sb.copy_job(BLOCK_JOB, BLOCK_JOB);
+    let block = scorecard::from_eval_job(BLOCK_JOB).unwrap();
+    assert_eq!(mark(&block), json!(false), "a block's values");
+
+    let marks: [(&str, usize, Value); 4] = [
+        ("20261201-120500-000000901", 2, json!("restricted")),
+        ("20261201-120500-000000902", 1, json!("restricted")),
+        ("20261201-120500-000000903", 2, json!(null)),
+        ("20261201-120500-000000904", 1, json!("Restricted")),
+    ];
+    for (as_id, line, class) in marks {
+        let dir = sb.copy_job(PLAIN_JOB, as_id);
+        let status = dir.join("status.jsonl");
+        let text = std::fs::read_to_string(&status).unwrap();
+        let lines: Vec<String> = text
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut v: Value = serde_json::from_str(l).unwrap();
+                if i == line {
+                    v["update"]["data_class"] = class.clone();
+                }
+                v.to_string()
+            })
+            .collect();
+        std::fs::write(&status, lines.join("\n") + "\n").unwrap();
+        let card = scorecard::from_eval_job(as_id).unwrap();
+        assert_eq!(card.metrics, open.metrics, "{as_id}");
+        assert_eq!(mark(&card), json!(true), "{as_id}: line {line} {class}");
+        assert_eq!(ids::scorecard_id(&card), ids::scorecard_id(&open));
+    }
+}
+
 // ── the experiment ──────────────────────────────────────────────────
 
 /// What `experiment.toml` declares beyond the ledger: five seeds, and eight

@@ -127,10 +127,14 @@ pub fn from_eval_job_at(
     let eval_code = eval_code(job_dir, job_id)?;
 
     let reports = reports(job_dir)?;
-    let (metrics, mut comparability, hashes) = if reports.is_empty() {
-        (final_metrics(job_dir, job_id)?, BTreeMap::new(), Vec::new())
+    // A block's values are its reports' (artifacts of the eval job, which
+    // an export judges by the job); final metric values are drawn from
+    // status lines and track records, each of which carries the mark (§9).
+    let ((metrics, mut comparability, hashes), restricted) = if reports.is_empty() {
+        let (metrics, restricted) = final_metrics(job_dir, job_id)?;
+        ((metrics, BTreeMap::new(), Vec::new()), restricted)
     } else {
-        merge(&reports, &marker.tenant, state_dir)?
+        (merge(&reports, &marker.tenant, state_dir)?, false)
     };
     if let Some(theirs) = comparability.get(EVAL_CODE_KEY)
         && *theirs != eval_code
@@ -147,7 +151,7 @@ pub fn from_eval_job_at(
         subject,
         suite_hash,
         metrics,
-        ScoreProvenance::new(job_id, hashes),
+        ScoreProvenance::new(job_id, hashes).with_restricted(restricted),
     )
     .with_comparability(comparability))
 }
@@ -578,9 +582,16 @@ fn rename_columns(bytes: &[u8], renamed: &BTreeMap<&str, &str>) -> anyhow::Resul
 }
 
 /// The final value of each metric the job's nodes reported: for an eval job
-/// without a scorecard block. Each is one opaque number.
-fn final_metrics(job_dir: &Path, job_id: &str) -> anyhow::Result<BTreeMap<String, MetricScore>> {
+/// without a scorecard block. Each is one opaque number. And whether any
+/// point folded was drawn from a line or track record marked restricted, or
+/// whose mark is not known (`MetricRow::restricted`, docs/EXPORT_BOUNDARY.md
+/// §9): then the scorecard is marked, and no export shows it.
+fn final_metrics(
+    job_dir: &Path,
+    job_id: &str,
+) -> anyhow::Result<(BTreeMap<String, MetricScore>, bool)> {
     let rows = crate::framework::lineage::fold_metrics_at(job_dir)?;
+    let restricted = rows.iter().any(|row| row.restricted);
     let mut finals: BTreeMap<String, (f64, i64)> = BTreeMap::new();
     for row in rows.into_iter().filter(|row| row.step == -1) {
         match finals.get(&row.metric) {
@@ -598,10 +609,11 @@ fn final_metrics(job_dir: &Path, job_id: &str) -> anyhow::Result<BTreeMap<String
     if finals.is_empty() {
         bail!("eval job {job_id} has no scorecard block and reported no metric");
     }
-    Ok(finals
+    let metrics = finals
         .into_iter()
         .map(|(name, (value, _))| (name, MetricScore::measured(value, 1, Aggregate::Opaque)))
-        .collect())
+        .collect();
+    Ok((metrics, restricted))
 }
 
 // ── recording ───────────────────────────────────────────────────────

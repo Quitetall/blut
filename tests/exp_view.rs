@@ -201,7 +201,7 @@ fn scorecard(subject: ScoredSubject, accuracy: f64, latency: f64, job: &str) -> 
         subject,
         suite(),
         metrics,
-        ScoreProvenance::new(job, vec![]),
+        ScoreProvenance::new(job, vec![]).with_restricted(false),
     )
 }
 

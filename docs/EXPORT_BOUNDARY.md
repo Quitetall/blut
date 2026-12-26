@@ -243,7 +243,8 @@ anything outside it is unjudgeable. It holds:
   `NAME=word` or `NAME`, for a `NAME` the shell does not read itself (`IFS`,
   `HOME`, `PWD`, `OLDPWD`, `CDPATH`, `ENV`, `SHELLOPTS`, `GLOBIGNORE`,
   `POSIXLY_CORRECT`, `PS4`, `PROMPT_COMMAND`, `FPATH`, `HISTFILE`,
-  zsh's `ZDOTDIR`, `NULLCMD` and `READNULLCMD`, `PSModulePath`, and every
+  zsh's `ZDOTDIR`, `NULLCMD` and `READNULLCMD`, `PSModulePath`,
+  `SSH_CLIENT` and `SSH2_CLIENT`, and every
   `BASH…`, `ZSH…`, `XDG_…`, `XONSH…`, `NU_…` and `POWERSHELL…`, which
   other shells read their startup files by);
 - the reserved words `!`, `time` (with `-p`, `--` or both after it, and
@@ -334,7 +335,10 @@ script:
 - bash takes `SHELLOPTS` and `BASHOPTS` (`xtrace` runs `$PS4`'s
   substitutions, `extdebug` a debugger file);
 - zsh reads `$HOME/.zshenv`, and fish reads
-  `$HOME/.config/fish/config.fish`.
+  `$HOME/.config/fish/config.fish`;
+- Debian's bash sources `~/.bashrc` when `SSH_CLIENT` or `SSH2_CLIENT` is
+  set, even for a non-interactive `bash -c` (its `SSH_SOURCE_BASHRC`
+  build).
 
 A DAG file that a command node hands to `blut run` takes its base
 variables from that node's environment. A `HOME` the outer node sets
@@ -1728,7 +1732,9 @@ whose types are in `blut_types::cloud::experiment`:
   arm. A model, recipe, trial or metric name that holds one is left out.
 - A scorecard is shown only when it names its producing job, and that job
   (any role, champion-eval included) and its checkpoint are admitted. A
-  scorecard with no producer is withheld.
+  scorecard with no producer is withheld, and so is one marked restricted:
+  drawn from a status line or track record marked restricted, or recorded
+  with no mark (§9).
 - A verdict is shown only when its champion and every scorecard it was
   computed from are admitted. A scorecard id the ledger holds no record of
   (a kind a newer writer added, a line cut short) is not admitted. Its label
@@ -1840,6 +1846,21 @@ the mark; nothing judged it, so it reads as restricted. Its readers:
   (`open_metric_series_node`, or the job's lines by their marks); a
   read-only index without the column gives them none. The local views read
   every row (§11).
+- A scorecard of an eval job's final metric values (a job without a
+  scorecard block, `exp::scorecard`) carries the mark in its record
+  (`provenance.restricted`, always written; a record without the field
+  reads as restricted): set when any point it folds is marked, or its mark
+  is not known (`MetricRow::restricted`). A scorecard from a block is
+  drawn from the eval job's reports, which carry no line, and is marked
+  open; the job is judged as any other. The mark is not part of the
+  scorecard's id. No export shows a marked scorecard (§8), nor a verdict
+  computed from it, and the notify relay sends no notice of it and backs
+  no verdict or champion move with it. The local views show it (§11). A
+  scorecard recorded before the mark reads as marked, and D13 keeps the
+  first record of a measurement, so it stays out of every export.
+- The run ledger's `RunEnded.metrics` (a run's final values, drawn from
+  the same rows with no mark) is read by no export: only the local `exp
+  ledger` views read it.
 - blut-metrics reads status lines by the same rule, the mark on a forwarded
   update included.
 

@@ -381,6 +381,8 @@ mod tests {
             ("ENV", "/srv/f"),
             ("ZDOTDIR", "/srv"),
             ("XDG_CONFIG_HOME", "/srv"),
+            ("SSH_CLIENT", "10.0.0.1 5022 22"),
+            ("SSH2_CLIENT", "10.0.0.1 5022 22"),
         ] {
             assert!(env.sets_shell_reads(&of(&[set])), "{set:?}");
         }

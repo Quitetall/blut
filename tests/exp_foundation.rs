@@ -182,7 +182,7 @@ fn scorecard_json() -> Value {
             "perplexity": {"value": 1.5, "status": "measured", "n": 4, "aggregate": "opaque"},
             "loss": {"status": {"non_finite": {"token": "nan"}}, "n": 4, "aggregate": "opaque"},
         },
-        "provenance": {"eval_job_id": "20261210-121000-1", "eval_report_hashes": ["r1"]},
+        "provenance": {"eval_job_id": "20261210-121000-1", "eval_report_hashes": ["r1"], "restricted": false},
     })
 }
 

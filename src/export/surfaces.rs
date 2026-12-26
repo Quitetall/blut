@@ -88,6 +88,12 @@ const LOCAL: Class = Local("a local view of this box, for its owner");
 const WRITE: Class = Local("a local write or control verb; prints only what it was given");
 const DISPATCH: Class =
     Custody("dispatch: bytes leave by the job's effective custody (EGRESS), not by a view");
+/// `p2p node --dispatch-stage` has no job: it judges its `--input` file.
+const P2P_NODE: Class = Custody(
+    "dispatch: `--dispatch-stage` has no job; it judges its --input file by this host's stores, \
+     sends it only when Open, and asks again before the publish and before the task is sent \
+     (§4.2)",
+);
 const ENGINE: Class = NoTenantData("engine, host or cookbook state; no tenant data");
 const EXPORT_NAMES: Class = Local(
     "which of the names it was given an export may show, for the box owner and the track \
@@ -264,7 +270,7 @@ pub const CLI_COMMANDS: &[(&str, Class)] = &[
     ("p2p keys rotate", WRITE),
     ("p2p serve", DISPATCH),
     ("p2p connect", DISPATCH),
-    ("p2p node", DISPATCH),
+    ("p2p node", P2P_NODE),
     ("p2p peers list", ENGINE),
     ("p2p peers trust", WRITE),
     ("p2p peers remove", WRITE),
