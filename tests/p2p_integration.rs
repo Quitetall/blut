@@ -476,8 +476,21 @@ mod e2e {
         server.shutdown();
     }
 
-    #[tokio::test]
-    async fn coordinator_adapter_restores_portable_output() {
+    /// A leave check a test sets.
+    #[derive(Debug)]
+    struct Leaves(bool);
+    impl blut::custody::gate::LeaveCheck for Leaves {
+        fn may_leave(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// Drive one `upper` request through a loopback coordinator and peer.
+    /// Returns the result and the coordinator's output root.
+    async fn drive_upper(
+        execution_id: &str,
+        leave_check: Option<Arc<dyn blut::custody::gate::LeaveCheck>>,
+    ) -> (ExecutionResult, tempfile::TempDir) {
         let coord_kp = Arc::new(KeyPair::generate());
         let peer_kp = Arc::new(KeyPair::generate());
         let policy: Arc<dyn DispatchPolicy> = Arc::new(AllowUpper);
@@ -548,7 +561,7 @@ mod e2e {
         .unwrap();
         let request = ExecutionRequest {
             protocol_version: EXECUTION_PROTOCOL_VERSION,
-            execution_id: "adapter-roundtrip-1".into(),
+            execution_id: execution_id.into(),
             tenant: blut::tenant::Tenant::default(),
             stage_name: "upper".into(),
             stage_schema: 1,
@@ -567,7 +580,7 @@ mod e2e {
             data_class: DataClassification::Public,
             deadline: ExecutionDeadline::from_now(None, Duration::from_secs(5)),
             queue_class: None,
-            leave_check: None,
+            leave_check,
         };
         let output_root = tempfile::tempdir().unwrap();
         let result = tokio::time::timeout(
@@ -583,6 +596,15 @@ mod e2e {
         )
         .await
         .expect("canonical driver must respect P2P deadline");
+        coordinator.shutdown();
+        peer_stop.cancel();
+        peer.abort();
+        (result, output_root)
+    }
+
+    #[tokio::test]
+    async fn coordinator_adapter_restores_portable_output() {
+        let (result, output_root) = drive_upper("adapter-roundtrip-1", None).await;
         let artifact = match result {
             ExecutionResult::Succeeded { artifact, .. } => artifact,
             ExecutionResult::Failed(failure) => {
@@ -597,10 +619,29 @@ mod e2e {
             "ADAPTER ROUNDTRIP"
         );
         assert!(output.path.starts_with(output_root.path()));
+    }
 
-        coordinator.shutdown();
-        peer_stop.cancel();
-        peer.abort();
+    /// LAUNCH-1: the legacy coordinator sent a task on its placement alone,
+    /// however long it waited for the peer's gate. It asks the job's custody
+    /// right before the task goes; a job no longer Open sends nothing, and
+    /// the attempt fails as a custody refusal, which the executor places
+    /// again.
+    #[tokio::test]
+    async fn coordinator_adapter_sends_nothing_once_its_custody_says_no() {
+        let (result, _output_root) =
+            drive_upper("adapter-custody-1", Some(Arc::new(Leaves(false)))).await;
+        match result {
+            ExecutionResult::Failed(failure) => assert!(failure.is_custody(), "{failure}"),
+            ExecutionResult::Succeeded { .. } => panic!("a job its custody refused was sent"),
+            ExecutionResult::Cancelled => panic!("expected a custody refusal, got cancellation"),
+            ExecutionResult::TimedOut { .. } => panic!("expected a custody refusal, timed out"),
+        }
+        let (result, _output_root) =
+            drive_upper("adapter-custody-2", Some(Arc::new(Leaves(true)))).await;
+        assert!(
+            matches!(result, ExecutionResult::Succeeded { .. }),
+            "a job its custody lets leave is sent"
+        );
     }
 }
 
