@@ -1502,18 +1502,25 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `/api/jobs/{id}/status`, `/events` (SSE) | An admitted job. Lines go out as `ExportLine` (§9). SSE admits the job again for each batch |
 | Web `POST /api/jobs/{id}/cancel` | An admitted job. Fixed text |
 | Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority: the answer waits for its verdict (its `custody:` line or its exit, at most 45 s, past the judge's 30 s deadline). A refusal is 403 with fixed text; a CLI that has not said is 202 `judging`, never `started`. No CLI output is relayed |
-| Web `/api/queue` (JSON and text) | Admitted jobs, with typed holds and ranks among shown nodes. Pools show their name and `used` over shown jobs only, never their capacity (R2.7). The text frame is drawn from the cloud type |
+| Web `/api/queue` (JSON and text) | Admitted jobs, with typed holds and ranks among shown nodes. `all=true` adds the last 20 finished jobs among the admitted ones: a withheld job takes no place in that window, so neither which admitted jobs it holds nor how many it holds counts one (`queue::snapshot_admitted`, EMIT-2). Pools show their name and `used` over shown jobs only, never their capacity (R2.7). The text frame is drawn from the cloud type |
 | Web `/api/cost` | Rows of admitted jobs in open tenants. A row whose run id is not a job id is dropped. Totals and the forecast are `Agg` |
 | Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. A PlanSpec with a key twice in one object has no one reading, and is refused (403) before anything is copied or started. 403 or 422 with fixed text; the answer waits for the CLI's verdict as `POST /api/jobs` does, and a dry run the CLI refuses (exit 77) is 403 too |
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
 | Web `/api/host/presence` (`GET`, and a change's `POST`) | The Computer page (docs/GUI.md §8): `blut host presence show --json`, typed. A GPU job leaves only admitted, as an `Open` job with numbers drawn from its admitted row; a withheld one is left out, uncounted, and the CLI's host-wide count of frozen nodes never leaves. The host's own numbers (presence times, the override's, drain and grace limits, caps, a change's answer) are drawn from a row admitted for the `default` tenant the page's changes act in. States, release modes and sources are `Word`s; profile, trigger, class, node and cap names leave only as `Name<Ident>`, else not at all; free text (a `why`, the override's `by` and `reason`, a profile's summary) never, and a job's release fallback only as fixed text. Where the stores refuse, both are refused (503) before the CLI's answer is used or a change runs |
-| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged. A JSON document anywhere in them with a key twice in one object has no one reading (the judge's parser keeps the last value, the answer's bytes hold the first too), so it refuses the answer (403). The SHA-256 the route computed of a file it answers with (a `FileVersion`'s `sha256`) is not a leaf, since no store knows a workspace file's digest (D9); it is asked of the stores alone, and refuses the answer when they withhold it for anything but being unknown (a clinical file's bytes copied into the workspace) |
+| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local without `--allow-remote-gui`, which only a loopback bind allows. With it, on any bind, each answer is judged: behind a TLS proxy on this machine the bind is loopback and every remote client arrives as a loopback peer, so the flag decides, not the bind (EMIT-1). Each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged. A JSON document anywhere in them with a key twice in one object has no one reading (the judge's parser keeps the last value, the answer's bytes hold the first too), so it refuses the answer (403). The SHA-256 the route computed of a file it answers with (a `FileVersion`'s `sha256`) is not a leaf, since no store knows a workspace file's digest (D9); it is asked of the stores alone, and refuses the answer when they withhold it for anything but being unknown (a clinical file's bytes copied into the workspace) |
 | notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate marks the breach `admitted` (§5.4), then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
 | notify: experiment ledger | The experiment's tenant is open. The event kind, and a trial's job only as a `SidecarJob`; a line naming a job that is not admitted is held. No name leaves: an arm, experiment or model is a name the user chose, and the sidecar cannot ask the registry whether it spells a withheld record (G1). A trial queued, approved or refused names no job while its trial's jobs may be withheld, so it is held: beside the trials started it would count those that ran on withheld data (G3). A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. What a verdict rests on is read from the whole ledger, and only from lines that are a kind this build knows at `blut.exp-ledger/v1`: any other line (a newer shape or schema, a later kind, a torn line) holds every verdict of the experiment it names, or of every experiment when it names none; a seed whose outcome says a job ran (anything but not admitted or refused) needs a recorded job of its trial; the verdict itself must be in the ledger read. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
 | track (MLflow) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
 | metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
+
+The GUI's session (`GET /api/gui/session`, `NoTenantData`) reads no store.
+A GUI that clients on other machines may use (`--allow-remote-gui`, on any
+bind) answers it with the principal's token id and role only: the
+workspace's absolute path is this host's, and the principal's tenant would
+leave without the boundary admitting it (EMIT-4). A local GUI names both,
+for the operator at this machine.
 
 The webhook ingress (`POST /events/{trigger}`, `NoTenantData`) answers a
 request it has not verified against its trigger's own key with one answer,
@@ -1579,6 +1586,11 @@ count of processes or queued work, one process's GPU memory, a cgroup's
 pressure and a command's output state nothing, and neither number leaves.
 A hold another host took (a `host` hold, relabelled, or a p2p worker's,
 which keeps its kind) shows neither, whatever it states.
+A pool hold shows its kind alone, never the pool it waits for: beside that
+pool's `used`, which counts the jobs shown, a shown node held for a pool
+none of them uses would say that withheld jobs hold its slots (EMIT-5).
+That a shown node waits at all, while the shown jobs use little, still
+says something holds the host: a resource side channel (§14).
 A dependency hold names its job only as an `Open<Job>`; otherwise it reads
 "waits for an earlier job". A project appears only as the job's own, and
 only for an admitted job.
@@ -1723,7 +1735,17 @@ one rule `custody_allows_off_box(tenant, custody)`:
 - slurm, ray, k8s and cloud launchers, which are refused before minting
   (§4.1);
 - `node-exec`;
-- `connector_store`'s `put` (`StageContext::may_leave_box`).
+- `connector_store`'s `put` (`StageContext::may_leave_box`);
+- a program a node runs, through `BLUT_MAY_LEAVE_BOX`, which the engine
+  sets on every command and cookbook node after the node's own `env` and
+  `env_pass` (`commands::stage::ENV_MAY_LEAVE_BOX`): `1` when
+  `StageContext::may_leave_box` holds as the node starts, else `0`. A program
+  BLUT ships that sends a job's data off the box sends only when it is
+  exactly `1`: `blut-web comfy run`, the `comfy.prompt` node, sends its
+  prompt to a ComfyUI server on another machine only then, and otherwise
+  only to a loopback address or `localhost` (connected to at its loopback
+  addresses only), refusing any other with exit 77 before a connection
+  opens (EMIT-3). A program the user wrote is the user's (§14).
 
 `connector_fetch` URIs are reads, judged at launch (§3.3).
 

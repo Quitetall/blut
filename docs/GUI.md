@@ -197,6 +197,13 @@ their own rules unchanged.
    `--allow-remote-gui` is given with a bind that is not loopback. These
    start-up rules are checked against the requested address before anything
    listens, so a refused bind is never bound, and again against the bound one.
+   With `--allow-remote-gui`, on any bind, the GUI counts as reached from
+   other machines: behind a proxy on the same machine the bind is loopback,
+   and every remote client arrives as a loopback peer. So the flag, not the
+   bind, decides that every answer of a workspace route is judged before it
+   leaves (docs/EXPORT_BOUNDARY.md §8, O9), and that `GET /api/gui/session`
+   answers only the principal and its role, without the workspace's path or
+   the principal's tenant.
 8. **The programs it starts are fixed at start-up, outside the workspace.**
    `--cli` is resolved once, before anything listens
    (`blut_web::program::resolve`): a path with a separator from the
@@ -656,6 +663,19 @@ refused (503).
 **Delegate** (`blut-web comfy run`) is the program behind the node. It runs
 under BLUT's containment like any command and needs no GPU of its own; the GPU
 is ComfyUI's.
+
+Inside a job the prompt is that job's data, so it goes to a server on
+another machine only when the job's custody lets data leave this one
+(docs/EXPORT_BOUNDARY.md §10). The engine sets `BLUT_MAY_LEAVE_BOX` on every
+command and cookbook node it starts, after the node's own environment: `1`
+when the job's tenant and effective custody allow bytes off the box as the
+node starts, else `0`. Unless it is exactly `1`, `comfy run` takes only a
+server on this machine: a loopback address (`127.0.0.0/8`, `::1`), or
+`localhost`, which it connects to only at the loopback addresses it resolves
+to. Any other server is refused with exit 77 (not Open) before a connection
+opens. From a shell the variable is unset, so the operator's own ComfyUI on
+this machine works as before, and one on another machine needs
+`BLUT_MAY_LEAVE_BOX=1` set by hand.
 1. `POST /prompt {prompt, client_id}`. A 400 prints ComfyUI's `node_errors`
    and exits 2 (a refusal).
 2. Poll `GET /history/{prompt_id}` until `status.completed` is true, or until
@@ -719,7 +739,7 @@ HTTP/1.1 over hyper, which axum already depends on (§7, Q6). The web routes
 never call ComfyUI, so the page opens no server-side request to an address a
 client chose.
 `blut-web comfy object-info --server URL` saves the node definitions a UI-format
-import may need. It prints them as it reads them, never parsed into a value
+import may need. It sends no job's data, and asks a server on any machine. It prints them as it reads them, never parsed into a value
 and never built as one string, after measuring them by writing nowhere:
 pretty-printing multiplies an answer nested deep by its depth, so past
 256 MiB of printed text it prints nothing and exits 1. What a server says is

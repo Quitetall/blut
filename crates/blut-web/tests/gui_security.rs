@@ -1014,15 +1014,34 @@ fn clinical_stores() -> &'static Path {
     })
 }
 
-/// The workspace routes (class `Workspace`, O9) with the server bound for
-/// other machines (`--allow-remote-gui`): `bind` decides.
-fn workspace_app(workspace: &Path, audit: &Path, bind: &str) -> axum::Router {
+/// How a GUI of the workspace tests is deployed.
+#[derive(Clone, Copy, Debug)]
+enum Deploy {
+    /// A loopback bind without `--allow-remote-gui`: every client is on
+    /// this machine.
+    Local,
+    /// `--allow-remote-gui` on a wildcard bind: a client on another machine
+    /// connects from its own address.
+    Exposed,
+    /// `--allow-remote-gui` on a loopback bind behind a TLS proxy on this
+    /// machine (docs/GUI.md §2, item 7): a client on another machine
+    /// reaches the server as the proxy, a loopback peer (EMIT-1).
+    Proxied,
+}
+
+/// The workspace routes (class `Workspace`, O9) of a GUI deployed as
+/// `deploy`, with a token store whose `store-secret` acts as an operator.
+fn workspace_app(workspace: &Path, audit: &Path, deploy: Deploy) -> axum::Router {
     let store = blut::rbac::TokenStore::parse(&format!(
         "[[token]]\nid=\"op\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n",
         blut::rbac::hash_token("store-secret")
     ))
     .unwrap();
-    let remote = !bind.starts_with("127.");
+    let (bind, remote, peer) = match deploy {
+        Deploy::Local => (HOST, false, [127, 0, 0, 1]),
+        Deploy::Exposed => ("0.0.0.0:7838", true, [192, 168, 1, 9]),
+        Deploy::Proxied => (HOST, true, [127, 0, 0, 1]),
+    };
     let state = blut_web::AppState {
         tokens: Some(std::sync::Arc::new(store)),
         lineage_path: None,
@@ -1042,11 +1061,6 @@ fn workspace_app(workspace: &Path, audit: &Path, bind: &str) -> axum::Router {
         LaunchToken::from_hex(HEX).unwrap(),
     )
     .unwrap();
-    let peer = if remote {
-        [192, 168, 1, 9]
-    } else {
-        [127, 0, 0, 1]
-    };
     blut_web::build_app(state, Some(gui)).layer(axum::extract::connect_info::MockConnectInfo(
         std::net::SocketAddr::from((peer, 50000)),
     ))
@@ -1072,7 +1086,7 @@ async fn remote_gui_workspace_answers_are_judged() {
         Some("the GUI workspace"),
     )
     .unwrap();
-    let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
     let headers: &[(&str, &str)] = &[
         ("host", "gui.example"),
         ("authorization", "Bearer store-secret"),
@@ -1118,7 +1132,7 @@ async fn remote_gui_workspace_answers_are_judged() {
     assert!(!clinical.text.contains("ward.edf"), "{}", clinical.text);
 
     // On a loopback bind the same answer is local: served.
-    let local = workspace_app(&fx.workspace, &fx.audit, HOST);
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
     let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
     let served = send(&local, "GET", "/api/plan/file?path=ward.json", None, here).await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.text);
@@ -1150,7 +1164,7 @@ async fn remote_gui_workspace_answers_of_a_withheld_artifacts_file_are_refused()
     )
     .unwrap();
     std::fs::write(fx.workspace.join("copied.json"), COPIED).unwrap();
-    let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
     let headers: &[(&str, &str)] = &[
         ("host", "gui.example"),
         ("authorization", "Bearer store-secret"),
@@ -1176,7 +1190,7 @@ async fn remote_gui_workspace_answers_of_a_withheld_artifacts_file_are_refused()
     assert_eq!(copied.status, StatusCode::FORBIDDEN, "{}", copied.text);
     assert!(!copied.text.contains("copied"), "{}", copied.text);
 
-    let local = workspace_app(&fx.workspace, &fx.audit, HOST);
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
     let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
     let served = send(&local, "GET", "/api/plan/file?path=copied.json", None, here).await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.text);
@@ -1214,7 +1228,7 @@ async fn remote_gui_workspace_answers_with_a_key_twice_are_refused() {
         ),
     )
     .unwrap();
-    let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
     let headers: &[(&str, &str)] = &[
         ("host", "gui.example"),
         ("authorization", "Bearer store-secret"),
@@ -1244,7 +1258,7 @@ async fn remote_gui_workspace_answers_with_a_key_twice_are_refused() {
     );
     assert!(!twice.text.contains("ward.edf"), "{}", twice.text);
 
-    let local = workspace_app(&fx.workspace, &fx.audit, HOST);
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
     let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
     let served = send(&local, "GET", "/api/plan/file?path=twice.json", None, here).await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.text);
@@ -1271,7 +1285,7 @@ async fn remote_gui_comfy_import_is_judged() {
         ),
     )
     .unwrap();
-    let remote = workspace_app(&fx.workspace, &fx.audit, "0.0.0.0:7838");
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
     let headers: &[(&str, &str)] = &[
         ("host", "gui.example"),
         ("authorization", "Bearer store-secret"),
@@ -1288,10 +1302,122 @@ async fn remote_gui_comfy_import_is_judged() {
     assert_eq!(file.status, StatusCode::FORBIDDEN, "{}", file.text);
 
     // On a loopback bind the same import is local: served.
-    let local = workspace_app(&fx.workspace, &fx.audit, HOST);
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
     let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
     let body = json!({ "path": "wf.json" }).to_string();
     let served = send(&local, "POST", "/api/comfy/import", Some(&body), here).await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.text);
     assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
+/// EMIT-1: `--allow-remote-gui` on a loopback bind is the deployment
+/// docs/GUI.md §2 (item 7) recommends: a TLS proxy on this machine, whose
+/// clients on other machines reach the server as a loopback peer. Their
+/// workspace answers are judged as on a bind other machines reach, so a
+/// file that reads a clinical record is refused, and a listing that names
+/// one too. The bind decided before: it was loopback, so every answer was
+/// served unjudged. Without the flag the same bind is local and serves it.
+#[tokio::test]
+async fn a_remote_gui_behind_a_proxy_on_this_machine_judges_workspace_answers() {
+    let stores = clinical_stores();
+    let ward = stores.join("sources").join("ward.edf");
+    let fx = fixture();
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.workspace.join("ward.json"),
+        format!(
+            "{{\"name\":\"p\",\"nodes\":[{{\"stage\":\"s\",\"args\":{{\"data\":\"{}\"}}}}]}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    let proxied = workspace_app(&fx.workspace, &fx.audit, Deploy::Proxied);
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("origin", "https://gui.example"),
+        ("sec-fetch-site", "same-origin"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    // The control: a file that names nothing is served.
+    let open = send(
+        &proxied,
+        "GET",
+        "/api/plan/file?path=plan.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.text);
+    let clinical = send(
+        &proxied,
+        "GET",
+        "/api/plan/file?path=ward.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(clinical.status, StatusCode::FORBIDDEN, "{}", clinical.text);
+    assert_eq!(
+        clinical.text,
+        r#"{"error":"this launch reads restricted data; run it on this host's CLI"}"#
+    );
+    assert!(!clinical.text.contains("ward.edf"), "{}", clinical.text);
+    let listed = send(&proxied, "GET", "/api/plan/files", None, headers).await;
+    assert_eq!(listed.status, StatusCode::FORBIDDEN, "{}", listed.text);
+    assert!(!listed.text.contains("ward"), "{}", listed.text);
+
+    // The same bind without the flag: every client is on this machine.
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let served = send(&local, "GET", "/api/plan/file?path=ward.json", None, here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
+/// EMIT-4: the session of a GUI that clients on other machines may use
+/// (`NoTenantData`, reading no store) names the principal and its role
+/// only: not the workspace's absolute path, nor the principal's tenant,
+/// which this route cannot ask the boundary about. Behind a proxy on this
+/// machine as on a bind other machines reach. A local GUI's session names
+/// both, for the operator at this machine.
+#[tokio::test]
+async fn a_remote_gui_session_names_no_workspace_and_no_tenant() {
+    let fx = fixture();
+    let remote_headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    for deploy in [Deploy::Exposed, Deploy::Proxied] {
+        let app = workspace_app(&fx.workspace, &fx.audit, deploy);
+        let answer = send(&app, "GET", "/api/gui/session", None, remote_headers).await;
+        assert_eq!(answer.status, StatusCode::OK, "{deploy:?}: {}", answer.text);
+        let json: Value = serde_json::from_str(&answer.text).unwrap();
+        assert_eq!(
+            json,
+            json!({"principal": "op", "role": "operator"}),
+            "{deploy:?}: {}",
+            answer.text
+        );
+        let path = fx.workspace.display().to_string();
+        assert!(!answer.text.contains(&path), "{deploy:?}: {}", answer.text);
+    }
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let answer = send(&local, "GET", "/api/gui/session", None, here).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    let json: Value = serde_json::from_str(&answer.text).unwrap();
+    assert_eq!(json["tenant"], "default", "{}", answer.text);
+    assert_eq!(
+        json["workspace"],
+        fx.workspace.display().to_string(),
+        "{}",
+        answer.text
+    );
 }

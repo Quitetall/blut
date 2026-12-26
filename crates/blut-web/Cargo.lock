@@ -311,6 +311,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]

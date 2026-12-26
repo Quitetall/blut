@@ -7,8 +7,8 @@
 //!
 //! - `NoTenantData`: the route's answer is stamped [`NoTenantStamp`]
 //!   (`stamp::mint_no_tenant`);
-//! - `Workspace`: the answer passes `stamp::mint_workspace` (local on a loopback
-//!   bind, judged with `--allow-remote-gui`);
+//! - `Workspace`: the answer passes `stamp::mint_workspace` (local without
+//!   `--allow-remote-gui`, judged with it on any bind);
 //! - `Export`: nothing is stamped for it; its handler answers through
 //!   `CloudResponse`, or the whole-app middleware refuses it.
 //!

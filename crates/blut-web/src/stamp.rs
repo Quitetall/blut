@@ -9,8 +9,9 @@
 //!   builds), from [`Rendered`] text drawn from such a value, or from fixed
 //!   text ([`Template`]).
 //! - [`WorkspaceStamp`]: an answer of the GUI's workspace routes (class
-//!   `Workspace`, O9), from `mint_workspace`: local on a loopback bind,
-//!   and judged by the launch judge with `--allow-remote-gui`.
+//!   `Workspace`, O9), from `mint_workspace`: local without
+//!   `--allow-remote-gui`, and judged by the launch judge with it, on any
+//!   bind (a loopback one behind a TLS proxy on this machine included).
 //! - [`NoTenantStamp`]: an answer that holds no tenant data: a route the
 //!   table classifies `NoTenantData` (`mint_no_tenant`), an
 //!   authentication refusal (`mint_guarded`), or fixed text.
@@ -321,11 +322,14 @@ where
 /// The largest workspace answer judged; a larger one is refused.
 const MAX_WORKSPACE_ANSWER: usize = 16 * 1024 * 1024;
 
-/// The middleware of a route the table classifies `Workspace` (O9). On a
-/// loopback bind every peer is this machine's, and the answer is local.
-/// Otherwise (`--allow-remote-gui`) the answer is judged by the launch
-/// judge over the file it is of and its content ([`workspace_judged`]),
-/// with the workspace as base, and is refused (403) unless Open.
+/// The middleware of a route the table classifies `Workspace` (O9).
+/// Without `--allow-remote-gui` (which a bind other machines reach needs)
+/// every client is on this machine, and the answer is local. With it
+/// ([`GuiState::remote`](crate::gui::GuiState::remote)), on any bind, the
+/// answer is judged by the launch judge over the file it is of and its
+/// content ([`workspace_judged`]), with the workspace as base, and is
+/// refused (403) unless Open: behind a TLS proxy on this machine the bind
+/// is loopback, and so is every remote client's peer address (EMIT-1).
 pub(crate) async fn mint_workspace(
     State(gui): State<Arc<crate::gui::GuiState>>,
     request: Request,

@@ -14,8 +14,11 @@
 //! here, or the timeout passed (a queued prompt is deleted and a running one
 //! interrupted first; the message says it timed out); 2 a usage error, or
 //! ComfyUI refused the prompt (HTTP 400, its node errors printed); 75 the
-//! server could not be reached, try again later; 130 cancelled by SIGTERM or
-//! SIGINT (the prompt is stopped the same way).
+//! server could not be reached, try again later; 77 (`run` only) the server
+//! is not on this machine and the prompt may not leave it, nothing sent
+//! (`client::Reach`: only `BLUT_MAY_LEAVE_BOX=1`, which BLUT sets on a node
+//! whose job's custody lets data leave this machine, lets it); 130
+//! cancelled by SIGTERM or SIGINT (the prompt is stopped the same way).
 //!
 //! Of `import` and `export`: 0 the result is on stdout (warnings on stderr);
 //! 1 refused, with every problem on stderr; 2 a usage error, such as a file
@@ -48,7 +51,7 @@ use blut::cli as table;
 use blut::framework::plan_spec::PlanSpec;
 use serde_json::ser::{Formatter, PrettyFormatter};
 
-use super::client::{self, RunError, RunRequest, ServerUrl};
+use super::client::{self, Reach, RunError, RunRequest, ServerUrl};
 use super::convert::{self, Counter, DEFAULT_SERVER, Diagnostics, ObjectInfo};
 use super::stream::{self, Object, Sink, Transcode};
 use crate::gui::types::{Diagnostic, MAX_FILE_BYTES, Severity};
@@ -79,6 +82,9 @@ pub const EXIT_REFUSED: u8 = status(table::EXIT_USAGE);
 pub const EXIT_UNREACHABLE: u8 = status(table::EXIT_NOT_ADMITTED);
 /// The timeout passed: the command failed (the message says it timed out).
 pub const EXIT_TIMEOUT: u8 = status(table::EXIT_FAILED);
+/// The server is not on this machine, and the prompt may not leave it
+/// (`client::Reach`): refused, as a launch that is not Open is.
+pub const EXIT_STAYS: u8 = status(table::EXIT_NOT_OPEN);
 /// Cancelled.
 pub const EXIT_CANCELLED: u8 = status(table::EXIT_INTERRUPTED);
 
@@ -90,6 +96,10 @@ pub const EXITS: &[(u8, &str)] = &[
     (EXIT_REFUSED, "ComfyUI refused the prompt"),
     (EXIT_UNREACHABLE, "the server could not be reached"),
     (EXIT_TIMEOUT, "the timeout passed"),
+    (
+        EXIT_STAYS,
+        "the server is not on this machine, and the prompt may not leave it",
+    ),
     (EXIT_CANCELLED, "cancelled"),
 ];
 
@@ -98,6 +108,9 @@ pub const EXITS: &[(u8, &str)] = &[
 pub enum ComfyCommand {
     /// Submit an API-format prompt to a ComfyUI server, wait for it, and
     /// fetch its outputs into a directory. The `comfy.prompt` node runs this.
+    /// The server must be on this machine (a loopback address or
+    /// localhost) unless BLUT_MAY_LEAVE_BOX=1: BLUT sets it on a node only
+    /// when the job's custody lets its data leave this machine.
     Run {
         /// `http://host:port` of the ComfyUI server.
         #[arg(long)]
@@ -178,6 +191,7 @@ async fn run(server: &str, prompt: &str, timeout: u64, out: PathBuf) -> u8 {
         timeout: Duration::from_secs(timeout),
         out,
         limits: client::Limits::default(),
+        reach: Reach::from_env(),
     };
     match client::run(&request, stop_signal()).await {
         Ok(result) => {
@@ -669,5 +683,8 @@ mod tests {
         assert_eq!(i32::from(EXIT_UNREACHABLE), table::EXIT_NOT_ADMITTED);
         assert_eq!(i32::from(EXIT_TIMEOUT), table::EXIT_FAILED);
         assert_eq!(i32::from(EXIT_CANCELLED), table::EXIT_INTERRUPTED);
+        // A prompt that may not leave is refused as a launch that is not
+        // Open is: retrying cannot help.
+        assert_eq!(i32::from(EXIT_STAYS), table::EXIT_NOT_OPEN);
     }
 }

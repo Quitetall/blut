@@ -90,9 +90,16 @@ pub struct GuiState {
     /// working directory here, with `state_dir` where a program runs when
     /// blut-web was started in the workspace.
     pub launcher: crate::program::Launcher,
-    /// Whether the server is bound to an address other machines reach
-    /// (`--allow-remote-gui`): then every answer of a workspace route is
-    /// judged before it leaves (`crate::stamp::mint_workspace`, O9).
+    /// Whether clients on other machines may use the GUI: it was started
+    /// with `--allow-remote-gui`, or bound to an address that is not
+    /// loopback (which [`security::Access::new`] refuses without it). Then
+    /// every answer of a workspace route is judged before it leaves
+    /// (`crate::stamp::mint_workspace`, O9), and the session names no
+    /// workspace or tenant ([`security::session`]).
+    ///
+    /// The bind alone cannot say: behind a TLS proxy on this machine (the
+    /// deployment docs/GUI.md §2, item 7 recommends) the bind is loopback
+    /// and every remote client reaches it as a loopback peer.
     pub remote: bool,
 }
 
@@ -152,9 +159,19 @@ impl GuiState {
             state_dir,
             editor: editor::slots::Capacity::default(),
             launcher,
-            remote: !cfg.bind.ip().is_loopback(),
+            remote: remote_clients(cfg.allow_remote, cfg.bind),
         })
     }
+}
+
+/// Whether clients on other machines may reach a GUI started with
+/// `--allow-remote-gui` as `allow_remote` and bound to `bind`
+/// ([`GuiState::remote`]): with the flag, on any bind; without it, only on
+/// a bind that is not loopback, which [`security::Access::new`] refuses.
+/// A loopback bind with the flag is the TLS-proxy deployment, whose remote
+/// clients arrive as loopback peers.
+fn remote_clients(allow_remote: bool, bind: std::net::SocketAddr) -> bool {
+    allow_remote || !bind.ip().is_loopback()
 }
 
 /// The programs a GUI starts: `--cli` and `--dsl`, resolved (see

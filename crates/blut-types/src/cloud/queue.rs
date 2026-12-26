@@ -27,6 +27,8 @@
 //! - A pool leaves as its configured name and `used`, the slots granted to
 //!   the nodes of the jobs shown (O6). Its capacity does not leave: beside
 //!   `used` and a pool hold it counts the slots withheld jobs hold (R2.7).
+//!   Nor does a pool hold name its pool: a shown node held for a pool whose
+//!   `used` is 0 would say that withheld jobs hold it (EMIT-5).
 //!
 //! Nothing counts what was left out: no partial flag, no withheld count, no
 //! rank that counts a node not shown, and no estimate. A finish time is
@@ -319,9 +321,16 @@ impl<J: AdmittedJob> CloudHold<J> {
         // (R2.7): only a sensor's numbers leave.
         let reading = numbers == HoldNumbers::Sensor;
         let limit_shown = hold.limit.filter(|_| reading);
+        // A pool hold names no pool: beside that pool's `used`, which counts
+        // the jobs shown only, a shown node held for a pool none of them
+        // uses says the jobs withheld hold its slots (EMIT-5).
+        let resource = match hold.kind {
+            HoldKind::Pool => None,
+            _ => Label::lookup(resources, &hold.resource),
+        };
         Self {
             kind: hold_kind_word(hold.kind),
-            resource: Label::lookup(resources, &hold.resource),
+            resource,
             current: hold
                 .current
                 .filter(|_| reading)
@@ -660,6 +669,34 @@ mod tests {
             gatekeeper::to_string(&pool).unwrap(),
             r#"{"name":"licence","used":1}"#
         );
+    }
+
+    /// EMIT-5: a pool hold leaves as its kind alone. Named, a shown node
+    /// held for a pool beside that pool's `used`, which counts the jobs
+    /// shown only, said that withheld jobs hold its slots when `used` was 0.
+    /// A capacity hold keeps its resource word, which is not a pool.
+    #[test]
+    fn a_pool_hold_names_no_pool() {
+        let resources = Resources::with_pools(Pools::of(["licence".to_string()]));
+        let typed = |hold: HoldReason| {
+            let hold: CloudHold<SidecarJob> =
+                CloudHold::of(&admitted(Hold(hold)), &resources, None);
+            gatekeeper::to_string(&hold).unwrap()
+        };
+        let pool = HoldReason::new("pool.licence", HoldKind::Pool)
+            .with_resource("licence")
+            .with_current(2.0)
+            .with_limit("<=", 2.0)
+            .with_reason("needs 1");
+        assert_eq!(typed(pool), r#"{"kind":"pool"}"#);
+        let legacy = HoldReason::new("pool.licence", HoldKind::Pool)
+            .with_resource("licence")
+            .with_reason("a legacy slot holder took the free slot");
+        assert_eq!(typed(legacy), r#"{"kind":"pool"}"#);
+        let capacity = HoldReason::new("capacity.gpu", HoldKind::Capacity)
+            .with_resource("gpu")
+            .with_numbers(HoldNumbers::Cap);
+        assert_eq!(typed(capacity), r#"{"kind":"capacity","resource":"gpu"}"#);
     }
 
     /// AL-W1, AL-W2 (structural): a number leaves only when the hold's
