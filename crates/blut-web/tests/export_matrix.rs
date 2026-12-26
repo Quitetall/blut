@@ -2340,6 +2340,7 @@ fn export_matrix_child() {
         triggers: Default::default(),
     };
     // The GUI on, on this world's workspace: its runs are an export too.
+    let token = blut_web::gui::security::LaunchToken::from_hex(&"5e".repeat(32)).unwrap();
     let gui = blut_web::gui::GuiState::new(
         &state,
         blut_web::gui::GuiConfig {
@@ -2349,10 +2350,18 @@ fn export_matrix_child() {
             public_origin: None,
             dsl: PathBuf::from("blut-dsl"),
         },
-        blut_web::gui::security::LaunchToken::from_hex(&"5e".repeat(32)).unwrap(),
+        token.clone(),
     )
     .unwrap();
-    let app = blut_web::build_app(state, Some(gui));
+    // The Computer page as it leaves: with the flag that lets a TLS proxy
+    // hand it remote clients, it serves its export, the typed view (O18).
+    // On a server only this machine reaches it is a local view instead,
+    // which tests/host_page.rs drives.
+    let computer =
+        blut_web::host::Computer::standalone(&state, GUI_HOST.parse().unwrap(), true, token)
+            .unwrap();
+    assert!(!computer.is_local());
+    let app = blut_web::build_app_with(state, Some(gui), Some(computer));
     let mut web: BTreeMap<usize, String> = BTreeMap::new();
     for (i, ask) in asks.iter().enumerate() {
         match ask {

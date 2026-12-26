@@ -896,9 +896,20 @@ where it came from; the caps applied; and each GPU job: its state
 GPU, resuming), its last checkpoint ("12 min ago"), its next one ("in ~6
 min") and what stopping it now would lose; a job that got another release
 than the one asked says so, and one whose release grows stronger by itself
-says when. Free text the CLI prints (why you count as present or away, a
-trigger's why, who set the override and their reason, a profile's summary)
-is not shown: the view leaves the box only as typed values (below). A job that cannot be stopped for you says so. The page refreshes itself every 15 s, every 3 s while a job is
+says when. A job that cannot be stopped for you says so.
+
+**On this machine, everything; elsewhere, the typed view.** On a server no
+client on another machine can reach (a loopback bind without
+`--allow-remote-gui`: `blut-web open`, `--computer`, or `--workspace` on
+loopback), the page shows everything `blut host presence show` prints: the
+free text (why you count as present or away, a trigger's why, who set the
+override and their reason, a profile's summary, a job's release fallback in
+the engine's words) and every GPU job, one that read restricted data
+included; it says so at its foot. On a server other machines may reach (any
+other bind, `--allow-remote-gui`, a TLS proxy) it shows the typed view
+(below): no free text, and a job the export boundary withholds left out.
+The server decides which once, at start-up, from its bind and the flag,
+never from a request (docs/EXPORT_BOUNDARY.md O18). The page refreshes itself every 15 s, every 3 s while a job is
 stopping or resuming, backs off to 2 min on errors, pauses in a hidden tab,
 and stops after 30 minutes without a click or a key.
 
@@ -920,8 +931,8 @@ then the launch token or a store token.
 |---|---|
 | `GET /host` | the page; static, always served |
 | `GET /api/host/session` | who the token is and whether it may change presence |
-| `GET /api/host/presence` | `<cli> host presence show --json`, read into typed structs and served as a cloud value on the export boundary's allowlist |
-| `POST /api/host/presence` | one change, as JSON: `{"action":"take","release":"next-checkpoint"\|"now"\|"graceful","for_secs":N}`, `{"action":"give-back","for_secs":N}` or `{"action":"automatic"}`; its answer is a cloud value too |
+| `GET /api/host/presence` | `<cli> host presence show --json`, read into typed structs; served whole with `"local": true` on a server only this machine reaches, else as a cloud value on the export boundary's allowlist |
+| `POST /api/host/presence` | one change, as JSON: `{"action":"take","release":"next-checkpoint"\|"now"\|"graceful","for_secs":N}`, `{"action":"give-back","for_secs":N}` or `{"action":"automatic"}`; its answer is local or a cloud value as the view's is |
 
 **Security.**
 
@@ -943,9 +954,16 @@ then the launch token or a store token.
   typed, bounded structs (unknown fields dropped, strings at most 2 KiB, job
   ids checked). A CLI that fails, hangs or prints something else answers a
   fixed text (502); its stderr stays in blut-web's log.
-- The view is an export, on the allowlist (docs/EXPORT_BOUNDARY.md §8):
-  `/api/host/presence` answers only through `CloudResponse`, every refusal
-  included. A GPU job leaves only when the boundary admits its job (one
+- On a server only this machine reaches, the view and a change's answer
+  are a local view (docs/EXPORT_BOUNDARY.md §11): served whole, every `<`,
+  `>` and `&` escaped, without asking the stores. Only a server whose bind
+  is loopback and that was started without `--allow-remote-gui` is one; the
+  controls alone with that flag, and the controls beside a GUI other
+  machines may use, are not. A refusal is fixed text either way.
+- Anywhere else the view is an export, on the allowlist
+  (docs/EXPORT_BOUNDARY.md §8): `/api/host/presence` answers only through
+  `CloudResponse`, every refusal included. A GPU job leaves only when the
+  boundary admits its job (one
   that read restricted data, such as TUH, is left out, uncounted), its
   numbers drawn from its admitted row; the CLI's host-wide count of frozen
   nodes, which counts withheld jobs, never leaves. The host's own numbers

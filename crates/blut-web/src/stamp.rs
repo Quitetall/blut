@@ -15,6 +15,10 @@
 //! - [`NoTenantStamp`]: an answer that holds no tenant data: a route the
 //!   table classifies `NoTenantData` (`mint_no_tenant`), an
 //!   authentication refusal (`mint_guarded`), or fixed text.
+//! - [`LocalStamp`]: an answer for the box owner alone (a local view,
+//!   docs/EXPORT_BOUNDARY.md §11), on a server no client on another
+//!   machine can reach. Only [`LocalResponse`] makes one, and only with a
+//!   [`ThisMachineOnly`], which only such a server has (O18).
 //!
 //! The stamps have no public constructor: only this module mints one, so a
 //! handler that answers with anything else (`axum::Json` of a store's rows)
@@ -36,6 +40,8 @@ use axum::response::{IntoResponse, Response};
 use blut_types::cloud::gatekeeper::{self, EmitError};
 use blut_types::cloud::{Classified, Template};
 
+use crate::gui::ThisMachineOnly;
+
 /// Only this module makes a stamp.
 #[derive(Clone, Copy, Debug)]
 struct Minted;
@@ -52,12 +58,18 @@ pub struct WorkspaceStamp(Minted);
 #[derive(Clone, Copy, Debug)]
 pub struct NoTenantStamp(Minted);
 
+/// An answer for the box owner alone, on a server no other machine can
+/// reach ([`LocalResponse`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LocalStamp(Minted);
+
 /// Whether `response` carries a stamp.
 pub fn stamped(response: &Response) -> bool {
     let ext = response.extensions();
     ext.get::<CloudStamp>().is_some()
         || ext.get::<WorkspaceStamp>().is_some()
         || ext.get::<NoTenantStamp>().is_some()
+        || ext.get::<LocalStamp>().is_some()
 }
 
 fn with<S: Clone + Send + Sync + 'static>(mut response: Response, stamp: S) -> Response {
@@ -168,6 +180,39 @@ impl CloudResponse {
                 .into_response(),
             CloudStamp(Minted),
         )
+    }
+}
+
+/// How a local view answers (docs/EXPORT_BOUNDARY.md §11): for the box
+/// owner alone, on a server no client on another machine can reach. It
+/// takes the [`ThisMachineOnly`] such a server holds, which a server that
+/// clients on other machines may reach has none of, so its answer is
+/// never served there. In blut-web's `disallowed-methods`: each call
+/// carries an `#[allow]` saying why it is local.
+pub struct LocalResponse;
+
+impl LocalResponse {
+    /// `value` as JSON, 200, with `<`, `>` and `&` written as escapes
+    /// (`host::view::markup_safe`), so text in it never reads as markup.
+    pub fn json<T: serde::Serialize + ?Sized>(_: ThisMachineOnly, value: &T) -> Response {
+        match serde_json::to_string(value) {
+            Ok(body) => with(
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    crate::host::view::markup_safe(&body),
+                )
+                    .into_response(),
+                LocalStamp(Minted),
+            ),
+            Err(error) => {
+                tracing::warn!("a local answer did not serialize: {error}");
+                CloudResponse::refused()
+            }
+        }
     }
 }
 

@@ -300,7 +300,8 @@ async fn run_server(args: Serve) -> Result<()> {
     };
     let computer = match computer_token {
         Some(token) => Some(
-            blut_web::host::Computer::standalone(&state, local, token).map_err(|e| anyhow!(e))?,
+            blut_web::host::Computer::standalone(&state, local, args.allow_remote_gui, token)
+                .map_err(|e| anyhow!(e))?,
         ),
         None => None,
     };
@@ -310,6 +311,12 @@ async fn run_server(args: Serve) -> Result<()> {
         computer
             .announce(local.port())
             .context("write the Computer page's launch URL")?;
+        if !computer.is_local() {
+            tracing::info!(
+                "--allow-remote-gui: the Computer page serves its typed view, without free text \
+                 or jobs the export boundary withholds"
+            );
+        }
     }
     let app = blut_web::build_app_with(state, gui, computer);
     tracing::info!("blut-web serving on http://{local}");

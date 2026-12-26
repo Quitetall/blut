@@ -101,6 +101,10 @@ pub struct GuiState {
     /// deployment docs/GUI.md §2, item 7 recommends) the bind is loopback
     /// and every remote client reaches it as a loopback peer.
     pub remote: bool,
+    /// That no client on another machine can reach this GUI: `Some`
+    /// exactly when [`remote`](Self::remote) is false, both decided once
+    /// from [`remote_clients`] in [`GuiState::new`].
+    pub(crate) this_machine: Option<ThisMachineOnly>,
 }
 
 impl GuiState {
@@ -150,6 +154,10 @@ impl GuiState {
             ));
         }
         let launcher = crate::program::Launcher::from_env(workspace.root(), &state_dir)?;
+        // The one place a GUI's reach is decided: from its flag and its
+        // bind, never from a request.
+        #[allow(clippy::disallowed_methods)]
+        let this_machine = ThisMachineOnly::of(cfg.allow_remote, cfg.bind);
         Ok(Self {
             workspace,
             access,
@@ -159,7 +167,8 @@ impl GuiState {
             state_dir,
             editor: editor::slots::Capacity::default(),
             launcher,
-            remote: remote_clients(cfg.allow_remote, cfg.bind),
+            remote: this_machine.is_none(),
+            this_machine,
         })
     }
 }
@@ -172,6 +181,30 @@ impl GuiState {
 /// clients arrive as loopback peers.
 fn remote_clients(allow_remote: bool, bind: std::net::SocketAddr) -> bool {
     allow_remote || !bind.ip().is_loopback()
+}
+
+/// That no client on another machine can reach a server: it is bound to a
+/// loopback address and was not started with `--allow-remote-gui`
+/// ([`remote_clients`] is false). An answer for the box owner alone, such
+/// as the Computer page's whole view (docs/EXPORT_BOUNDARY.md §11, O18),
+/// is made only with one (`crate::stamp::LocalResponse`).
+///
+/// It is decided once per server, at start-up, from the server's own flag
+/// and bind ([`ThisMachineOnly::of`]), never from a request: a `Host`, an
+/// `Origin` or a peer address can be anything behind a proxy. Where the
+/// decision cannot be made there is none, and the typed answer is served.
+#[derive(Debug, Clone, Copy)]
+pub struct ThisMachineOnly(());
+
+impl ThisMachineOnly {
+    /// `Some` exactly when [`remote_clients`] says no client on another
+    /// machine may reach a server started with `--allow-remote-gui` as
+    /// `allow_remote` and bound to `bind`. In blut-web's
+    /// `disallowed-methods`: only a server's start-up decides it
+    /// ([`GuiState::new`], `host::Computer::standalone`).
+    pub(crate) fn of(allow_remote: bool, bind: std::net::SocketAddr) -> Option<Self> {
+        (!remote_clients(allow_remote, bind)).then_some(Self(()))
+    }
 }
 
 /// The programs a GUI starts: `--cli` and `--dsl`, resolved (see
@@ -297,4 +330,35 @@ pub const OFF: &str = "the editor is off: start blut-web with --workspace DIR (d
 /// table mounts it ([`crate::routes`]).
 pub(crate) async fn off() -> Response {
     ApiError::new(StatusCode::NOT_FOUND, OFF).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O18: only a loopback bind without `--allow-remote-gui` is this
+    /// machine's alone; the flag on a loopback bind (a TLS proxy on this
+    /// machine) and any other bind, the wildcard included, are not.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn only_a_loopback_bind_without_the_flag_is_this_machines_alone() {
+        for (allow_remote, bind, alone) in [
+            (false, "127.0.0.1:7838", true),
+            (false, "[::1]:7838", true),
+            (true, "127.0.0.1:7838", false),
+            (true, "[::1]:7838", false),
+            (false, "0.0.0.0:7838", false),
+            (false, "[::]:7838", false),
+            (false, "192.0.2.10:7838", false),
+            (true, "192.0.2.10:7838", false),
+        ] {
+            let bind: std::net::SocketAddr = bind.parse().unwrap();
+            assert_eq!(
+                ThisMachineOnly::of(allow_remote, bind).is_some(),
+                alone,
+                "allow_remote {allow_remote}, bind {bind}"
+            );
+            assert_eq!(remote_clients(allow_remote, bind), !alone);
+        }
+    }
 }
