@@ -458,6 +458,16 @@ impl LineageDb {
         crate::custody::schema::mirror(&self.conn, record, record_digest, effective)
     }
 
+    /// The folder the index file lies in: the data directory its stores
+    /// share (`export::Stores` keeps `lineage.db` in it), where the sweep
+    /// writes `custody-validated.json`. `None` in memory.
+    pub(crate) fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| Path::new(path).parent().map(Path::to_path_buf))
+    }
+
     /// An empty index in memory: what an export judges against when this host
     /// has no lineage index (nothing was produced, so only the registries
     /// speak).

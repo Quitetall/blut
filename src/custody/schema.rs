@@ -72,7 +72,9 @@ CREATE TABLE IF NOT EXISTS custody_pending (
 /// it again from the job directory. The index keeps one record per job: a
 /// row with another record digest is refused. A job it stops holding Open
 /// (an ingest of a log a runtime gate tightened) is left pending, in the
-/// same transaction, for the sweep to reach what rests on it. It never
+/// same transaction, for the sweep to reach what rests on it, and so is a
+/// record new to the index that is not Open (a Restricted launch: the
+/// jobs that read around the jobs root read its directory). It never
 /// loosens a row that holds the job restricted: an owner's attestation or
 /// rejudge opens it (`LineageDb::set_custody_effective`).
 pub fn mirror(
@@ -118,11 +120,24 @@ pub fn mirror(
     // log before a sweep revoked the job would write its stale Open over
     // the revocation. Only an owner's act opens a job the mirror holds
     // restricted, and it sets the word itself (`set_custody_effective`).
+    let new_row = held.is_none();
     let effective = match held {
         Some((_, word)) if word != "open" => VerdictWord::Restricted,
         _ => effective,
     };
     leave_pending(&tx, &record.job_id, effective)?;
+    // A record new to the index that is not Open is a job directory that
+    // is not Open, new under the jobs root: an Open job whose reads lie at
+    // or around the root reads it (§6.2 item 5), and the predicate
+    // withholds that job from now on. It is left pending, so the next
+    // sweep re-judges what reads around it (STATE-5).
+    if new_row && effective != VerdictWord::Open {
+        tx.execute(
+            "INSERT OR IGNORE INTO custody_pending (job_id) VALUES (?1)",
+            params![record.job_id],
+        )
+        .map_err(fail)?;
+    }
     tx.execute(
         "INSERT OR REPLACE INTO custody_records (job_id, schema, judge, verdict, effective, \
          tenant, record_digest, inputs_digest, epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",

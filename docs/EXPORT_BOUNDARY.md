@@ -1056,12 +1056,22 @@ The index gains these tables:
 - `custody_grants(job_id, kind, value)`;
 - `custody_inputs(job_id, texts, reads)`: every string of the job's custody
   inputs and runtime additions, and the reads its runtime additions name.
-  Ingest writes it from the job directory, so the sweep's name rule (§9) and
-  the predicate still read them once the directory is pruned.
+  Ingest and the prune write it from the job directory, so the name rule
+  (§6.2 item 8), the arguments check (§6.2 item 1) and the runtime reads
+  still read them once the directory is pruned.
+- `custody_env(job_id, env)`: the names of the job's stage environment
+  (`base.env_names`) and the names whose values a launch or runtime gate
+  judged, written with `custody_inputs` in one transaction, so the
+  environment rule (§6.2 item 7) holds once the directory is pruned. A job
+  whose environment no writer mirrored (an index an older binary wrote) is
+  withheld while the owner's `judged_env` list is not empty.
 - `custody_pending(job_id)`: each job the mirror stopped holding Open (a
   sweep's revocation, a rejudge, an ingest of a log a runtime gate
   tightened), written in the same transaction as its `effective`, until a
-  sweep has re-judged what rests on it (§9).
+  sweep has re-judged what rests on it (§9). A record new to the index that
+  is not Open (a Restricted launch) is left pending too: a job directory
+  that is not Open is new under the jobs root, and an Open job reading at
+  or around the root reads it (§6.2 item 5, STATE-5).
 
 One writer fills them, `custody::schema::mirror`, one transaction per record.
 `record_launch` calls it before the run starts, so a running job is in them
@@ -1077,7 +1087,7 @@ themselves).
 
 `blut queue prune-jobs` mirrors each job's custody before it removes the
 directory (`custody::record::custody_before_prune`, G13): the record, the
-custody inputs, and an `effective` that is Open only when the predicate
+custody inputs and environment names, and an `effective` that is Open only when the predicate
 allows the job then, with its directory. Anything the predicate withholds it
 for, the mirror holds restricted from then on (and pending, when it held it
 Open). A directory without a record, or with one the index holds another of,
@@ -1166,7 +1176,12 @@ row names a record or a pin (D6). Otherwise the registry counts as empty.
    `MIN_ACCEPTED_JUDGE`, or rejudged by such a judge (§5.3). Where both
    copies exist, their digests agree.
    `inputs_digest` matches the inputs file. When an index `runs.args_json`
-   exists, it matches the inputs.
+   exists, it is one of the inputs. Once the directory is pruned, the
+   index keeps the inputs' strings, not their values, so every string of
+   the arguments (keys too) must be one the index's mirror of the inputs
+   holds (`custody_inputs`): weaker than equality, but no string the
+   launch did not judge leaves with them. Arguments that do not parse
+   withhold the job (STATE-3).
 2. **Effective.** `effective(record, log)` is Open.
 3. **Tenant (J1).** The record's tenant, the `tenant` marker, the run
    ledger's `RunStarted` tenant and the index tenant all agree on one open
@@ -1196,11 +1211,36 @@ row names a record or a pin (D6). Otherwise the registry counts as empty.
    open root the owner has since removed withholds the job, as a launch's
    root grant does.
 6. **Inputs (J6).** Every edge input the run recorded is content-open (§6.3),
-   or is one of its own outputs.
+   or is one of its own outputs: bytes it computed (an artifact row with
+   `reused = 0`, or an edge it wrote). A cache-hit row of the bytes is not
+   the job's own output, so the job is held to them as to any read
+   (STATE-4); the same holds for a hash or model read.
+7. **Environment.** No name of its stage environment (`base.env_names`) is
+   on the owner's `judged_env` list unless a launch or runtime gate judged
+   its value (an `env` input). Once the directory is pruned, the index's
+   `custody_env` answers; none, while the list is not empty, withholds the
+   job (STATE-3).
+8. **Names (§3.3 item 5).** No record the predicate withholds now is
+   spelled in its custody inputs (each string of the launch's inputs and
+   runtime additions, keys too, as given and percent-decoded as in §9; the
+   index's `custody_inputs` once the directory is pruned), by any of
+   `custody::record_spellings`, matched as the launch judge matches them.
+   Inputs that cannot be read withhold the job. A record withheld after the
+   launch withholds the job at once, before any sweep (STATE-2); the
+   sweep's name rule only finds the jobs to re-judge. The records are judged
+   by every rule but this one (a memo of their own), as the sweep's name
+   rule judged them: two jobs whose inputs spell each other's records (a
+   base name every stage writes) are no cycle. A record withheld only
+   because its own job's inputs spell a withheld name withholds a job that
+   spells it once a sweep has revoked that job; the sweep reaches it (§9),
+   and the sidecars hold meanwhile, since the registry write made the
+   validation stale. Matching costs one pass of an automaton over each
+   string, built once per boundary from every record's spellings.
 
 An attested legacy job (§12) has no grants and no recorded reads. It still
 needs 1 (in its legacy form, with no v2 record), 2, 3 and 6, and every output
-it produced must pass the record and location rules of §6.3.
+it produced must pass the record and location rules of §6.3. It has no
+custody inputs, so 7 and 8 do not apply.
 
 ### 6.3 Hash
 
@@ -1643,7 +1683,13 @@ job's last step and loss, a node's observed usage; G2).
 
 No sweep runs on a daemon tick or at launch: a job launched since the last
 sweep is not covered by its validation, and is held until a sweep (one a
-sidecar runs) re-judges it.
+sidecar runs) re-judges it. A launch that is not Open makes the validation
+stale, as a runtime tightening does, and is left pending in the index: its
+directory is new under the jobs root, so the predicate withholds at once an
+Open job that reads at or around the root, and every sidecar holds until
+the next sweep has re-judged it (STATE-5). Each Restricted launch so pauses
+the relays for at most one sidecar poll interval; a held line of blut-track
+is retried, not dropped.
 
 Each run of the sweep:
 
@@ -1667,14 +1713,29 @@ Each run of the sweep:
      changed path, and those of changed bytes (and their paths);
    - through the artifacts whose files are changed bytes, and the jobs that
      read or consume them (their lineage edges);
+   - over the bytes, until nothing new is reached (STATE-1): each hash
+     reached reaches the bytes of every file a scan recorded of it
+     (`artifact_digests`), and each record reached reaches its bytes; those
+     bytes reach the jobs granted or reading them, the records holding them
+     (and the jobs reading near their paths) and the artifacts whose files
+     they are. The predicate judges a record by the artifacts holding its
+     bytes and a file digest by its artifacts, so a job granted a copy of a
+     withheld job's checkpoint is reached. Each hash and record is expanded
+     once: one `artifact_digests` query per hash and one lookup of each
+     digest, bounded by what the bytes connect;
    - through the outputs of the job whose directory holds a changed path;
    - by name: the names of the records a change re-judged, now withheld, are
      matched in the custody inputs of Open jobs, each string as given and
      percent-decoded, again until no escape is left (at most four times). A
      `%` that begins no escape stays as written and bytes that are not UTF-8
      become U+FFFD, so a bad escape hides no name elsewhere in the string.
-     Inputs that cannot be read, or a pruned job whose inputs ingest never
-     mirrored, cannot be checked: the job is revoked;
+     The match is the predicate's own (§6.2 item 8): the sweep only finds
+     the jobs, and the predicate re-judges them. Inputs that cannot be read,
+     or a pruned job whose inputs ingest never mirrored, cannot be checked:
+     the job is re-judged, and so revoked. A full sweep re-judges every
+     Open job already, so it matches no names. Each sweep reads every Open
+     job's inputs once (its directory's inputs files, or the index's
+     `custody_inputs`);
    - through every job revoked, every job the mirror holds Open whose log a
      runtime gate tightened, and every job `custody_pending` holds: the jobs
      granted or reading it (at launch or at runtime), the jobs that read a
@@ -1687,16 +1748,20 @@ Each run of the sweep:
      records in its directory;
    - every Open job the last validation did not cover (launched since);
    - by environment: a name added to `judged_env` reaches every Open job
-     whose stage environment (`base.env_names`) held it. A job directory
-     whose record cannot be read is re-judged; a pruned job, whose launch
-     environment cannot be judged now, is revoked (`unjudgeable`). The
-     predicate withholds a job whose stage environment held a `judged_env`
-     name whose value no launch or runtime gate judged (§6.2).
+     whose stage environment (`base.env_names`, or the index's
+     `custody_env` once the directory is pruned) held it. A job directory
+     whose record cannot be read, and a pruned job whose environment was
+     never mirrored, are re-judged. The predicate withholds a job whose
+     stage environment held a `judged_env` name whose value no launch or
+     runtime gate judged, and a pruned one whose environment was never
+     mirrored (§6.2 item 7).
 
    A change it cannot map to jobs (a binding in `dataset_refs`, a table it
    does not know) makes the sweep full.
-3. Re-judges those jobs, and appends `Revoked` to each one that is no longer
-   Open; a tightened job is restricted in the mirror. Then it clears from
+3. Re-judges those jobs with the predicate, and only with it, so the
+   sidecars admit exactly what an export allows; it appends `Revoked` to
+   each one that is no longer Open; a tightened job is restricted in the
+   mirror. Then it clears from
    `custody_pending` every job it made Restricted or found pending, now that
    what rests on each has been re-judged.
 4. Writes `custody-validated.json` last, naming the Open jobs it covered

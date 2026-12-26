@@ -157,7 +157,8 @@ pub(crate) fn mirror_job_custody(db: &LineageDb, job_dir: &Path) {
         db.mirror_custody(&record, &digest, effective)?;
         let texts = crate::custody::sweep::input_strings(job_dir)?;
         let reads = crate::custody::sweep::runtime_reads(job_dir)?;
-        db.mirror_custody_inputs(&record.job_id, &texts, &reads)
+        let env = crate::custody::sweep::env_names(job_dir)?;
+        db.mirror_custody_inputs(&record.job_id, &texts, &reads, &env)
     })();
     if let Err(error) = mirrored {
         tracing::warn!(

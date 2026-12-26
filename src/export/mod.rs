@@ -49,7 +49,6 @@ pub use admit::{Admissible, token};
 pub use cloud::exported_card_hash;
 pub(crate) use judge::minted_before_cutover;
 
-pub(crate) use snapshot::spelled_in;
 use snapshot::{ModelSnapshot, RegistrySnapshot};
 
 /// The one text every export refusal shows. Details go to local tracing
@@ -237,6 +236,9 @@ struct Memo {
     ledger: Option<HashMap<String, String>>,
     /// Every spelling of every withheld record, built on first use.
     withheld_names: Option<Rc<crate::custody::NameIndex>>,
+    /// Every spelling of every registry record, keyed by its index in the
+    /// snapshot, built on first use: the name rule's (§6.2 item 8).
+    spellings: Option<Rc<crate::custody::NameIndex>>,
     /// Whether a job that is not allowed holds an artifact whose file list
     /// is not known (`knows_hash`), judged on first use.
     unlisted_withheld: Option<bool>,
@@ -259,7 +261,15 @@ pub struct ExportBoundary<'db> {
     /// grant nothing.
     old_job_roots: Vec<PathBuf>,
     run_ledger: PathBuf,
-    memo: RefCell<Memo>,
+    /// The judgements under every rule ([`memo`](Self::memo)).
+    full_memo: RefCell<Memo>,
+    /// The judgements under every rule but the name rule (§6.2 item 8),
+    /// which judges the records a job's inputs spell by them: so one job's
+    /// name rule never waits on another's, and two jobs spelling each
+    /// other's records are no cycle.
+    base_memo: RefCell<Memo>,
+    /// Whether the boundary judges without the name rule now.
+    in_base: std::cell::Cell<bool>,
 }
 
 impl<'db> ExportBoundary<'db> {
@@ -288,8 +298,34 @@ impl<'db> ExportBoundary<'db> {
             jobs_dir_given: stores.jobs.clone(),
             old_job_roots,
             run_ledger: stores.run_ledger.clone(),
-            memo: RefCell::new(Memo::default()),
+            full_memo: RefCell::new(Memo::default()),
+            base_memo: RefCell::new(Memo::default()),
+            in_base: std::cell::Cell::new(false),
         })
+    }
+
+    /// The memo of the rules the boundary judges under now: every rule,
+    /// or every rule but the name rule while the name rule judges the
+    /// records a job's inputs spell ([`without_names`](Self::without_names)).
+    fn memo(&self) -> &RefCell<Memo> {
+        if self.in_base.get() {
+            &self.base_memo
+        } else {
+            &self.full_memo
+        }
+    }
+
+    /// `judge` under every rule but the name rule, with its own memo.
+    fn without_names<T>(&self, judge: impl FnOnce() -> Result<T>) -> Result<T> {
+        let was = self.in_base.replace(true);
+        let out = judge();
+        self.in_base.set(was);
+        out
+    }
+
+    /// Whether the boundary judges without the name rule now.
+    fn names_off(&self) -> bool {
+        self.in_base.get()
     }
 
     /// The lineage index this boundary judges.
@@ -302,7 +338,7 @@ impl<'db> ExportBoundary<'db> {
     /// indexed lowercased, for a letter whose lower case the index does not
     /// fold (the Kelvin sign's is `k`), as the arguments' index is.
     pub(crate) fn withheld_names(&self) -> Result<Rc<crate::custody::NameIndex>> {
-        if let Some(names) = &self.memo.borrow().withheld_names {
+        if let Some(names) = &self.memo().borrow().withheld_names {
             return Ok(Rc::clone(names));
         }
         let mut spellings = Vec::new();
@@ -315,7 +351,7 @@ impl<'db> ExportBoundary<'db> {
             }
         }
         let names = Rc::new(crate::custody::NameIndex::new(spellings));
-        self.memo.borrow_mut().withheld_names = Some(Rc::clone(&names));
+        self.memo().borrow_mut().withheld_names = Some(Rc::clone(&names));
         Ok(names)
     }
 

@@ -254,14 +254,14 @@ impl ExportBoundary<'_> {
     /// folder or a sidecar that exists cannot be read or parsed: the launch
     /// is then Restricted (`store`, §3.6).
     fn sidecar_hashes(&self) -> Result<Rc<Vec<String>>> {
-        if let Some(hashes) = &self.memo.borrow().sidecar_hashes {
+        if let Some(hashes) = &self.memo().borrow().sidecar_hashes {
             return Ok(Rc::clone(hashes));
         }
         let hashes = Rc::new(
             crate::framework::lineage::sidecar_hashes_under(&self.jobs_dir, DIR_SCAN_BOUND)
                 .map_err(|error| super::refused(format!("the artifact sidecars: {error}")))?,
         );
-        self.memo.borrow_mut().sidecar_hashes = Some(Rc::clone(&hashes));
+        self.memo().borrow_mut().sidecar_hashes = Some(Rc::clone(&hashes));
         Ok(hashes)
     }
 
