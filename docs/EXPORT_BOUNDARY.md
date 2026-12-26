@@ -339,8 +339,12 @@ judge cannot know it reads the value the judge expands.
      one against those sidecars, a running job's included, whose artifacts
      no index holds yet; so the judge asks them too, once per judgement and
      reading at most `DIR_SCAN_BOUND` directory entries. Past that bound,
-     or when a job directory cannot be read, the stores are unreadable
-     (`store`, §3.6).
+     or when a `stages` folder or a sidecar that exists cannot be read or
+     parsed (one being written, or one unreadable now that a stage could
+     read later), the stores are unreadable (`store`, §3.6): only what is
+     absent is skipped. A sidecar is written whole (a temporary file
+     beside it, synced and renamed over it), so a reader never finds part
+     of one.
 4. **Filesystem walks.** The filesystem, not a delimiter grammar, decides
    where a path ends.
    - **Starts.**

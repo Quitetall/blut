@@ -625,16 +625,24 @@ impl std::fmt::Display for SidecarScanError {
 
 /// The hash (lowercase hex) of every artifact sidecar under the jobs root
 /// `jobs_root` that [`find_by_hash_prefix`] could resolve: each
-/// `<dir>/stages/*/output.metadata.json` that parses, for every directory
-/// in it, a running job's included (`blut artifact inspect` reads the
-/// sidecars, not the lineage index). The launch judge asks it which hashes
-/// a hex run may name (docs/EXPORT_BOUNDARY.md §3.3 item 3). It reads at
-/// most `bound` directory entries, and fails past them, or when a
-/// directory that exists cannot be read, rather than leave a hash out.
+/// `<dir>/stages/*/output.metadata.json`, for every directory in it, a
+/// running job's included (`blut artifact inspect` reads the sidecars, not
+/// the lineage index). The launch judge asks it which hashes a hex run may
+/// name (docs/EXPORT_BOUNDARY.md §3.3 item 3). It reads at most `bound`
+/// directory entries, and fails past them, and on any directory or sidecar
+/// that exists but cannot be read or parsed (one being written, or
+/// unreadable now and readable when a stage resolves it), rather than
+/// leave a hash out. Only what is absent is skipped.
 pub(crate) fn sidecar_hashes_under(
     jobs_root: &std::path::Path,
     bound: usize,
 ) -> std::result::Result<Vec<String>, SidecarScanError> {
+    fn absent(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    }
     fn entries(
         dir: &std::path::Path,
         seen: &mut usize,
@@ -642,14 +650,7 @@ pub(crate) fn sidecar_hashes_under(
     ) -> std::result::Result<Vec<std::fs::DirEntry>, SidecarScanError> {
         let read = match std::fs::read_dir(dir) {
             Ok(read) => read,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(Vec::new());
-            }
+            Err(error) if absent(&error) => return Ok(Vec::new()),
             Err(error) => return Err(SidecarScanError::Io(dir.to_path_buf(), error)),
         };
         let mut out = Vec::new();
@@ -666,10 +667,11 @@ pub(crate) fn sidecar_hashes_under(
     let mut out = Vec::new();
     for job in entries(jobs_root, &mut seen, bound)? {
         for stage in entries(&job.path().join(STAGES_DIR), &mut seen, bound)? {
-            if let Ok(meta) = ArtifactMetadata::read_from(&stage.path().join(STAGE_SIDECAR))
-                && let Some(hash) = meta.display_hash()
-            {
-                out.push(hash.to_hex());
+            let sidecar = stage.path().join(STAGE_SIDECAR);
+            match ArtifactMetadata::read_from(&sidecar) {
+                Ok(meta) => out.extend(meta.display_hash().map(ContentHash::to_hex)),
+                Err(error) if absent(&error) => {}
+                Err(error) => return Err(SidecarScanError::Io(sidecar, error)),
             }
         }
     }
@@ -683,9 +685,12 @@ mod tests {
     use super::*;
 
     /// The sidecar scan the launch judge asks (G9) lists the hash of every
-    /// stage sidecar under every directory of the jobs root, skips what is
-    /// no directory, and fails past its bound, or on a directory it cannot
-    /// read, rather than leave a hash out.
+    /// stage sidecar under every directory of the jobs root, and skips only
+    /// what is absent: an entry that is no directory, a stage without a
+    /// sidecar yet. It fails past its bound, and on a `stages` folder or a
+    /// sidecar it cannot read or parse (a sidecar being written, or one
+    /// unreadable now that a stage may read later), rather than leave a
+    /// hash out.
     #[test]
     fn the_sidecar_scan_lists_every_stage_hash_and_fails_closed() {
         let td = tempfile::tempdir().unwrap();
@@ -696,15 +701,18 @@ mod tests {
                 .write_to(&stage.join(STAGE_SIDECAR))
                 .unwrap();
         }
+        std::fs::create_dir_all(td.path().join("b/stages/1-running")).unwrap();
+        std::fs::write(td.path().join("b/stages/notes.txt"), b"x").unwrap();
         std::fs::write(td.path().join("a-file"), b"x").unwrap();
         assert_eq!(
             sidecar_hashes_under(td.path(), 100).unwrap(),
             vec!["01".repeat(32), "02".repeat(32)]
         );
-        // Three entries in the root and one in each `stages`: five.
-        assert!(sidecar_hashes_under(td.path(), 5).is_ok());
+        // Three entries in the root, one in `a/stages`, three in
+        // `b/stages`: seven.
+        assert!(sidecar_hashes_under(td.path(), 7).is_ok());
         assert!(matches!(
-            sidecar_hashes_under(td.path(), 4),
+            sidecar_hashes_under(td.path(), 6),
             Err(SidecarScanError::Bound)
         ));
         assert!(
@@ -712,20 +720,83 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // A sidecar cut short as it is written, and one that is no JSON.
+        let writing = td.path().join("b/stages/1-running").join(STAGE_SIDECAR);
+        let whole = serde_json::to_vec(&ArtifactMetadata::new(
+            "k",
+            1,
+            ArtifactContentId::from_bytes([3; 32]),
+        ))
+        .unwrap();
+        let bodies: [&[u8]; 3] = [&whole[..whole.len() / 2], b"", b"not json"];
+        for body in bodies {
+            std::fs::write(&writing, body).unwrap();
+            match sidecar_hashes_under(td.path(), 100) {
+                Err(SidecarScanError::Io(path, _)) => assert_eq!(path, writing),
+                other => panic!("{:?}: {other:?}", String::from_utf8_lossy(body)),
+            }
+        }
+        std::fs::write(&writing, &whole).unwrap();
+        assert_eq!(sidecar_hashes_under(td.path(), 100).unwrap().len(), 3);
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &std::path::Path, mode: u32| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            // Root reads them anyway; anyone else cannot.
+            mode(&writing, 0o000);
+            if std::fs::read(&writing).is_err() {
+                assert!(matches!(
+                    sidecar_hashes_under(td.path(), 100),
+                    Err(SidecarScanError::Io(path, _)) if path == writing
+                ));
+            }
+            mode(&writing, 0o644);
             let stages = td.path().join("b/stages");
-            std::fs::set_permissions(&stages, std::fs::Permissions::from_mode(0o000)).unwrap();
-            // Root reads it anyway; anyone else cannot.
+            mode(&stages, 0o000);
             if std::fs::read_dir(&stages).is_err() {
                 assert!(matches!(
                     sidecar_hashes_under(td.path(), 100),
                     Err(SidecarScanError::Io(..))
                 ));
             }
-            std::fs::set_permissions(&stages, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mode(&stages, 0o755);
         }
+    }
+
+    /// A sidecar is replaced whole, never rewritten in place (G9): a reader
+    /// that opened the old one keeps reading all of it (a link to it still
+    /// holds it), a reader after finds all of the new one, and no
+    /// temporary file is left beside it.
+    #[test]
+    fn a_sidecar_is_written_whole() {
+        let td = tempfile::tempdir().unwrap();
+        let sidecar = td.path().join("stage").join(STAGE_SIDECAR);
+        let old = ArtifactMetadata::new("k", 1, ArtifactContentId::from_bytes([4; 32]));
+        old.write_to(&sidecar).unwrap();
+        let held = td.path().join("held.json");
+        std::fs::hard_link(&sidecar, &held).unwrap();
+        let new = ArtifactMetadata::new("k", 1, ArtifactContentId::from_bytes([5; 32]));
+        new.write_to(&sidecar).unwrap();
+        assert_eq!(
+            ArtifactMetadata::read_from(&sidecar)
+                .unwrap()
+                .display_hash(),
+            new.display_hash()
+        );
+        assert_eq!(
+            ArtifactMetadata::read_from(&held).unwrap().display_hash(),
+            old.display_hash(),
+            "the old sidecar was rewritten in place"
+        );
+        let names: Vec<_> = std::fs::read_dir(sidecar.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(STAGE_SIDECAR)]);
     }
 
     #[test]

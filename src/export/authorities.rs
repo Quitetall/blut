@@ -250,8 +250,9 @@ impl ExportBoundary<'_> {
     /// The hash of every artifact sidecar in the job directories, which
     /// `blut artifact inspect` resolves a prefix against (a running job's
     /// included), read once per boundary and at most [`DIR_SCAN_BOUND`]
-    /// directory entries. An error past them, or when a job directory
-    /// cannot be read: the launch is then Restricted (`store`, §3.6).
+    /// directory entries. An error past them, or when a job's `stages`
+    /// folder or a sidecar that exists cannot be read or parsed: the launch
+    /// is then Restricted (`store`, §3.6).
     fn sidecar_hashes(&self) -> Result<Rc<Vec<String>>> {
         if let Some(hashes) = &self.memo.borrow().sidecar_hashes {
             return Ok(Rc::clone(hashes));
