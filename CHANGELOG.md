@@ -567,7 +567,10 @@ release has had.
   memory its host ledger admitted (`HostLease::ram_admitted`, new); one no
   ledger looked at cannot wait there, and is still checked against the
   memory free now and refused (`no_memory`) for its submitter to place
-  elsewhere (`TenantAdmission::reserve_now`, new). Before, a launch
+  elsewhere (`TenantAdmission::reserve_now`, new). That check reads the
+  free memory again under the tracker's lock and takes every live
+  reservation made this way off it, so two stages arriving together cannot
+  both fit into the same free memory (`TenantQuotaTracker::reserve_now`). Before, a launch
   that arrived while other jobs held the box failed with exit 1 ("effective
   RAM ceiling 0.000 GiB ... live 0.000 GiB": jobs p11 to p13 of the recorded
   trace13 bake-off of 2026-12-20, at 1.5 GiB free; `tests/command_cache.rs`

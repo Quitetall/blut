@@ -142,9 +142,22 @@ impl TenantAdmission {
     /// peer's stage on a mesh worker is refused, so its submitter places it
     /// elsewhere, rather than started on a box that cannot hold it. A local
     /// launch never uses this: the host queue waits for its memory (P14).
+    ///
+    /// The free memory is read again when the reservation is decided
+    /// (`/proc/meminfo`, else this admission's snapshot), less every live
+    /// reservation made this way: two stages that arrive together do not
+    /// both fit into the same free memory.
     pub fn reserve_now(&self, footprint: &Footprint) -> Result<TenantQuotaReservation> {
-        process_tracker().reserve(
-            &self.snapshot,
+        let snapshot = self.snapshot.clone();
+        process_tracker().reserve_now(
+            move || {
+                let mut now = snapshot;
+                if let Some(info) = crate::broker::mem_admit::read_meminfo(std::path::Path::new(""))
+                {
+                    now.mem_avail_gb = info.available as f64 / GIB as f64;
+                }
+                now
+            },
             footprint,
             self.reserve_gib,
             &self.tenant,
@@ -156,6 +169,10 @@ impl TenantAdmission {
 #[derive(Debug, Default)]
 struct TrackerInner {
     in_flight_gib: Mutex<HashMap<Tenant, f64>>,
+    /// What live [`TenantQuotaTracker::reserve_now`] reservations hold, GiB:
+    /// memory a reading of `MemAvailable` may not show in use yet. Its lock
+    /// is held from that reading to the reservation.
+    now_gib: Mutex<f64>,
 }
 
 /// Process-wide-capable tenant RAM accountant. Clones share the same state.
@@ -217,6 +234,7 @@ impl TenantQuotaTracker {
                 inner: self.inner.clone(),
                 tenant: tenant.clone(),
                 reserved_gib,
+                now_gib: 0.0,
             });
         }
 
@@ -240,7 +258,36 @@ impl TenantQuotaTracker {
             inner: self.inner.clone(),
             tenant: tenant.clone(),
             reserved_gib,
+            now_gib: 0.0,
         })
+    }
+
+    /// [`reserve`](Self::reserve) against free memory: `read` is called
+    /// under this tracker's lock for the box's memory now, and every live
+    /// reservation made here is taken off its `MemAvailable` first (whether
+    /// or not the work has touched it yet), so concurrent calls cannot
+    /// each fit into the same free memory.
+    pub fn reserve_now(
+        &self,
+        read: impl FnOnce() -> ResourceSnapshot,
+        footprint: &Footprint,
+        floor_gib: f64,
+        tenant: &Tenant,
+        fraction: f64,
+    ) -> Result<TenantQuotaReservation> {
+        let mut now_gib = self
+            .inner
+            .now_gib
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut snapshot = read();
+        if snapshot.mem_total_gb > 0.0 {
+            snapshot.mem_avail_gb = (snapshot.mem_avail_gb - *now_gib).max(0.0);
+        }
+        let mut reservation = self.reserve(&snapshot, footprint, floor_gib, tenant, fraction)?;
+        reservation.now_gib = reservation.reserved_gib;
+        *now_gib += reservation.reserved_gib;
+        Ok(reservation)
     }
 
     /// Current in-flight reservation for diagnostics/tests.
@@ -261,10 +308,21 @@ pub struct TenantQuotaReservation {
     inner: Arc<TrackerInner>,
     tenant: Tenant,
     reserved_gib: f64,
+    /// Of it, what [`TenantQuotaTracker::reserve_now`] counts against free
+    /// memory.
+    now_gib: f64,
 }
 
 impl Drop for TenantQuotaReservation {
     fn drop(&mut self) {
+        if self.now_gib > 0.0 {
+            let mut now = self
+                .inner
+                .now_gib
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *now = (*now - self.now_gib).max(0.0);
+        }
         let mut state = self
             .inner
             .in_flight_gib
@@ -459,6 +517,50 @@ mod tests {
         assert!(err.contains("8.0G"), "{err}");
         let idle = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(62.5, 40.0));
         drop(idle.reserve_now(&fp).expect("8G of 40G free fits"));
+    }
+
+    /// Two stages arriving together, each fitting the free memory alone but
+    /// not both: the second is refused, from one reading or from two.
+    #[test]
+    fn concurrent_reservations_now_do_not_share_the_same_free_memory() {
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let tenant = Tenant::default();
+        // 12G free less a 2G reserve holds one 8G stage, not two.
+        let tracker = TenantQuotaTracker::new();
+        let first = tracker
+            .reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+            .expect("one fits");
+        let err = tracker
+            .reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("8.0G"), "{err}");
+        drop(first);
+        drop(
+            tracker
+                .reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+                .expect("free again once the first ends"),
+        );
+        // On threads, released together: exactly one is admitted.
+        let tracker = TenantQuotaTracker::new();
+        let gate = std::sync::Barrier::new(2);
+        let admitted = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        tracker.reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|r| r.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(admitted.iter().filter(|r| r.is_ok()).count(), 1);
     }
 
     #[test]
