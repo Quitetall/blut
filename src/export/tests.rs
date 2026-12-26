@@ -18,6 +18,7 @@ use crate::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, RunRow};
 mod repair;
 mod repair2;
 mod state;
+mod state_review;
 
 /// A 64-hex hash of `c` repeated.
 fn h(c: char) -> String {
@@ -522,7 +523,10 @@ fn an_open_directory_record_holding_a_clinical_record_is_withheld() {
             value: beside.clone(),
             stat: None,
         }],
-        serde_json::json!({"data": beside}),
+        // Arguments that spell no record: the path itself spells the
+        // withheld `site`, which a launch reads by name (§3.3 item 5) and
+        // the name rule withholds (§6.2 item 8).
+        serde_json::json!({}),
     );
     let reads_dir = job(2);
     w.launch(
@@ -2462,7 +2466,10 @@ fn a_record_at_inside_or_around_a_restricted_record_is_withheld() {
                 value: path.clone(),
                 stat: None,
             }],
-            serde_json::json!({ "data": path }),
+            // Arguments that spell no record: each path spells the withheld
+            // `eegall`, which the name rule withholds (§6.2 item 8); this
+            // judges the recorded read alone.
+            serde_json::json!({}),
         );
         assert_eq!(n.w.allows_job(&id), allowed, "{}", path.display());
     }

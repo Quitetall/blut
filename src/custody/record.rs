@@ -23,6 +23,7 @@ use super::{
     CUSTODY_INPUTS, CUSTODY_INPUTS_DIR, CUSTODY_INPUTS_SCHEMA_V2, CUSTODY_LOG, CUSTODY_RECORD,
     CUSTODY_SCHEMA_V2, CUSTODY_WORD_V2, CustodyReceipt, CustodyRecordV2, JUDGE_VERSION, Judgement,
     LaunchBase, LaunchInputs, LeafClass, LogEntry, Origin, RESOLVER_VERSION, Read, Verdict,
+    VerdictWord,
 };
 use crate::error::{Result, TrainError};
 use crate::lineage_db::LineageDb;
@@ -98,7 +99,9 @@ impl RuntimeInputs {
 /// 4. the `tenant` marker, atomically, so a sweep that finds the job in the
 ///    index finds its tenant too (G17);
 /// 5. the record's rows in the lineage index `index` (§5.6), so the sweep
-///    sees the job while it runs;
+///    sees the job while it runs; a record that is not Open is left
+///    pending there, and the validation in the index's folder is made
+///    stale (§9: an Open job reading around the jobs root reads it);
 /// 6. the `custody` word `v2`, atomically.
 ///
 /// An environment value (`Origin::Env`) is stored as its digest, and a URL
@@ -162,6 +165,18 @@ pub fn record_launch(
         launch.tenant.to_string().as_bytes(),
     )?;
     index.mirror_custody(&record, &record_digest, record.verdict)?;
+    // A job directory that is not Open is new under the jobs root: the
+    // predicate withholds an Open job whose reads lie at or around the root
+    // from now on (§6.2 item 5), and no store file changed to tell the
+    // sidecars. The mirror left it pending for the next sweep; the
+    // validation is made stale, so every sidecar holds until that sweep
+    // has re-judged what reads around it (STATE-5). Before anything of the
+    // job runs: a validation that cannot be made stale refuses the launch.
+    if record.verdict != VerdictWord::Open
+        && let Some(data) = index.data_dir()
+    {
+        super::sweep::mark_stale_in(&data)?;
+    }
     replace(
         &job_dir.join(blut_types::trust::CUSTODY_MARKER),
         CUSTODY_WORD_V2.as_bytes(),
@@ -508,7 +523,6 @@ fn mirror_before_prune(
     dir: &Path,
     job: &str,
 ) -> Result<bool> {
-    use super::VerdictWord;
     let index = boundary.lineage();
     let was_open = index
         .custody_row(job)?
@@ -530,8 +544,13 @@ fn mirror_before_prune(
         Ok(bytes) => sha256_hex(&bytes),
         Err(_) => return restrict(),
     };
-    let inputs = super::sweep::input_strings(dir)
-        .and_then(|texts| Ok((texts, super::sweep::runtime_reads(dir)?)));
+    let inputs = super::sweep::input_strings(dir).and_then(|texts| {
+        Ok((
+            texts,
+            super::sweep::runtime_reads(dir)?,
+            super::sweep::env_names(dir)?,
+        ))
+    });
     let allowed = boundary.job_reasons(job)?.is_empty();
     let effective = if allowed && inputs.is_ok() {
         VerdictWord::Open
@@ -545,8 +564,8 @@ fn mirror_before_prune(
         // The index mirrors another record for this job.
         return restrict();
     }
-    if let Ok((texts, reads)) = inputs {
-        index.mirror_custody_inputs(job, &texts, &reads)?;
+    if let Ok((texts, reads, env)) = inputs {
+        index.mirror_custody_inputs(job, &texts, &reads, &env)?;
     }
     Ok(was_open && effective == VerdictWord::Restricted)
 }
@@ -581,7 +600,6 @@ fn hold_restricted(
     dir: &Path,
     job: &str,
 ) -> Result<bool> {
-    use super::VerdictWord;
     let index = boundary.lineage();
     let row = index.custody_row(job)?;
     let was_open = row

@@ -17,16 +17,20 @@
 //!    from each job directory, or from the index once it is pruned),
 //!    through the records a change re-judges (those at, inside or around a
 //!    changed path, or of changed bytes), through the artifacts that hold
-//!    changed bytes and the jobs that consume them, by a record name newly
-//!    withheld that their custody inputs spell, by a name newly on the
-//!    owner's `judged_env` list that their launch environment held, and
-//!    transitively through every job revoked, tightened or left pending
-//!    (its grants, its outputs, the records in its directory). Every Open
-//!    job the last validation did not cover (launched since) is re-judged
-//!    too. A change it cannot map (a binding, a table it does not know)
-//!    makes the sweep full;
-//! 3. re-judges each with the allow predicate, and appends `Revoked` to the
-//!    log of each that is no longer allowed;
+//!    changed bytes and the jobs that consume them, closed over the bytes
+//!    (each artifact reached reaches the bytes of its files, and each
+//!    record reached its bytes, with the records holding them and the jobs
+//!    granted them), by a record name newly withheld that their custody
+//!    inputs spell, by a name newly on the owner's `judged_env` list that
+//!    their stage environment held, and transitively through every job
+//!    revoked, tightened or left pending (its grants, its outputs, the
+//!    records in its directory; a Restricted launch is left pending too).
+//!    Every Open job the last validation did not cover (launched since) is
+//!    re-judged too. A change it cannot map (a binding, a table it does not
+//!    know) makes the sweep full;
+//! 3. re-judges each with the allow predicate, and only with it (the name
+//!    rule and the environment rule are the predicate's, §6.2), and appends
+//!    `Revoked` to the log of each that is no longer allowed;
 //! 4. writes `custody-validated.json` last, by atomic rename, naming the
 //!    Open jobs it covered: the sidecars admit no other. It does not when a
 //!    runtime tightening marked the validation stale since it began (the
@@ -196,6 +200,7 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
     for job in tightened.iter().chain(&left) {
         reach.through_job(&lineage, &boundary, job)?;
     }
+    reach.close(&lineage, &boundary)?;
     let mut pending: BTreeSet<String> = if delta.full {
         open.clone()
     } else {
@@ -204,29 +209,26 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
     // Every Open job no validation covered yet (launched since the last
     // one): the sidecars admit it only once a sweep has judged it.
     pending.extend(open.difference(&delta.covered_before).cloned());
-    // Runtime additions that cannot be read withhold the job (§6.2).
+    // Custody inputs, launch or runtime, that cannot be read withhold the
+    // job (§6.2).
     pending.extend(runtime.unreadable.iter().cloned());
-    // A record name an Open job's inputs spell, newly withheld (§9 step 2):
-    // every record a change re-judged, and on a full sweep every withheld
-    // record.
-    let mut named: BTreeMap<String, Vec<Withholding>> = BTreeMap::new();
-    let candidates: Vec<String> = if delta.full {
-        boundary.withheld_record_ids()?
-    } else {
-        reach.records.iter().cloned().collect()
-    };
-    name_check(stores, &lineage, &boundary, &open, &candidates, &mut named)?;
+    // A record name an Open job's inputs spell, newly withheld (§9 step 2,
+    // §6.2 item 8): every record a change re-judged. A full sweep re-judges
+    // every Open job already.
+    if !delta.full {
+        let candidates: Vec<String> = reach.records.iter().cloned().collect();
+        name_check(&boundary, &runtime, &candidates, &mut pending)?;
+    }
     // A name newly on the owner's `judged_env` list (§5.5): every Open job
     // whose launch environment held it, unjudged, is re-judged.
     env_check(
         stores,
+        &lineage,
         &boundary,
         &open,
         &delta.changes,
         &mut pending,
-        &mut named,
-    );
-    pending.extend(named.keys().cloned());
+    )?;
     drop(boundary);
     let mut revoked: BTreeSet<String> = BTreeSet::new();
     let mut newly: Vec<String> = Vec::new();
@@ -235,6 +237,8 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
         revoked.insert(job.clone());
         swept.revoked.push(job.clone());
     }
+    // Every job the sweep reaches is judged by the predicate itself, so
+    // the sidecars never admit one an export withholds, nor the reverse.
     loop {
         let boundary = ExportBoundary::open(&lineage, stores)?;
         for job in std::mem::take(&mut pending) {
@@ -242,10 +246,7 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
                 continue;
             }
             swept.checked += 1;
-            let reasons = match named.get(&job) {
-                Some(reasons) => reasons.clone(),
-                None => boundary.job_reasons(&job)?.as_ref().clone(),
-            };
+            let reasons = boundary.job_reasons(&job)?;
             if reasons.is_empty() {
                 continue;
             }
@@ -262,11 +263,10 @@ fn revoke_affected(stores: &Stores, mode: Mode, swept: &mut Swept) -> Result<Opt
         for job in std::mem::take(&mut newly) {
             next.through_job(&lineage, &boundary, &job)?;
         }
+        next.close(&lineage, &boundary)?;
         pending.extend(next.jobs(&lineage)?);
-        let records: Vec<String> = next.records.into_iter().collect();
-        let before: BTreeSet<String> = named.keys().cloned().collect();
-        name_check(stores, &lineage, &boundary, &open, &records, &mut named)?;
-        pending.extend(named.keys().filter(|job| !before.contains(*job)).cloned());
+        let records: Vec<String> = next.records.iter().cloned().collect();
+        name_check(&boundary, &runtime, &records, &mut pending)?;
     }
     // Every job made Restricted here, and every one left pending, has had
     // what rests on it re-judged.
@@ -284,14 +284,18 @@ const MAPPED_TABLES: [&str; 4] = ["datasets", "open_roots", "judged_env", "model
 
 /// The reads the runtime additions of each Open job name (§5.2): what the
 /// index's `custody_reads` does not hold, since only the launch's record
-/// is mirrored there. Read from each job's directory, or from the index's
-/// `custody_inputs` once the directory is pruned. A job whose additions
-/// cannot be read, or whose directory is pruned with none mirrored, is
-/// `unreadable`: the predicate withholds it (§6.2), and the sweep re-judges
-/// it so the sidecars hold it too.
+/// is mirrored there; and every string of each one's custody inputs, for
+/// the name rule. Read from each job's directory, or from the index's
+/// `custody_inputs` once the directory is pruned. A job whose inputs or
+/// additions cannot be read, or whose directory is pruned with none
+/// mirrored, is `unreadable`: the predicate withholds it (§6.2), and the
+/// sweep re-judges it so the sidecars hold it too.
 #[derive(Default)]
 struct RuntimeReads {
     reads: Vec<(String, super::Read)>,
+    /// Every string of each readable Open job's custody inputs
+    /// ([`input_strings`]), launch and runtime.
+    texts: BTreeMap<String, Vec<String>>,
     unreadable: BTreeSet<String>,
     /// The Open jobs, as the sweep began.
     open: Vec<String>,
@@ -308,26 +312,30 @@ impl RuntimeReads {
         };
         for job in open {
             let dir = stores.jobs.join(job);
-            let reads = if crate::export::looks_like_job_id(job) && dir.is_dir() {
-                match runtime_reads(&dir) {
-                    Ok(reads) => reads,
+            let (reads, texts) = if crate::export::looks_like_job_id(job) && dir.is_dir() {
+                match runtime_reads(&dir).and_then(|reads| Ok((reads, input_strings(&dir)?))) {
+                    Ok(read) => read,
                     Err(error) => {
-                        tracing::debug!("runtime custody inputs of {job}: {error}");
+                        tracing::debug!("custody inputs of {job}: {error}");
                         out.unreadable.insert(job.clone());
                         continue;
                     }
                 }
             } else {
-                // A pruned job whose runtime additions ingest never
-                // mirrored: what it read at runtime is unknown (AL-P13).
-                match lineage.custody_runtime_reads(job)? {
-                    Some(reads) => reads,
-                    None => {
+                // A pruned job whose inputs ingest never mirrored: what it
+                // read at runtime is unknown (AL-P13).
+                match (
+                    lineage.custody_runtime_reads(job)?,
+                    lineage.custody_input_texts(job)?,
+                ) {
+                    (Some(reads), Some(texts)) => (reads, texts),
+                    _ => {
                         out.unreadable.insert(job.clone());
                         continue;
                     }
                 }
             };
+            out.texts.insert(job.clone(), texts);
             out.reads
                 .extend(reads.into_iter().map(|(_, read)| (job.clone(), read)));
         }
@@ -571,6 +579,57 @@ impl<'a> Reach<'a> {
         Ok(())
     }
 
+    /// Close what is reached over the bytes (STATE-1): the predicate judges
+    /// a record by the artifacts holding its bytes, and an artifact by the
+    /// bytes of its files (§6.3, §6.4), so a change that reaches one
+    /// reaches the other. Each hash reached reaches the bytes of every file
+    /// a scan recorded of it (`artifact_digests`), and each record reached
+    /// reaches its bytes; [`bytes`](Self::bytes) of each reaches the jobs
+    /// granted or reading them, the records holding them (with the jobs
+    /// reading near their paths) and the artifacts whose files they are,
+    /// until nothing new is reached. Without it, a job granted a copy of a
+    /// tightened job's checkpoint (`record:R`, or `hash:F` of its file)
+    /// stayed covered while the predicate withheld it. Each hash and record
+    /// is expanded once: one `artifact_digests` query per hash and one
+    /// [`bytes`](Self::bytes) per digest, bounded by the part of the stores
+    /// the bytes connect.
+    fn close(&mut self, lineage: &LineageDb, boundary: &ExportBoundary<'_>) -> Result<()> {
+        let bridge = lineage.bridge_present()?;
+        let mut hashes_done: BTreeSet<String> = BTreeSet::new();
+        let mut records_done: BTreeSet<String> = BTreeSet::new();
+        let mut bytes_done: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let records: Vec<String> = self.records.difference(&records_done).cloned().collect();
+            let hashes: Vec<String> = self.hashes.difference(&hashes_done).cloned().collect();
+            if records.is_empty() && hashes.is_empty() {
+                return Ok(());
+            }
+            let mut bytes: Vec<String> = Vec::new();
+            for id in records {
+                if let Some((sha, _)) = boundary.record_by_id(&id) {
+                    bytes.push(sha.to_ascii_lowercase());
+                }
+                records_done.insert(id);
+            }
+            for hash in hashes {
+                if bridge {
+                    bytes.extend(
+                        lineage
+                            .recorded_file_digests(&hash)?
+                            .into_iter()
+                            .map(|digest| digest.to_ascii_lowercase()),
+                    );
+                }
+                hashes_done.insert(hash);
+            }
+            for sha in bytes {
+                if bytes_done.insert(sha.clone()) {
+                    self.bytes(lineage, boundary, &sha)?;
+                }
+            }
+        }
+    }
+
     /// The Open jobs reached: those found directly, those granted or
     /// reading each record reached and its bytes, and those granted,
     /// reading or consuming each hash reached.
@@ -591,73 +650,33 @@ impl<'a> Reach<'a> {
     }
 }
 
-/// The name rule of step 2: each Open job whose custody inputs spell a
-/// withheld record among `candidates` gets its reason in `named`. Inputs
-/// that cannot be read (a stray or unreadable file in the job directory,
-/// or a pruned directory whose inputs ingest never mirrored) cannot be
-/// checked, and withhold the job.
+/// The name rule of step 2 (§6.2 item 8): each Open job whose custody
+/// inputs spell a record among `candidates` that the predicate withholds
+/// now is re-judged, by the predicate, which holds the same rule
+/// ([`ExportBoundary::record_ids_spelled_in`] finds the names for both). A
+/// job whose inputs cannot be read is `unreadable`, and re-judged anyway.
 fn name_check(
-    stores: &Stores,
-    lineage: &LineageDb,
     boundary: &ExportBoundary<'_>,
-    open: &BTreeSet<String>,
+    runtime: &RuntimeReads,
     candidates: &[String],
-    named: &mut BTreeMap<String, Vec<Withholding>>,
+    pending: &mut BTreeSet<String>,
 ) -> Result<()> {
-    let mut spellings: Vec<(String, String)> = Vec::new();
+    let mut withheld: BTreeSet<&str> = BTreeSet::new();
     for id in candidates {
-        if let Some(spelled) = boundary.withheld_record_spellings(id)? {
-            spellings.extend(spelled.into_iter().map(|s| (id.clone(), s)));
+        if boundary.withheld_record_spellings(id)?.is_some() {
+            withheld.insert(id.as_str());
         }
     }
-    if spellings.is_empty() {
+    if withheld.is_empty() {
         return Ok(());
     }
-    for job in open {
-        if named.contains_key(job) {
-            continue;
-        }
-        let dir = stores.jobs.join(job);
-        let texts = if crate::export::looks_like_job_id(job) && dir.is_dir() {
-            input_strings(&dir).map_err(|error| error.to_string())
-        } else {
-            match lineage.custody_input_texts(job)? {
-                Some(texts) => Ok(texts),
-                None => Err("its directory is pruned and ingest mirrored no inputs".to_string()),
-            }
-        };
-        let texts = match texts {
-            Ok(texts) => texts,
-            Err(error) => {
-                tracing::debug!("custody inputs of {job}: {error}");
-                named.insert(
-                    job.clone(),
-                    vec![Withholding {
-                        code: super::ReasonCode::Unjudgeable,
-                        pointer: "/inputs".into(),
-                        detail: format!(
-                            "a record was newly withheld, and its custody inputs cannot be \
-                             checked for its name: {error}"
-                        ),
-                    }],
-                );
-                continue;
-            }
-        };
-        let texts: Vec<String> = texts.iter().flat_map(|text| decodings(text)).collect();
-        if let Some((id, _)) = spellings.iter().find(|(_, spelling)| {
-            texts
-                .iter()
-                .any(|text| crate::export::spelled_in(text, spelling))
-        }) {
-            named.insert(
-                job.clone(),
-                vec![Withholding {
-                    code: super::ReasonCode::RestrictedRecord,
-                    pointer: "/inputs".into(),
-                    detail: format!("its inputs name the withheld record {id}"),
-                }],
-            );
+    for (job, texts) in &runtime.texts {
+        if boundary
+            .record_ids_spelled_in(texts)
+            .iter()
+            .any(|id| withheld.contains(id.as_str()))
+        {
+            pending.insert(job.clone());
         }
     }
     Ok(())
@@ -740,19 +759,21 @@ fn read_delta(stores: &Stores, mode: Mode) -> Result<Option<Delta>> {
 }
 
 /// The `judged_env` rule of step 2 (§5.5): a name newly on the owner's
-/// list, by `changes`, re-judges every Open job whose launch environment
-/// held it (`base.env_names`): the predicate withholds one whose launch
-/// did not judge its value. A job whose directory is pruned keeps no
-/// launch environment, so it cannot be checked: it is withheld. A name
-/// taken off the list loosens nothing, and reaches no job.
+/// list, by `changes`, re-judges every Open job whose stage environment
+/// held it (`base.env_names`, or what ingest or the prune mirrored of it
+/// once the directory is pruned): the predicate withholds one whose
+/// launch did not judge its value (§6.2 item 7). A job whose record cannot
+/// be read, or a pruned one whose environment was never mirrored, is
+/// re-judged too (the predicate withholds it). A name taken off the list
+/// loosens nothing, and reaches no job.
 fn env_check(
     stores: &Stores,
+    lineage: &LineageDb,
     boundary: &ExportBoundary<'_>,
     open: &BTreeSet<String>,
     changes: &[(Store, Change)],
     pending: &mut BTreeSet<String>,
-    named: &mut BTreeMap<String, Vec<Withholding>>,
-) {
+) -> Result<()> {
     let judged = boundary.judged_env();
     let added: BTreeSet<&str> = changes
         .iter()
@@ -761,34 +782,70 @@ fn env_check(
         .filter(|name| judged.contains(*name))
         .collect();
     if added.is_empty() {
-        return;
+        return Ok(());
     }
+    let holds = |names: &[String]| names.iter().any(|name| added.contains(name.as_str()));
     for job in open {
         let dir = stores.jobs.join(job);
-        if !(crate::export::looks_like_job_id(job) && dir.is_dir()) {
-            named.entry(job.clone()).or_insert_with(|| {
-                vec![Withholding {
-                    code: super::ReasonCode::Unjudgeable,
-                    pointer: "/base/env_names".into(),
-                    detail: "the owner now judges a variable, and its directory is pruned: \
-                             whether its launch environment held it cannot be checked"
-                        .into(),
-                }]
-            });
-            continue;
-        }
-        match super::record::read_record(&dir) {
-            Ok(Some(record))
-                if !record
-                    .base
-                    .env_names
-                    .iter()
-                    .any(|name| added.contains(name.as_str())) => {}
-            _ => {
-                pending.insert(job.clone());
+        let held = if crate::export::looks_like_job_id(job) && dir.is_dir() {
+            match super::record::read_record(&dir) {
+                Ok(Some(record)) => holds(&record.base.env_names),
+                _ => true,
             }
+        } else {
+            match lineage.custody_env(job)? {
+                Some(env) => holds(&env.held),
+                None => true,
+            }
+        };
+        if held {
+            pending.insert(job.clone());
         }
     }
+    Ok(())
+}
+
+/// The names of the stage environment the job in `dir` launched with
+/// (`base.env_names`), and those whose values a launch or runtime gate
+/// judged: what the predicate's environment rule needs (§6.2 item 7), and
+/// what ingest and the prune mirror into the index for when the directory
+/// is gone (`LineageDb::custody_env`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EnvNames {
+    /// The stage environment's names.
+    pub(crate) held: Vec<String>,
+    /// The names whose values were judged, sorted.
+    pub(crate) judged: Vec<String>,
+}
+
+/// The [`EnvNames`] of the job in `dir`. An error when its record, its
+/// inputs or a runtime addition cannot be read.
+pub(crate) fn env_names(dir: &Path) -> Result<EnvNames> {
+    let record = super::record::read_record(dir)?
+        .ok_or_else(|| TrainError::other(format!("{} holds no v2 record", dir.display())))?;
+    Ok(EnvNames {
+        judged: judged_env_names(dir, &record)?.into_iter().collect(),
+        held: record.base.env_names,
+    })
+}
+
+/// The names whose values the launch of `record` (in `dir`) or a runtime
+/// gate judged: each input of origin `env`, launch or runtime.
+pub(crate) fn judged_env_names(
+    dir: &Path,
+    record: &super::CustodyRecordV2,
+) -> Result<BTreeSet<String>> {
+    let inputs = super::record::read_inputs(dir, record)?;
+    let runtime = super::record::read_runtime_inputs(dir)?;
+    Ok(inputs
+        .inputs
+        .into_iter()
+        .chain(runtime.into_iter().flat_map(|(_, _, file)| file.inputs))
+        .filter_map(|entry| match entry.origin {
+            super::Origin::Env { name } => Some(name),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Every string the custody inputs of the job in `dir` hold, its runtime
@@ -836,7 +893,7 @@ pub(crate) fn input_strings(dir: &Path) -> Result<Vec<String>> {
 /// URL decoder, a `%` that begins no escape stays as written and bytes
 /// that are not UTF-8 become U+FFFD, so a bad escape anywhere in a string
 /// hides no name elsewhere in it (AL-P10).
-fn decodings(text: &str) -> Vec<String> {
+pub(crate) fn decodings(text: &str) -> Vec<String> {
     let mut out = vec![text.to_string()];
     for _ in 0..4 {
         let last = out.last().map_or("", String::as_str);
@@ -965,12 +1022,12 @@ fn write_validated(
 ) -> Result<bool> {
     jobs.sort();
     jobs.dedup();
-    let _lock = validation_lock(stores)?;
+    let _lock = validation_lock(&stores.data)?;
     if tightenings(&stores.data) != began {
         return Ok(false);
     }
     store_validated(
-        stores,
+        &stores.data,
         &CustodyValidated {
             schema: CUSTODY_VALIDATED_SCHEMA.to_string(),
             epochs,
@@ -992,12 +1049,12 @@ fn tightenings(data: &Path) -> u64 {
 }
 
 /// Hold the lock a validation is written and marked stale under.
-fn validation_lock(stores: &Stores) -> Result<crate::fslock::Guard> {
-    std::fs::create_dir_all(&stores.data).map_err(|source| TrainError::Io {
-        path: stores.data.clone(),
+fn validation_lock(data: &Path) -> Result<crate::fslock::Guard> {
+    std::fs::create_dir_all(data).map_err(|source| TrainError::Io {
+        path: data.to_path_buf(),
         source,
     })?;
-    let path = stores.data.join(VALIDATION_LOCK);
+    let path = data.join(VALIDATION_LOCK);
     std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1008,15 +1065,13 @@ fn validation_lock(stores: &Stores) -> Result<crate::fslock::Guard> {
 }
 
 /// Write `validated` as `custody-validated.json`, by atomic rename.
-fn store_validated(stores: &Stores, validated: &CustodyValidated) -> Result<()> {
-    std::fs::create_dir_all(&stores.data).map_err(|source| TrainError::Io {
-        path: stores.data.clone(),
+fn store_validated(data: &Path, validated: &CustodyValidated) -> Result<()> {
+    std::fs::create_dir_all(data).map_err(|source| TrainError::Io {
+        path: data.to_path_buf(),
         source,
     })?;
-    let path = stores.data.join(CUSTODY_VALIDATED);
-    let tmp = stores
-        .data
-        .join(format!(".{CUSTODY_VALIDATED}.{}.tmp", std::process::id()));
+    let path = data.join(CUSTODY_VALIDATED);
+    let tmp = data.join(format!(".{CUSTODY_VALIDATED}.{}.tmp", std::process::id()));
     let body = serde_json::to_vec_pretty(validated)?;
     std::fs::write(&tmp, body)
         .and_then(|()| std::fs::rename(&tmp, &path))
@@ -1046,19 +1101,23 @@ pub(crate) fn after_tightening(stores: &Stores, job: &str) {
 /// it does not validate (R2.14), and clear the validation's files, so
 /// every sidecar holds.
 pub(crate) fn mark_stale(stores: &Stores) -> Result<()> {
-    let _lock = validation_lock(stores)?;
-    let path = stores.data.join(TIGHTENINGS);
-    let tmp = stores
-        .data
-        .join(format!(".{TIGHTENINGS}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, (tightenings(&stores.data) + 1).to_string())
+    mark_stale_in(&stores.data)
+}
+
+/// [`mark_stale`] for the stores whose data directory is `data`: all it
+/// writes lies there.
+pub(crate) fn mark_stale_in(data: &Path) -> Result<()> {
+    let _lock = validation_lock(data)?;
+    let path = data.join(TIGHTENINGS);
+    let tmp = data.join(format!(".{TIGHTENINGS}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, (tightenings(data) + 1).to_string())
         .and_then(|()| std::fs::rename(&tmp, &path))
         .map_err(|source| TrainError::Io { path, source })?;
-    if let Some(mut validated) = read_validated(&stores.data)
+    if let Some(mut validated) = read_validated(data)
         && !validated.files.is_empty()
     {
         validated.files.clear();
-        store_validated(stores, &validated)?;
+        store_validated(data, &validated)?;
     }
     Ok(())
 }

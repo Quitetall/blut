@@ -66,7 +66,7 @@ impl LineageDb {
         let digest =
             faster_hex::hex_string(&<sha2::Sha256 as sha2::Digest>::digest(job.as_bytes()));
         self.mirror_custody(&record, &digest, crate::custody::VerdictWord::Open)?;
-        self.mirror_custody_inputs(job, &[], &[])
+        self.mirror_custody_inputs(job, &[], &[], &Default::default())
     }
 
     /// Write an Open v2 record that reads and is granted nothing into the
@@ -107,7 +107,7 @@ impl LineageDb {
             },
             self,
         )?;
-        self.mirror_custody_inputs(job, &[], &[])
+        self.mirror_custody_inputs(job, &[], &[], &Default::default())
     }
 
     /// Mirror the custody inputs of the job directory `job_dir` (whose
@@ -122,7 +122,8 @@ impl LineageDb {
             .ok_or_else(|| TrainError::other("the job directory holds no custody record"))?;
         let texts = crate::custody::sweep::input_strings(job_dir)?;
         let reads = crate::custody::sweep::runtime_reads(job_dir)?;
-        self.mirror_custody_inputs(&record.job_id, &texts, &reads)
+        let env = crate::custody::sweep::env_names(job_dir)?;
+        self.mirror_custody_inputs(&record.job_id, &texts, &reads, &env)
     }
 
     /// Whether the index carries the custody tables: one an older binary
@@ -486,21 +487,64 @@ impl LineageDb {
         job_id: &str,
         texts: &[String],
         reads: &[(String, crate::custody::Read)],
+        env: &crate::custody::sweep::EnvNames,
     ) -> Result<()> {
         let fail =
             |e: rusqlite::Error| TrainError::other(format!("mirror inputs of {job_id}: {e}"));
         self.conn.execute_batch(CUSTODY_INPUTS).map_err(fail)?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO custody_inputs (job_id, texts, reads) VALUES (?1, ?2, ?3)",
-                params![
-                    job_id,
-                    serde_json::to_string(texts)?,
-                    serde_json::to_string(reads)?
-                ],
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(fail)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO custody_inputs (job_id, texts, reads) VALUES (?1, ?2, ?3)",
+            params![
+                job_id,
+                serde_json::to_string(texts)?,
+                serde_json::to_string(reads)?
+            ],
+        )
+        .map_err(fail)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO custody_env (job_id, env) VALUES (?1, ?2)",
+            params![job_id, serde_json::to_string(env)?],
+        )
+        .map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
+    /// What ingest or the prune mirrored of `job_id`'s stage environment:
+    /// its names and those whose values were judged (§6.2 item 7). `None`
+    /// when none was mirrored (an older binary mirrored the inputs alone).
+    pub(crate) fn custody_env(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<crate::custody::sweep::EnvNames>> {
+        let fail = |e: rusqlite::Error| TrainError::other(format!("environment of {job_id}: {e}"));
+        let present: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                 AND name = 'custody_env')",
+                [],
+                |r| r.get(0),
             )
-            .map(drop)
-            .map_err(fail)
+            .map_err(fail)?;
+        if !present {
+            return Ok(None);
+        }
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT env FROM custody_env WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(fail)?;
+        row.map(|env| serde_json::from_str(&env).map_err(TrainError::from))
+            .transpose()
     }
 
     /// The mirrored custody inputs of `job_id`: its strings and its runtime
@@ -601,5 +645,9 @@ CREATE TABLE IF NOT EXISTS custody_inputs (
     job_id TEXT PRIMARY KEY,
     texts  TEXT NOT NULL,
     reads  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS custody_env (
+    job_id TEXT PRIMARY KEY,
+    env    TEXT NOT NULL
 );
 ";

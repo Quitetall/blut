@@ -617,24 +617,6 @@ fn fold_mapped(text: &str) -> (String, HashMap<usize, usize>) {
     (folded, starts)
 }
 
-/// Whether `text` spells `spelling`, without case, at word boundaries: the
-/// rule [`RegistrySnapshot::names_in`] matches by.
-pub(crate) fn spelled_in(text: &str, spelling: &str) -> bool {
-    let spelling = fold(spelling);
-    if spelling.is_empty() {
-        return false;
-    }
-    let (folded, starts) = fold_mapped(text);
-    folded.match_indices(spelling.as_str()).any(|(at, _)| {
-        match (starts.get(&at), starts.get(&(at + spelling.len()))) {
-            (Some(&start), Some(&stop)) => {
-                word_boundary(text, start, true) && word_boundary(text, stop, false)
-            }
-            _ => false,
-        }
-    })
-}
-
 /// Whether byte `at` of `text` is a word boundary on the side a match
 /// begins (`start`) or ends: the match's own character there is not a
 /// letter or digit, or the one beyond it is not.

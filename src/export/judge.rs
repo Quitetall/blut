@@ -11,9 +11,11 @@
 //! the registry, its location and the artifacts holding its bytes all allow
 //! it (§6.4).
 //!
-//! Nothing here reads arguments: what a run read is the record its launch
-//! wrote. What no authority knows is withheld. Each judgement is memoized
-//! on the boundary; one met again while it is still being judged is a cycle,
+//! Nothing here reads arguments for what a run read: that is the record its
+//! launch wrote. The name rule (§6.2 item 8) only searches the strings its
+//! launch judged (its custody inputs) for the names of records withheld
+//! now. What no authority knows is withheld. Each judgement is memoized on
+//! the boundary; one met again while it is still being judged is a cycle,
 //! which withholds.
 
 use std::path::{Path, PathBuf};
@@ -150,11 +152,11 @@ impl ExportBoundary<'_> {
 
     /// Why the job `job` is withheld, memoized; empty when it is allowed.
     pub(crate) fn job_reasons(&self, job: &str) -> Result<Rc<Vec<Withholding>>> {
-        if let Some(reasons) = self.memo.borrow().jobs.get(job) {
+        if let Some(reasons) = self.memo().borrow().jobs.get(job) {
             return Ok(Rc::clone(reasons));
         }
         if !self
-            .memo
+            .memo()
             .borrow_mut()
             .jobs_in_progress
             .insert(job.to_string())
@@ -166,7 +168,7 @@ impl ExportBoundary<'_> {
             )]));
         }
         let computed = self.compute_job(job);
-        let mut memo = self.memo.borrow_mut();
+        let mut memo = self.memo().borrow_mut();
         memo.jobs_in_progress.remove(job);
         let reasons = Rc::new(computed?);
         memo.jobs.insert(job.to_string(), Rc::clone(&reasons));
@@ -325,6 +327,20 @@ impl ExportBoundary<'_> {
                     }
                 }
                 self.inputs_rule(job, &mut out)?;
+                if !self.names_off() {
+                    match crate::custody::sweep::input_strings(dir) {
+                        Ok(texts) => self.names_rule(&texts, &mut out)?,
+                        Err(error) => {
+                            tracing::debug!("custody inputs of {job}: {error}");
+                            out.push(why(
+                                ReasonCode::Store,
+                                "/inputs",
+                                "its custody inputs cannot be read to check them for withheld \
+                                 names",
+                            ));
+                        }
+                    }
+                }
             }
             Custody::Mirror(row) => {
                 if row.effective != VerdictWord::Open {
@@ -347,9 +363,123 @@ impl ExportBoundary<'_> {
                 self.tenant_rule(job, Some(&row.tenant), run.as_ref(), &mut out)?;
                 self.mirror_rule(job, &mut out)?;
                 self.inputs_rule(job, &mut out)?;
+                // Items 1, 7 and 8 from what ingest or the prune mirrored
+                // of the directory (STATE-3, STATE-2).
+                match self.lineage.custody_input_texts(job).map_err(refused)? {
+                    Some(texts) => {
+                        mirror_args_rule(run.as_ref(), &texts, &mut out);
+                        self.names_rule(&texts, &mut out)?;
+                    }
+                    None => out.push(why(
+                        ReasonCode::Store,
+                        "/inputs",
+                        "its directory is pruned, and its custody inputs were never mirrored",
+                    )),
+                }
+                self.mirror_env_rule(job, &mut out)?;
             }
         }
         Ok(out)
+    }
+
+    /// §6.2 item 8, the name rule (§9): no record the predicate withholds
+    /// is spelled in the strings of the job's custody inputs (`texts`:
+    /// launch and runtime, keys too, each as given and percent-decoded), as
+    /// the launch judge finds a registry name in running text (§3.3 item
+    /// 5). The launch judge made each name it found then a record read,
+    /// which item 5 revalidates; this finds a name that came to be a
+    /// withheld record's later (registered, or withheld, since). It was the
+    /// sweep's alone, so the predicate allowed such a job until a sweep ran
+    /// (STATE-2).
+    ///
+    /// The records are judged by every rule but the name rule
+    /// ([`without_names`](Self::without_names)), as the sweep's name rule
+    /// judged them: two jobs whose inputs spell each other's records (a
+    /// base name every stage writes) are no cycle, which would withhold
+    /// both. A record withheld only because its job's own inputs spell a
+    /// withheld name withholds a job spelling it once a sweep has revoked
+    /// that job, which reaches it (§9).
+    fn names_rule(&self, texts: &[String], out: &mut Vec<Withholding>) -> Result<()> {
+        if self.names_off() {
+            return Ok(());
+        }
+        let spelled = self.records_spelled_in(texts);
+        let withheld = self.without_names(|| {
+            let mut withheld = Vec::new();
+            for index in spelled {
+                if !self.record_allowed(index)? {
+                    withheld.push(index);
+                }
+            }
+            Ok(withheld)
+        })?;
+        for index in withheld {
+            out.push(why(
+                ReasonCode::RestrictedRecord,
+                "/inputs",
+                format!(
+                    "its inputs name the withheld record {}",
+                    self.registry.records[index].record.id
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The registry records whose spellings ([`crate::custody::record_spellings`])
+    /// `texts` hold, each text as given and percent-decoded
+    /// ([`crate::custody::sweep::decodings`]), without case and at word
+    /// boundaries: as given, lowercased and folded ([`super::snapshot::fold`],
+    /// `ß` as `ss`), so it finds whatever the launch judge's
+    /// `RegistrySnapshot::names_in` finds. One pass over each text with an
+    /// automaton built once per boundary. By snapshot index.
+    pub(super) fn records_spelled_in(&self, texts: &[String]) -> std::collections::BTreeSet<usize> {
+        let index = self.spelling_index();
+        let mut out = std::collections::BTreeSet::new();
+        for text in texts {
+            for form in crate::custody::sweep::decodings(text) {
+                let folded = super::snapshot::fold(&form);
+                for found in index.find(&form).into_iter().chain(index.find(&folded)) {
+                    if let Ok(at) = found.record_id.parse::<usize>() {
+                        out.insert(at);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The ids of the registry records `texts` spell
+    /// ([`records_spelled_in`](Self::records_spelled_in)): what the sweep
+    /// finds a job by when a record is newly withheld.
+    pub(crate) fn record_ids_spelled_in(&self, texts: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .records_spelled_in(texts)
+            .into_iter()
+            .map(|index| self.registry.records[index].record.id.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Every spelling of every registry record, keyed by its snapshot
+    /// index, as given, lowercased and folded: built on first use.
+    fn spelling_index(&self) -> Rc<crate::custody::NameIndex> {
+        if let Some(index) = &self.memo().borrow().spellings {
+            return Rc::clone(index);
+        }
+        let mut spellings = Vec::new();
+        for (at, entry) in self.registry.records.iter().enumerate() {
+            for spelling in crate::custody::record_spellings(&entry.record) {
+                spellings.push((at.to_string(), super::snapshot::fold(&spelling)));
+                spellings.push((at.to_string(), spelling.to_lowercase()));
+                spellings.push((at.to_string(), spelling));
+            }
+        }
+        let index = Rc::new(crate::custody::NameIndex::new(spellings));
+        self.memo().borrow_mut().spellings = Some(Rc::clone(&index));
+        index
     }
 
     /// §6.2 item 1: when the index recorded the run's arguments, they are
@@ -456,7 +586,7 @@ impl ExportBoundary<'_> {
     /// The tenant the run ledger's `RunStarted` of `job` names; every
     /// attempt must name the same one.
     fn ledger_tenant(&self, job: &str) -> Result<Option<String>> {
-        if self.memo.borrow().ledger.is_none() {
+        if self.memo().borrow().ledger.is_none() {
             let mut tenants = std::collections::HashMap::new();
             let read = crate::run_ledger::RunLedger::at(&self.run_ledger)
                 .read()
@@ -475,10 +605,10 @@ impl ExportBoundary<'_> {
                     }
                 }
             }
-            self.memo.borrow_mut().ledger = Some(tenants);
+            self.memo().borrow_mut().ledger = Some(tenants);
         }
         Ok(self
-            .memo
+            .memo()
             .borrow()
             .ledger
             .as_ref()
@@ -700,12 +830,15 @@ impl ExportBoundary<'_> {
     }
 
     /// Why the job `job` may not read the bytes `hash`: they are its own
-    /// output, or content-open.
+    /// output, or content-open. Its own output is one it computed (an
+    /// artifact row that was no cache hit, or an edge it wrote): a cache
+    /// hit served it bytes another job computed, which never makes them
+    /// its own or content-open (§6.3, STATE-4).
     fn hash_read_fails(&self, job: &str, hash: &str) -> Result<Option<Withholding>> {
         let hash = normal_hash(hash);
         if self
             .lineage
-            .producers_of(&hash)
+            .computing_producers_of(&hash)
             .map_err(refused)?
             .iter()
             .any(|p| p == job)
@@ -905,7 +1038,7 @@ impl ExportBoundary<'_> {
     /// once. The stores' own root must read; another spelling that is not
     /// a directory holds none.
     fn job_dirs_in(&self, root: &Path) -> Result<Vec<String>> {
-        if let Some(dirs) = self.memo.borrow().job_dirs.get(root) {
+        if let Some(dirs) = self.memo().borrow().job_dirs.get(root) {
             return Ok(dirs.clone());
         }
         let mut dirs = Vec::new();
@@ -922,7 +1055,7 @@ impl ExportBoundary<'_> {
             Err(e) if root != self.jobs_dir && e.kind() == std::io::ErrorKind::NotADirectory => {}
             Err(e) => return Err(refused(format!("read the job directories: {e}"))),
         }
-        self.memo
+        self.memo()
             .borrow_mut()
             .job_dirs
             .insert(root.to_path_buf(), dirs.clone());
@@ -935,29 +1068,16 @@ impl ExportBoundary<'_> {
     /// not handed by name, and only its digest is kept, so a value never
     /// judged cannot be judged now.
     fn env_rule(&self, dir: &Path, record: &CustodyRecordV2, out: &mut Vec<Withholding>) {
-        let held: Vec<&String> = record
+        if !record
             .base
             .env_names
             .iter()
-            .filter(|name| self.registry.judged_env.contains(*name))
-            .collect();
-        if held.is_empty() {
+            .any(|name| self.registry.judged_env.contains(name))
+        {
             return;
         }
-        let judged = crate::custody::record::read_inputs(dir, record).and_then(|inputs| {
-            let runtime = crate::custody::record::read_runtime_inputs(dir)?;
-            Ok(inputs
-                .inputs
-                .into_iter()
-                .chain(runtime.into_iter().flat_map(|(_, _, file)| file.inputs))
-                .filter_map(|entry| match entry.origin {
-                    crate::custody::Origin::Env { name } => Some(name),
-                    _ => None,
-                })
-                .collect::<std::collections::BTreeSet<String>>())
-        });
-        let judged = match judged {
-            Ok(judged) => judged,
+        match crate::custody::sweep::judged_env_names(dir, record) {
+            Ok(judged) => self.env_held_unjudged(&record.base.env_names, &judged, out),
             Err(error) => {
                 tracing::debug!("custody inputs of {}: {error}", record.job_id);
                 out.push(why(
@@ -965,10 +1085,46 @@ impl ExportBoundary<'_> {
                     "/base/env_names",
                     "its custody inputs cannot be read to tell which variables it judged",
                 ));
-                return;
             }
-        };
-        for name in held {
+        }
+    }
+
+    /// Item 7 for a job only the index mirror holds (STATE-3): what ingest
+    /// or the prune mirrored of its stage environment's names and of the
+    /// names its gates judged (`LineageDb::custody_env`). A mirror without
+    /// them (written by an older binary) cannot be checked, and withholds
+    /// the job while the owner judges any variable.
+    fn mirror_env_rule(&self, job: &str, out: &mut Vec<Withholding>) -> Result<()> {
+        if self.registry.judged_env.is_empty() {
+            return Ok(());
+        }
+        match self.lineage.custody_env(job).map_err(refused)? {
+            Some(env) => {
+                let judged: std::collections::BTreeSet<String> = env.judged.into_iter().collect();
+                self.env_held_unjudged(&env.held, &judged, out);
+            }
+            None => out.push(why(
+                ReasonCode::Unjudgeable,
+                "/base/env_names",
+                "the owner judges environment variables, and its directory is pruned with its \
+                 stage environment never mirrored: whether it held one unjudged cannot be checked",
+            )),
+        }
+        Ok(())
+    }
+
+    /// Item 7's reasons: each name of `held` (a stage environment's) now on
+    /// the owner's `judged_env` list that is not among `judged`.
+    fn env_held_unjudged(
+        &self,
+        held: &[String],
+        judged: &std::collections::BTreeSet<String>,
+        out: &mut Vec<Withholding>,
+    ) {
+        for name in held
+            .iter()
+            .filter(|name| self.registry.judged_env.contains(*name))
+        {
             if !judged.contains(name) {
                 out.push(why(
                     ReasonCode::Unjudgeable,
@@ -1176,11 +1332,11 @@ impl ExportBoundary<'_> {
     /// still being judged is a cycle, which withholds.
     pub(super) fn hash_judgement(&self, hash: &str) -> Result<Rc<HashJudgement>> {
         let hash = normal_hash(hash);
-        if let Some(judged) = self.memo.borrow().hashes.get(&hash) {
+        if let Some(judged) = self.memo().borrow().hashes.get(&hash) {
             return Ok(Rc::clone(judged));
         }
         if !self
-            .memo
+            .memo()
             .borrow_mut()
             .hashes_in_progress
             .insert(hash.clone())
@@ -1196,7 +1352,7 @@ impl ExportBoundary<'_> {
             }));
         }
         let computed = self.compute_hash(&hash);
-        let mut memo = self.memo.borrow_mut();
+        let mut memo = self.memo().borrow_mut();
         memo.hashes_in_progress.remove(&hash);
         let judged = Rc::new(computed?);
         memo.hashes.insert(hash, Rc::clone(&judged));
@@ -1316,7 +1472,7 @@ impl ExportBoundary<'_> {
     /// (fail closed). That is judged once per boundary, and only for a
     /// hash no store names: one indexed pass over `artifacts` and a
     /// verdict of each job holding an artifact with no known list, until
-    /// one is withheld ([`unlisted_withheld`](Self::unlisted_withheld)).
+    /// one is withheld (`unlisted_withheld`).
     pub fn knows_hash(&self, hash: &str) -> Result<bool> {
         let hash = normal_hash(hash);
         if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1345,7 +1501,7 @@ impl ExportBoundary<'_> {
         if !self.bridge {
             return Ok(false);
         }
-        if let Some(known) = self.memo.borrow().unlisted_withheld {
+        if let Some(known) = self.memo().borrow().unlisted_withheld {
             return Ok(known);
         }
         let mut withheld = false;
@@ -1359,7 +1515,7 @@ impl ExportBoundary<'_> {
                 break;
             }
         }
-        self.memo.borrow_mut().unlisted_withheld = Some(withheld);
+        self.memo().borrow_mut().unlisted_withheld = Some(withheld);
         Ok(withheld)
     }
 
@@ -1469,7 +1625,7 @@ impl ExportBoundary<'_> {
     /// clinical copy of bytes that were already open reveals nothing.
     fn location_tainted(&self, sha256: &str) -> Result<bool> {
         let sha = sha256.to_ascii_lowercase();
-        if let Some(&known) = self.memo.borrow().tainted.get(&sha) {
+        if let Some(&known) = self.memo().borrow().tainted.get(&sha) {
             return Ok(known);
         }
         let records: Vec<usize> = self.registry.indices_with_sha(&sha).collect();
@@ -1497,7 +1653,7 @@ impl ExportBoundary<'_> {
                 break;
             }
         }
-        self.memo.borrow_mut().tainted.insert(sha, tainted);
+        self.memo().borrow_mut().tainted.insert(sha, tainted);
         Ok(tainted)
     }
 
@@ -1516,10 +1672,10 @@ impl ExportBoundary<'_> {
 
     /// The judgement of the snapshot's record `index`, memoized.
     pub(super) fn record_judgement(&self, index: usize) -> Result<Rc<RecordJudgement>> {
-        if let Some(judged) = self.memo.borrow().records.get(&index) {
+        if let Some(judged) = self.memo().borrow().records.get(&index) {
             return Ok(Rc::clone(judged));
         }
-        if !self.memo.borrow_mut().records_in_progress.insert(index) {
+        if !self.memo().borrow_mut().records_in_progress.insert(index) {
             return Ok(Rc::new(RecordJudgement {
                 reasons: vec![why(
                     ReasonCode::RestrictedRecord,
@@ -1529,7 +1685,7 @@ impl ExportBoundary<'_> {
             }));
         }
         let computed = self.compute_record(index);
-        let mut memo = self.memo.borrow_mut();
+        let mut memo = self.memo().borrow_mut();
         memo.records_in_progress.remove(&index);
         let judged = Rc::new(computed?);
         memo.records.insert(index, Rc::clone(&judged));
@@ -1547,14 +1703,14 @@ impl ExportBoundary<'_> {
     /// and an open record inside it are judged the same in any order (a
     /// warm boundary answers as a cold one). A cycle covers.
     pub(super) fn record_covers(&self, index: usize) -> Result<bool> {
-        if let Some(&covers) = self.memo.borrow().covers.get(&index) {
+        if let Some(&covers) = self.memo().borrow().covers.get(&index) {
             return Ok(covers);
         }
-        if !self.memo.borrow_mut().covers_in_progress.insert(index) {
+        if !self.memo().borrow_mut().covers_in_progress.insert(index) {
             return Ok(true);
         }
         let computed = self.covering_reasons(index);
-        let mut memo = self.memo.borrow_mut();
+        let mut memo = self.memo().borrow_mut();
         memo.covers_in_progress.remove(&index);
         let covers = !computed?.is_empty();
         memo.covers.insert(index, covers);
@@ -1856,6 +2012,59 @@ impl ExportBoundary<'_> {
         let mine = !registered.is_empty() && registered.iter().all(|t| t == tenant);
         let tenant_ok = !tenant.is_empty() && tenant_label_internal(tenant);
         Ok(tenant_ok && mine && self.hash_verdict(hash)?.name_ok)
+    }
+}
+
+/// §6.2 item 1 for a job only the index mirror holds (STATE-3): its
+/// custody inputs went with its directory, so the index's run arguments
+/// are held to what ingest or the prune mirrored of them (`texts`): every
+/// string the arguments hold, keys included, is one of the strings its
+/// launch and runtime inputs held. Arguments that do not parse, or that
+/// hold a string none of them held, withhold the job, as arguments that
+/// are none of its inputs withhold one with its directory.
+fn mirror_args_rule(
+    run: Option<&crate::lineage_db::RunRow>,
+    texts: &[String],
+    out: &mut Vec<Withholding>,
+) {
+    let Some(raw) = run.and_then(|run| run.args_json.as_deref()) else {
+        return;
+    };
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(raw) else {
+        out.push(why(
+            ReasonCode::Store,
+            "/inputs_digest",
+            "the index's run arguments do not parse",
+        ));
+        return;
+    };
+    let judged: std::collections::HashSet<&str> = texts.iter().map(String::as_str).collect();
+    let unjudged = || {
+        why(
+            ReasonCode::Store,
+            "/inputs_digest",
+            "the index's run arguments hold a string none of the inputs its launch judged held",
+        )
+    };
+    let mut pending: Vec<&serde_json::Value> = vec![&args];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::String(text) if !judged.contains(text.as_str()) => {
+                out.push(unjudged());
+                return;
+            }
+            serde_json::Value::Array(items) => pending.extend(items),
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    if !judged.contains(key.as_str()) {
+                        out.push(unjudged());
+                        return;
+                    }
+                    pending.push(item);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
