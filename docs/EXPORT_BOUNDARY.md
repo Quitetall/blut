@@ -204,8 +204,11 @@ Forms compose: each reading applies to every form, a form another
 reading produced included, until no reading adds one, so text an
 expansion, the shell or a JSON escape produced is read in every form too
 (`$P` holding `…/%69cu` is percent-decoded, `%6'9'cu` and `\u002569cu`
-read `icu`). A leaf has at most 16 forms; past that it is past the bound
-(`bound`).
+read `icu`). A leaf has at most 16 forms, which together hold at most 16
+times its bytes plus 1 MiB: a value that names variables is read again, and
+one that names itself many times over (`A` holding `$A` 64 times) grows that
+many times at each reading. Past either, the leaf is past the bound
+(`bound`), before the form that passes it is built.
 
 A **shell script** is a command node's `shell` field, and each entry of an
 `argv` (or of a node stage's `run`) that runs a shell: one of whose words
@@ -456,10 +459,16 @@ judge cannot know it reads the value the judge expands.
      `tuh_eeg`, as `./tuh` does).
    - **Large directories.** A directory of up to 65,536 entries is listed
      once and cached; one that answers to a name in another case is matched
-     without case. The judge asks it by the first of its names that holds a
-     letter with a one-to-one case pair, in any script, each such letter
-     flipped (`Ärzte` asked as `äRZTE`). Larger directories are probed with
-     `lstat` on each candidate prefix instead, and have no prefix reads.
+     without case. The judge asks it for its names in another case: each
+     name with its ASCII letters flipped (`Ärzte` asked as `ÄRZTE`), which
+     every filesystem that matches without case folds, and with each letter
+     of any script whose other case is one character that leads back to it
+     flipped (`äRZTE`, `Σ001` asked as `σ001`; the dotless `ı`, the long `ſ`,
+     the Kelvin sign and the final `ς` are kept). Any probe that finds an
+     entry the listing does not hold decides that the directory matches
+     without case; while none has, the next name is asked, up to eight
+     probes. Larger directories are probed with `lstat` on each candidate
+     prefix instead, and have no prefix reads.
 5. **Registry names.** These are record reads wherever they occur in the
    leaf, matched without case at word boundaries, multi-word names included
    (`Ward 7 ICU`), and from the value of a glued short flag
@@ -571,7 +580,9 @@ Anything else makes the leaf unjudgeable. That includes:
   shell keeps it in the word, and a terminal hides the text before it), as
   are NUL, an escape, a vertical tab and DEL. In a form a decoding
   produced (the JSON escape `\r`, `%0B`), white space separates words and
-  any other control character is unjudgeable. In a shell script a
+  any other control character is unjudgeable: the JSON reading of a
+  Windows path (`C:\runs\raw`) holds carriage returns, and a walk, not
+  where a word ends, decides what a path names. In a shell script a
   carriage return is unjudgeable even before a line feed: raw, it is
   outside the script grammar, since a shell reads it as part of the word
   before it; escaped, its backslash lies in no open span;
@@ -715,7 +726,7 @@ The judge's bounds:
 - 65,536 leaves;
 - 65,536 candidate spans;
 - nesting depth 256;
-- 16 forms per leaf;
+- 16 forms per leaf, together 16 times its bytes plus 1 MiB;
 - a deadline of 30 s.
 
 Past any bound the launch is Restricted (`bound`). A store the judge cannot

@@ -146,7 +146,7 @@ impl StageEnv {
     }
 
     /// The environment the command node `node` (an object with a `shell`
-    /// or an `argv`, or a node stage's args: [`is_command`]) starts with: the
+    /// or an `argv`, or a node stage's args: `is_command`) starts with: the
     /// base variables of the launching process, its `env_pass` names, its
     /// literal `env`, then the run-facts variables, as `commands::stage`
     /// builds it. Nothing else of the launching process reaches it, and

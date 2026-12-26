@@ -99,7 +99,9 @@ const WORLD_NAMES: [&str; 5] = ["CLIN", "DATA", "JOB1", "OUT", "PUB"];
 /// with a `run` list for a node's args, so it read the args of a `call`
 /// node in the launch's environment: `${X}` read `zz` (`izzcu`, absent and
 /// open) where the program, not handed `X`, reads the clinical `icu`, and
-/// `${VIRTUAL_ENV}` read as unset where the stage sets it.
+/// `$VIRTUAL_ENV` read the launch's value where the stage sets its own.
+/// (The review's `x${VIRTUAL_ENV}` row was already unjudgeable: an absent
+/// span's rest ends at the brace.)
 #[test]
 fn d1_a_call_node_is_a_command_node() {
     let w = world();
@@ -122,6 +124,20 @@ fn d1_a_call_node_is_a_command_node() {
             ));
         }
     }
+    // A variable the stage sets on its program is not the launch's, even
+    // when the node is handed it.
+    let mut venv = world();
+    let pub_dir = venv.fill("{T}/srv/pub");
+    venv.env.insert("VIRTUAL_ENV".into(), pub_dir);
+    failures.extend(without(
+        &venv,
+        ReasonCode::Unjudgeable,
+        &[
+            call(json!({"data": "$VIRTUAL_ENV/y.edf"})),
+            json!({"v": 1, "id": "cb:x", "code": "c0de", "call": "m:f",
+                   "args": {"data": "$VIRTUAL_ENV/y.edf"}, "env_pass": ["VIRTUAL_ENV"]}),
+        ],
+    ));
     // What names only open data, with what it is handed, stays Open.
     failures.extend(closed(
         &w,
@@ -216,6 +232,25 @@ fn d3_every_reading_applies_to_every_form() {
             json!({"shell": "cat \"$PUB/y.edf\" > out.txt", "env_pass": ["PUB"]}),
         ],
     ));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// D3 (review): forms compose, so a value that names variables is read
+/// again; one that names itself many times over (`A` holding `$A` 64 times)
+/// grows 64-fold at each reading, and its fifth reading alone would be
+/// 2 GiB, long before the leaf has 16 forms. A reading that would take a
+/// leaf's forms past 16 times its bytes plus 1 MiB is past the bound before
+/// it is built. (Without the bound this row exhausts memory.)
+#[test]
+fn d3_a_value_that_names_itself_many_times_is_past_the_bound() {
+    let mut w = world();
+    w.env.insert("A".into(), "$A".repeat(64));
+    let mut failures = without(&w, ReasonCode::Bound, &[json!({"data": "$A"})]);
+    // A value that names another is read once more and stays Open.
+    let mut chain = world();
+    chain.env.insert("B".into(), "$C/y.edf".into());
+    chain.env.insert("C".into(), chain.fill("{T}/srv/pub"));
+    failures.extend(closed(&chain, &[json!({"data": "$B"})]));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -431,4 +466,76 @@ fn t9_a_name_is_flipped_in_any_script() {
     // No case pair, or one that is not one character, is kept.
     assert_eq!(flip_case("001-_."), "001-_.");
     assert_eq!(flip_case("ß"), "ß");
+    // Nor is a letter whose other case does not lead back to it: the
+    // dotless `ı` (upper `I`, whose lower is `i`), the long `ſ`, the Kelvin
+    // sign, the final `ς`, the micro sign.
+    assert_eq!(flip_case("ıcu"), "ıCU");
+    assert_eq!(flip_case("ſ\u{212A}ςµ"), "ſ\u{212A}ςµ");
+}
+
+/// T9 (review): one probe decided whether a directory matches without case,
+/// so one a filesystem folds otherwise made a directory that matches
+/// without case look like one that matches by case, and a name spelled in
+/// another case was read as absent: `I` is not the upper case of `ı` on a
+/// filesystem that folds by Unicode, `äRZTE` is not `Ärzte` on one that
+/// folds ASCII letters only, and an entry removed since the listing is
+/// found in no case. Any probe that finds an entry decides.
+#[test]
+fn t9_any_probe_that_finds_an_entry_decides() {
+    use crate::custody::walk::{MAX_CASE_PROBES, matches_without_case};
+    use std::collections::BTreeSet;
+    // Whether a filesystem that folds as `fold` finds `asked` among `names`.
+    fn finds(names: &BTreeSet<String>, fold: fn(&str) -> String, asked: &str) -> bool {
+        names.iter().any(|name| fold(name) == fold(asked))
+    }
+    let set = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    };
+    let unicode: fn(&str) -> String = str::to_lowercase;
+    let ascii: fn(&str) -> String = str::to_ascii_lowercase;
+    let mut failures = Vec::new();
+    for (what, names, fold) in [
+        ("ASCII-only folding, Ärzte", set(&["Ärzte"]), ascii),
+        ("Unicode folding, a dotless ı", set(&["ıδ"]), unicode),
+        (
+            "Unicode folding, a long ſ and a Kelvin sign",
+            set(&["ſ\u{212A}ξ"]),
+            unicode,
+        ),
+        ("Unicode folding, Greek", set(&["Σ001"]), unicode),
+    ] {
+        if !matches_without_case(&names, |asked| finds(&names, fold, asked)) {
+            failures.push(format!("{what}: judged to match by case"));
+        }
+    }
+    // An entry removed since the listing: the next name is asked.
+    let names = set(&["Icu", "Ward7"]);
+    if !matches_without_case(&names, |asked| {
+        !asked.eq_ignore_ascii_case("icu") && finds(&names, unicode, asked)
+    }) {
+        failures.push("an entry removed since the listing: judged to match by case".into());
+    }
+    // A directory that matches by case finds no name in another case, and
+    // is asked at most MAX_CASE_PROBES times.
+    let many: BTreeSet<String> = (0..100).map(|i| format!("ward{i}")).collect();
+    let mut asked = 0;
+    if matches_without_case(&many, |_| {
+        asked += 1;
+        false
+    }) {
+        failures.push("a directory that matches by case: judged to match without case".into());
+    }
+    if asked != MAX_CASE_PROBES {
+        failures.push(format!("{asked} probes, not {MAX_CASE_PROBES}"));
+    }
+    // A name the listing holds in both cases is not asked.
+    let mut asked = 0;
+    matches_without_case(&set(&["a", "A"]), |_| {
+        asked += 1;
+        false
+    });
+    if asked != 0 {
+        failures.push(format!("both cases listed: {asked} probes"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
