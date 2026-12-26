@@ -3,7 +3,9 @@
 //! The forms of a leaf (docs/EXPORT_BOUNDARY.md §3.3): every reading a stage
 //! might give its text. Each form is judged, and every form must pass.
 //!
-//! In order, each applied to every form so far when it applies:
+//! Each reading below applies to every form, one another reading produced
+//! included, until no reading adds a form (text an expansion, the shell or
+//! a JSON escape produced is percent-decoded too, D3):
 //!
 //! 1. percent-decoded, when a form holds `%XX`;
 //! 2. JSON-unescaped, when it holds a JSON escape (`\"`, `\\`, `\/`, `\b`,
@@ -84,8 +86,16 @@ pub(super) struct Expansion<'a> {
     pub home: Option<&'a Path>,
 }
 
+/// The bytes a leaf's forms may hold together past `max` times the leaf's
+/// own: what reading its variables may add. Forms compose, so a value that
+/// names variables is read again, and one that names itself twice (`A`
+/// holding `$A$A`) doubles at each reading: the bound stops it before the
+/// form count would.
+pub(super) const MAX_EXPANSION_BYTES: usize = 1024 * 1024;
+
 /// Every form of `leaf`, the leaf as written first, at most `max`, read as
-/// `field` reads it.
+/// `field` reads it. Past `max` forms, or past `max` times the leaf's bytes
+/// plus [`MAX_EXPANSION_BYTES`] in all, the leaf is past the bound.
 pub(super) fn forms(
     leaf: &str,
     field: Field,
@@ -99,21 +109,33 @@ pub(super) fn forms(
         text: leaf.to_string(),
         from_env: false,
     }];
-    let add = |forms: &mut Vec<Form>, form: Form| {
+    let budget = leaf
+        .len()
+        .saturating_mul(max)
+        .saturating_add(MAX_EXPANSION_BYTES);
+    // The bytes the forms hold.
+    let mut held = leaf.len();
+    let add = |forms: &mut Vec<Form>, held: &mut usize, form: Form| {
         match forms.iter_mut().find(|known| known.text == form.text) {
             // Text a form holds without the environment is not the
             // environment's.
             Some(known) => known.from_env &= form.from_env,
-            None => forms.push(form),
+            None => {
+                *held = held.saturating_add(form.text.len());
+                forms.push(form);
+            }
         }
-        if forms.len() > max {
+        if forms.len() > max || *held > budget {
             Err(FormError::Bound)
         } else {
             Ok(())
         }
     };
-    for step in Step::ALL {
-        for i in 0..forms.len() {
+    // Every form, those a reading adds included, is read by every reading
+    // until none adds one; `add` keeps each text once and holds the bound.
+    let mut i = 0;
+    while i < forms.len() {
+        for step in Step::ALL {
             let Form {
                 text: form,
                 from_env,
@@ -141,7 +163,9 @@ pub(super) fn forms(
                     }
                 }
                 Step::Vars if form.contains('$') => {
-                    let (text, inserted) = expand_vars(form, expansion.env, expansion.unknown)?;
+                    let room = budget.saturating_sub(held);
+                    let (text, inserted) =
+                        expand_vars(form, expansion.env, expansion.unknown, room)?;
                     Some((text, *from_env || inserted))
                 }
                 Step::Tilde if form.starts_with('~') => {
@@ -155,9 +179,10 @@ pub(super) fn forms(
                 | Step::Tilde => None,
             };
             if let Some((text, from_env)) = next {
-                add(&mut forms, Form { text, from_env })?;
+                add(&mut forms, &mut held, Form { text, from_env })?;
             }
         }
+        i += 1;
     }
     Ok(forms)
 }
@@ -343,22 +368,33 @@ pub(super) fn references(text: &str) -> Result<Vec<&str>, FormError> {
 
 /// `text` with each `$NAME` and `${NAME}` replaced by its value in `env`
 /// (empty when unset), and whether any value put text in it; unjudgeable
-/// when it names one of `unknown`.
+/// when it names one of `unknown`, past the bound when it is longer than
+/// `room` bytes.
 fn expand_vars(
     text: &str,
     env: &BTreeMap<String, String>,
     unknown: &BTreeSet<String>,
+    room: usize,
 ) -> Result<(String, bool), FormError> {
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(room));
     let mut inserted = false;
     let mut rest = text;
+    // Each push is checked before it is made, so a value read many times
+    // over is never built past the bound.
+    let push = |out: &mut String, piece: &str| {
+        if out.len().saturating_add(piece.len()) > room {
+            return Err(FormError::Bound);
+        }
+        out.push_str(piece);
+        Ok(())
+    };
     while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
+        push(&mut out, &rest[..at])?;
         let tail = &rest[at..];
         match var_ref(tail)? {
             Some((name, len)) => {
                 if let Some(value) = env.get(name) {
-                    out.push_str(value);
+                    push(&mut out, value)?;
                     inserted |= !value.is_empty();
                 } else if unknown.contains(name) {
                     return Err(FormError::Unjudgeable);
@@ -366,12 +402,12 @@ fn expand_vars(
                 rest = &tail[len..];
             }
             None => {
-                out.push('$');
+                push(&mut out, "$")?;
                 rest = &tail[1..];
             }
         }
     }
-    out.push_str(rest);
+    push(&mut out, rest)?;
     Ok((out, inserted))
 }
 

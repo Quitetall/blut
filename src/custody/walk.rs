@@ -45,6 +45,10 @@ pub(super) const MAX_LISTED: usize = 65_536;
 /// The longest name an entry can have (`NAME_MAX`).
 const NAME_MAX: usize = 255;
 
+/// The most names `list` asks a directory for in another case to learn
+/// whether it matches without case.
+pub(super) const MAX_CASE_PROBES: usize = 8;
+
 /// What one walk found, as a byte span of the text it walked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Hit {
@@ -732,22 +736,10 @@ fn list(dir: &Path) -> Listing {
             Err(_) => return Listing::Unresolvable,
         }
     }
-    let insensitive = names.iter().find_map(|name| {
-        let flipped: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_lowercase() {
-                    c.to_ascii_uppercase()
-                } else {
-                    c.to_ascii_lowercase()
-                }
-            })
-            .collect();
-        (flipped != *name).then(|| {
-            !names.contains(&flipped) && std::fs::symlink_metadata(dir.join(&flipped)).is_ok()
-        })
+    let insensitive = matches_without_case(&names, |flipped| {
+        std::fs::symlink_metadata(dir.join(flipped)).is_ok()
     });
-    let folded = insensitive.unwrap_or(false).then(|| {
+    let folded = insensitive.then(|| {
         let mut folded: HashMap<String, Vec<String>> = HashMap::new();
         for name in &names {
             folded
@@ -771,6 +763,84 @@ fn list(dir: &Path) -> Listing {
         folded,
         opaque,
     }
+}
+
+/// Whether a directory that lists `names` matches names without case: a
+/// name of it asked in another case (`found`) finds an entry the listing
+/// does not hold. Each name is asked with its ASCII letters flipped, which
+/// every filesystem that matches without case folds, and with each letter
+/// that has a one-to-one case pair flipped, in any script (`Σ001` asked as
+/// `σ001`, T9). A probe the filesystem folds otherwise (a letter its case
+/// table lacks, an entry removed since the listing) is not the answer: any
+/// probe that finds an entry decides, and the next name is asked while
+/// none has, up to [`MAX_CASE_PROBES`] probes.
+pub(super) fn matches_without_case(
+    names: &BTreeSet<String>,
+    mut found: impl FnMut(&str) -> bool,
+) -> bool {
+    let mut probes = 0;
+    for name in names {
+        let ascii = flip_ascii(name);
+        let full = flip_case(name);
+        let spellings = if full == ascii {
+            vec![ascii]
+        } else {
+            vec![ascii, full]
+        };
+        for flipped in spellings {
+            // A name the listing holds in both cases says nothing of a
+            // name in another case.
+            if flipped == *name || names.contains(&flipped) {
+                continue;
+            }
+            if probes == MAX_CASE_PROBES {
+                return false;
+            }
+            probes += 1;
+            if found(&flipped) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `name` with each ASCII letter in its other case (`Ärzte` → `ÄRZTE`).
+pub(super) fn flip_ascii(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// `name` with each letter that has a one-to-one case pair, in any script,
+/// in its other case (`Ärzte` → `äRZTE`). A letter is kept when its other
+/// case is more than one character (`ß`) or does not lead back to it (the
+/// dotless `ı`, whose upper case `I` has the lower case `i`; the long `ſ`;
+/// the Kelvin sign; the final `ς`): a filesystem folds those otherwise or
+/// not at all.
+pub(super) fn flip_case(name: &str) -> String {
+    fn single(mut chars: impl Iterator<Item = char>) -> Option<char> {
+        let c = chars.next()?;
+        chars.next().is_none().then_some(c)
+    }
+    name.chars()
+        .map(|c| {
+            let pair = if c.is_lowercase() {
+                single(c.to_uppercase()).filter(|&other| single(other.to_lowercase()) == Some(c))
+            } else if c.is_uppercase() {
+                single(c.to_lowercase()).filter(|&other| single(other.to_uppercase()) == Some(c))
+            } else {
+                None
+            };
+            pair.unwrap_or(c)
+        })
+        .collect()
 }
 
 /// What scanning a directory read for symlinks found.

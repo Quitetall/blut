@@ -130,8 +130,10 @@ pub fn judge_launch(
 }
 
 /// How many times the judge may start over because a config named a
-/// directory no base was (§3.2); past it the launch is Restricted (`bound`).
-const MAX_ROUNDS: usize = 4;
+/// directory no base was (§3.2): it reads the launch at most this many
+/// times more, and a config that names another such directory in the last
+/// reading makes the launch Restricted (`bound`).
+const MAX_RESTARTS: usize = 3;
 
 /// A bound was passed: the judge stops.
 #[derive(Debug)]
@@ -286,7 +288,7 @@ impl<'a> Judge<'a> {
     /// Judge `inputs`: every existing directory a leaf of any origin names
     /// is a base for every leaf. When the configs name a directory no base
     /// was, the judge starts over with it as a base, at most
-    /// [`MAX_ROUNDS`] times; its caches carry over.
+    /// [`MAX_RESTARTS`] times; its caches carry over.
     fn run(&mut self, inputs: &LaunchInputs) -> Result<(), Halt> {
         let mut origins = Vec::with_capacity(inputs.values.len());
         for (index, (origin, value)) in inputs.values.iter().enumerate() {
@@ -297,7 +299,7 @@ impl<'a> Judge<'a> {
         }
         let counted = (self.leaf_count, self.string_bytes);
         let mut named: Vec<At> = Vec::new();
-        for _ in 0..MAX_ROUNDS {
+        for _ in 0..=MAX_RESTARTS {
             self.start_round(counted);
             if self.tenant.is_restricted() {
                 self.reason(ReasonCode::Tenant, None, "");
@@ -538,7 +540,16 @@ impl<'a> Judge<'a> {
         } else {
             self.stage.nested(&self.envs[outer], object)
         };
-        match self.envs.iter().position(|known| *known == env) {
+        // A command node is one whatever its environment holds: one handed
+        // every variable of the launch still reads only those (§3.3), and
+        // a DAG file it runs is read with its environment, not the stage's
+        // (D2). So its id is never the stage environment's.
+        let known = self
+            .envs
+            .iter()
+            .enumerate()
+            .find_map(|(id, known)| (id != STAGE_ENV && *known == env).then_some(id));
+        match known {
             Some(id) => id,
             None => {
                 self.envs.push(env);
@@ -693,11 +704,7 @@ impl<'a> Judge<'a> {
     ) -> Result<LeafClass, Halt> {
         self.budget.check()?;
         let mut codes = Vec::new();
-        if leaf
-            .text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-        {
+        if holds_control(leaf.text) {
             codes.push(ReasonCode::Unjudgeable);
         }
         // An `env_pass` entry naming a variable whose value is not UTF-8
@@ -1267,6 +1274,21 @@ fn kept(read: Read, from_env: bool) -> Read {
         },
         other => other,
     }
+}
+
+/// Whether `text` holds a control character but a tab or a line break (a
+/// line feed, or a carriage return right before one), which separate words
+/// as a space does (§3.3). A carriage return anywhere else is one: a shell
+/// keeps it in its word, and a terminal hides the text before it (D4).
+fn holds_control(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let line_break = c == '\n' || (c == '\r' && chars.peek() == Some(&'\n'));
+        if c.is_control() && c != '\t' && !line_break {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `pointer` is an entry of an `env_pass` list.

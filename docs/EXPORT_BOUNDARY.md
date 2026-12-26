@@ -120,7 +120,8 @@ against:
   to an existing directory (a `root` beside a `sub`, or a `DATA_ROOT` in the
   environment beside a `sub` in the args, which a stage may join). When a
   config names a directory no base was, the judge starts over with it as a
-  base, at most four times; past that the launch is Restricted (`bound`);
+  base, at most three times: a config that names another such directory in
+  the fourth reading makes the launch Restricted (`bound`);
 - for the leaves of a config file, the folder that file is in.
 
 A leading `~` resolves against the launch's home. The stage environment is
@@ -129,11 +130,20 @@ run is handed (`BLUT_JOB_ID`, `BLUT_JOB_DIR`, `BLUT_RUN_UID`,
 `BLUT_TRIAL_DIR` and the rest of `RunFacts::env`), which win, as they do
 when a stage starts. The launch, each node-start gate and a resume judge
 with it: `$NAME` expands from it, and an `env_pass` or `judged_env` value is
-the value it holds. A command node (an object with a `shell` or an `argv`,
-and a `node` or `node_gpu` stage's args, an object with an `id`, a `code`
-and a `run`, whose `run` is its argv) starts with less, and every leaf
+the value it holds. A command node starts with less, and every leaf
 inside it is read with what it starts with
-(`custody::env::StageEnv::command`, as `commands::stage` builds it): the
+(`custody::env::StageEnv::command`, as `commands::stage` builds it). A
+command node is, by its shape:
+
+- an object with a `shell` or an `argv`;
+- a `node` or `node_gpu` stage's args (`NodeArgs`): any object with a
+  string `id` and a string `code`. Its program is a `run` list, which is its
+  argv, or a Python function, `call` (`module:function`), handed its
+  `args`; the stage runs either with a command node's environment, so every
+  leaf of such an object is read as a command node's, whichever it names.
+
+It is a command node whatever its environment holds: one handed every
+variable of the launch is still read as one. It starts with the
 base variables of the launching process (`PATH`, `HOME`, `USER`, `LANG`,
 `TMPDIR`; on Windows `SYSTEMROOT`, `COMSPEC` and `PATHEXT` too), its
 `env_pass` names, its literal `env`, then the run-facts variables. A
@@ -190,7 +200,15 @@ is a leaf, and every form of a leaf must pass. The forms are:
   reaches the record (§5.2);
 - the leaf with a leading `~` or `~user` expanded.
 
-Forms compose, up to 16 per leaf.
+Forms compose: each reading applies to every form, a form another
+reading produced included, until no reading adds one, so text an
+expansion, the shell or a JSON escape produced is read in every form too
+(`$P` holding `…/%69cu` is percent-decoded, `%6'9'cu` and `\u002569cu`
+read `icu`). A leaf has at most 16 forms, which together hold at most 16
+times its bytes plus 1 MiB: a value that names variables is read again, and
+one that names itself many times over (`A` holding `$A` 64 times) grows that
+many times at each reading. Past either, the leaf is past the bound
+(`bound`), before the form that passes it is built.
 
 A **shell script** is a command node's `shell` field, and each entry of an
 `argv` (or of a node stage's `run`) that runs a shell: one of whose words
@@ -249,7 +267,9 @@ Outside it, among others:
   changes the shell (`declare`, `typeset`, `local`, `readonly`, `read`,
   `mapfile`, `readarray`, `getopts`, `let`, `unset`, `alias`, `unalias`,
   `for`, `select`, `case`, `function`, `coproc`, `trap`, `shopt`,
-  `enable`, `hash`, and `fc` and `history`, which re-run a command edited),
+  `enable`, `hash`, `fc` and `history`, which re-run a command edited, and
+  `compgen` and `complete`, which run a command or a function they are
+  given: `compgen -C`, `-F`),
   `printf -v`, `wait` with a flag cluster that holds `p` (`wait -fp`), and
   `export` with a flag;
 - a word that binds a name it computes: a `$NAME` before its first `=`
@@ -439,8 +459,16 @@ judge cannot know it reads the value the judge expands.
      `tuh_eeg`, as `./tuh` does).
    - **Large directories.** A directory of up to 65,536 entries is listed
      once and cached; one that answers to a name in another case is matched
-     without case. Larger directories are probed with `lstat` on each
-     candidate prefix instead, and have no prefix reads.
+     without case. The judge asks it for its names in another case: each
+     name with its ASCII letters flipped (`Ärzte` asked as `ÄRZTE`), which
+     every filesystem that matches without case folds, and with each letter
+     of any script whose other case is one character that leads back to it
+     flipped (`äRZTE`, `Σ001` asked as `σ001`; the dotless `ı`, the long `ſ`,
+     the Kelvin sign and the final `ς` are kept). Any probe that finds an
+     entry the listing does not hold decides that the directory matches
+     without case; while none has, the next name is asked, up to eight
+     probes. Larger directories are probed with `lstat` on each candidate
+     prefix instead, and have no prefix reads.
 5. **Registry names.** These are record reads wherever they occur in the
    leaf, matched without case at word boundaries, multi-word names included
    (`Ward 7 ICU`), and from the value of a glued short flag
@@ -545,7 +573,19 @@ Anything else makes the leaf unjudgeable. That includes:
 
 - a glob outside a span;
 - a quote inside a word, `+` alone, `%s` and other code (`'a'+'b'`);
-- a control character;
+- a control character in the leaf as written, but for a tab and a line
+  break (a line feed, or a carriage return right before one), which
+  separate words as a space does: each word is judged, so prose and a
+  multi-line script are read. A carriage return anywhere else is one (a
+  shell keeps it in the word, and a terminal hides the text before it), as
+  are NUL, an escape, a vertical tab and DEL. In a form a decoding
+  produced (the JSON escape `\r`, `%0B`), white space separates words and
+  any other control character is unjudgeable: the JSON reading of a
+  Windows path (`C:\runs\raw`) holds carriage returns, and a walk, not
+  where a word ends, decides what a path names. In a shell script a
+  carriage return is unjudgeable even before a line feed: raw, it is
+  outside the script grammar, since a shell reads it as part of the word
+  before it; escaped, its backslash lies in no open span;
 - in a shell script, anything outside the script grammar (`eval`,
   `source`, `.`, `declare $N=…`, `printf -v "$N"`), and a variable it may
   not read: one the stage environment does not hold, one the shell sets
@@ -686,7 +726,7 @@ The judge's bounds:
 - 65,536 leaves;
 - 65,536 candidate spans;
 - nesting depth 256;
-- 16 forms per leaf;
+- 16 forms per leaf, together 16 times its bytes plus 1 MiB;
 - a deadline of 30 s.
 
 Past any bound the launch is Restricted (`bound`). A store the judge cannot

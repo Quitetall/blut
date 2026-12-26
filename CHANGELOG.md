@@ -656,6 +656,36 @@ release has had.
 
 ### Security
 - **The web side closes five gaps of the export attack round (EMIT-1 to EMIT-5).** With `--allow-remote-gui` on a loopback bind, the TLS-proxy deployment docs/GUI.md §2 recommends, a client on another machine reached the workspace routes as a loopback peer, and they served every answer unjudged, because the bind decided whether clients were remote: now the flag decides (`GuiState::remote`), so `/api/plan/file`, `/files`, `/apply`, `/check`, `/catalog`, `/star` and `/api/comfy/import` are judged on any bind with it (EMIT-1). `/api/queue?all=true` windowed the last 20 finished jobs before admission, so how many fewer were shown counted the withheld ones among the recent; the window now counts admitted jobs only (`blut::queue::snapshot_admitted`, EMIT-2). The `comfy.prompt` cookbook node runs `blut-web comfy run`, which posted its prompt to any server: the engine now sets `BLUT_MAY_LEAVE_BOX` (`1` or `0`, from `StageContext::may_leave_box`) on every command and cookbook node after the node's own environment, and `comfy run` sends to a server on another machine only when it is exactly `1`; otherwise only to a loopback address or `localhost` (connected to at its loopback addresses only), and any other server is refused with exit 77 before a connection opens. The operator's own ComfyUI on this machine works from a shell as before; one on another machine needs `BLUT_MAY_LEAVE_BOX=1` there. The `EGRESS` entry now says what runs it (EMIT-3). A GUI that remote clients may use answers `GET /api/gui/session` with the principal and its role only, without the workspace's absolute path or the principal's tenant (EMIT-4). A queue pool hold leaves as its kind alone, never naming its pool, which beside the pool's `used` over the jobs shown said that withheld jobs hold its slots (EMIT-5). docs/EXPORT_BOUNDARY.md §8, §10; docs/GUI.md §2 item 7, §5.
+- **The launch judge holds to its spec where a review found it Open.**
+  (1) A `node` or `node_gpu` stage whose program is a Python function
+  (`call`, with no `run` list) runs with a command node's environment, but
+  the judge read its args in the launch's: `${X}` read the launch's value
+  where the program, not handed `X`, reads none (the clinical `icu` beside
+  an absent `izzcu`), and a variable the stage sets (`VIRTUAL_ENV`) read
+  the launch's value. Any object with a string `id` and `code` is now read as a node
+  stage's args. (2) A command node handed every variable of the launch was
+  given the stage environment's own id, so its leaves could read a
+  variable it is not handed (`${NOPE}` as empty) and a DAG file it runs was
+  read with the run facts the inner run sets anew; a command node is now
+  one whatever its environment holds. (3) The forms of a leaf composed in
+  one order, so text an expansion, the shell or a JSON escape produced was
+  never percent-decoded (`$P` holding `…/%69cu`, `%6'9'cu`, `\u002569cu`,
+  `%2569cu`); every reading now applies to every form until none adds one,
+  within the 16-form bound, and a leaf's forms hold at most 16 times its
+  bytes plus 1 MiB in all, so a value that names itself many times over (`A`
+  holding `$A` 64 times, whose fifth reading alone is 2 GiB) is past the
+  bound before it is built. (4) A carriage return that does not end a line
+  makes a leaf unjudgeable (a tab and a line break still separate words),
+  and `compgen` and `complete`, which run a command or a function they are
+  given, are not commands in a script. (5) One name asked in another case
+  decided whether a directory matches without case, so a filesystem that
+  folds that name otherwise (ASCII letters only, or not the dotless `ı`)
+  made such a directory look case-sensitive, and a name spelled in another
+  case read as absent; any of up to eight probes, each name asked with its
+  ASCII letters flipped and with every letter of any script whose case pair
+  leads back to it flipped, now decides. The spec now says the judge starts
+  over for a config's new directory at most three times, as it does
+  (docs/EXPORT_BOUNDARY.md §3.2, §3.3).
 - **The Computer page is served on the export boundary's allowlist.**
   `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
   export route, so every answer of theirs, each refusal included, is now a
