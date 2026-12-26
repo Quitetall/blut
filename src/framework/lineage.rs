@@ -226,6 +226,14 @@ pub(crate) fn step_coordinate(
 /// and `total`, are not recorded as metrics. The LATEST value per (node,
 /// metric) is also emitted at `step = -1` (the run's headline, what
 /// `final_metric` reads).
+///
+/// Every row says whether it was drawn from a line marked restricted
+/// (`MetricRow::restricted`, docs/EXPORT_BOUNDARY.md §9): a status line by its
+/// own `data_class`, a track point by its record's mark, which a record
+/// written before the engine kept it lacks, and so reads as restricted. A
+/// final row carries the mark of the value it repeats. Local views read
+/// every row; an export reads only unrestricted ones
+/// (`LineageDb::open_final_metrics`).
 pub fn fold_metrics(job_id: &str) -> Result<Vec<crate::lineage_db::MetricRow>> {
     let id = jobs::resolve_job_id(job_id)?;
     fold_metrics_at(&crate::paths::jobs_dir()?.join(id))
@@ -246,13 +254,19 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut rows: Vec<MetricRow> = Vec::new();
-    let mut last: BTreeMap<(u32, String), f64> = BTreeMap::new();
+    let mut last: BTreeMap<(u32, String), (f64, bool)> = BTreeMap::new();
     let tracked = fold_track_points(job_dir, &id, &mut rows, &mut last);
     let mut counter: BTreeMap<u32, i64> = BTreeMap::new();
     for line in jobs::read_status_lines_at(job_dir)? {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        // The line, or the trainer update it forwards, says whether it
+        // carries restricted data (§9).
+        let restricted = blut_types::trust::line_marked_restricted(&value);
         let Ok(StageEvent::StageStep {
             node_idx, update, ..
-        }) = serde_json::from_str::<StageEvent>(&line)
+        }) = serde_json::from_value::<StageEvent>(value)
         else {
             continue;
         };
@@ -286,12 +300,13 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
                     metric: k.clone(),
                     value: x,
                     wall_unix: None,
+                    restricted,
                 });
-                last.insert((node_idx, k.clone()), x);
+                last.insert((node_idx, k.clone()), (x, restricted));
             }
         }
     }
-    for ((node_idx, metric), value) in last {
+    for ((node_idx, metric), (value, restricted)) in last {
         rows.push(MetricRow {
             job_id: id.clone(),
             node_idx: node_idx as i64,
@@ -299,6 +314,7 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
             metric,
             value,
             wall_unix: None,
+            restricted,
         });
     }
     Ok(rows)
@@ -316,12 +332,13 @@ pub const EPOCH_METRIC: &str = "epoch";
 /// so epoch 3 never lands on step 3 of the step axis; before any step it goes
 /// at its epoch, else at the next number of a per-node counter. A point's
 /// `epoch` is kept under its own key, [`EPOCH_METRIC`]. `wall_unix` is the
-/// point's `at_ms / 1000`. Values that are not finite are left out.
+/// point's `at_ms / 1000`. Values that are not finite are left out. Each row,
+/// and each last value, carries the point's `restricted` mark.
 fn fold_track_points(
     job_dir: &std::path::Path,
     id: &str,
     rows: &mut Vec<crate::lineage_db::MetricRow>,
-    last: &mut BTreeMap<(u32, String), f64>,
+    last: &mut BTreeMap<(u32, String), (f64, bool)>,
 ) -> std::collections::BTreeSet<u32> {
     use crate::lineage_db::MetricRow;
     use blut_types::track::TrackLine;
@@ -350,6 +367,7 @@ fn fold_track_points(
             },
         };
         let wall_unix = i64::try_from(point.at_ms / 1000).ok();
+        let restricted = point.restricted;
         let mut push = |metric: &str, value: f64| {
             rows.push(MetricRow {
                 job_id: id.to_string(),
@@ -358,6 +376,7 @@ fn fold_track_points(
                 metric: metric.to_string(),
                 value,
                 wall_unix,
+                restricted,
             });
         };
         if let Some(epoch) = point.epoch {
@@ -369,7 +388,7 @@ fn fold_track_points(
             }
             if let Some(x) = value.finite() {
                 push(&metric, x);
-                last.insert((node, metric), x);
+                last.insert((node, metric), (x, restricted));
             }
         }
     }
@@ -909,6 +928,50 @@ mod tests {
                 None => std::env::remove_var("LAMU_TRAIN_JOBS_DIR"),
             }
         }
+    }
+
+    /// EMIT-S1: every metric row carries the mark of what it was drawn
+    /// from: a status line's own `data_class`, or the update's it forwards;
+    /// a track point's `restricted`, which a record without the field reads
+    /// as set. A final row carries the mark of the value it repeats.
+    #[test]
+    fn each_metric_row_carries_its_lines_mark() {
+        let td = tempfile::tempdir().unwrap();
+        let job = td.path().join("20261225-000000-000000001");
+        std::fs::create_dir_all(job.join("track")).unwrap();
+        let status = [
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","update":{"step":1,"open":0.5}}"#,
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","update":{"step":2,"open":0.25,"data_class":"restricted"}}"#,
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","data_class":"phi","update":{"step":3,"marked":1.0}}"#,
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","update":{"step":4,"plain":2.0,"data_class":"internal"}}"#,
+        ];
+        std::fs::write(job.join("status.jsonl"), status.join("\n") + "\n").unwrap();
+        let track = [
+            r#"{"kind":"metric","v":1,"seq":0,"at_ms":1000,"node_idx":2,"stage":"b","step":1,"source":"metric","values":{"loss":1.0,"acc":0.5},"restricted":false}"#,
+            r#"{"kind":"metric","v":1,"seq":1,"at_ms":2000,"node_idx":2,"stage":"b","step":2,"source":"metric","values":{"loss":0.5},"restricted":true}"#,
+            r#"{"kind":"metric","v":1,"seq":2,"at_ms":3000,"node_idx":2,"stage":"b","step":3,"source":"metric","values":{"older":0.75}}"#,
+        ];
+        std::fs::write(job.join("track/metrics.jsonl"), track.join("\n") + "\n").unwrap();
+        let rows = fold_metrics_at(&job).unwrap();
+        let mark = |node: i64, step: i64, metric: &str| {
+            rows.iter()
+                .find(|r| r.node_idx == node && r.step == step && r.metric == metric)
+                .unwrap_or_else(|| panic!("{node} {step} {metric}: {rows:?}"))
+                .restricted
+        };
+        assert!(!mark(1, 1, "open"));
+        assert!(mark(1, 2, "open"), "a mark on the update");
+        assert!(mark(1, 3, "marked"), "a mark on the line");
+        assert!(!mark(1, 4, "plain"));
+        assert!(mark(1, -1, "open"), "the final value is the marked one");
+        assert!(mark(1, -1, "marked"));
+        assert!(!mark(1, -1, "plain"));
+        assert!(!mark(2, 1, "loss"));
+        assert!(mark(2, 2, "loss"));
+        assert!(mark(2, 3, "older"), "a record without the field");
+        assert!(mark(2, -1, "loss"));
+        assert!(!mark(2, -1, "acc"));
+        assert!(mark(2, -1, "older"));
     }
 
     /// The index tells a job that produced an artifact from one that served

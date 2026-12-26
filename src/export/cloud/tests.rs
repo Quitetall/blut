@@ -225,6 +225,7 @@ fn chain() -> (Fake, [String; 3]) {
             metric: "eval/loss".into(),
             value: 0.25,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: JOB.into(),
@@ -233,6 +234,7 @@ fn chain() -> (Fake, [String; 3]) {
             metric: "acc".into(),
             value: 0.75,
             wall_unix: None,
+            restricted: false,
         },
     ])
     .unwrap();

@@ -1666,6 +1666,7 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
                 metric: "secret_metric".into(),
                 value: 0.5,
                 wall_unix: None,
+                restricted: false,
             }])
             .unwrap();
             db.mirror_open_custody("job-conv-s7").unwrap();

@@ -131,6 +131,7 @@ when a new command is in none of its tables.
 | `dag` | `blut.dag/v1` |
 | `lineage show`, `trace`, `graph`, `card` | `blut.lineage/v1`, `blut.lineage-trace/v1`, `blut.lineage-graph/v1`, `blut.model-card/v1` |
 | `lineage resolve`, `freshness`, `reindex` | `blut.lineage-resolve/v1`, `blut.lineage-freshness/v1`, `blut.lineage-reindex-result/v1` |
+| `export names` | `blut.export-names/v1` |
 | `model list`, `show`, `resolve`, `history` | `blut.models/v1`, `blut.model/v1`, `blut.model-resolve/v1`, `blut.model-history/v1` |
 | `model register`, `promote`, `rollback` | `blut.model-register-result/v1`, `blut.model-promote-result/v1`, `blut.model-rollback-result/v1` |
 | `artifact ls`, `artifact inspect` | `blut.artifacts/v1`, `blut.artifact/v1` |
@@ -168,7 +169,8 @@ trust`, `p2p peers remove`, `cloud smoke`, `cloud queue`, `completions` and
 `man`. The box owner's `blut export` commands (`export why`, `export audit`,
 `export rejudge`, `export attest`, `export sweep`, `export migrate` and
 `export open-root add`, `rm` and `list`) are local owner acts, and print
-for the owner alone (docs/EXPORT_BOUNDARY.md §11, §12).
+for the owner alone (docs/EXPORT_BOUNDARY.md §11, §12). `export names`, the
+question the track sidecar asks, is local too, and takes `--json`.
 
 ## Setting up and checking an install
 
@@ -400,6 +402,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut export` | Explain and manage what the export boundary withholds (local only) |  |
 | `blut export why` | Why a job, hash or dataset record is withheld, with reason codes | `<ID>` |
 | `blut export audit` | List every withheld job, artifact hash and dataset record |  |
+| `blut export names` | Which of the names on stdin, one per line, an export may show | `--json` |
 | `blut export rejudge` | Rerun the judge over a job's persisted inputs and record its verdict | `<JOB>` `--all` |
 | `blut export attest` | Open a job on the owner's word, with a note kept in its log | `<JOB>` `--open` `--note` `--before` `--tenant` |
 | `blut export sweep` | Revoke the Open jobs registry changes affect; validate the stores | `--quick` |

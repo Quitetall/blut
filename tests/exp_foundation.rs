@@ -988,6 +988,7 @@ fn a_metric_series_can_be_read_per_node() {
         metric: "loss".into(),
         value,
         wall_unix: None,
+        restricted: false,
     };
     db.record_metrics(&[
         row(0, 1, 5.0),

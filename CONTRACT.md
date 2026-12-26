@@ -4,7 +4,7 @@ Frozen 2026-08-08 (ADR 0037 Stage 0); revision 1.1 (2026-10-23) adds §8, mid-st
 checkpoint slots; revision 1.2 (2026-12-11) adds §9 to §12: the tracking lines, the
 environment of a run, the standalone rule and the stored track records; revision 1.3
 (2026-12-23) adds §13, stopping at the next checkpoint on request, from a command or a
-library stage. This is the
+library stage; revision 1.4 (2026-12-25) adds `restricted` to the §11 records. This is the
 wire contract between the orchestrator
 (the Rust engine) and every trainer subprocess, across all cookbooks (LLM, LamQuant/EEG).
 The reference implementation will ship publicly as `tritium.torch.contract` (ADR 0037
@@ -364,10 +364,10 @@ records when it runs without BLUT. They are tagged by `kind`; the Rust types are
 
 | kind | fields (`?`: left out when unset) |
 |---|---|
-| `metric` | `v` (1), `seq`, `at_ms`, `attempt?`, `node_idx`, `stage`, `step?`, `epoch?`, `total?`, `event?`, `phase?`, `source`, `values` |
-| `params` | `at_ms`, `node_idx?`, `stage?`, `origin`, `params` |
-| `summary` | `at_ms`, `node_idx`, `stage`, `values` |
-| `identity` | `at_ms`, `node_idx`, `stage`, `identity` |
+| `metric` | `v` (1), `seq`, `at_ms`, `attempt?`, `node_idx`, `stage`, `step?`, `epoch?`, `total?`, `event?`, `phase?`, `source`, `values`, `restricted` |
+| `params` | `at_ms`, `node_idx?`, `stage?`, `origin`, `params`, `restricted` |
+| `summary` | `at_ms`, `node_idx`, `stage`, `values`, `restricted` |
+| `identity` | `at_ms`, `node_idx`, `stage`, `identity`, `restricted` |
 | `gap` | `at_ms`, `dropped`, `reason` |
 
 - `at_ms` is when the engine read the line, in unix milliseconds.
@@ -383,6 +383,13 @@ records when it runs without BLUT. They are tagged by `kind`; the Rust types are
 - `params` are flat, by dotted name. `origin` is `engine` (what the engine launched),
   `trainer` (a `BLUT_PARAMS` line) or `sdk`.
 - `gap` says that `dropped` lines were not recorded, and why.
+- `restricted` (revision 1.4) says whether the line carried restricted data: a
+  `data_class` on its payload, or on the `update` it forwards, that is not a string or
+  does not read `public` or `internal` in any case (docs/EXPORT_BOUNDARY.md §9). It is
+  read before the payload is reduced to the record and is always written. A record
+  without it was written before revision 1.4 and is read as restricted. No export draws
+  from a restricted record; the local views show it. The engine's own `params` record
+  (`origin` `engine`) is never restricted.
 
 Readers ignore fields they do not know.
 

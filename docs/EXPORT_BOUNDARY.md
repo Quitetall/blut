@@ -1588,11 +1588,11 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
 | Web `/api/host/presence` (`GET`, and a change's `POST`) | The Computer page (docs/GUI.md §8): `blut host presence show --json`, typed. On a server no client on another machine can reach (a loopback bind without `--allow-remote-gui`) it is a local view instead (§11, O18): the whole typed view and a change's answer, free text and every GPU job included, marked `"local": true`, the stores not asked. Whether a server is one is decided once, at start-up, from its bind and the flag (`gui::remote_clients`), never from a request, and the controls served beside a GUI that other machines may use are never one. On any other server (any other bind, `--allow-remote-gui`, a TLS proxy on this machine) every answer is the export below. A GPU job leaves only admitted, as an `Open` job with numbers drawn from its admitted row; a withheld one is left out, uncounted, and the CLI's host-wide count of frozen nodes never leaves. The host's own numbers (presence times, the override's, drain and grace limits, caps, a change's answer) are drawn from a row admitted for the `default` tenant the page's changes act in. States, release modes and sources are `Word`s; profile, trigger, class, node and cap names leave only as `Name<Ident>`, else not at all; free text (a `why`, the override's `by` and `reason`, a profile's summary) never, and a job's release fallback only as fixed text. Where the stores refuse, both are refused (503) before the CLI's answer is used or a change runs |
 | Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local without `--allow-remote-gui`, which only a loopback bind allows. With it, on any bind, each answer is judged: behind a TLS proxy on this machine the bind is loopback and every remote client arrives as a loopback peer, so the flag decides, not the bind (EMIT-1). Each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. The judged inputs are the request's query and JSON body (the file's name) and the answer, as JSON leaves; a string that holds a JSON document (a file's text) is judged as that document's leaves, and the route's own path is not judged. A JSON document anywhere in them with a key twice in one object has no one reading (the judge's parser keeps the last value, the answer's bytes hold the first too), so it refuses the answer (403). The SHA-256 the route computed of a file it answers with (a `FileVersion`'s `sha256`) is not a leaf, since no store knows a workspace file's digest (D9); it is asked of the stores alone, and refuses the answer when they withhold it for anything but being unknown (a clinical file's bytes copied into the workspace) |
-| notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
+| notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. An HTTP post follows no redirect (§9). A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate marks the breach `admitted` (§5.4), then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
 | notify: experiment ledger | The experiment's tenant is open. The event kind, and a trial's job only as a `SidecarJob`; a line naming a job that is not admitted is held. No name leaves: an arm, experiment or model is a name the user chose, and the sidecar cannot ask the registry whether it spells a withheld record (G1). A trial queued, approved or refused names no job while its trial's jobs may be withheld, so it is held: beside the trials started it would count those that ran on withheld data (G3). A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. What a verdict rests on is read from the whole ledger, and only from lines that are a kind this build knows at `blut.exp-ledger/v1`: any other line (a newer shape or schema, a later kind, a torn line) holds every verdict of the experiment it names, or of every experiment when it names none; a seed whose outcome says a job ran (anything but not admitted or refused) needs a recorded job of its trial; the verdict itself must be in the ledger read. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
-| track (MLflow) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
-| metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
+| track (MLflow, W&B, Trackio) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor, and a job not Open sends nothing off the box, no names, numbers or metadata. Nothing drawn from a track record marked restricted, or from one without the mark, leaves (§9). Every metric name, parameter key and project leaves only once the engine admitted it (`blut export names`, G1; §9); with no verdict nothing is sent. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job, and found by its `blut.run_uid` tag: a run id the ledger recorded (`blut exp link --external-id`) is not sent; a project leaves only as a `Name`. MLflow follows no redirect; a W&B or Trackio run holds nothing the library gathers itself (§9) |
+| metrics (OpenMetrics) | `of_record` Open, judged after the status file is read and again at each scrape. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
 
 The GUI's session (`GET /api/gui/session`, `NoTenantData`) reads no store.
@@ -1711,6 +1711,80 @@ on the trainer update a `stage_step` line forwards as it was written
 `ExportLine::of` refuses it, whoever relays it (the web's status and event
 stream, blut-notify), and no number an export shows is drawn from it (a
 job's last step and loss, a node's observed usage; G2).
+
+The mark travels with what a line becomes (EMIT-S1). The engine records each
+control, metric, params, summary and identity line of a trainer in the job's
+track files (CONTRACT.md §11), and each record carries the line's mark as
+`restricted`, always written, read from the payload before it is reduced (a
+summary keeps only numbers, an identity only its keys, params are
+flattened). A record without the field was written before the engine kept
+the mark; nothing judged it, so it reads as restricted. Its readers:
+
+- blut-track sends an off-box sink nothing drawn from a restricted record
+  (`Custody::export_batch`: a point, a summary value, a parameter); a
+  loopback sink still gets it.
+- The lineage index keeps every metric with a mark (`metrics.restricted`,
+  an additive column, no version bump): a status line's own, a track point's
+  record's, and for a run's final value the mark of the value it repeats. A
+  row indexed before the column, or written by an older binary, is
+  restricted until `blut lineage reindex` folds it again. The card and the
+  cloud run diff read only unrestricted final rows
+  (`LineageDb::open_final_metrics`, `open_headline_metrics`), and an
+  experiment's exported curves only unrestricted points
+  (`open_metric_series_node`, or the job's lines by their marks); a
+  read-only index without the column gives them none. The local views read
+  every row (§11).
+- blut-metrics reads status lines by the same rule, the mark on a forwarded
+  update included.
+
+The sidecars' own clients:
+
+- **Redirects** (EMIT-S2). The MLflow client and blut-notify's HTTP client
+  follow none: a 307 or 308 would send the batch, or the notice, and the
+  token with it, to a host no check saw (plain `http` too). A redirect
+  fails the call.
+- **The Python bridge** (EMIT-S3, EMIT-S4). A W&B or Trackio child starts
+  with an empty environment and takes from the sidecar's only the variables
+  `INHERITED_ENV` names: where the system, the user and the libraries keep
+  things (`PATH`, `HOME`, the locale, `TMPDIR`, the XDG directories,
+  `HF_HOME`, `TRACKIO_DIR`, wandb's config, cache and data directories),
+  and, off-box only, the proxy and CA variables, and for W&B
+  `WANDB_BASE_URL`. No inherited variable names a destination, a credential
+  (a credential comes only from the sink's config), a dashboard or what a
+  library gathers. A W&B run is opened with `wandb.Settings` that keep the
+  machine out of the folder a sync uploads (wandb 0.31.3's
+  `x_disable_meta`, `x_disable_stats`, `x_disable_machine_info`,
+  `console="off"`, `disable_git`, `disable_code`, `save_code=False`,
+  `x_save_requirements=False`, `disable_job_creation`, `host="blut-track"`);
+  a Trackio run with `auto_log_gpu`, `auto_log_cpu`, `capture_console` and
+  `embed` off (trackio 0.47.0), and `GRADIO_SHARE=False`,
+  `GRADIO_SERVER_NAME=127.0.0.1`. An off-box sink whose library does not
+  take them opens no run. The W&B server is still wandb's own:
+  `WANDB_BASE_URL`, else its settings file.
+- **Run ids** (EMIT-S5). A run id the experiment ledger recorded is free
+  text (`blut exp link --external-id`); an off-box sink is not sent it, and
+  finds its run by the job (MLflow's `blut.run_uid` tag, the bridges' ids
+  `blut-<job>` and `<job>`). A loopback sink still follows the link.
+- **The scrape** (EMIT-S6). blut-metrics serves the latest pass, and judges
+  each job of it again at each scrape (`Pass::store`): a job revoked after
+  the pass read it is not served, however long the next pass (and its
+  sweep) takes.
+- **Names** (owner decision 2026-12-26). A metric name, a parameter key and
+  a project are chosen by the trainer or the operator, and a sidecar cannot
+  read the registry. blut-track sends one to an off-box sink only once the
+  engine has judged it by the rule every export holds a chosen name to
+  (`ExportBoundary::admit_name`, G1): a `Name`, and no withheld record's
+  spelling found in it as a word, in any case. It asks `blut export names`
+  (the `[track] blut` CLI) with the names on stdin, one per line, and takes
+  back `{"schema": "blut.export-names/v1", "open": [...]}`, only the names
+  it asked. A name not admitted is dropped, with its value; a project not
+  admitted is not sent. An off-box call goes only after the engine answered
+  for that run's poll, so a CLI that is missing, fails, is killed after 30 s,
+  predates the command, or answers anything else sends nothing off the box:
+  the poll reports why and keeps its cursor, and the next poll that gets an
+  answer sends what it held. A job whose custody is not Open never asks;
+  stores the engine cannot read answer nothing. A loopback sink gets every
+  name.
 
 **The sweep.** `custody::sweep` makes revocation reach the sidecars. It runs:
 
@@ -1906,7 +1980,9 @@ The box owner is trusted with every tenant. These views are local: `lineage
 show`, `catalog show`, `model show`, `queue view`, `exp board` and the other
 CLI experiment views, the TUI, `blut logs`, and `blut export why|audit`. Each
 reads the stores directly, with no boundary, and no sidecar relays its
-output.
+output. `blut export names` is local too, but reads through the boundary: it
+prints which of the names it was given an export may show (§9), so it names
+nothing it was not given.
 
 One web route is a local view on a server no client on another machine can
 reach: the Computer page (`/api/host/presence`, §8, O18), which serves on
@@ -1935,7 +2011,8 @@ them. These readers skip the boundary but do not take one yet:
 
 - `jobs::list_jobs`;
 - the unfiltered lineage readers: `runs_for_experiment_tenant`,
-  `top_runs_by_metric`, `metric_series`, `params` and `final_metrics`;
+  `top_runs_by_metric`, `metric_series`, `params` and `final_metrics`,
+  which read metrics drawn from lines marked restricted too (§9);
 - `experiment_registry::compare_latest`, which returns the unfiltered run
   diff of a recipe's two latest runs.
 

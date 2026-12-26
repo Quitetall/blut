@@ -472,9 +472,21 @@ impl Fixture {
         validate(&data);
         let link_log = dir.path().join("links.log");
         let blut = dir.path().join("blut");
-        // A stub `blut`: records its arguments; refuses when `refuse` exists.
+        // A stub `blut`: `export names` answers every name open, as the
+        // engine does for a name that spells nothing withheld; anything
+        // else records its arguments, and is refused when `refuse` exists.
         let script = format!(
-            "#!/bin/sh\nif [ -e '{refuse}' ]; then echo 'refused' >&2; exit 1; fi\nprintf '%s\\n' \"$*\" >> '{log}'\necho '{{\"appended\":true}}'\n",
+            "#!/bin/sh\n\
+             if [ \"$1\" = export ] && [ \"$2\" = names ]; then\n\
+             printf '{{\"schema\":\"blut.export-names/v1\",\"open\":['\n\
+             sep=''\n\
+             while IFS= read -r name; do printf '%s\"%s\"' \"$sep\" \"$name\"; sep=','; done\n\
+             printf ']}}\\n'\n\
+             exit 0\n\
+             fi\n\
+             if [ -e '{refuse}' ]; then echo 'refused' >&2; exit 1; fi\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             echo '{{\"appended\":true}}'\n",
             refuse = dir.path().join("refuse").display(),
             log = link_log.display(),
         );
@@ -632,21 +644,24 @@ impl Fixture {
         self.jobs.join(job).join("track").join("params.jsonl")
     }
 
-    /// Point `seq` at `step` with `values`.
+    /// Point `seq` at `step` with `values`, from a line with no mark.
     pub fn point(&self, job: &str, seq: u64, step: i64, values: Value) {
         self.append(
             &self.metrics_path(job),
             &json!({
                 "kind": "metric", "v": 1, "seq": seq, "at_ms": 1_000 + seq, "node_idx": 0,
                 "stage": "train", "step": step, "source": "metric", "values": values,
+                "restricted": false,
             }),
         );
     }
 
+    /// `params`, from a line with no mark.
     pub fn params(&self, job: &str, params: Value) {
         self.append(
             &self.params_path(job),
-            &json!({"kind": "params", "at_ms": 1, "origin": "trainer", "params": params}),
+            &json!({"kind": "params", "at_ms": 1, "origin": "trainer", "params": params,
+                    "restricted": false}),
         );
     }
 

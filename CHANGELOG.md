@@ -16,6 +16,17 @@ cycle; a Fixed or Security entry that names one of them hardens code that no
 release has had.
 
 ### Breaking
+- **`TrainerLine::Params`, `Summary` and `Identity` are struct variants
+  with a `restricted` field** (`{params, restricted}`, `{values,
+  restricted}`, `{identity, restricted}`), and `MetricPoint`,
+  `ParamRecord`, `SummaryRecord`, `IdentityRecord` and
+  `lineage_db::MetricRow` gain `restricted` (Security, EMIT-S1). A record's
+  `new` sets it `true`, and a record or row read without it is `true`. A
+  `match` on the old tuple variants, and a `MetricRow { .. }` literal, need
+  the field; `MetricRow` no longer derives `Default`. In blut-track,
+  `DeliverError` gains `Unjudged` (the engine gave no verdict on the names)
+  and an off-box delivery needs the engine's CLI
+  (`Custody::judging_names_with`).
 - **`StageError::Preempted { detail }` and `run_ledger::Outcome::Preempted`
   are new variants** (GPU release modes, P12). Neither enum is
   `#[non_exhaustive]`, so an exhaustive `match` on them needs an arm. A stage
@@ -686,6 +697,62 @@ release has had.
   leads back to it flipped, now decides. The spec now says the judge starts
   over for a config's new directory at most three times, as it does
   (docs/EXPORT_BOUNDARY.md §3.2, §3.3).
+- **The sidecars send nothing drawn from a line marked restricted, and
+  their clients cannot be steered elsewhere** (EMIT-S1 to S6,
+  docs/EXPORT_BOUNDARY.md §9).
+  - A trainer line whose `data_class` reads restricted was kept out of the
+    status exports, but its track records (metric points, params,
+    summaries) carried no mark, so blut-track sent its numbers to an
+    off-box MLflow, W&B or Trackio run, and the lineage index folded them
+    into the final metrics an export card and the cloud run diff show. Each
+    §11 track record now carries `restricted` (CONTRACT.md revision 1.4),
+    always written; one without the field, written by an older engine, is
+    read as restricted. blut-track sends an off-box sink nothing drawn from
+    a restricted record, the index keeps a mark per metric (an additive
+    `metrics.restricted` column, 1 for rows indexed before it until
+    `blut lineage reindex`), and the card, the cloud run diff and an
+    experiment's exported curves read only unrestricted rows. The local
+    views still show everything. **An older
+    job's track records have no mark, so blut-track no longer mirrors them
+    off the box, and its final metrics leave no card, even after a
+    reindex.** The standalone SDK writes the mark too.
+  - blut-track's MLflow client and blut-notify's HTTP client follow no
+    redirect: a 307 or 308 resent the batch or notice, with its token, to
+    whatever host the server named, which no custody judged. A redirect is
+    now a failed send.
+  - The W&B and Trackio bridge child starts with an empty environment plus
+    an allowlist (paths, locale, the libraries' local directories; proxies
+    and CA files off-box only; `WANDB_BASE_URL` for W&B), so an inherited
+    `TRACKIO_WRITE_TOKEN`, `WANDB_API_KEY`, `HF_TOKEN`, `GRADIO_SHARE`,
+    `TRACKIO_WEBHOOK_URL` or `WANDB_*` setting no longer reaches it: a
+    credential comes only from the sink's config. A W&B run is opened with
+    settings that keep system metadata, system metrics, console output,
+    git state, code and requirements out of what `wandb sync` uploads, and
+    a Trackio run with GPU and CPU logging, console capture and the
+    dashboard off (settings checked against wandb 0.31.3 and trackio
+    0.47.0, the versions blut-track was last run with; an off-box sink
+    whose library will not take them opens no run).
+  - An off-box sink is no longer sent the run id `blut exp link
+    --external-id` recorded (free text): it finds its run by the job.
+  - blut-metrics judges each job again at every scrape: a job revoked
+    after a pass read it was served until the next pass ended, and is now
+    dropped at the next scrape. It also
+    reads a status line's mark by the shared rule, the forwarded update's
+    included.
+  - blut-track sends a metric name, parameter key or project off the box
+    only once the engine judged it (owner decision 2026-12-26), by the rule
+    every export holds a chosen name to: new `blut export names [--json]`
+    reads names on stdin and prints those an export may show (a `Name`
+    holding no withheld record's spelling as a word). A metric or
+    parameter whose name the engine does not admit, such as
+    `train/ward7_loss` while a clinical record `ward7` is registered, is
+    dropped with its value, and a project it does not admit is not sent.
+    **If the engine gives no verdict, nothing is sent off the box:** a
+    `track.blut` CLI that is missing, fails, takes over 30 s, or predates
+    `export names` now stops every off-box mirror (an error each poll,
+    the cursor kept; it catches up once the engine answers). A job whose
+    custody is not open sends nothing off the box and asks nothing.
+    Loopback sinks are unchanged.
 - **The Computer page is served on the export boundary's allowlist.**
   `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
   export route, so every answer of theirs, each refusal included, is now a

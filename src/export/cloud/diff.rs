@@ -131,8 +131,9 @@ fn side<J: Judge>(judge: &J, job: &str) -> Result<Option<Side>> {
             inputs.push(input);
         }
     }
+    // Only rows drawn from no line marked restricted (§9, EMIT-S1).
     let mut metrics = BTreeMap::new();
-    for (name, value) in db.headline_metrics(job).map_err(refused)? {
+    for (name, value) in db.open_headline_metrics(job).map_err(refused)? {
         let Some(name) = judge.admit_name::<Ident>(&name) else {
             continue;
         };

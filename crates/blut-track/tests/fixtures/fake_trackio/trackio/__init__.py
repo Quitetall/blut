@@ -31,7 +31,19 @@ class Run:
         _record({"lib": "trackio", "call": "finish", "name": self.name})
 
 
-def init(project, name=None, group=None, space_id=None, server_url=None, config=None, resume="never"):
+def init(
+    project,
+    name=None,
+    group=None,
+    space_id=None,
+    server_url=None,
+    config=None,
+    resume="never",
+    embed=True,
+    auto_log_gpu=None,
+    auto_log_cpu=None,
+    capture_console=None,
+):
     global _current
     print("* Trackio project initialized")  # the real one prints too
     token_reversed = None
@@ -54,6 +66,13 @@ def init(project, name=None, group=None, space_id=None, server_url=None, config=
             "env_space_id": os.environ.get("TRACKIO_SPACE_ID"),
             "env_server_url": os.environ.get("TRACKIO_SERVER_URL"),
             "env_dir": os.environ.get("TRACKIO_DIR"),
+            "env_names": sorted(os.environ),
+            "env_gradio_share": os.environ.get("GRADIO_SHARE"),
+            "env_gradio_server_name": os.environ.get("GRADIO_SERVER_NAME"),
+            "embed": embed,
+            "auto_log_gpu": auto_log_gpu,
+            "auto_log_cpu": auto_log_cpu,
+            "capture_console": capture_console,
         }
     )
     _current = Run(name)

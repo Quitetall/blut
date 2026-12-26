@@ -729,6 +729,7 @@ fn bench_metric_store(c: &mut Criterion) {
                 },
                 value: 0.40 + (j as f64) * 0.01 + (k as f64) * 0.0001,
                 wall_unix: None,
+                restricted: false,
             });
         }
     }

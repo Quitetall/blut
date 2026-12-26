@@ -284,6 +284,10 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
     ),
     ("export audit", &["blut export audit"]),
     (
+        "export names",
+        &["blut export names", "blut export names --json"],
+    ),
+    (
         "export rejudge",
         &[
             "blut export rejudge 20261224-101500-000000001",

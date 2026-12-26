@@ -3,9 +3,10 @@
 //! `blut export`: the box owner's commands on the export boundary
 //! (docs/EXPORT_BOUNDARY.md §12): why something is withheld, an audit of
 //! everything withheld, the owner's acts that may open a job (attest,
-//! rejudge), the sweep, the migration and the open roots. Every one is
-//! local; none is a web route, and none prints anything an export would
-//! carry.
+//! rejudge), the sweep, the migration and the open roots, and which names
+//! may leave (`names`, which the track sidecar asks before a metric name or
+//! a parameter key leaves the machine). Every one is local; none is a web
+//! route, and none prints anything an export would carry.
 
 use super::*;
 
@@ -21,6 +22,19 @@ pub(super) enum ExportCommand {
     },
     /// List every withheld job, artifact hash and dataset record.
     Audit,
+    /// Which of the names on stdin, one per line, an export may show.
+    ///
+    /// A name may leave when it is a plain name (letters, digits, `_`, `.`,
+    /// `/`, `-`; not an id) and no spelling of a record the allowlist
+    /// withholds is found in it, as a word and without case: the rule every
+    /// export holds a chosen name to. The track sidecar asks it before a
+    /// metric name or a parameter key leaves the machine, and sends nothing
+    /// when it gets no answer. Stores that cannot be read answer nothing.
+    Names {
+        /// Print `{"schema": "blut.export-names/v1", "open": [...]}`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Rerun the judge over a job's persisted inputs and record its verdict.
     Rejudge {
         /// The job (omit with --all).
@@ -148,6 +162,30 @@ pub(super) fn audit_lines(audit: &crate::export::Audit) -> String {
     text
 }
 
+/// The schema of `blut export names --json`.
+pub(crate) const EXPORT_NAMES_SCHEMA: &str = "blut.export-names/v1";
+
+/// The most bytes of names `blut export names` reads.
+const NAMES_INPUT_MAX: u64 = 4 << 20;
+
+/// The names of `asked` an export may show, sorted and once each: those
+/// [`crate::export::ExportBoundary::admit_name`] admits as a parameter key
+/// or metric name (`Name<Ident>`; docs/EXPORT_BOUNDARY.md §9, G1). The
+/// withheld spellings are read first, so stores that cannot be read refuse
+/// the whole answer rather than admit nothing by name.
+fn open_names<'a>(
+    boundary: &crate::export::ExportBoundary<'_>,
+    asked: impl IntoIterator<Item = &'a str>,
+) -> crate::error::Result<Vec<String>> {
+    boundary.withheld_names()?;
+    let open: std::collections::BTreeSet<String> = asked
+        .into_iter()
+        .filter_map(|name| boundary.admit_name::<blut_types::cloud::Ident>(name))
+        .map(|name| name.as_str().to_string())
+        .collect();
+    Ok(open.into_iter().collect())
+}
+
 /// The boundary over this host's stores, for a local view: a refusal says
 /// why (the owner's own command), never the bare export refusal.
 fn local_boundary<T>(
@@ -174,6 +212,23 @@ pub(super) fn run_export_cmd(cmd: ExportCommand, yes: bool) -> Result<()> {
         ExportCommand::Audit => {
             let audit = local_boundary(|b| b.audit())?;
             print!("{}", audit_lines(&audit));
+        }
+        ExportCommand::Names { json } => {
+            use std::io::Read as _;
+            let mut asked = String::new();
+            std::io::stdin()
+                .lock()
+                .take(NAMES_INPUT_MAX)
+                .read_to_string(&mut asked)
+                .map_err(|e| anyhow!("read the names on stdin: {e}"))?;
+            let open = local_boundary(|b| open_names(b, asked.lines()))?;
+            if json {
+                super::json_out::emit_list(EXPORT_NAMES_SCHEMA, "open", &open)?;
+            } else {
+                for name in &open {
+                    println!("{name}");
+                }
+            }
         }
         ExportCommand::Rejudge { job, all } => {
             let stores = stores()?;
@@ -342,4 +397,54 @@ fn run_open_root(stores: &crate::export::Stores, cmd: OpenRootCommand) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the track sidecar asks before a name leaves (owner decision
+    /// 2026-12-26): a plain name leaves; one that holds a withheld record's
+    /// spelling as a word, in any case, does not, nor one that is no plain
+    /// name. Each open name is answered once, sorted.
+    #[test]
+    fn export_names_admits_only_open_plain_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::export::Stores::under(dir.path());
+        std::fs::create_dir_all(&stores.jobs).unwrap();
+        let lineage = crate::lineage_db::LineageDb::open_at(&stores.lineage).unwrap();
+        let ward = dir.path().join("srv/ward7");
+        std::fs::create_dir_all(&ward).unwrap();
+        std::fs::write(ward.join("rec.edf"), "eeg").unwrap();
+        let record = crate::datasets_db::DatasetRecord {
+            id: "id-ward7".into(),
+            name: "ward7".into(),
+            kind: "jsonl".into(),
+            source_path: std::fs::canonicalize(&ward).unwrap(),
+            sha256: "7".repeat(64),
+            n_examples: 1,
+            n_tokens: None,
+            created_at: 1,
+            metadata: Some(r#"{"clinical":true}"#.into()),
+        };
+        let registry = crate::datasets_db::open_at(&stores.datasets).unwrap();
+        crate::datasets_db::add(&registry, &record).unwrap();
+        drop(registry);
+        let boundary = crate::export::ExportBoundary::open(&lineage, &stores).unwrap();
+        let asked = [
+            "train/loss",
+            "ward7_loss",
+            "data/WARD7",
+            "Ward7.v2",
+            "reward7",
+            "lr",
+            "lr",
+            "two words",
+            "20261201-100100-000000001",
+        ];
+        assert_eq!(
+            open_names(&boundary, asked).unwrap(),
+            ["lr", "reward7", "train/loss"]
+        );
+    }
 }

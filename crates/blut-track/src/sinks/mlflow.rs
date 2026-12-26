@@ -63,9 +63,13 @@ impl MlflowSink {
             clippy::disallowed_methods,
             reason = "the MLflow REST client, an EGRESS entry (blut::export::surfaces)"
         )]
+        // No redirect is followed (EMIT-S2): a 307 or 308 would resend the
+        // batch, bearer token included, to wherever the server named, which no
+        // custody judged. A redirect is an error.
         let mut builder = Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("blut-track/", env!("CARGO_PKG_VERSION")));
         if boundary == Boundary::Local {
             builder = builder.no_proxy();
@@ -417,6 +421,78 @@ impl Sink for MlflowSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A loopback server that answers every request with `status` and
+    /// `Location: location`, and how many requests it has read.
+    fn answering(
+        status: &'static str,
+        location: String,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let length = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = stream.read_exact(&mut body);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 2\r\n\
+                     Content-Type: application/json\r\nConnection: close\r\n\r\n{{}}"
+                );
+            }
+        });
+        (url, hits)
+    }
+
+    /// EMIT-S2: a tracker that answers with a redirect is not followed.
+    /// The batch and the token would go, unjudged, to the host it names; the
+    /// send fails instead, and that host never hears from the sink.
+    #[test]
+    fn a_redirect_is_not_followed() {
+        for status in [
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+            "302 Found",
+        ] {
+            let (elsewhere, hits) = answering("200 OK", String::new());
+            let (url, _) = answering(status, format!("{elsewhere}/api/2.0/mlflow/runs/log-batch"));
+            let mut sink = MlflowSink::new("t", &url, None, "Default").unwrap();
+            let batch = Batch {
+                metrics: vec![super::super::MetricOut {
+                    key: "train/loss".into(),
+                    value: 0.5,
+                    timestamp_ms: 0,
+                    step: 1,
+                    seq: Some(1),
+                    epoch: None,
+                    restricted: false,
+                }],
+                ..Batch::default()
+            };
+            let sent = sink.send(&super::super::CLEARED, "run1", &batch);
+            assert!(sent.is_err(), "{status}: {sent:?}");
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{status}"
+            );
+        }
+    }
 
     #[test]
     fn keys_are_made_acceptable() {

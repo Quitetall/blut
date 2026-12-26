@@ -57,7 +57,8 @@ pub struct TrackTable {
     /// Seconds between polls of `run`. At least 1.
     #[serde(default = "default_poll_secs")]
     pub poll_secs: u64,
-    /// The `blut` program `exp link` is run with.
+    /// The `blut` program run for `exp link`, `export sweep --quick` and
+    /// `export names` (which judges each name before it leaves the machine).
     #[serde(default = "default_blut")]
     pub blut: String,
     /// The most metric lines read from one run in one poll.

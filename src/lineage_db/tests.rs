@@ -75,6 +75,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.3,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j1".into(),
@@ -83,6 +84,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.8,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j1".into(),
@@ -91,6 +93,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.4,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j2".into(),
@@ -99,6 +102,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.6,
             wall_unix: None,
+            restricted: false,
         },
     ])
     .unwrap();
@@ -125,6 +129,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.3,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j".into(),
@@ -133,6 +138,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.5,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j".into(),
@@ -141,6 +147,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.8,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j".into(),
@@ -149,6 +156,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.4,
             wall_unix: None,
+            restricted: false,
         },
     ])
     .unwrap();
@@ -376,6 +384,7 @@ fn an_artifact_is_attributed_to_the_job_that_produced_it() {
         metric: "val_r".into(),
         value: 0.5,
         wall_unix: None,
+        restricted: false,
     }])
     .unwrap();
     let card = db
@@ -823,6 +832,7 @@ fn final_metrics_for_nodes_reads_only_the_named_nodes() {
         metric: metric.into(),
         value,
         wall_unix: None,
+        restricted: false,
     };
     db.record_metrics(&[
         row(0, "loss", 0.2),
@@ -1011,4 +1021,61 @@ fn opening_a_new_index_at_once_never_fails_the_wal_switch() {
             }
         }
     }
+}
+
+/// EMIT-S1: an export's metric reader reads only rows judged open. A row
+/// drawn from a marked line is not one; nor is one indexed before the
+/// `restricted` column (the migration adds it as 1), nor one an older
+/// binary writes, naming no such column. The local reader reads them all.
+#[test]
+fn an_exports_metrics_are_only_rows_judged_open() {
+    let td = tempfile::tempdir().unwrap();
+    let path = td.path().join("lineage.db");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE metrics (
+                 job_id TEXT NOT NULL, node_idx INTEGER NOT NULL, step INTEGER NOT NULL,
+                 metric TEXT NOT NULL, value REAL NOT NULL, wall_unix INTEGER,
+                 PRIMARY KEY (job_id, node_idx, step, metric)
+             );
+             INSERT INTO metrics VALUES ('j', 0, -1, 'indexed_before', 0.5, NULL);",
+        )
+        .unwrap();
+    drop(legacy);
+    let db = LineageDb::open_at(&path).unwrap();
+    let row = |metric: &str, restricted: bool| MetricRow {
+        job_id: "j".into(),
+        node_idx: 0,
+        step: -1,
+        metric: metric.into(),
+        value: 0.25,
+        wall_unix: None,
+        restricted,
+    };
+    db.record_metrics(&[row("open", false), row("marked", true)])
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO metrics (job_id, node_idx, step, metric, value, wall_unix)
+             VALUES ('j', 0, -1, 'older_binary', 0.75, NULL)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        db.open_final_metrics("j").unwrap(),
+        vec![("open".to_string(), 0.25)]
+    );
+    assert_eq!(
+        db.open_headline_metrics("j").unwrap(),
+        vec![("open".to_string(), 0.25)]
+    );
+    let mut local: Vec<String> = db
+        .final_metrics("j")
+        .unwrap()
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect();
+    local.sort();
+    assert_eq!(local, ["indexed_before", "marked", "older_binary", "open"]);
 }

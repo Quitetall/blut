@@ -67,6 +67,7 @@ fn metric(job: &str, step: i64, name: &str, value: f64) -> MetricRow {
         metric: name.into(),
         value,
         wall_unix: None,
+        restricted: false,
     }
 }
 
