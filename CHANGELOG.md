@@ -673,6 +673,22 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **An experiment scorecard drawn from marked numbers stays on this
+  machine.** A scorecard of an eval job's final metric values (an eval job
+  without a scorecard block) included values from trainer lines marked
+  restricted, and was recorded with no mark, so its values and digest
+  reached `exp card`, the exported scorecard diff and verdicts. Its record
+  now carries `provenance.restricted`, set when any value it folds is
+  marked or of unknown mark; a record without the field reads as marked.
+  Every export view, `exp card` and the notify relay leave such a scorecard
+  out, with the verdicts and champion moves computed from it; local views
+  still show it. Scorecards recorded before this read as marked
+  (docs/EXPORT_BOUNDARY.md §8, §9).
+- **`SSH_CLIENT` and `SSH2_CLIENT` are shell startup variables to the launch
+  judge.** Debian's bash sources `~/.bashrc` when either is set, even for a
+  non-interactive shell, so a launch that hands one to a command node now
+  leaves its shell's startup reads unjudgeable, as `BASH_ENV` does
+  (docs/EXPORT_BOUNDARY.md §3.3).
 - **The web side closes five gaps of the export attack round (EMIT-1 to EMIT-5).** With `--allow-remote-gui` on a loopback bind, the TLS-proxy deployment docs/GUI.md §2 recommends, a client on another machine reached the workspace routes as a loopback peer, and they served every answer unjudged, because the bind decided whether clients were remote: now the flag decides (`GuiState::remote`), so `/api/plan/file`, `/files`, `/apply`, `/check`, `/catalog`, `/star` and `/api/comfy/import` are judged on any bind with it (EMIT-1). `/api/queue?all=true` windowed the last 20 finished jobs before admission, so how many fewer were shown counted the withheld ones among the recent; the window now counts admitted jobs only (`blut::queue::snapshot_admitted`, EMIT-2). The `comfy.prompt` cookbook node runs `blut-web comfy run`, which posted its prompt to any server: the engine now sets `BLUT_MAY_LEAVE_BOX` (`1` or `0`, from `StageContext::may_leave_box`) on every command and cookbook node after the node's own environment, and `comfy run` sends to a server on another machine only when it is exactly `1`; otherwise only to a loopback address or `localhost` (connected to at its loopback addresses only), and any other server is refused with exit 77 before a connection opens. The operator's own ComfyUI on this machine works from a shell as before; one on another machine needs `BLUT_MAY_LEAVE_BOX=1` there. The `EGRESS` entry now says what runs it (EMIT-3). A GUI that remote clients may use answers `GET /api/gui/session` with the principal and its role only, without the workspace's absolute path or the principal's tenant (EMIT-4). A queue pool hold leaves as its kind alone, never naming its pool, which beside the pool's `used` over the jobs shown said that withheld jobs hold its slots (EMIT-5). docs/EXPORT_BOUNDARY.md §8, §10; docs/GUI.md §2 item 7, §5.
 - **The launch judge holds to its spec where a review found it Open.**
   (1) A `node` or `node_gpu` stage whose program is a Python function

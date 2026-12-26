@@ -30,7 +30,8 @@
 //! Before anything is drawn from the experiment it leaves out (`withhold`)
 //! a trial any of whose jobs the boundary withholds (with its refusals and
 //! every scorecard its jobs recorded), a scorecard whose checkpoint, eval
-//! job or training run it withholds or that names no eval job, a verdict
+//! job or training run it withholds, that names no eval job, or that is
+//! marked restricted (drawn from a marked line, or with no mark), a verdict
 //! whose champion it withholds, that cites a scorecard the export does not
 //! show (one left out, or one the ledger holds no record of) or that is
 //! drawn from a trial left out, a move of the champion to a checkpoint it
@@ -970,9 +971,11 @@ fn fold_judged<'a>(
 ///   jobs trained, and every scorecard its jobs' ends name, whatever their
 ///   subject (a champion eval's), go with it;
 /// - a scorecard the boundary withholds a part of: its checkpoint, the eval
-///   job that measured it, or the run that trained a trial's checkpoint; and
-///   one that names no eval job, whose producer is not known. A trial it
-///   scored still reads as scored, without it;
+///   job that measured it, or the run that trained a trial's checkpoint; one
+///   that names no eval job, whose producer is not known; and one drawn from
+///   a status line or track record marked restricted, or whose record has
+///   no mark (`provenance.restricted`, §9). A trial it scored still reads as
+///   scored, without it;
 /// - a verdict whose champion the boundary withholds, that cites a
 ///   scorecard the fold does not show (one that went, and one the ledger
 ///   holds no record of: a kind a newer writer added, a line that does not
@@ -1112,7 +1115,10 @@ fn withhold<'a>(f: &mut Fold<'a>, boundary: &ExportBoundary<'_>) -> Result<()> {
             _ => false,
         };
         let producer = card.provenance.eval_job_id.trim();
-        let shown = !trained_out
+        // Drawn from a line marked restricted, or whose mark is not known
+        // (§9): its values stay on this machine.
+        let shown = !card.provenance.restricted
+            && !trained_out
             && !producer.is_empty()
             && !jobs_out.contains(producer)
             && !ended_out.contains(r.scorecard_id.as_str())
@@ -3415,11 +3421,11 @@ mod tests {
         // `conv`'s scorecard, recorded by a rescore's eval job.
         let rescore = "20261201-104000-000000009";
         let rescored = |ledger: String| {
-            let from = format!("\"provenance\":{{\"eval_job_id\":\"{CONV_EVAL_JOB}\"}}");
+            let from = format!("\"provenance\":{{\"eval_job_id\":\"{CONV_EVAL_JOB}\",");
             assert_eq!(ledger.matches(&from).count(), 1);
             ledger.replace(
                 &from,
-                &format!("\"provenance\":{{\"eval_job_id\":\"{rescore}\"}}"),
+                &format!("\"provenance\":{{\"eval_job_id\":\"{rescore}\","),
             )
         };
         let conv_of = |tenant: &str| {
@@ -3462,6 +3468,83 @@ mod tests {
         );
     }
 
+    /// A scorecard drawn from a status line or track record marked
+    /// restricted (docs/EXPORT_BOUNDARY.md §9) carries the mark
+    /// (`provenance.restricted`), and so does one whose record has no mark
+    /// (an engine wrote it before it kept one: not judged, fail closed). An
+    /// export leaves it out as it leaves out one whose eval job the boundary
+    /// withholds: the diff has no champion scorecard, value or row, and no
+    /// verdict that lists it is shown. The local views still show it.
+    #[test]
+    fn an_export_leaves_out_a_scorecard_drawn_from_a_marked_or_unmarked_line() {
+        let unpromoted = |ledger: &str| -> String {
+            ledger
+                .lines()
+                .filter(|l| !l.contains("\"cause\":\"promote\""))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        // `e0`'s record, by its eval job, with its mark set to `mark` (or
+        // taken away, for `None`).
+        let marked = |mark: Option<bool>| {
+            move |ledger: String| -> String {
+                let mut found = 0;
+                let out: String = unpromoted(&ledger)
+                    .lines()
+                    .map(|l| {
+                        let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                        if v["kind"] == "scorecard_recorded"
+                            && v["scorecard"]["provenance"]["eval_job_id"] == CHAMPION_EVAL_JOB
+                        {
+                            found += 1;
+                            let p = v["scorecard"]["provenance"].as_object_mut().unwrap();
+                            match mark {
+                                Some(m) => {
+                                    p.insert("restricted".into(), m.into());
+                                }
+                                None => {
+                                    p.remove("restricted");
+                                }
+                            }
+                            format!("{v}\n")
+                        } else {
+                            format!("{l}\n")
+                        }
+                    })
+                    .collect();
+                assert_eq!(found, 1);
+                out
+            }
+        };
+        let open = ExportFixture::with_ledger(&[], &[], marked(Some(false)));
+        let shown = diff_of(&open, "ctrl");
+        assert_eq!(shown["champion_scorecard"], hash("e0"), "{shown}");
+        assert_eq!(
+            exported_verdict_ids(&verdicts_of(&open)),
+            [hash("d2"), hash("d1")]
+        );
+        for mark in [Some(true), None] {
+            let fx = ExportFixture::with_ledger(&[], &[], marked(mark));
+            let local = scorecard_diff(&fx.src, "digits", "ctrl", &opts())
+                .unwrap()
+                .unwrap();
+            assert!(local.champion_scorecard.is_some(), "{mark:?}: local");
+            let diff = diff_of(&fx, "ctrl");
+            assert!(diff.get("champion_scorecard").is_none(), "{mark:?}: {diff}");
+            assert_eq!(diff["comparable"], false, "{mark:?}: {diff}");
+            let rows = diff["rows"].as_array().unwrap();
+            assert!(rows.iter().all(|r| r.get("champion").is_none()), "{diff}");
+            let verdicts = verdicts_of(&fx);
+            assert!(exported_verdict_ids(&verdicts).is_empty(), "{verdicts}");
+            let board = board_of(&fx);
+            assert!(board["experiment"].get("last_verdict").is_none());
+            let text = [diff.to_string(), verdicts.to_string(), board.to_string()].concat();
+            for withheld in ["e0e0e0e0", "d1d1d1d1", "d2d2d2d2", "0.875", "12.0"] {
+                assert!(!text.contains(withheld), "{mark:?}: {withheld} in {text}");
+            }
+        }
+    }
+
     /// X10: a trial the boundary withholds takes with it every scorecard
     /// its jobs' ends name, whatever its subject and whichever job it names
     /// as its producer: a champion eval's of an open champion, named by the
@@ -3484,7 +3567,7 @@ mod tests {
                     "\"subject\":{{\"champion\":{{\"model_id\":\"{c0}\"}}}},\"suite_hash\":\"{s}\",",
                     "\"metrics\":{{\"accuracy\":{{\"value\":0.625,\"status\":\"measured\",",
                     "\"n\":1000,\"aggregate\":\"mean\"}}}},",
-                    "\"provenance\":{{\"eval_job_id\":\"{eval_job}\"}}}}}}\n"
+                    "\"provenance\":{{\"eval_job_id\":\"{eval_job}\",\"restricted\":false}}}}}}\n"
                 ),
                 e = id(e),
                 c0 = id(FIRST_CHAMPION),
@@ -3811,7 +3894,7 @@ mod tests {
                 "{{\"kind\":\"trial_started\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122003,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{train}\",\"role\":\"train\",\"host\":\"gpu-1\",\"reserved_gpu_ms\":3600000,\"ceiling_ms\":0}}\n",
                 "{{\"kind\":\"trial_ended\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122004,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{train}\",\"role\":\"train\",\"outcome\":\"completed\",\"gpu_ms\":1000,\"wall_ms\":1000}}\n",
                 "{{\"kind\":\"trial_started\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122005,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{eval}\",\"role\":\"eval\",\"host\":\"gpu-1\",\"reserved_gpu_ms\":3600000,\"ceiling_ms\":0}}\n",
-                "{{\"kind\":\"scorecard_recorded\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122006,\"scorecard_id\":\"{e3}\",\"scorecard\":{{\"schema\":\"blut.scorecard/v2\",\"experiment\":\"digits\",\"tenant\":\"default\",\"subject\":{{\"trial\":{{\"arm\":\"ctrl\",\"trial_id\":\"digits.ctrl.s0\",\"seed\":0,\"seed_index\":0,\"run_uid\":\"{train}\",\"model_id\":\"{b1}\",\"config_fingerprint\":\"{f4}\"}}}},\"suite_hash\":\"{s}\",\"metrics\":{{\"accuracy\":{{\"value\":0.5,\"status\":\"measured\",\"n\":1000,\"aggregate\":\"mean\"}}}},\"provenance\":{{\"eval_job_id\":\"{eval}\"}}}}}}\n",
+                "{{\"kind\":\"scorecard_recorded\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122006,\"scorecard_id\":\"{e3}\",\"scorecard\":{{\"schema\":\"blut.scorecard/v2\",\"experiment\":\"digits\",\"tenant\":\"default\",\"subject\":{{\"trial\":{{\"arm\":\"ctrl\",\"trial_id\":\"digits.ctrl.s0\",\"seed\":0,\"seed_index\":0,\"run_uid\":\"{train}\",\"model_id\":\"{b1}\",\"config_fingerprint\":\"{f4}\"}}}},\"suite_hash\":\"{s}\",\"metrics\":{{\"accuracy\":{{\"value\":0.5,\"status\":\"measured\",\"n\":1000,\"aggregate\":\"mean\"}}}},\"provenance\":{{\"eval_job_id\":\"{eval}\",\"restricted\":false}}}}}}\n",
                 "{{\"kind\":\"trial_ended\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122007,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{eval}\",\"role\":\"eval\",\"outcome\":\"completed\",\"gpu_ms\":1000,\"wall_ms\":1000,\"scorecard_id\":\"{e3}\"}}\n",
             ),
             f4 = id("f4"),

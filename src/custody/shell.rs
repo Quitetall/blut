@@ -276,7 +276,7 @@ pub(super) fn sets_itself(name: &str) -> bool {
 /// The variables the shell itself reads, which a script may not assign:
 /// they change how it splits words, expands `~`, finds a directory, or
 /// what it runs before the script.
-const SHELL_READS: [&str; 17] = [
+const SHELL_READS: [&str; 19] = [
     "IFS",
     "HOME",
     "PWD",
@@ -296,6 +296,10 @@ const SHELL_READS: [&str; 17] = [
     "NULLCMD",
     "READNULLCMD",
     "PSModulePath",
+    // Debian's bash sources `~/.bashrc` when either is set, even for a
+    // non-interactive `bash -c` (`SSH_SOURCE_BASHRC`).
+    "SSH_CLIENT",
+    "SSH2_CLIENT",
 ];
 
 /// The prefixes of the variables a shell reads itself: bash's, zsh's, and

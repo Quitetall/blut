@@ -207,7 +207,10 @@ impl Backing {
                 ExpRecord::ScorecardRecorded(r) => {
                     let card = &r.scorecard;
                     let eval = card.provenance.eval_job_id.clone();
+                    // One drawn from a line marked restricted, or with no
+                    // mark, backs nothing (docs/EXPORT_BOUNDARY.md §9).
                     let scored = match &card.subject {
+                        _ if card.provenance.restricted => None,
                         ScoredSubject::Champion { model_id, .. } => Some(Scored {
                             jobs: vec![eval],
                             model: model_id.clone(),
@@ -350,7 +353,9 @@ impl Backing {
 
 /// The notice of the ledger line `value`, when it may leave: its tenant is
 /// canonical and open, the line is not marked restricted, it is a kind this
-/// build knows at [`EXP_LEDGER_SCHEMA`], and `admit` admits every job it names or rests
+/// build knows at [`EXP_LEDGER_SCHEMA`], no scorecard it is or rests on is
+/// marked restricted (`provenance.restricted`, absent reads as marked), and
+/// `admit` admits every job it names or rests
 /// on, in its tenant: a trial's job, a scorecard's evaluation job and
 /// trained run, a tracker link's run, a preflight's jobs, and every job
 /// behind a verdict, a champion move or an arm disposition that rests on a
@@ -397,6 +402,10 @@ pub fn ledger_notice(
         }
         ExpRecord::TrialEnded(r) => (blut_types::word!("trial_ended"), Some(job_of(&r.job_id)?)),
         ExpRecord::ScorecardRecorded(r) => {
+            // Drawn from a line marked restricted, or with no mark (§9).
+            if r.scorecard.provenance.restricted {
+                return None;
+            }
             job_of(&r.scorecard.provenance.eval_job_id)?;
             match &r.scorecard.subject {
                 ScoredSubject::Champion { .. } => {}
@@ -856,7 +865,7 @@ mod tests {
                     subject,
                     "suite",
                     Default::default(),
-                    ScoreProvenance::new(eval_job, Vec::new()),
+                    ScoreProvenance::new(eval_job, Vec::new()).with_restricted(false),
                 ),
             )))
         };
@@ -1030,6 +1039,130 @@ mod tests {
         assert!(ledger_notice(&value, &mut admit, &elsewhere).is_none());
     }
 
+    /// A scorecard drawn from a status line or track record marked
+    /// restricted (`provenance.restricted`, docs/EXPORT_BOUNDARY.md §9), or
+    /// whose record carries no mark (not judged: fail closed), leaves no
+    /// notice though its jobs are admitted, and backs no verdict: the
+    /// verdict and the champion move that rest on it are held. Marked open,
+    /// all three leave.
+    #[test]
+    fn a_scorecard_drawn_from_a_marked_line_leaves_no_notice_and_backs_nothing() {
+        use crate::fixture::{JOB, World};
+        use blut_types::experiment::{
+            ScoreProvenance, Scorecard, ScorecardRecorded, ScoredSubject, SeedRow, TrialOutcome,
+            TrialRole, TrialStarted, trial_id,
+        };
+        use blut_types::trust::VerdictWord;
+        let tenant = "research/dev";
+        let (eval, champion_eval) = ("20261224-120000-000000004", "20261224-120000-000000005");
+        let w = World::new();
+        for job in [JOB, eval, champion_eval] {
+            w.v2_job(job, tenant, VerdictWord::Open);
+        }
+        let mut custodian = crate::custody::Custodian::new(Some(w.data()));
+        let jobs = w.jobs();
+        let mut admit = |id: &str| custodian.admit(&jobs, id);
+        // The scorecard record `id` of `subject` by `eval_job`, its mark set
+        // to `mark` (taken away for `None`).
+        let card = |id: &str, subject: ScoredSubject, eval_job: &str, mark: Option<bool>| {
+            let mut value = serde_json::to_value(ExpRecord::from(ScorecardRecorded::new(
+                2,
+                id,
+                Scorecard::new(
+                    "lr-sweep",
+                    tenant,
+                    subject,
+                    "suite",
+                    Default::default(),
+                    ScoreProvenance::new(eval_job, Vec::new()),
+                ),
+            )))
+            .unwrap();
+            let provenance = value["scorecard"]["provenance"].as_object_mut().unwrap();
+            match mark {
+                Some(m) => provenance.insert("restricted".into(), m.into()),
+                None => provenance.remove("restricted"),
+            };
+            value
+        };
+        let trained = ScoredSubject::Trial {
+            arm: "warmup".into(),
+            trial_id: trial_id("lr-sweep", "warmup", 1),
+            seed: 1,
+            seed_index: 0,
+            run_uid: JOB.into(),
+            model_id: "m-9".into(),
+            config_fingerprint: "fp-1".into(),
+        };
+        let champion = ScoredSubject::Champion {
+            model_id: "m-0".into(),
+            config_fingerprint: String::new(),
+        };
+        let started = serde_json::to_value(ExpRecord::from(TrialStarted::new(
+            tenant,
+            "lr-sweep",
+            1,
+            trial_id("lr-sweep", "warmup", 1),
+            TrialRole::Train,
+            1,
+            JOB,
+        )))
+        .unwrap();
+        let verdict = ExpRecord::from(VerdictRecorded::new(
+            3,
+            "v-1",
+            ExpVerdict::new(
+                "lr-sweep",
+                tenant,
+                "warmup",
+                "fp-1",
+                StatsLevel::Checkpoint,
+                "m-0",
+                Decision::Promote,
+            )
+            .with_champion_scorecards(vec!["c-champion".into()])
+            .with_challenger_scorecards(vec!["c-trial".into()])
+            .with_seeds(vec![SeedRow::new(1, 0, TrialOutcome::Completed)]),
+            VerdictAction::Auto,
+            "auto",
+        ));
+        let moved = ExpRecord::from(
+            ChampionChanged::new(
+                tenant,
+                "lr-sweep",
+                4,
+                "eeg-net",
+                ChangeCause::Promote,
+                ChampionRef::new("m-9").with_arm(Some("warmup".into())),
+                41,
+            )
+            .with_from(Some(ChampionRef::new("m-0")))
+            .with_verdict_id(Some("v-1".into())),
+        );
+        for (mark, leaves) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let trial_card = card("c-trial", trained.clone(), eval, mark);
+            let lines = [
+                started.clone(),
+                card("c-champion", champion.clone(), champion_eval, Some(false)),
+                trial_card.clone(),
+                serde_json::to_value(&verdict).unwrap(),
+            ];
+            let ledger: String = lines.iter().map(|v| format!("{v}\n")).collect();
+            let backing = Backing::of_ledger(&ledger);
+            for (case, value) in [
+                ("scorecard", trial_card),
+                ("verdict", serde_json::to_value(&verdict).unwrap()),
+                ("move", serde_json::to_value(&moved).unwrap()),
+            ] {
+                assert_eq!(
+                    ledger_notice(&value, &mut admit, &backing).is_some(),
+                    leaves,
+                    "{case} of a scorecard marked {mark:?}"
+                );
+            }
+        }
+    }
+
     /// G1: no notice names an arm. An arm is a name the user chose, and
     /// this sidecar cannot ask whether it spells a withheld record (here
     /// `ward7`, a clinical ward): an arm's disposition, a move to its
@@ -1144,7 +1277,7 @@ mod tests {
                         subject,
                         "suite",
                         Default::default(),
-                        ScoreProvenance::new(eval_job, Vec::new()),
+                        ScoreProvenance::new(eval_job, Vec::new()).with_restricted(false),
                     ),
                 )))
                 .unwrap()
