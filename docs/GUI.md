@@ -898,18 +898,36 @@ min") and what stopping it now would lose; a job that got another release
 than the one asked says so, and one whose release grows stronger by itself
 says when. A job that cannot be stopped for you says so.
 
-**On this machine, everything; elsewhere, the typed view.** On a server no
-client on another machine can reach (a loopback bind without
-`--allow-remote-gui`: `blut-web open`, `--computer`, or `--workspace` on
-loopback), the page shows everything `blut host presence show` prints: the
-free text (why you count as present or away, a trigger's why, who set the
-override and their reason, a profile's summary, a job's release fallback in
-the engine's words) and every GPU job, one that read restricted data
-included; it says so at its foot. On a server other machines may reach (any
-other bind, `--allow-remote-gui`, a TLS proxy) it shows the typed view
-(below): no free text, and a job the export boundary withholds left out.
-The server decides which once, at start-up, from its bind and the flag,
-never from a request (docs/EXPORT_BOUNDARY.md O18). The page refreshes itself every 15 s, every 3 s while a job is
+**On this machine, everything; elsewhere, the typed view.** Opened with
+its launch token on a server no client on another machine can reach (a
+loopback bind without `--allow-remote-gui`: `blut-web open`, `--computer`,
+or `--workspace` on loopback), the page shows everything `blut host
+presence show` prints: the free text (why you count as present or away, a
+trigger's why, who set the override and their reason, a profile's summary,
+a job's release fallback in the engine's words) and every GPU job, one that
+read restricted data included; it says so at its foot. Everyone else gets
+the typed view (below): no free text, and a job the export boundary
+withholds left out. That is every client of a server other machines may
+reach (any other bind, `--allow-remote-gui`), a store token on any server
+(a principal you handed out, whatever its id or role), and a request a
+proxy forwarded (one with a `Forwarded`, `X-Forwarded-For`,
+`X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP` or `Via` header). The
+server decides its reach once, at start-up, from its bind and the flag; a
+request can only narrow what it gets, never widen it
+(docs/EXPORT_BOUNDARY.md O18).
+
+**No proxy in front of `--computer`.** The Computer page alone serves this
+machine only: its guard takes loopback names only, which a proxy on this
+machine would get round, and it shows its launch token everything. So
+blut-web refuses `--allow-remote-gui` without `--workspace` (`--computer
+--allow-remote-gui` included), saying why. To use the page from another
+machine, start the editor with `--workspace DIR --allow-remote-gui --tokens
+FILE --public-origin https://HOST` (§2, item 7) and put the TLS proxy in
+front of that; its page is the typed view. A proxy that does not say so in
+its headers cannot be told from this machine, so never put one in front of
+`--computer`.
+
+The page refreshes itself every 15 s, every 3 s while a job is
 stopping or resuming, backs off to 2 min on errors, pauses in a hidden tab,
 and stops after 30 minutes without a click or a key.
 
@@ -938,8 +956,8 @@ then the launch token or a store token.
 
 - The `/api/host` routes are off unless asked for: on with the editor
   (`--workspace`, its launch token), or alone with `--computer` (loopback
-  only, a launch token of its own). Off, they answer 404 saying how to turn
-  them on.
+  only, a launch token of its own, no `--allow-remote-gui`, no proxy). Off,
+  they answer 404 saying how to turn them on.
 - A change is `rbac::Action::HostPresence` (operator), audited allowed or
   denied as `host_presence` before its body is read. A viewer's token sees
   the page with its buttons off.
@@ -954,13 +972,18 @@ then the launch token or a store token.
   typed, bounded structs (unknown fields dropped, strings at most 2 KiB, job
   ids checked). A CLI that fails, hangs or prints something else answers a
   fixed text (502); its stderr stays in blut-web's log.
-- On a server only this machine reaches, the view and a change's answer
-  are a local view (docs/EXPORT_BOUNDARY.md §11): served whole, every `<`,
-  `>` and `&` escaped, without asking the stores. Only a server whose bind
-  is loopback and that was started without `--allow-remote-gui` is one; the
-  controls alone with that flag, and the controls beside a GUI other
-  machines may use, are not. A refusal is fixed text either way.
-- Anywhere else the view is an export, on the allowlist
+- To the launch token, on a server only this machine reaches, the view
+  and a change's answer are a local view (docs/EXPORT_BOUNDARY.md §11):
+  served whole, every `<`, `>` and `&` escaped, without asking the stores.
+  Only a server whose bind is loopback and that was started without
+  `--allow-remote-gui` is one; the controls beside a GUI other machines may
+  use are not. The guard marks a request the launch token admitted
+  (`ByLaunchToken`); a store token is never marked, even one whose id is
+  the launch token's `gui-launch`. A request with a proxy's header
+  (`Forwarded`, `X-Forwarded-For`, `-Host`, `-Proto`, `X-Real-IP`, `Via`)
+  gets the typed view even with the launch token. A refusal is fixed text
+  either way.
+- To anyone else the view is an export, on the allowlist
   (docs/EXPORT_BOUNDARY.md §8): `/api/host/presence` answers only through
   `CloudResponse`, every refusal included. A GPU job leaves only when the
   boundary admits its job (one
@@ -1025,4 +1048,5 @@ prints it only when stderr is a terminal, never into the journal.
 before it opens the page. The token is in the URL's fragment, which the
 browser never sends to a server; the page moves it into the nav's token box,
 in memory only. A store token (`web-tokens.toml`) pasted in that box works
-too: an operator's may change presence, a viewer's only look.
+too: an operator's may change presence, a viewer's only look, and either
+sees the typed view (§8), as anyone but the launch token does.

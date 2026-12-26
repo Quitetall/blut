@@ -37,7 +37,9 @@
 //!    acts as the local operator (`gui-launch`, role operator, tenant
 //!    `default`), or a token of the ADR-0095 store, which acts as its own
 //!    principal. Anything else is a 401. The token is never read from a
-//!    query string or a cookie.
+//!    query string or a cookie. A request the launch token admitted also
+//!    carries [`ByLaunchToken`], which a store token never gives, whatever
+//!    its id.
 //!
 //! Each of these headers must come once: a second `Host`, `Sec-Fetch-Site`,
 //! `Origin` or `Authorization` is refused, never resolved by picking one, and
@@ -339,6 +341,18 @@ impl Access {
         authority: Option<&str>,
         headers: &HeaderMap,
     ) -> Result<Principal, Refused> {
+        self.admission(peer, authority, headers)
+            .map(|(principal, _)| principal)
+    }
+
+    /// [`Access::admit_from`], and [`ByLaunchToken`] when the launch token
+    /// was the one presented.
+    fn admission(
+        &self,
+        peer: Option<SocketAddr>,
+        authority: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<(Principal, Option<ByLaunchToken>), Refused> {
         let wrong_host = || {
             Refused::new(
                 StatusCode::FORBIDDEN,
@@ -405,14 +419,15 @@ impl Access {
             ));
         };
         if self.token.matches(presented) {
-            return Ok(Principal {
+            let principal = Principal {
                 token_id: LAUNCH_PRINCIPAL.to_string(),
                 role: Role::Operator,
                 tenant: blut::tenant::Tenant::default(),
-            });
+            };
+            return Ok((principal, Some(ByLaunchToken(()))));
         }
         if let Some(principal) = self.store.as_ref().and_then(|s| s.resolve(presented)) {
-            return Ok(principal);
+            return Ok((principal, None));
         }
         Err(Refused::new(
             StatusCode::UNAUTHORIZED,
@@ -436,8 +451,18 @@ fn one<K: header::AsHeaderName>(headers: &HeaderMap, name: K) -> Result<Option<&
 #[derive(Debug, Clone)]
 pub struct GuiPrincipal(pub Principal);
 
+/// On a request [`guard_with`] admitted with the launch token: the person
+/// who started blut-web, on this machine, where the token's URL file is.
+/// Never on one a store token admitted, whatever that token's id (a store
+/// may name a token `gui-launch` too), and only the guard makes one. The
+/// Computer page's local view goes only to a request that carries one
+/// (owner decision O18, `crate::host::local`).
+#[derive(Debug, Clone, Copy)]
+pub struct ByLaunchToken(());
+
 /// The middleware on every GUI route: admit (see [`Access::admit_from`]),
-/// hand the route its [`GuiPrincipal`], and mark the answer `no-store` and
+/// hand the route its [`GuiPrincipal`] (and [`ByLaunchToken`] when the
+/// launch token was presented), and mark the answer `no-store` and
 /// `nosniff`. The peer is the connection's address, which
 /// [`serve`](crate::serve) records.
 pub async fn guard(State(gui): State<Arc<GuiState>>, request: Request, next: Next) -> Response {
@@ -457,10 +482,13 @@ pub async fn guard_with(access: &Access, request: Request, next: Next) -> Respon
         .map(|ConnectInfo(peer)| peer);
     let mut request = Request::from_parts(parts, body);
     let authority = request.uri().authority().map(|a| a.as_str().to_string());
-    let admitted = access.admit_from(peer, authority.as_deref(), request.headers());
+    let admitted = access.admission(peer, authority.as_deref(), request.headers());
     let mut response = match admitted {
-        Ok(principal) => {
+        Ok((principal, launch)) => {
             request.extensions_mut().insert(GuiPrincipal(principal));
+            if let Some(launch) = launch {
+                request.extensions_mut().insert(launch);
+            }
             next.run(request).await
         }
         Err(refused) => ApiError::new(refused.status, refused.reason).into_response(),

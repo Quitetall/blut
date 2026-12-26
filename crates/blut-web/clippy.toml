@@ -39,11 +39,12 @@ disallowed-methods = [
     { path = "blut::experiment_registry::compare_latest", reason = "local-only: an unfiltered run diff (argument deltas, input hashes, metrics); export views go through blut::export::ExportBoundary" },
     { path = "blut::lineage_db::LocalOnly::box_owner", reason = "the capability of the unfiltered lineage walkers is a local view's (docs/EXPORT_BOUNDARY.md §11); export views go through blut::export::ExportBoundary" },
     # This crate's own local views (docs/EXPORT_BOUNDARY.md §11, O18): only
-    # a server's start-up decides that no other machine can reach it, and
-    # each answer for the box owner alone carries an allow attribute saying
-    # why. (No closing bracket in this list's text: export_matrix reads it.)
+    # a server's start-up decides that no other machine can reach it, only
+    # the guard marks the launch token, and each answer for the box owner
+    # alone carries an allow attribute saying why. (No closing bracket in
+    # this list's text: export_matrix reads it.)
     { path = "blut_web::gui::ThisMachineOnly::of", reason = "only a server's start-up decides its reach, from its bind and --allow-remote-gui (GuiState::new, host::Computer::standalone), never a request" },
-    { path = "blut_web::stamp::LocalResponse::json", reason = "a local view (O18): answer it only where the server holds a ThisMachineOnly, with an allow attribute saying why" },
+    { path = "blut_web::stamp::LocalResponse::json", reason = "a local view (O18): answer it only to the launch token (ByLaunchToken) where the server holds a ThisMachineOnly, with an allow attribute saying why" },
     # The off-box clients of the repository's clippy.toml, which this file
     # takes the place of here (docs/EXPORT_BOUNDARY.md §15).
     { path = "reqwest::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },

@@ -127,9 +127,6 @@ enum Mode {
     /// `--workspace`: with the GUI, on loopback, without
     /// `--allow-remote-gui`: only this machine reaches them.
     Gui,
-    /// `--computer --allow-remote-gui` on loopback: the flag says a TLS
-    /// proxy may hand the server remote clients.
-    AloneRemote,
     /// `--workspace --allow-remote-gui --public-origin https://blut.example`
     /// on loopback: behind a TLS proxy on this machine, every remote client
     /// arrives as a loopback peer.
@@ -137,8 +134,8 @@ enum Mode {
     /// `--workspace --allow-remote-gui` on the wildcard address: a bind other
     /// machines reach.
     Wide,
-    /// `--computer` on loopback, beside a GUI with `--allow-remote-gui`
-    /// (`build_app_with` given both).
+    /// The controls alone on loopback, beside a GUI with
+    /// `--allow-remote-gui` (`build_app_with` given both).
     AloneBesideRemote,
     /// Neither: the controls are off.
     Off,
@@ -161,13 +158,17 @@ struct Fixture {
     origin: &'static str,
 }
 
-/// A store with a viewer and an operator token.
+/// A store with a viewer and an operator token, and an operator token that
+/// takes the launch token's id (`gui-launch`), which a store may.
 fn store() -> blut::rbac::TokenStore {
     blut::rbac::TokenStore::parse(&format!(
         "[[token]]\nid=\"viewer\"\nhash=\"{}\"\nrole=\"viewer\"\ntenant=\"default\"\n\
-         [[token]]\nid=\"op\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n",
+         [[token]]\nid=\"op\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n\
+         [[token]]\nid=\"{}\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n",
         blut::rbac::hash_token("viewer-secret"),
         blut::rbac::hash_token("op-secret"),
+        blut_web::gui::security::LAUNCH_PRINCIPAL,
+        blut::rbac::hash_token("namesake-secret"),
     ))
     .unwrap()
 }
@@ -192,14 +193,10 @@ fn fixture_timed(mode: Mode, timeout: Option<Duration>, body: Option<Duration>) 
         triggers: Default::default(),
     };
     let token = LaunchToken::from_hex(HEX).unwrap();
-    let standalone = |state: &blut_web::AppState, allow_remote: bool| {
-        let mut computer = blut_web::host::Computer::standalone(
-            state,
-            HOST.parse().unwrap(),
-            allow_remote,
-            token.clone(),
-        )
-        .unwrap();
+    let standalone = |state: &blut_web::AppState| {
+        let mut computer =
+            blut_web::host::Computer::standalone(state, HOST.parse().unwrap(), token.clone())
+                .unwrap();
         if let Some(t) = timeout {
             computer = computer.with_timeout(t);
         }
@@ -226,16 +223,12 @@ fn fixture_timed(mode: Mode, timeout: Option<Duration>, body: Option<Duration>) 
     };
     let app = match mode {
         Mode::Alone => {
-            let computer = standalone(&state, false);
+            let computer = standalone(&state);
             assert!(computer.is_local());
             blut_web::build_app_with(state, None, Some(computer))
         }
-        Mode::AloneRemote => {
-            let computer = standalone(&state, true);
-            blut_web::build_app_with(state, None, Some(computer))
-        }
         Mode::AloneBesideRemote => {
-            let computer = standalone(&state, false);
+            let computer = standalone(&state);
             assert!(computer.is_local(), "local alone");
             let gui = gui(&state, HOST, true);
             blut_web::build_app_with(state, Some(gui), Some(computer))
@@ -314,12 +307,27 @@ impl Fixture {
         body: Option<&str>,
         bearer: Option<&str>,
     ) -> (StatusCode, String) {
+        self.call_with(method, uri, body, bearer, &[]).await
+    }
+
+    /// [`Fixture::call`], with the headers `extra` too.
+    async fn call_with(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+        bearer: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, String) {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
             .header("host", self.host)
             .header("origin", self.origin)
             .header("sec-fetch-site", "same-origin");
+        for (name, value) in extra {
+            req = req.header(*name, *value);
+        }
         if let Some(b) = bearer {
             req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
         }
@@ -1148,9 +1156,10 @@ async fn change_bodies_take_an_intake_slot_before_they_are_read() {
 
 #[tokio::test]
 async fn hostile_cli_output_is_refused_or_left_out() {
-    // The typed view (`--computer --allow-remote-gui`): what is not a name
-    // is left out. A local view keeps it, escaped (below).
-    let fx = fixture_with(Mode::AloneRemote, Some(Duration::from_millis(500)));
+    // The typed view (the controls alone, beside a GUI other machines may
+    // use): what is not a name is left out. A local view keeps it, escaped
+    // (below).
+    let fx = fixture_with(Mode::AloneBesideRemote, Some(Duration::from_millis(500)));
     let html = "<img src=x onerror=alert(1)>&amp;</script>";
     let mut shown = states()[2].1.clone();
     shown["why"] = json!(html);
@@ -1319,27 +1328,50 @@ const FREE_TEXT: [&str; 6] = [
     "the command cannot drain",
 ];
 
-/// The view and a change's answer of `mode`'s server for [`everything`].
+/// The view and a change's answer of `mode`'s server for [`everything`],
+/// asked with the launch token.
 async fn reach(mode: Mode) -> (Value, Value) {
+    reach_as(mode, HEX, &[]).await
+}
+
+/// [`reach`], asked with `bearer` (an operator's) and the headers `extra`.
+async fn reach_as(mode: Mode, bearer: &str, extra: &[(&str, &str)]) -> (Value, Value) {
     let fx = fixture(mode);
     fx.put("show.json", &everything().to_string());
-    let (status, shown) = fx.show().await;
-    assert_eq!(status, StatusCode::OK, "{mode:?}: {shown}");
-    let (status, changed) = fx
-        .change(json!({"action": "take", "release": "now", "for_secs": 3600}))
+    let (status, text) = fx
+        .call_with("GET", "/api/host/presence", None, Some(bearer), extra)
         .await;
-    assert_eq!(status, StatusCode::OK, "{mode:?}: {changed}");
+    assert_eq!(status, StatusCode::OK, "{mode:?}: {text}");
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    let take = json!({"action": "take", "release": "now", "for_secs": 3600}).to_string();
+    let (status, text) = fx
+        .call_with(
+            "POST",
+            "/api/host/presence",
+            Some(&take),
+            Some(bearer),
+            extra,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{mode:?}: {text}");
+    let changed: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(changed["ok"], true, "{mode:?}: {changed}");
     assert_eq!(changed["state"], "present", "{mode:?}: {changed}");
     (shown, changed)
 }
 
+/// The typed view and a change's typed answer only: see
+/// [`assert_typed_view`].
+fn assert_typed(mode: Mode, shown: &Value, changed: &Value) {
+    assert!(changed.get("local").is_none(), "{mode:?}: {changed}");
+    assert_typed_view(mode, shown);
+}
+
 /// The typed view only: no free text, no withheld job, no mark of a local
 /// view; names and fixed text where the local view has the CLI's words.
-fn assert_typed(mode: Mode, shown: &Value, changed: &Value) {
+fn assert_typed_view(mode: Mode, shown: &Value) {
     let text = shown.to_string();
     assert!(shown.get("local").is_none(), "{mode:?}: {text}");
-    assert!(changed.get("local").is_none(), "{mode:?}: {changed}");
     for free in FREE_TEXT {
         assert!(!text.contains(free), "{mode:?}: {free:?} left: {text}");
     }
@@ -1407,11 +1439,11 @@ async fn a_server_only_this_machine_reaches_shows_everything() {
 
 /// The same request on a server with `--allow-remote-gui` behind a
 /// loopback bind (a TLS proxy on this machine, whose remote clients arrive
-/// as loopback peers) gets the typed view: the flag decides, not the bind
-/// or a request's headers. So do the controls alone with the flag.
+/// as loopback peers) gets the typed view: the flag decides, not the bind,
+/// and a request that names no proxy gets it all the same.
 #[tokio::test]
 async fn a_remote_gui_behind_a_loopback_bind_gets_only_the_typed_view() {
-    for mode in [Mode::Proxy, Mode::AloneRemote] {
+    for mode in [Mode::Proxy] {
         assert!(!mode.local());
         let (shown, changed) = reach(mode).await;
         assert_typed(mode, &shown, &changed);
@@ -1427,6 +1459,68 @@ async fn a_bind_other_machines_reach_gets_only_the_typed_view() {
         assert!(!mode.local());
         let (shown, changed) = reach(mode).await;
         assert_typed(mode, &shown, &changed);
+    }
+}
+
+/// The local view is the owner's, not the whole server's: on a server only
+/// this machine reaches, a store token (a principal the owner handed out)
+/// gets the typed view, an operator's change answer included, and so does
+/// a store token that takes the launch token's id. The guard marks the
+/// launch token itself, which alone gets everything.
+#[tokio::test]
+async fn a_store_token_gets_only_the_typed_view_even_on_this_machine() {
+    for mode in [Mode::Alone, Mode::Gui] {
+        assert!(mode.local());
+        let fx = fixture(mode);
+        let (status, text) = fx
+            .call("GET", "/api/host/session", None, Some("namesake-secret"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["principal"],
+            blut_web::gui::security::LAUNCH_PRINCIPAL,
+            "{mode:?}: the namesake has the launch token's id"
+        );
+        for bearer in ["op-secret", "namesake-secret"] {
+            let (shown, changed) = reach_as(mode, bearer, &[]).await;
+            assert!(shown.get("local").is_none(), "{mode:?} {bearer}: {shown}");
+            assert_typed(mode, &shown, &changed);
+        }
+        // A viewer may only look, and sees the same.
+        fx.put("show.json", &everything().to_string());
+        let (status, text) = fx
+            .call("GET", "/api/host/presence", None, Some("viewer-secret"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {text}");
+        assert_typed_view(mode, &serde_json::from_str(&text).unwrap());
+        // The launch token, on the same server, gets everything.
+        let (shown, changed) = reach(mode).await;
+        assert_eq!(shown["local"], true, "{mode:?}: {shown}");
+        assert_eq!(changed["local"], true, "{mode:?}: {changed}");
+    }
+}
+
+/// A request a proxy forwarded gets the typed view, the launch token's on a
+/// server only this machine reaches included: a proxy on this machine
+/// hands the server clients on other machines, whatever its bind says.
+/// Each header a proxy adds is enough, in any case of its name, and on a
+/// server other machines may reach the headers change nothing: they only
+/// take the local view away.
+#[tokio::test]
+async fn a_request_through_a_proxy_gets_only_the_typed_view() {
+    for mode in [Mode::Alone, Mode::Gui, Mode::Proxy] {
+        for (name, value) in [
+            ("forwarded", "for=192.0.2.60;proto=https"),
+            ("X-Forwarded-For", "192.0.2.60"),
+            ("x-forwarded-host", "blut.example"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Real-IP", "192.0.2.60"),
+            ("Via", "1.1 proxy"),
+        ] {
+            let (shown, changed) = reach_as(mode, HEX, &[(name, value)]).await;
+            assert!(shown.get("local").is_none(), "{mode:?} {name}: {shown}");
+            assert_typed(mode, &shown, &changed);
+        }
     }
 }
 
@@ -1550,16 +1644,13 @@ fn standalone_controls_refuse_an_address_that_is_not_loopback() {
             .join("audit.jsonl"),
         triggers: Default::default(),
     };
-    for allow_remote in [false, true] {
-        let why = blut_web::host::Computer::standalone(
-            &state,
-            "0.0.0.0:7838".parse().unwrap(),
-            allow_remote,
-            LaunchToken::from_hex(HEX).unwrap(),
-        )
-        .unwrap_err();
-        assert!(why.contains("loopback"), "{why}");
-    }
+    let why = blut_web::host::Computer::standalone(
+        &state,
+        "0.0.0.0:7838".parse().unwrap(),
+        LaunchToken::from_hex(HEX).unwrap(),
+    )
+    .unwrap_err();
+    assert!(why.contains("loopback"), "{why}");
 }
 
 // ── blut-web open ──────────────────────────────────────────────────
@@ -1842,4 +1933,54 @@ fn open_refuses_an_address_another_program_holds() {
     assert!(!out.status.success(), "{stderr}");
     assert!(stderr.contains("something other than blut-web"), "{stderr}");
     assert!(!stderr.contains("started blut-web"), "{stderr}");
+}
+
+/// The Computer page alone serves this machine only: blut-web refuses
+/// `--allow-remote-gui` without `--workspace`, `--computer
+/// --allow-remote-gui` as typed included, and says why, rather than serve
+/// the page behind a guard a proxy on this machine would get round.
+#[test]
+fn the_computer_page_alone_refuses_allow_remote_gui() {
+    use std::io::Read as _;
+    let home = OpenHome::new();
+    for args in [
+        &["--computer", "--allow-remote-gui"][..],
+        &["--allow-remote-gui"],
+    ] {
+        let child = home
+            .command(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut server = Server::Child(child);
+        let Server::Child(child) = &mut server else {
+            unreachable!()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{args:?}: blut-web started instead of refusing"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(!status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("refusing --allow-remote-gui without --workspace"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("this machine only"), "{args:?}: {stderr}");
+    }
 }

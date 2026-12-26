@@ -187,12 +187,15 @@ fn remote_clients(allow_remote: bool, bind: std::net::SocketAddr) -> bool {
 /// loopback address and was not started with `--allow-remote-gui`
 /// ([`remote_clients`] is false). An answer for the box owner alone, such
 /// as the Computer page's whole view (docs/EXPORT_BOUNDARY.md §11, O18),
-/// is made only with one (`crate::stamp::LocalResponse`).
+/// is made only with one, and only for a request the launch token admitted
+/// ([`security::ByLaunchToken`], `crate::stamp::LocalResponse`).
 ///
 /// It is decided once per server, at start-up, from the server's own flag
 /// and bind ([`ThisMachineOnly::of`]), never from a request: a `Host`, an
-/// `Origin` or a peer address can be anything behind a proxy. Where the
-/// decision cannot be made there is none, and the typed answer is served.
+/// `Origin` or a peer address can be anything behind a proxy. A request
+/// can only lose the local view (a proxy's headers do,
+/// `crate::host::local::PROXY_HEADERS`), never gain it. Where the decision
+/// cannot be made there is none, and the typed answer is served.
 #[derive(Debug, Clone, Copy)]
 pub struct ThisMachineOnly(());
 

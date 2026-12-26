@@ -401,9 +401,10 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
         NoTenantData("who the Computer page's token is; reads no store"),
     ),
     // A GPU job names a job: the view is an export, and a change (POST) is
-    // classified with it. On a server no other machine can reach (a
-    // loopback bind without --allow-remote-gui) both are a local view
-    // instead, as O9 makes the workspace routes (O18, EXPORT_BOUNDARY §11).
+    // classified with it. To the launch token on a server no other machine
+    // can reach (a loopback bind without --allow-remote-gui) both are a
+    // local view instead, as O9 makes the workspace routes (O18,
+    // EXPORT_BOUNDARY §11).
     ("/api/host/presence", Export(S::WebHostPresence)),
     (
         "/api/host/{*rest}",

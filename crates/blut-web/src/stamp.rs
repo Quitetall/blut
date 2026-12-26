@@ -18,7 +18,9 @@
 //! - [`LocalStamp`]: an answer for the box owner alone (a local view,
 //!   docs/EXPORT_BOUNDARY.md §11), on a server no client on another
 //!   machine can reach. Only [`LocalResponse`] makes one, and only with a
-//!   [`ThisMachineOnly`], which only such a server has (O18).
+//!   [`ThisMachineOnly`], which only such a server has, and a
+//!   [`ByLaunchToken`], which only a request the launch token admitted
+//!   has (O18).
 //!
 //! The stamps have no public constructor: only this module mints one, so a
 //! handler that answers with anything else (`axum::Json` of a store's rows)
@@ -41,6 +43,7 @@ use blut_types::cloud::gatekeeper::{self, EmitError};
 use blut_types::cloud::{Classified, Template};
 
 use crate::gui::ThisMachineOnly;
+use crate::gui::security::ByLaunchToken;
 
 /// Only this module makes a stamp.
 #[derive(Clone, Copy, Debug)]
@@ -187,14 +190,20 @@ impl CloudResponse {
 /// owner alone, on a server no client on another machine can reach. It
 /// takes the [`ThisMachineOnly`] such a server holds, which a server that
 /// clients on other machines may reach has none of, so its answer is
-/// never served there. In blut-web's `disallowed-methods`: each call
+/// never served there; and the [`ByLaunchToken`] of a request the launch
+/// token admitted, so a store token (a principal the owner handed out)
+/// never gets it either. In blut-web's `disallowed-methods`: each call
 /// carries an `#[allow]` saying why it is local.
 pub struct LocalResponse;
 
 impl LocalResponse {
     /// `value` as JSON, 200, with `<`, `>` and `&` written as escapes
     /// (`host::view::markup_safe`), so text in it never reads as markup.
-    pub fn json<T: serde::Serialize + ?Sized>(_: ThisMachineOnly, value: &T) -> Response {
+    pub fn json<T: serde::Serialize + ?Sized>(
+        _: ThisMachineOnly,
+        _: ByLaunchToken,
+        value: &T,
+    ) -> Response {
         match serde_json::to_string(value) {
             Ok(body) => with(
                 (

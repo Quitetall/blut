@@ -10,15 +10,17 @@
 //! |---|---|
 //! | `GET /host` | the page ([`page`]): static, served whether or not its controls are on |
 //! | `GET /api/host/session` | who the token is, and whether it may change presence |
-//! | `GET /api/host/presence` | `<cli> host presence show --json`, read into [`view::PresenceView`] and served whole on a server only this machine reaches ([`local`]), else as it leaves the box ([`cloud::PresenceCloud`]) |
+//! | `GET /api/host/presence` | `<cli> host presence show --json`, read into [`view::PresenceView`] and served whole to the launch token on a server only this machine reaches ([`local`]), else as it leaves the box ([`cloud::PresenceCloud`]) |
 //! | `POST /api/host/presence` | one [`view::ChangeRequest`]: `take` (`set present --for DUR --release MODE`), `give-back` (`set away --for DUR`) or `automatic` (`clear`) |
 //!
 //! **Off unless asked for.** The `/api/host` routes are on with the GUI
 //! (`--workspace`), behind its guard and its launch token, or alone with
 //! `--computer` ([`Computer::standalone`]), loopback only, with a launch token
-//! of their own. Off, they answer 404 with how to turn them on ([`OFF`]).
-//! Like every route, they are mounted from the route table
-//! (`crate::routes::ROUTES`) with the class `WEB_ROUTES` gives them.
+//! of their own, for this machine only: there is no `--allow-remote-gui`
+//! without `--workspace`, and no proxy may stand in front of them. Off, they
+//! answer 404 with how to turn them on ([`OFF`]). Like every route, they
+//! are mounted from the route table (`crate::routes::ROUTES`) with the
+//! class `WEB_ROUTES` gives them.
 //! `blut-web open` ([`open`]) starts a server with `--computer` when none is
 //! up and opens the page with its token.
 //!
@@ -40,26 +42,30 @@
 //! ([`cli`]) and parsed into typed structs ([`view`]); a CLI failure answers
 //! a fixed text and its stderr stays in the local log.
 //!
-//! **Local on this machine, the allowlist anywhere else** (owner decision
-//! O18, docs/EXPORT_BOUNDARY.md §8, §11). Whether a client on another
-//! machine can reach the server is decided once, at start-up, from its bind
-//! and `--allow-remote-gui` (`gui::remote_clients`), never from a request:
-//! a [`Computer`] holds a [`ThisMachineOnly`] only on a loopback bind
-//! without the flag, and never when it is served beside a GUI that other
-//! machines may use.
+//! **Local to the owner on this machine, the allowlist to anyone else**
+//! (owner decision O18, docs/EXPORT_BOUNDARY.md §8, §11). Whether a client
+//! on another machine can reach the server is decided once, at start-up,
+//! from its bind and `--allow-remote-gui` (`gui::remote_clients`), never
+//! from a request: a [`Computer`] holds a [`ThisMachineOnly`] only on a
+//! loopback bind without the flag, and never when it is served beside a GUI
+//! that other machines may use. A request can only narrow what it gets.
 //!
-//! - With one, the page is a local view for the box owner ([`local`]): the
-//!   view and a change's answer are served whole, free text and every GPU
-//!   job included, and the stores are not asked.
-//! - Without one (any other bind, `--allow-remote-gui`, a TLS proxy on this
-//!   machine), `/api/host/presence` is an export route: each answer is a
-//!   cloud value ([`cloud`]) answered through `CloudResponse`. A job leaves
-//!   only when the boundary admits it, and is left out, uncounted (D7),
-//!   when it does not; the host's numbers leave from a row admitted for the
-//!   `default` tenant the page acts in; names leave only as names of a
-//!   closed grammar, and free text (a `why`, the override's `by` and
-//!   `reason`, a profile's summary) never. Where the stores refuse, the
-//!   view and a change are refused (503) before anything else.
+//! - The owner ([`local::Owner`]: the launch token, which the guard marks
+//!   [`ByLaunchToken`], on a server holding a [`ThisMachineOnly`], in a
+//!   request with no proxy header, [`local::PROXY_HEADERS`]) gets a local
+//!   view ([`local`]): the view and a change's answer are served whole,
+//!   free text and every GPU job included, and the stores are not asked.
+//! - Anyone else (a store token, whatever its id or role; a request a proxy
+//!   forwarded; any client of a server with another bind or
+//!   `--allow-remote-gui`) gets the export: `/api/host/presence` is an
+//!   export route, and each answer is a cloud value ([`cloud`]) answered
+//!   through `CloudResponse`. A job leaves only when the boundary admits
+//!   it, and is left out, uncounted (D7), when it does not; the host's
+//!   numbers leave from a row admitted for the `default` tenant the page
+//!   acts in; names leave only as names of a closed grammar, and free text
+//!   (a `why`, the override's `by` and `reason`, a profile's summary)
+//!   never. Where the stores refuse, the view and a change are refused
+//!   (503) before anything else.
 //!
 //! Every refusal is fixed text, on either server. The page reads which
 //! answer it got (`"local": true`) and says, in a fixed sentence, either
@@ -71,7 +77,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use blut::rbac::{Action, Principal};
@@ -79,7 +85,7 @@ use blut_types::cloud::Template;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::CloudResponse;
-use crate::gui::security::{self, Access, AccessConfig, GuiPrincipal, LaunchToken};
+use crate::gui::security::{self, Access, AccessConfig, ByLaunchToken, GuiPrincipal, LaunchToken};
 use crate::gui::{ApiError, GuiState, ThisMachineOnly};
 
 pub mod cli;
@@ -196,17 +202,17 @@ fn private_dir(dir: &Path) -> std::io::Result<PathBuf> {
 
 impl Computer {
     /// The controls without the GUI (`--computer`), for a server whose read
-    /// side is `app`, bound to `bind`, started with `--allow-remote-gui` as
-    /// `allow_remote`, with the launch token `token`. Refused on an address
-    /// that is not loopback: they change who has this machine's GPU. Their
-    /// guard takes loopback names only, flag or not; the flag says a TLS
-    /// proxy on this machine may hand them remote clients, so with it the
-    /// page serves the typed answers (O18). Their private files (the launch
-    /// URL) go to `web-gui/` beside the audit log, as the GUI's do.
+    /// side is `app`, bound to `bind`, with the launch token `token`.
+    /// Refused on an address that is not loopback: they change who has this
+    /// machine's GPU. They serve this machine only: their guard takes
+    /// loopback names only, which a proxy on this machine would get round,
+    /// so there is no `--allow-remote-gui` for them (`main` refuses it
+    /// without `--workspace`); a page other machines may use is the GUI's.
+    /// Their private files (the launch URL) go to `web-gui/` beside the
+    /// audit log, as the GUI's do.
     pub fn standalone(
         app: &crate::AppState,
         bind: SocketAddr,
-        allow_remote: bool,
         token: LaunchToken,
     ) -> Result<Self, String> {
         if !bind.ip().is_loopback() {
@@ -232,9 +238,9 @@ impl Computer {
         let state_dir =
             private_dir(&dir).map_err(|e| format!("state dir {}: {e}", dir.display()))?;
         // The one place a standalone server's reach is decided: from its
-        // flag and its bind, never from a request.
+        // bind, never from a request. It takes no --allow-remote-gui.
         #[allow(clippy::disallowed_methods)]
-        let this_machine = ThisMachineOnly::of(allow_remote, bind);
+        let this_machine = ThisMachineOnly::of(false, bind);
         Ok(Self::new(
             app,
             Mode::Alone(Box::new(access)),
@@ -400,16 +406,21 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// `GET /api/host/presence`: the whole view on a server only this machine
-/// reaches ([`local::presence`]), else the view as it leaves
+/// `GET /api/host/presence`: the whole view for the owner on a server only
+/// this machine reaches ([`local::presence`]), else the view as it leaves
 /// ([`cloud::PresenceCloud`]).
-pub(crate) async fn show(State(computer): State<Arc<Computer>>) -> Response {
+pub(crate) async fn show(
+    State(computer): State<Arc<Computer>>,
+    launch: Option<axum::Extension<ByLaunchToken>>,
+    headers: HeaderMap,
+) -> Response {
+    let owner = local::Owner::of(computer.this_machine, launch.map(|l| l.0), &headers);
     let read = read_view(&computer).await;
     let now = now_unix_ms();
-    if let Some(this_machine) = computer.this_machine {
+    if let Some(owner) = owner {
         return match read {
             Err(refusal) => refusal.answer(),
-            Ok(view) => local::presence(this_machine, view, now),
+            Ok(view) => local::presence(owner, view, now),
         };
     }
     // The boundary first: a host whose stores refuse every export refuses
@@ -444,15 +455,21 @@ async fn read_view(computer: &Computer) -> Result<view::PresenceView, Refusal> {
     view::parse_show(&ran.stdout).map_err(|u| Refusal(StatusCode::BAD_GATEWAY, u.0))
 }
 
-/// `POST /api/host/presence`: one change, answered whole on a server only
-/// this machine reaches ([`local::changed`]), else as it leaves
+/// `POST /api/host/presence`: one change, answered whole to the owner on a
+/// server only this machine reaches ([`local::changed`]), else as it leaves
 /// ([`cloud::ChangedCloud`]).
 pub(crate) async fn change(
     State(computer): State<Arc<Computer>>,
     axum::Extension(GuiPrincipal(principal)): axum::Extension<GuiPrincipal>,
+    launch: Option<axum::Extension<ByLaunchToken>>,
     request: Request,
 ) -> Response {
-    change_presence(&computer, &principal, request)
+    let owner = local::Owner::of(
+        computer.this_machine,
+        launch.map(|l| l.0),
+        request.headers(),
+    );
+    change_presence(&computer, &principal, owner, request)
         .await
         .unwrap_or_else(|refused| refused)
 }
@@ -461,6 +478,7 @@ pub(crate) async fn change(
 async fn change_presence(
     computer: &Computer,
     principal: &Principal,
+    owner: Option<local::Owner>,
     request: Request,
 ) -> Result<Response, Response> {
     // Authorized and audited before anything else, the body included. The
@@ -497,7 +515,7 @@ async fn change_presence(
     // Its answer leaves as the view does: where the stores refuse, the
     // change is refused before the CLI runs. A local answer leaves nothing
     // and asks no store.
-    if computer.this_machine.is_none() {
+    if owner.is_none() {
         crate::on_boundary(&computer.app, |_, _| Ok(())).await?;
     }
     // The CLI's slot, only around the CLI, itself within its time limit.
@@ -524,8 +542,8 @@ async fn change_presence(
         action = changed.action.as_str(),
         "presence changed"
     );
-    if let Some(this_machine) = computer.this_machine {
-        return Ok(local::changed(this_machine, changed));
+    if let Some(owner) = owner {
+        return Ok(local::changed(owner, changed));
     }
     crate::on_boundary(&computer.app, move |_, b| {
         Ok(match cloud::ChangedCloud::of(b, changed)? {

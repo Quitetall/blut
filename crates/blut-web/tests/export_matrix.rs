@@ -2353,14 +2353,13 @@ fn export_matrix_child() {
         token.clone(),
     )
     .unwrap();
-    // The Computer page as it leaves: with the flag that lets a TLS proxy
-    // hand it remote clients, it serves its export, the typed view (O18).
-    // On a server only this machine reaches it is a local view instead,
-    // which tests/host_page.rs drives.
+    // The Computer page as it leaves: a store token (this matrix asks with
+    // the store's operator) gets its export, the typed view, on any server
+    // (O18), this one only this machine reaches included. The launch token
+    // gets a local view here instead, which tests/host_page.rs drives.
     let computer =
-        blut_web::host::Computer::standalone(&state, GUI_HOST.parse().unwrap(), true, token)
-            .unwrap();
-    assert!(!computer.is_local());
+        blut_web::host::Computer::standalone(&state, GUI_HOST.parse().unwrap(), token).unwrap();
+    assert!(computer.is_local());
     let app = blut_web::build_app_with(state, Some(gui), Some(computer));
     let mut web: BTreeMap<usize, String> = BTreeMap::new();
     for (i, ask) in asks.iter().enumerate() {
