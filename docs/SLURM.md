@@ -35,10 +35,37 @@ set `BLUT_SLURM_GPUS=8`, or let a cookbook request `--gpus-per-node=4`. Slurm
 accepts both when they agree (`8` = 2 nodes × 4) and refuses the job at
 submission when they don't.
 
+## What a job is handed
+
+Slurm forwards the submitting process's whole environment to a job by
+default. BLUT does not: a job is handed only
+
+- `PATH` and `HOME`;
+- the variables the stage that submits it hands the launcher
+  (`Launcher::wrap_env`, `SlurmLauncher::submit_async_env`), such as its
+  `BLUT_*` run facts and a `PYTHONPATH`;
+- Slurm's own `SLURM_*` variables.
+
+They are named with `--export=` on the `srun` or `sbatch` command line, so
+`SLURM_EXPORT_ENV` and `SBATCH_EXPORT` in your shell do not change them. A
+variable you export before `blut recipe run --launcher slurm` (a data root,
+a token, `OLDPWD`) does not reach the cluster unless the stage hands it on.
+A stage that read one inherited from your shell on the cluster must now
+hand it explicitly; a stage that sets variables on `srun` without handing
+them to `wrap_env` runs without them.
+
+A job starts in its BLUT job's directory (`--chdir`, from the
+`BLUT_JOB_DIR` the stage hands it), or in `HOME` when it is handed none,
+not in the directory it was submitted from. A relative path a stage gives
+its program resolves there. `BLUT_SLURM_PARTITION`, `BLUT_SLURM_MEM` and
+`BLUT_SLURM_TIME` are judged with the launch, so a run whose settings name
+restricted data is refused like any run that is not Open
+([`EXPORT_BOUNDARY.md`](EXPORT_BOUNDARY.md) §4.4).
+
 ## Multi-node jobs
 
 When a job has more than one task, the command runs as a job step on every task,
-with this environment:
+with what the job is handed and this environment:
 
 - `MASTER_ADDR`: the allocation's first host, unless you set it yourself.
 - `MASTER_PORT`: `29500`, unless you set it yourself.
@@ -53,9 +80,10 @@ training-side options.
 
 ## Logs
 
-`sbatch` jobs write to `slurm-<jobid>.out` in the directory BLUT was started
-from. BLUT streams that file while the job runs. An `--output` or `--chdir`
-passed through `extra` is honoured. If the `--output` pattern names one file per
+`sbatch` jobs write to `slurm-<jobid>.out` in the directory the job starts
+in: its BLUT job's directory, else `HOME`. BLUT streams that file while the
+job runs. An `--output` or `--chdir` passed through `extra` is honoured (a
+relative `--chdir` against the directory BLUT was started from). If the `--output` pattern names one file per
 node or task (`%N`, `%t`), BLUT says so and does not stream the log.
 
 ## Resuming after a lost node

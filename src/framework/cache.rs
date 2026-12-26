@@ -73,6 +73,7 @@ use crate::framework::store_backend::RemoteTier;
 mod proof;
 mod prune;
 mod record;
+mod seal;
 
 use proof::*;
 use record::*;
@@ -83,9 +84,10 @@ pub use prune::{PruneReport, lru_prune, lru_prune_protected};
 /// The version of an invocation record that names no writer.
 const CACHE_RECORD_VERSION: u16 = 1;
 /// The version of an invocation record that names its writer
-/// ([`CacheWriter`]): every entry of an Open partition and of the remote
-/// tier.
-const CACHE_RECORD_VERSION_WRITER: u16 = 2;
+/// ([`CacheWriter`]) and carries its seal ([`seal`]): every entry of an
+/// Open partition and of the remote tier. Version 2 named a writer with no
+/// seal, and is never taken.
+const CACHE_RECORD_VERSION_WRITER: u16 = 3;
 /// Directory under a local cache root that corrupt entries are moved to.
 const QUARANTINE_DIR: &str = "quarantine";
 /// Bound on an artifact manifest. An inline artifact's payload is part of
@@ -108,6 +110,9 @@ pub struct CacheRecord {
     pub kind: String,
     pub schema: u32,
     pub writer: Option<CacheWriter>,
+    /// The seal of a record that names its writer, by the key of the
+    /// writer's host ([`seal`]).
+    pub seal: Option<seal::Seal>,
 }
 
 impl CacheRecord {
@@ -128,7 +133,14 @@ impl CacheRecord {
             kind: manifest.kind.clone(),
             schema: manifest.schema,
             writer,
+            seal: None,
         }
+    }
+
+    /// This record, sealed by `key` when it names a writer.
+    fn sealed(mut self, key: Option<&seal::SealKey>) -> Self {
+        self.seal = key.and_then(|key| seal::seal(key, &self));
+        self
     }
 }
 
@@ -335,6 +347,8 @@ impl CacheHandle {
         if !run.is_open() {
             return None;
         }
+        // A job that cannot seal what it writes names no writer.
+        self.seal_key(true)?;
         Some(CacheWriter {
             host: crate::host_identity::hostname(),
             job: run.job_id().to_string(),
@@ -342,25 +356,34 @@ impl CacheHandle {
         })
     }
 
-    /// Whether an entry `writer` wrote may be taken now: on its own host
-    /// (whose jobs directory is beside this job's), while that job is
-    /// effectively Open with the custody record it wrote with. A handle with
-    /// no custody takes none.
-    fn writer_accepted(&self, writer: &CacheWriter) -> bool {
-        let Some(run) = self.custody.as_deref() else {
+    /// The seal key of the jobs directory this job's is in, made on first
+    /// use when `create` ([`seal::key`]).
+    fn seal_key(&self, create: bool) -> Option<seal::SealKey> {
+        seal::key(self.custody.as_deref()?.job_dir().parent()?, create)
+    }
+
+    /// Whether the entry `record` names may be taken now: it names a writer
+    /// of its own host (whose jobs directory is beside this job's), sealed
+    /// by that host's key, and that job is effectively Open with the
+    /// custody record it wrote with. A handle with no custody takes none.
+    fn writer_accepted(&self, record: &CacheRecord) -> bool {
+        let (Some(run), Some(writer)) = (self.custody.as_deref(), record.writer.as_ref()) else {
             return false;
         };
         writer.host == crate::host_identity::hostname()
+            && self
+                .seal_key(false)
+                .is_some_and(|key| seal::verify(&key, record))
             && run.writer_open(&writer.job, &writer.record)
     }
 
-    /// Whether a lookup of a tier (an Open partition when `open`) takes an
-    /// entry whose record names `writer`: one that names a writer only
-    /// while [`writer_accepted`](Self::writer_accepted); in an Open
-    /// partition one that names none never.
-    fn takes(&self, open: bool, writer: Option<&CacheWriter>) -> bool {
-        match writer {
-            Some(writer) => self.writer_accepted(writer),
+    /// Whether a lookup of a tier (an Open partition when `open`) takes the
+    /// entry `record`: one that names a writer only while
+    /// [`writer_accepted`](Self::writer_accepted); in an Open partition one
+    /// that names none never.
+    fn takes(&self, open: bool, record: &CacheRecord) -> bool {
+        match record.writer {
+            Some(_) => self.writer_accepted(record),
             None => !open,
         }
     }
@@ -396,9 +419,7 @@ impl CacheHandle {
             .ok()
             .flatten()
             .and_then(|existing| decode_record(&existing).ok())
-            .filter(|existing| {
-                existing.invocation_key == key && self.takes(true, existing.writer.as_ref())
-            });
+            .filter(|existing| existing.invocation_key == key && self.takes(true, existing));
         match kept {
             Some(existing) if existing.content_id == content_id => Ok(()),
             Some(_) => Err(store_io(error)),
@@ -431,7 +452,7 @@ impl CacheHandle {
                     existing.invocation_key != key
                         || existing.writer.as_ref().is_none_or(|writer| {
                             writer.host == crate::host_identity::hostname()
-                                && !self.writer_accepted(writer)
+                                && !self.writer_accepted(&existing)
                         })
                 }
                 Err(_) => true,
@@ -607,7 +628,7 @@ impl CacheHandle {
         into_stage_dir: &Path,
     ) -> Option<CacheHit> {
         for (base, open) in self.search_order() {
-            let takes = |writer: Option<&CacheWriter>| self.takes(open, writer);
+            let takes = |record: &CacheRecord| self.takes(open, record);
             if let Some(hit) = lookup_local(&base, key, stage, into_stage_dir, &takes) {
                 return Some(hit);
             }
@@ -650,11 +671,7 @@ impl CacheHandle {
         // A remote entry is taken only while the job it names wrote it here
         // and is effectively Open: one that names no writer, another host's,
         // or one no longer Open is a miss (and stays: it is not corrupt).
-        if !record
-            .writer
-            .as_ref()
-            .is_some_and(|writer| self.writer_accepted(writer))
-        {
+        if !self.writer_accepted(&record) {
             return None;
         }
         let object_key = ObjectKey::Artifact(record.content_id);
@@ -824,14 +841,17 @@ impl CacheHandle {
         let content_id = stored.manifest.content_id;
         // Read once: the target and the writer it names agree.
         let writer = self.own_writer();
+        let seal_key = writer.as_ref().and_then(|_| self.seal_key(false));
         let (root, open) = self.target_for(writer.is_some());
         let record = CacheRecord::of(
             key,
             &stored.manifest,
             open.then(|| writer.clone()).flatten(),
-        );
-        let remote_record =
-            writer.map(|writer| CacheRecord::of(key, &stored.manifest, Some(writer)));
+        )
+        .sealed(seal_key.as_ref());
+        let remote_record = writer.map(|writer| {
+            CacheRecord::of(key, &stored.manifest, Some(writer)).sealed(seal_key.as_ref())
+        });
         let object_bytes = encode_stored(stored)?;
         let record_bytes = encode_record(&record)?;
         let remote_record_bytes = remote_record.as_ref().map(encode_record).transpose()?;

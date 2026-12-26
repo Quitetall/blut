@@ -480,6 +480,7 @@ pub(in crate::cli) fn judge_resume(
             "run_facts": { "trial_jobs": trial_jobs }
         }));
     }
+    add_cluster_settings(&mut options, launch_target)?;
     let (verdict, run) =
         crate::custody::gate::RunCustody::resume(job_id, job_dir, tenant, plan, &run_env, options)
             .map_err(|e| anyhow!("{what}: {e}"))?;
@@ -509,6 +510,8 @@ pub(in crate::cli) fn judge_launch(
     launch_target: crate::config::launcher::LaunchTarget,
     what: &str,
 ) -> Result<crate::custody::gate::JudgedLaunch> {
+    let mut inputs = inputs;
+    add_cluster_settings(&mut inputs, launch_target)?;
     let job_dir = crate::paths::jobs_dir()?.join(job_id);
     let mut custody =
         crate::custody::gate::JudgedLaunch::judge(job_id, &job_dir, tenant, inputs, plan, run_env);
@@ -527,6 +530,24 @@ pub(in crate::cli) fn judge_launch(
         .require_placeable(launch_target, what)
         .map_err(|e| anyhow!("{e}"))?;
     Ok(custody)
+}
+
+/// Add what a Slurm or Ray `launch_target` hands the cluster from this
+/// process's settings to `inputs` (`Cluster`,
+/// [`crate::config::launcher::cluster_launch_inputs`]), so the judge judges
+/// it with the launch (docs/EXPORT_BOUNDARY.md §4.4). Nothing for another
+/// target. `Err` for a Ray runtime environment that cannot be judged:
+/// nothing of the launch is written.
+fn add_cluster_settings(
+    inputs: &mut crate::custody::LaunchInputs,
+    launch_target: crate::config::launcher::LaunchTarget,
+) -> Result<()> {
+    if let Some(settings) = crate::config::launcher::cluster_launch_inputs(launch_target)
+        .map_err(|e| anyhow!("--launcher {}: {e}", launch_target.as_str()))?
+    {
+        inputs.add_cluster(settings);
+    }
+    Ok(())
 }
 
 /// Record the custody of the judged launch `custody` of job `job_id`

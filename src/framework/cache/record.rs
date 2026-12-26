@@ -234,7 +234,8 @@ struct RecordBytesV1 {
     schema: u32,
 }
 
-/// An invocation record as version 2 lays it out: with its writer.
+/// An invocation record as version 2 laid it out: with its writer, and
+/// no seal. Still decoded, so an insert replaces one; never taken.
 #[derive(Serialize, Deserialize)]
 struct RecordBytesV2 {
     version: u16,
@@ -245,18 +246,41 @@ struct RecordBytesV2 {
     writer: CacheWriter,
 }
 
+/// An invocation record as version 3 lays it out: with its writer and
+/// the seal of its writer's host.
+#[derive(Serialize, Deserialize)]
+struct RecordBytesV3 {
+    version: u16,
+    invocation_key: InvocationKey,
+    content_id: ArtifactContentId,
+    kind: String,
+    schema: u32,
+    writer: CacheWriter,
+    seal: super::seal::Seal,
+}
+
 /// The bytes of `record`: version 1's layout when it names no writer,
-/// version 2's when it does.
+/// version 3's when it names one with its seal, version 2's when it names
+/// one without.
 pub(super) fn encode_record(record: &CacheRecord) -> std::io::Result<Vec<u8>> {
-    let encoded = match &record.writer {
-        None => bincode::serialize(&RecordBytesV1 {
+    let encoded = match (&record.writer, record.seal) {
+        (None, _) => bincode::serialize(&RecordBytesV1 {
             version: record.version,
             invocation_key: record.invocation_key,
             content_id: record.content_id,
             kind: record.kind.clone(),
             schema: record.schema,
         }),
-        Some(writer) => bincode::serialize(&RecordBytesV2 {
+        (Some(writer), Some(seal)) => bincode::serialize(&RecordBytesV3 {
+            version: record.version,
+            invocation_key: record.invocation_key,
+            content_id: record.content_id,
+            kind: record.kind.clone(),
+            schema: record.schema,
+            writer: writer.clone(),
+            seal,
+        }),
+        (Some(writer), None) => bincode::serialize(&RecordBytesV2 {
             version: record.version,
             invocation_key: record.invocation_key,
             content_id: record.content_id,
@@ -268,8 +292,8 @@ pub(super) fn encode_record(record: &CacheRecord) -> std::io::Result<Vec<u8>> {
     encoded.map_err(cache_encode_io)
 }
 
-/// Decode an invocation record of either layout, each exactly (no
-/// trailing byte), within its bound.
+/// Decode an invocation record of any layout, each exactly (no trailing
+/// byte), within its bound.
 pub(super) fn decode_record(bytes: &[u8]) -> bincode::Result<CacheRecord> {
     if let Ok(record) = deserialize_capped::<RecordBytesV1>(bytes, MAX_CACHE_RECORD_BYTES) {
         return Ok(CacheRecord {
@@ -279,6 +303,18 @@ pub(super) fn decode_record(bytes: &[u8]) -> bincode::Result<CacheRecord> {
             kind: record.kind,
             schema: record.schema,
             writer: None,
+            seal: None,
+        });
+    }
+    if let Ok(record) = deserialize_capped::<RecordBytesV3>(bytes, MAX_CACHE_RECORD_BYTES) {
+        return Ok(CacheRecord {
+            version: record.version,
+            invocation_key: record.invocation_key,
+            content_id: record.content_id,
+            kind: record.kind,
+            schema: record.schema,
+            writer: Some(record.writer),
+            seal: Some(record.seal),
         });
     }
     let record = deserialize_capped::<RecordBytesV2>(bytes, MAX_CACHE_RECORD_BYTES)?;
@@ -289,15 +325,17 @@ pub(super) fn decode_record(bytes: &[u8]) -> bincode::Result<CacheRecord> {
         kind: record.kind,
         schema: record.schema,
         writer: Some(record.writer),
+        seal: None,
     })
 }
 
 /// Whether `record` is of a version this build reads: 1 without a writer,
-/// 2 with one.
+/// 3 with one and its seal. Version 2 (a writer, no seal) is not.
 pub(super) fn known_version(record: &CacheRecord) -> bool {
-    match &record.writer {
-        None => record.version == CACHE_RECORD_VERSION,
-        Some(_) => record.version == CACHE_RECORD_VERSION_WRITER,
+    match (&record.writer, &record.seal) {
+        (None, None) => record.version == CACHE_RECORD_VERSION,
+        (Some(_), Some(_)) => record.version == CACHE_RECORD_VERSION_WRITER,
+        _ => false,
     }
 }
 
@@ -387,14 +425,14 @@ pub(super) fn materialize(
 }
 
 /// One local tier's lookup: the invocation record, then its content object.
-/// An entry whose record names a writer `takes` refuses (or names none,
-/// where it requires one) is a miss, and stays.
+/// An entry whose record `takes` refuses (one whose writer it does not
+/// take, or that names none where it requires one) is a miss, and stays.
 pub(super) fn lookup_local(
     base: &Path,
     key: InvocationKey,
     stage: &dyn StageDyn,
     into_stage_dir: &Path,
-    takes: &dyn Fn(Option<&CacheWriter>) -> bool,
+    takes: &dyn Fn(&CacheRecord) -> bool,
 ) -> Option<CacheHit> {
     let store = BlockingObjectStore::filesystem(base);
     let record_key = ObjectKey::CacheInvocation(key);
@@ -423,7 +461,7 @@ pub(super) fn lookup_local(
             return None;
         }
     };
-    if !takes(record.writer.as_ref()) {
+    if !takes(&record) {
         return None;
     }
     let object_key = ObjectKey::Artifact(record.content_id);

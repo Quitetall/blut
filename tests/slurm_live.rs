@@ -241,7 +241,9 @@ fn a_previous_jobs_log_under_a_reused_id_is_not_streamed() {
                 .map(|v| v.trim_start_matches([' ', '=']).trim().to_string())
         })
         .expect("NEXT_JOB_ID in scontrol show config");
-    let stale = format!("slurm-{next}.out");
+    // A job handed no BLUT job directory starts, and logs, in HOME.
+    let stale = std::path::PathBuf::from(std::env::var("HOME").expect("HOME"))
+        .join(format!("slurm-{next}.out"));
     std::fs::write(&stale, "stale line one\nstale line two from an older job\n").unwrap();
     let old = std::time::SystemTime::now() - Duration::from_secs(3600);
     std::fs::File::options()

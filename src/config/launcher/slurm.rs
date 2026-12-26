@@ -38,6 +38,103 @@ pub struct SlurmLauncher {
     pub extra: Vec<String>,
 }
 
+/// The variables every Slurm job is handed besides those its caller hands
+/// ([`Launcher::wrap_env`]): what a task needs to find its programs and its
+/// home. Slurm adds its own `SLURM_*` (`srun --export`).
+pub const SLURM_BASE_EXPORT: &[&str] = &["PATH", "HOME"];
+
+/// The name of the variable that holds a stage's BLUT job directory (a
+/// run-facts variable): a Slurm job starts there.
+const JOB_DIR_VAR: &str = "BLUT_JOB_DIR";
+
+/// Whether `name` is a variable name `srun --export` can carry by name: a
+/// letter or `_`, then letters, digits and `_`. Anything else (a `,`, a `=`,
+/// a `%`) would be read as another list entry or a literal value.
+fn exportable(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl SlurmLauncher {
+    /// The names a job handed `env` is exported (`--export=`): the base
+    /// ([`SLURM_BASE_EXPORT`]), then each name of `env` once. Slurm passes
+    /// these and its own `SLURM_*` variables, and no other variable of the
+    /// submitting process (docs/EXPORT_BOUNDARY.md §4.4). `Err` for a name it
+    /// cannot carry by name.
+    pub(super) fn export_names(env: &[(String, String)]) -> Result<Vec<String>> {
+        let mut names: Vec<String> = SLURM_BASE_EXPORT.iter().map(|n| n.to_string()).collect();
+        for (name, _) in env {
+            if !exportable(name) {
+                return Err(TrainError::other(format!(
+                    "slurm launcher: cannot hand the job the variable {name:?}: srun --export \
+                     carries only names of letters, digits and _"
+                )));
+            }
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        Ok(names)
+    }
+
+    /// The directory a job handed `env` starts in (`--chdir`): the BLUT job's
+    /// directory when `env` holds an absolute `BLUT_JOB_DIR`, else the `HOME`
+    /// it is handed (`env`'s, else this process's). The submitting process's
+    /// own working directory never reaches the cluster: it is no folder the
+    /// launch was judged with. `Err` when there is neither.
+    pub(super) fn start_dir(env: &[(String, String)]) -> Result<PathBuf> {
+        let handed = |name: &str| {
+            env.iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        if let Some(dir) = handed(JOB_DIR_VAR).filter(|d| d.is_absolute()) {
+            return Ok(dir);
+        }
+        handed("HOME")
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .filter(|d| d.is_absolute())
+            .ok_or_else(|| {
+                TrainError::other(
+                    "slurm launcher: no directory to start the job in: hand it BLUT_JOB_DIR \
+                     (the stage's job directory) or set HOME",
+                )
+            })
+    }
+
+    /// Refuse an [`extra`](Self::extra) flag that would hand the job more of
+    /// the submitting process's environment than [`export_names`] says: an
+    /// `--export` of its own.
+    pub(super) fn check_extra(&self) -> Result<()> {
+        match self.extra.iter().find(|x| x.starts_with("--export")) {
+            Some(flag) => Err(TrainError::other(format!(
+                "slurm launcher: {flag:?} in extra would hand the job variables BLUT has not \
+                 named; hand them to wrap_env instead"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The directory a job handed `env` starts in, as Slurm will resolve it:
+    /// a `--chdir` of [`extra`](Self::extra) (against `submit_dir`, as Slurm
+    /// resolves a relative one), else [`start_dir`](Self::start_dir).
+    fn chdir_for(&self, env: &[(String, String)]) -> Result<(PathBuf, bool)> {
+        let own = self.extra.iter().find_map(|x| {
+            ["--chdir=", "-D="]
+                .iter()
+                .find_map(|n| x.strip_prefix(n).map(PathBuf::from))
+        });
+        match own {
+            Some(dir) => Ok((dir, true)),
+            None => Self::start_dir(env).map(|dir| (dir, false)),
+        }
+    }
+}
+
 impl Launcher for SlurmLauncher {
     fn capacity(&self) -> usize {
         // The per-job GPU allocation is this launcher's device parallelism.
@@ -45,10 +142,32 @@ impl Launcher for SlurmLauncher {
     }
 
     fn wrap(&self, unit: &str, inner: &[String]) -> Result<WrappedCommand> {
+        self.wrap_env(unit, inner, &[])
+    }
+
+    fn wrap_env(
+        &self,
+        unit: &str,
+        inner: &[String],
+        env: &[(String, String)],
+    ) -> Result<WrappedCommand> {
         if inner.is_empty() {
             return Err(TrainError::other("slurm launcher: empty inner command"));
         }
+        self.check_extra()?;
         let mut args = vec![format!("--job-name={unit}")];
+        // srun forwards the whole submitting environment by default
+        // (`--export=ALL`) to the controller, the node daemons and the tasks.
+        // Only the base and the names handed go (docs/EXPORT_BOUNDARY.md
+        // §4.4). On the command line, an inherited SLURM_EXPORT_ENV cannot
+        // override it.
+        args.push(format!("--export={}", Self::export_names(env)?.join(",")));
+        // srun starts the job in its own working directory by default, which
+        // is the caller's, not a folder the launch was judged with.
+        let (dir, from_extra) = self.chdir_for(env)?;
+        if !from_extra {
+            args.push(format!("--chdir={}", dir.display()));
+        }
         if let Some(p) = &self.partition {
             args.push(format!("--partition={p}"));
         }
@@ -85,7 +204,7 @@ impl Launcher for SlurmLauncher {
         Ok(WrappedCommand {
             program: "srun".to_string(),
             args,
-            env: Vec::new(),
+            env: env.to_vec(),
             kind: LauncherKind::Slurm,
         })
     }
@@ -191,11 +310,15 @@ impl SlurmJob {
 
     /// Build an `sbatch` script body from the launcher config + inner command.
     /// The script is submitted via stdin to `sbatch`, so no temp file is
-    /// needed. Inner args are shell-escaped to prevent injection.
+    /// needed. Inner args are shell-escaped to prevent injection. `export`
+    /// is what the job is handed ([`SlurmLauncher::export_names`]): a
+    /// multi-task job step is handed it again, with its rendezvous
+    /// variables.
     pub(super) fn build_sbatch_script(
         unit: &str,
         launcher: &SlurmLauncher,
         inner: &[String],
+        export: &[String],
     ) -> String {
         let partition = launcher.partition.as_deref();
         let mem = launcher.mem.as_deref();
@@ -259,8 +382,18 @@ impl SlurmJob {
             );
             lines.push("export MASTER_PORT=${MASTER_PORT:-29500}".to_string());
             lines.push(String::new());
+            // The step is handed what the job was, and the rendezvous: named
+            // on its command line, so an inherited SLURM_EXPORT_ENV (sbatch
+            // may set it to the job's own list) cannot widen or narrow it.
+            let mut step: Vec<String> = export.to_vec();
+            for name in ["MASTER_ADDR", "MASTER_PORT"] {
+                if !step.iter().any(|n| n == name) {
+                    step.push(name.to_string());
+                }
+            }
             lines.push(format!(
-                "srun --kill-on-bad-exit=1 bash -c 'export NODE_RANK=\"$SLURM_NODEID\"; exec \"$@\"' blut-task {}",
+                "srun --kill-on-bad-exit=1 --export={} bash -c 'export NODE_RANK=\"$SLURM_NODEID\"; exec \"$@\"' blut-task {}",
+                step.join(","),
                 escaped.join(" ")
             ));
         } else {
@@ -573,15 +706,52 @@ impl RemoteJob for SlurmJob {
 
 impl SlurmLauncher {
     /// Submit a Slurm job asynchronously via `sbatch --parsable`. Returns a
-    /// [`SlurmJob`] handle for polling, log streaming, and cancellation.
+    /// [`SlurmJob`] handle for polling, log streaming, and cancellation. The
+    /// same as [`submit_async_env`](Self::submit_async_env) with no variables
+    /// handed.
     ///
     /// The sbatch script is generated in-memory and piped to `sbatch` via
     /// stdin, so no temporary file is left on disk.
     pub fn submit_async(&self, unit: &str, inner: &[String]) -> Result<Box<dyn RemoteJob>> {
+        self.submit_async_env(unit, inner, &[])
+    }
+
+    /// The `sbatch` arguments for a job handed `env`: what it is exported
+    /// and the directory it starts in, as [`Launcher::wrap_env`] gives
+    /// `srun`, on the command line (an `#SBATCH` line of the script is
+    /// overridden by an inherited `SBATCH_EXPORT`, the command line is not).
+    /// A `--chdir` of [`extra`](Self::extra) is honoured from the script.
+    pub(super) fn sbatch_args(&self, env: &[(String, String)]) -> Result<Vec<String>> {
+        self.check_extra()?;
+        let mut args = vec![
+            "--parsable".to_string(),
+            format!("--export={}", Self::export_names(env)?.join(",")),
+        ];
+        let (dir, from_extra) = self.chdir_for(env)?;
+        if !from_extra {
+            args.push(format!("--chdir={}", dir.display()));
+        }
+        Ok(args)
+    }
+
+    /// [`submit_async`](Self::submit_async) for a job the caller hands
+    /// `env` (set on `sbatch`): the job is handed `PATH`, `HOME` and these,
+    /// and starts in the BLUT job's directory (`BLUT_JOB_DIR` among them),
+    /// as [`Launcher::wrap_env`] says. Its log (`slurm-<id>.out` unless
+    /// [`extra`](Self::extra) names another) is written there.
+    pub fn submit_async_env(
+        &self,
+        unit: &str,
+        inner: &[String],
+        env: &[(String, String)],
+    ) -> Result<Box<dyn RemoteJob>> {
         if inner.is_empty() {
             return Err(TrainError::other("slurm submit_async: empty inner command"));
         }
-        let script = SlurmJob::build_sbatch_script(unit, self, inner);
+        let sbatch_args = self.sbatch_args(env)?;
+        let export = Self::export_names(env)?;
+        let (start_dir, from_extra) = self.chdir_for(env)?;
+        let script = SlurmJob::build_sbatch_script(unit, self, inner, &export);
         // Truncate to whole seconds: some filesystems store mtimes that
         // coarsely, and the job's first write must not compare as older.
         let submitted_at = {
@@ -594,7 +764,8 @@ impl SlurmLauncher {
         };
         use std::io::Write;
         let mut child = Command::new("sbatch")
-            .arg("--parsable")
+            .args(&sbatch_args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -627,12 +798,18 @@ impl SlurmLauncher {
         if job_id.is_empty() {
             return Err(TrainError::other("sbatch --parsable returned empty job ID"));
         }
-        // sbatch resolves a relative --output against the directory it was run
-        // from; pin that now so a later chdir by the caller can't break streaming.
-        let submit_dir = std::env::current_dir().map_err(|e| TrainError::Io {
-            path: PathBuf::from("."),
-            source: e,
-        })?;
+        // sbatch resolves a relative --output against the directory the job
+        // starts in: the one given on its command line, or a --chdir of extra
+        // against the directory sbatch was run from (pinned now, so a later
+        // chdir by the caller can't break streaming).
+        let submit_dir = if from_extra {
+            std::env::current_dir().map_err(|e| TrainError::Io {
+                path: PathBuf::from("."),
+                source: e,
+            })?
+        } else {
+            start_dir
+        };
         let log_path = SlurmJob::resolve_log_path(self, unit, &job_id, &submit_dir);
         Ok(Box::new(SlurmJob {
             job_id,

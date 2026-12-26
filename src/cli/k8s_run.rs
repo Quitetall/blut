@@ -15,7 +15,7 @@ use super::*;
 
 use crate::config::k8s_cluster::{
     ClusterSettings, ClusterSource, ClusterStatus, Kubectl, PlanMarker, check_inline_file,
-    parse_status, plan_name, render_plan, write_marker,
+    inline_file_name, parse_status, plan_name, render_plan, write_marker,
 };
 
 /// Flags of `recipe run` that a cluster run cannot honour yet. Each one that
@@ -161,18 +161,28 @@ pub(super) async fn run_file_on_k8s(
     // The launch's custody is judged over what it compiles to here beside
     // the file: every argument the plan gives a stage (each node's and map
     // template's) and those it was given. The whole plan runs on the
-    // cluster.
-    let source = ClusterSource::File {
-        filename: filename.clone(),
-        content,
-        args: is_star.then(|| star_args.to_string()),
-    };
+    // cluster. The file's own name is not judged, so the cluster gets
+    // `plan.<ext>` and a plan named `plan-<job>` (K8S-1); it is shown here
+    // only.
+    let source = file_source(&filename, content, is_star.then(|| star_args.to_string()));
     let label = filename
         .rsplit_once('.')
         .map(|(stem, _)| stem.to_string())
         .unwrap_or(filename);
     // `recipe declare --run` records no run (D10), here as on this machine.
     submit_and_follow(settings, &label, source, Some(Ok(plan)), false, None).await
+}
+
+/// What a recipe file named `filename` (checked by `check_inline_file`)
+/// with `content` and a `.star` file's `args` gives the cluster: its
+/// content and args under [`inline_file_name`], never its own name, which
+/// nothing judged (K8S-1).
+fn file_source(filename: &str, content: String, args: Option<String>) -> ClusterSource {
+    ClusterSource::File {
+        filename: inline_file_name(filename),
+        content,
+        args,
+    }
 }
 
 /// Check a named recipe's args here, before anything reaches the cluster:
@@ -204,10 +214,16 @@ fn refuse_registry_handles(args: &serde_json::Value) -> Result<()> {
 /// Preflight the cluster, record a local job, create the plan, follow it.
 /// The local job's run is recorded when `run_facts` says the launch is one.
 /// The launch is judged (docs/EXPORT_BOUNDARY.md §4.1) over everything it
-/// gives the plan ([`cluster_launch_args`]) and the plan it `compiled` to
-/// here, and refused before anything is written unless it is Open: a
-/// compile here that failed leaves it unjudgeable. The job directory
-/// records what was judged (`custody-inputs.json`) first.
+/// gives the plan ([`cluster_launch_args`], the settings' text) and the plan
+/// it `compiled` to here, and refused before anything is written unless it
+/// is Open: a compile here that failed leaves it unjudgeable. The job
+/// directory records what was judged (`custody-inputs.json`) first. `label`
+/// names the launch here; the cluster gets
+/// [`ClusterSource::plan_label`].
+///
+/// The plan is created only while the job is Open, and the follower deletes
+/// it as soon as the job is not (tightened, revoked by a sweep): the
+/// cluster run stops, and nothing more of it leaves (§4.4, K8S-2).
 async fn submit_and_follow(
     settings: ClusterSettings,
     label: &str,
@@ -219,7 +235,7 @@ async fn submit_and_follow(
     run_facts: Option<Box<crate::run_facts::RunFacts>>,
 ) -> Result<()> {
     let job_id = crate::jobs::new_job_id();
-    let plan = plan_name(label, &job_id);
+    let plan = plan_name(source.plan_label(), &job_id);
 
     if dry_run {
         let ns = settings
@@ -236,7 +252,8 @@ async fn submit_and_follow(
     }
 
     let tenant = crate::tenant::Tenant::default();
-    let custody = judge_cluster_launch(&job_id, &tenant, label, &source, compiled)?;
+    let custody = judge_cluster_launch(&job_id, &tenant, label, &source, &settings, compiled)?;
+    let run = custody.run_custody();
     let kubectl = Kubectl::from_settings(&settings);
     {
         let k = kubectl.clone();
@@ -283,6 +300,15 @@ async fn submit_and_follow(
     )
     .map_err(|e| anyhow!("{e}"))?;
 
+    // A sweep may have revoked the job since its record was written: what is
+    // no longer Open is not sent.
+    if !run.is_open() {
+        let _ = finish_cluster_run(&job_id, JobState::Cancelled);
+        return Err(anyhow!(
+            "job {job_id} is no longer Open (blut export why {job_id}), so BlutPlan \
+             {namespace}/{plan} was not created. Nothing was submitted"
+        ));
+    }
     let created = {
         let k = kubectl.clone();
         tokio::task::spawn_blocking(move || k.create(&manifest))
@@ -298,7 +324,11 @@ async fn submit_and_follow(
     eprintln!("plan   blutplan/{plan} in namespace {namespace} (blut-operator runs it)");
     eprintln!("       Ctrl-C or `blut cancel {job_id}` deletes it");
 
-    let outcome = follow(&kubectl, &namespace, &plan, settings.pickup).await;
+    let still_open = {
+        let run = run.clone();
+        move || run.is_open()
+    };
+    let outcome = follow(&kubectl, &namespace, &plan, settings.pickup, still_open).await;
     match outcome {
         Followed::Finished(status) if status.phase.as_deref() == Some("Succeeded") => {
             finish_cluster_run(&job_id, JobState::Done)
@@ -355,6 +385,28 @@ async fn submit_and_follow(
                 "BlutPlan {namespace}/{plan} was deleted before it finished"
             ))
         }
+        Followed::Withdrawn => {
+            let deleted = {
+                let k = kubectl.clone();
+                let (ns, p) = (namespace.clone(), plan.clone());
+                tokio::task::spawn_blocking(move || k.delete(&ns, &p)).await
+            };
+            let _ = finish_cluster_run(&job_id, JobState::Cancelled);
+            let why = format!(
+                "job {job_id} is no longer Open (tightened or revoked: blut export why \
+                 {job_id}), and restricted work does not run off this machine"
+            );
+            match deleted {
+                Ok(Ok(())) => Err(anyhow!(
+                    "{why}: BlutPlan {namespace}/{plan} deleted (its Job and pods go with it)"
+                )),
+                Ok(Err(e)) => Err(anyhow!(
+                    "{why}, but deleting BlutPlan {namespace}/{plan} failed: {e}; delete it \
+                     with `kubectl delete blutplan {plan} -n {namespace}`"
+                )),
+                Err(e) => Err(anyhow!("{why}; the delete task failed: {e}")),
+            }
+        }
         Followed::LostContact(e) => {
             let _ = finish_cluster_run(&job_id, JobState::Failed);
             Err(anyhow!(
@@ -387,15 +439,17 @@ fn cluster_launch_args(source: &ClusterSource) -> serde_json::Value {
 
 /// Judge the cluster launch `label` of job `job_id` in `tenant`
 /// (docs/EXPORT_BOUNDARY.md §4.1): over what `source` gives the cluster
-/// ([`cluster_launch_args`]) and the plan it `compiled` to here. The whole
-/// plan runs on the cluster, so one that is not Open is refused, and one
-/// whose compile here failed (or was not tried) is unjudgeable, so refused
-/// too (O7). Prints the verdict line either way.
+/// ([`cluster_launch_args`]), the text of `settings` the manifest carries
+/// ([`ClusterSettings::manifest_words`], §4.4) and the plan it `compiled`
+/// to here. The whole plan runs on the cluster, so one that is not Open is
+/// refused, and one whose compile here failed (or was not tried) is
+/// unjudgeable, so refused too (O7). Prints the verdict line either way.
 fn judge_cluster_launch(
     job_id: &str,
     tenant: &crate::tenant::Tenant,
     label: &str,
     source: &ClusterSource,
+    settings: &ClusterSettings,
     compiled: Option<
         std::result::Result<crate::framework::plan::CompiledPlan, crate::framework::RecipeError>,
     >,
@@ -422,6 +476,10 @@ fn judge_cluster_launch(
     };
     let mut inputs = crate::custody::LaunchInputs::default();
     inputs.add_cluster(cluster_launch_args(source));
+    let settings = settings.manifest_words();
+    if !settings.is_empty() {
+        inputs.add_cluster(serde_json::Value::Array(settings));
+    }
     inputs.add_plan(&plan);
     // The stages run in the cluster, whose processes this host does not
     // start: `$NAME` expands from this process's environment alone.
@@ -483,6 +541,8 @@ enum Followed {
     NotPickedUp(Duration),
     Vanished,
     LostContact(String),
+    /// The job stopped being Open while its plan ran.
+    Withdrawn,
 }
 
 /// Resolves on the first SIGTERM or Ctrl-C.
@@ -506,13 +566,26 @@ async fn interrupted() {
     }
 }
 
-async fn follow(kubectl: &Kubectl, namespace: &str, plan: &str, pickup: Duration) -> Followed {
+/// Follow plan `plan` to a terminal phase, reading its status every
+/// [`POLL`]. Before each read it asks `still_open` (the job's effective
+/// custody, as it is now): a job tightened or revoked meanwhile is
+/// [`Followed::Withdrawn`], for the caller to delete the plan.
+async fn follow(
+    kubectl: &Kubectl,
+    namespace: &str,
+    plan: &str,
+    pickup: Duration,
+    still_open: impl Fn() -> bool + Send + Sync,
+) -> Followed {
     let started = std::time::Instant::now();
     let stop = interrupted();
     tokio::pin!(stop);
     let mut last_line = String::new();
     let mut failures = 0u32;
     loop {
+        if !still_open() {
+            return Followed::Withdrawn;
+        }
         let read = {
             let k = kubectl.clone();
             let (ns, p) = (namespace.to_string(), plan.to_string());
@@ -566,8 +639,16 @@ fn print_stages(status: &ClusterStatus) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClusterSource, K8sUnsupported, judge_cluster_launch, validate_for_cluster};
+    use super::{
+        ClusterSettings, ClusterSource, K8sUnsupported, judge_cluster_launch, validate_for_cluster,
+    };
     use crate::recipes::recipe::{RecipeCategory, RecipeDef};
+
+    /// The least a cluster launch is configured with: its image.
+    fn settings() -> ClusterSettings {
+        ClusterSettings::from_lookup(|key| (key == "BLUT_K8S_IMAGE").then(|| "cookbook:1".into()))
+            .unwrap()
+    }
 
     /// A named k8s recipe was judged by its arguments alone, and never
     /// compiled here: what its compiled nodes read was not judged at all
@@ -608,7 +689,7 @@ mod tests {
                 "cannot place 'toy'",
             ),
         ] {
-            let refused = judge_cluster_launch(job, &tenant, "toy", &source, compiled)
+            let refused = judge_cluster_launch(job, &tenant, "toy", &source, &settings(), compiled)
                 .expect_err("a k8s launch that is not Open is refused")
                 .to_string();
             assert!(refused.contains(needle), "{job}: {refused}");
@@ -623,6 +704,7 @@ mod tests {
             &tenant,
             "toy",
             &source,
+            &settings(),
             Some(Ok(plan(&sandbox.root().join("open").join("rec.edf")))),
         )
         .expect("an Open k8s launch is placed");
@@ -649,6 +731,7 @@ mod tests {
                 &clinical,
                 "toy",
                 &source,
+                &settings(),
                 Some(Ok(plan(&sandbox.root().join("open").join("rec.edf")))),
             )
             .is_err()
@@ -792,8 +875,262 @@ mod run_record_tests {
 
 #[cfg(test)]
 mod custody_tests {
-    use super::{ClusterSettings, ClusterSource, submit_and_follow};
+    use super::{ClusterSettings, ClusterSource, file_source, submit_and_follow};
     use crate::run_record::test_support::Sandbox;
+
+    /// Write the fake kubectl `script` to `path`, executable, and wait until
+    /// it runs: another test thread that forked while the script was open
+    /// for writing holds that descriptor until its child execs, and running
+    /// the script meanwhile fails with ETXTBSY. One probe run that succeeds
+    /// proves no such copy is left. A script exits at once when
+    /// `FAKE_KUBECTL_PROBE` is set.
+    #[cfg(unix)]
+    fn install_kubectl(path: &std::path::Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for attempt in 0.. {
+            match std::process::Command::new(path)
+                .env("FAKE_KUBECTL_PROBE", "1")
+                .status()
+            {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 100 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("fake kubectl probe: {e}"),
+            }
+        }
+    }
+
+    /// Settings that submit with the kubectl at `kubectl`, and `extra`.
+    fn settings_with(kubectl: &std::path::Path, extra: &[(&str, &str)]) -> ClusterSettings {
+        ClusterSettings::from_lookup(|key| {
+            if let Some((_, value)) = extra.iter().find(|(k, _)| *k == key) {
+                return Some(value.to_string());
+            }
+            match key {
+                "BLUT_K8S_IMAGE" => Some("cookbook:1".into()),
+                "BLUT_K8S_NAMESPACE" => Some("blut".into()),
+                "BLUT_KUBECTL" => Some(kubectl.display().to_string()),
+                "BLUT_K8S_PICKUP_SECS" => Some("60".into()),
+                _ => None,
+            }
+        })
+        .unwrap()
+    }
+
+    /// A plan whose one node reads `path`.
+    fn compiled(
+        path: &std::path::Path,
+    ) -> Option<
+        std::result::Result<crate::framework::plan::CompiledPlan, crate::framework::RecipeError>,
+    > {
+        Some(Ok(
+            crate::framework::plan::CompiledPlan::args_only_for_test(
+                serde_json::json!({}),
+                vec![serde_json::json!({ "data": path })],
+                Vec::new(),
+            ),
+        ))
+    }
+
+    /// K8S-1: a recipe file's name and its stem went to the cluster
+    /// (`planSource.inline.filename`, the plan's `metadata.name`), and no
+    /// judge read them; nor the text of the settings the manifest carries.
+    /// The cluster gets `plan.<ext>` and `plan-<job>`, the local name never;
+    /// and the settings' words are judged with the launch, so a namespace,
+    /// an image path or a store that names what is not Open refuses it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_k8s_launch_sends_no_file_name_and_judges_its_settings() {
+        let sandbox = Sandbox::new();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let kubectl = sandbox.root().join("kubectl");
+        let sent = sandbox.root().join("sent.json");
+        install_kubectl(
+            &kubectl,
+            &format!(
+                r#"#!/bin/sh
+[ -n "$FAKE_KUBECTL_PROBE" ] && exit 0
+case "$*" in
+  *current-context*) echo test ;;
+  *api-resources*) echo blutplans.blut.lamquant.dev ;;
+  *create*) cat > '{sent}'; echo blutplan/p ;;
+  *"get blutplan"*) echo '{{"status":{{"phase":"Succeeded"}}}}' ;;
+esac
+exit 0
+"#,
+                sent = sent.display()
+            ),
+        );
+        let open = sandbox.root().join("open").join("run.edf");
+        let content = serde_json::json!({ "name": "p", "nodes": [] }).to_string();
+        submit_and_follow(
+            settings_with(&kubectl, &[]),
+            "tuh_patient_007",
+            file_source("tuh_patient_007.json", content.clone(), None),
+            compiled(&open),
+            false,
+            None,
+        )
+        .await
+        .expect("the fake cluster runs the plan");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sent).unwrap()).unwrap();
+        let text = manifest.to_string();
+        assert!(!text.contains("tuh_patient"), "{text}");
+        assert_eq!(
+            manifest["spec"]["planSource"]["inline"]["filename"],
+            "plan.json"
+        );
+        assert!(
+            manifest["metadata"]["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("plan-")),
+            "{text}"
+        );
+
+        judge.restrict("ward");
+        judge.restrict("s3://ward-bucket");
+        for (key, value) in [
+            ("BLUT_K8S_NAMESPACE", "ward-7"),
+            ("BLUT_K8S_IMAGE", "registry.example/ward-7/cookbook:1"),
+            ("BLUT_K8S_STORE", "s3://ward-bucket/out"),
+            ("BLUT_K8S_STORE", "/pod/ward-7/out"),
+        ] {
+            let refused = submit_and_follow(
+                settings_with(&kubectl, &[(key, value)]),
+                "p",
+                file_source("p.json", content.clone(), None),
+                compiled(&open),
+                false,
+                None,
+            )
+            .await
+            .expect_err("settings that name what is not Open are refused")
+            .to_string();
+            assert!(refused.contains("cannot place"), "{key}={value}: {refused}");
+        }
+        assert_eq!(crate::jobs::list_jobs().unwrap().len(), 1, "no job minted");
+        // An image digest is the registry's: it is not judged as a hash.
+        submit_and_follow(
+            settings_with(
+                &kubectl,
+                &[(
+                    "BLUT_K8S_IMAGE",
+                    "registry.example/team/cookbook@sha256:\
+                     0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )],
+            ),
+            "p",
+            file_source("p.json", content, None),
+            compiled(&open),
+            false,
+            None,
+        )
+        .await
+        .expect("a digest-pinned image is placed");
+        let judged: Vec<String> = judge
+            .judged()
+            .into_iter()
+            .filter(|(origin, _)| *origin == crate::custody::Origin::Cluster)
+            .map(|(_, value)| value.to_string())
+            .collect();
+        assert!(
+            judged
+                .iter()
+                .any(|v| v.contains("\"team\"") && !v.contains("sha256")),
+            "{judged:?}"
+        );
+    }
+
+    /// K8S-2: once `kubectl create` returned, nothing reached the cluster
+    /// again: a job tightened or revoked while its plan ran kept running
+    /// there, and the operator retried it. The follower asks the job's
+    /// effective custody before each status read, and deletes the plan as
+    /// soon as the job is not Open; the job ends Cancelled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_k8s_plan_is_deleted_when_its_job_stops_being_open() {
+        let sandbox = Sandbox::new();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let kubectl = sandbox.root().join("kubectl");
+        let calls = sandbox.root().join("calls.log");
+        let gets = sandbox.root().join("gets");
+        let jobs = crate::paths::jobs_dir().unwrap();
+        // What a sweep appends when it revokes the job.
+        let revoked = serde_json::to_string(&crate::custody::LogEntry::Revoked {
+            at_unix: 1,
+            epoch: 9,
+            reasons: vec![crate::custody::Reason {
+                code: crate::custody::ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        })
+        .unwrap();
+        // The first status read revokes the job and reports it running; the
+        // third reports it done, so a follower that never asks ends.
+        install_kubectl(
+            &kubectl,
+            &format!(
+                r#"#!/bin/sh
+[ -n "$FAKE_KUBECTL_PROBE" ] && exit 0
+echo "$*" >> '{calls}'
+case "$*" in
+  *current-context*) echo test ;;
+  *api-resources*) echo blutplans.blut.lamquant.dev ;;
+  *create*) cat > /dev/null; echo blutplan/p ;;
+  *"get blutplan"*)
+    echo x >> '{gets}'
+    n=$(wc -l < '{gets}')
+    if [ "$n" -eq 1 ]; then
+      for d in '{jobs}'/*/; do printf '%s
+' '{revoked}' >> "$d/custody.log.jsonl"; done
+    fi
+    if [ "$n" -ge 3 ]; then echo '{{"status":{{"phase":"Succeeded"}}}}'
+    else echo '{{"status":{{"phase":"Running"}}}}'; fi ;;
+esac
+exit 0
+"#,
+                calls = calls.display(),
+                gets = gets.display(),
+                jobs = jobs.display(),
+            ),
+        );
+        let open = sandbox.root().join("open").join("run.edf");
+        let refused = submit_and_follow(
+            settings_with(&kubectl, &[]),
+            "p",
+            file_source(
+                "p.json",
+                serde_json::json!({ "name": "p", "nodes": [] }).to_string(),
+                None,
+            ),
+            compiled(&open),
+            false,
+            None,
+        )
+        .await
+        .expect_err("a revoked job's plan does not run on")
+        .to_string();
+        assert!(refused.contains("no longer Open"), "{refused}");
+        assert!(refused.contains("deleted"), "{refused}");
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            calls.lines().any(|line| line.contains("delete blutplan")),
+            "{calls}"
+        );
+        let listed = crate::jobs::list_jobs().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            crate::jobs::read_state(&listed[0].id).unwrap(),
+            crate::jobs::JobState::Cancelled
+        );
+    }
 
     /// A kubectl that answers the preflight, creates the plan and reports it
     /// done: no cluster is reached. A probe run exits at once (see below).

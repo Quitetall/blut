@@ -655,6 +655,43 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **What a cluster launcher hands the cluster is judged or withheld**
+  (docs/EXPORT_BOUNDARY.md §4.4).
+  - Slurm: `srun` and `sbatch` forwarded the submitting process's whole
+    environment (`--export=ALL`) to the controller and every task. A job
+    is now handed `PATH`, `HOME` and the variables its caller hands the new
+    `Launcher::wrap_env` (`SlurmLauncher::submit_async_env`), named with
+    `--export=` on the command line; a job step of a multi-task batch job
+    the same, with its rendezvous. An `--export` in `extra`, and a name
+    `--export` cannot carry, are refused. **Breaking for Slurm users:** a
+    variable exported in your shell, or set on `srun` but not handed to
+    `wrap_env`, no longer reaches the job (docs/SLURM.md).
+  - Slurm: a job started, and logged, in the directory it was submitted
+    from, whose path went to the controller. It now starts in its BLUT
+    job's directory (`BLUT_JOB_DIR`), else `HOME` (`--chdir`); a batch
+    job's `slurm-<id>.out` is written there. `BLUT_SLURM_PARTITION`, `_MEM`
+    and `_TIME` are judged with the launch.
+  - Ray: `BLUT_RAY_RUNTIME_ENV` went to `ray job submit` unjudged. It must
+    be a JSON object whose `working_dir`, `py_modules` and `java_jars`
+    entries are absolute paths or URIs, or the launch is refused, and it is
+    judged with the launch (origin `Cluster`).
+  - K8s: a recipe file's name and stem went to the cluster in the manifest.
+    It is shipped as `plan.<ext>` in a plan named `plan-<job>`, and the
+    words of the settings the manifest carries (image, command, namespace,
+    store, store Secret) are judged with the launch; an `s3://` store needs
+    an owner-declared open URL prefix.
+  - K8s: a plan kept running after its job was tightened or revoked. The
+    plan is created only while the job is Open, and the follower deletes
+    it as soon as the job is not; the job ends `cancelled`. A plan whose
+    follower is gone is still deleted only by `blut cancel` (§14).
+- **A cache entry's writer is sealed by its host.** A writer (host name,
+  job id, custody record SHA-256) is in every entry a host writes to a
+  shared tier, so anyone who could write the tier could name one of its
+  Open jobs over content of their own. A record that names a writer is now
+  version 3, sealed by a keyed BLAKE3 under a key kept beside the jobs
+  directory (`<jobs>.cache-seal.key`); an entry is taken only under this
+  host's seal. Version 2 entries are misses and are replaced on insert
+  (docs/EXPORT_BOUNDARY.md §10).
 - **The Computer page is served on the export boundary's allowlist.**
   `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
   export route, so every answer of theirs, each refusal included, is now a

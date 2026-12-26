@@ -97,7 +97,7 @@ compile until it is judged.
 | `HpoSpace` | The raw search-space JSON |
 | `Overlay{name}` | Each launch overlay that reaches stage args (default needs, PBT base) |
 | `LaunchOptions` | `--after` jobs, project, class, deadline, control-policy args; a trial job's experiment, arm and trial, and the trial's other jobs started before it (`run_facts.trial_jobs`), since every job of a trial is handed one scratch directory (`BLUT_TRIAL_DIR`) that no argument names: each is judged as a job, so one not Open makes the launch Restricted and an Open one is a grant a later revocation reaches it through. A resume of a trial job is judged with the trial's jobs as they are then |
-| `Cluster` | A k8s launch: either the named recipe compiled locally in judge mode, or the file's text, its parsed JSON and `--args` |
+| `Cluster` | A k8s launch: either the named recipe compiled locally in judge mode, or the file's text, its parsed JSON and `--args`; and the words of the settings its manifest carries. A slurm or ray launch: its launcher's text settings and Ray runtime environment (§4.4) |
 | `Env{name}` | The value of each `env_pass` name of each command node, and of each name in the owner's `judged_env` list |
 | `Config{path}` | The leaves of a config file a read names (§3.3) |
 | `Spawn{seq}`, `Delta{node}`, `Resume{seq}` | Runtime additions (§4.2, §4.3) |
@@ -851,6 +851,74 @@ the launch is Restricted, so it is refused.
   digest to them needs a field on `ExecutionRequest` and `CloudJob`, so they
   write no `custody.remote.json` yet. A worker's stage directory is not a job directory: no export reads
   it, and it is removed when the stage ends.
+
+### 4.4 Cluster launchers
+
+A slurm, ray or k8s launch runs the whole plan off the box, so it is
+refused unless Open (§4.1). What each launcher hands the cluster besides
+the plan is held to the same rule: what it hands is judged with the launch,
+or withheld.
+
+- **Slurm environment.** `srun` and `sbatch` forward the submitting
+  process's whole environment by default (`--export=ALL`): to the
+  controller, which keeps a batch job's, to the node daemons, and to every
+  task. A job is handed `PATH`, `HOME` and the variables its caller hands
+  `Launcher::wrap_env` (or `SlurmLauncher::submit_async_env`), by name, on
+  the command line: `--export=PATH,HOME,<names>`, where an inherited
+  `SLURM_EXPORT_ENV` or `SBATCH_EXPORT` cannot override it. A job step of
+  a multi-task batch job is handed the same names and its rendezvous
+  (`MASTER_ADDR`, `MASTER_PORT`). Slurm adds its own `SLURM_*` variables of
+  the submitting process; nothing turns those off but `--export=NONE`,
+  which hands no `PATH`. An `--export` in the launcher's `extra`, and a
+  name `--export` cannot carry (anything but letters, digits and `_`), are
+  refused. A variable set on the `srun` process but not handed is not
+  exported: `launcher_for(...).wrap(unit, inner)` hands the job `PATH` and
+  `HOME` only.
+- **Slurm working directory.** By default a Slurm job starts in the working
+  directory of the process that submits it, which is no base the launch was
+  judged with (a trainer submits from its own folder), and its path goes
+  to the controller. A job starts in the BLUT job's directory it is handed
+  (`BLUT_JOB_DIR`, absolute), else in the `HOME` it is handed, named with
+  `--chdir`; a `--chdir` of `extra` is the caller's and is honoured. A
+  batch job's default log, `slurm-<id>.out`, is written there.
+- **Slurm settings.** `BLUT_SLURM_PARTITION`, `BLUT_SLURM_MEM` and
+  `BLUT_SLURM_TIME` go to the controller as text, and are judged with the
+  launch (`Cluster`, `config::launcher::cluster_launch_inputs`). Numbers
+  are inert.
+- **Ray runtime environment.** `ray job submit` forwards no variable of the
+  submitting process; a Ray job gets its runtime environment
+  (`BLUT_RAY_RUNTIME_ENV`, `--runtime-env-json`). Ray zips and uploads
+  what its `working_dir`, `py_modules` and `java_jars` name, and sets its
+  `env_vars` in the job. It must be a JSON object whose upload entries are
+  absolute paths or URIs (`config::launcher::check_ray_runtime_env`): Ray
+  resolves a relative one against the directory the stage submits from,
+  which the judge never saw. Anything else is refused before anything
+  runs, by the launch's env check and by the launcher. The parsed object is
+  judged with the launch (`Cluster`): an upload path is a read that must
+  be Open, an `env_vars` value text that must be, a URI a remote URL an
+  owner-declared prefix must cover.
+- **K8s manifest.** A recipe file is shipped as `plan.<ext>` in a plan
+  named `plan-<job>`: its own name, which no judge reads, never leaves. A
+  named recipe's name is the cookbook image's too and is sent. The text of
+  the settings the manifest carries is judged with the launch, as words
+  (`ClusterSettings::manifest_words`): the image, the command and a store
+  folder in the pod split at `/` (their segments name a registry, a
+  repository or a pod folder, nothing here); the configured namespace and
+  the store Secret's name. An image digest (`@sha256:` and 64 lowercase hex
+  digits) is the registry's address of the image and is left out. An
+  `s3://` store is judged whole, as a remote URL: it is Open only under an
+  owner-declared open URL prefix (`blut export open-root add --url`).
+- **K8s after submission.** The plan is created only while the job is Open
+  (a sweep may revoke it between its record and `kubectl create`). The
+  follower asks the job's effective custody before each status read, and
+  deletes the plan (its Job and pods go with it) as soon as the job is not
+  Open, tightened or revoked; the job ends `cancelled`.
+- **Where the job goes is not judged.** `RAY_ADDRESS`, the Slurm
+  controller, the kubectl context and binary, like `BLUT_CLOUD_QUEUE` and an
+  SSH host's name, select the destination and are not sent as data.
+
+What is still open (§14): a k8s plan whose follower is gone runs on after
+its job is revoked; nothing in the sweep deletes it.
 
 ## 5. Records
 
@@ -1721,7 +1789,7 @@ one rule `custody_allows_off_box(tenant, custody)`:
 
 - p2p and cloud placement, and SSH hosts (`NodeEnv::may_leave_box`);
 - slurm, ray, k8s and cloud launchers, which are refused before minting
-  (§4.1);
+  (§4.1), with what they hand the cluster held to the same rule (§4.4);
 - `node-exec`;
 - `connector_store`'s `put` (`StageContext::may_leave_box`).
 
@@ -1744,11 +1812,20 @@ work:
   `<tenant>/` is empty, as for every tenant-scoped cache entry: its
   partitions sit at `<global>/custody-v2/`). An Open launch reads and
   writes `open` only.
-  - Every entry's invocation record (version 2) names the job that wrote
+  - Every entry's invocation record (version 3) names the job that wrote
     it: its host, its job id and the SHA-256 of its `custody.json`. A
     lookup accepts an `open` entry only on the writer's host, while that job
     is effectively Open with that record; one that names no writer is a
     miss. An entry anywhere that names a writer is taken on the same terms.
+  - Those three are in every entry the host writes to a shared tier, so
+    anyone who can write the tier could name one of its Open jobs. A record
+    that names a writer is sealed: a keyed BLAKE3 of all its fields under
+    a key of the writer's host, kept beside its jobs directory
+    (`<jobs>.cache-seal.key`, 32 random bytes, mode 0600) and never sent.
+    An entry is taken only under the seal this host's key gives it; one
+    sealed by another key, with fields changed since, or unsealed (version
+    2) is a miss, and an insert replaces it. A host that cannot read or
+    make its key names no writer, so what it writes goes to `restricted`.
   - The writer is part of the record, so it is never replaced without it.
     An insert finds an entry already there: one whose writer is not taken
     (or that does not decode) is removed first; one whose writer is taken
@@ -1894,6 +1971,16 @@ These risks remain:
   `POST /api/plan/run`) learns from the `LAUNCH_REFUSED` answer that a word it
   sent names withheld data: a free word may spell a withheld record's name,
   so a launch token can probe names one launch at a time (O16, R2.5).
+- **A k8s plan with no follower.** A plan whose `recipe run --launcher k8s`
+  process is gone is not deleted when its job is tightened or revoked: the
+  sweep does not reach the cluster. `blut cancel <job>` deletes it (the job
+  records the plan in `k8s-plan.json`) (§4.4).
+- **Slurm's own variables.** Slurm hands a job the submitting process's
+  `SLURM_*` variables whatever `--export` names (§4.4).
+- **Other relative files of a Ray runtime environment.** Ray resolves a
+  relative `pip` requirements file or `conda` environment file against the
+  submitting directory too; only the upload fields are held to absolute
+  paths (§4.4).
 - **Timing and resource side channels.**
 
 ## 15. Guards and tests

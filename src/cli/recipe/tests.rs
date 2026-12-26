@@ -1348,3 +1348,102 @@ mod launch_ram_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cluster_settings_tests {
+    use crate::config::launcher::LaunchTarget;
+
+    /// SLURM-2: `--launcher ray` handed `BLUT_RAY_RUNTIME_ENV` to `ray job
+    /// submit --runtime-env-json` unjudged: Ray uploads the folders its
+    /// `working_dir` and `py_modules` name, and sets its `env_vars` in the
+    /// job. Slurm's partition, memory and time strings went to the
+    /// controller the same way. Each launch to them judges these with it
+    /// (origin `Cluster`, docs/EXPORT_BOUNDARY.md §4.4): one whose settings
+    /// name what is not Open is Restricted, so refused before any job
+    /// exists, as any off-box launch that is not Open is. One that cannot be
+    /// judged (a relative upload) is refused outright.
+    #[test]
+    fn a_cluster_launchers_settings_are_judged_with_the_launch() {
+        let sandbox = crate::run_record::test_support::Sandbox::new();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let ward = sandbox.root().join("ward");
+        judge.restrict(ward.display().to_string());
+        let tenant = crate::tenant::Tenant::default();
+        let launch = |job: &str, target: LaunchTarget| {
+            super::judge_launch(
+                job,
+                &tenant,
+                crate::custody::LaunchInputs::default(),
+                None,
+                &[],
+                false,
+                target,
+                "'toy'",
+            )
+        };
+        let set = |name: &str, value: Option<String>| {
+            // SAFETY: the sandbox holds TEST_ENV_LOCK for the whole test.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        };
+        let saved: Vec<_> = ["BLUT_RAY_RUNTIME_ENV", "BLUT_SLURM_PARTITION"]
+            .iter()
+            .map(|n| (*n, std::env::var(n).ok()))
+            .collect();
+        let jobs = crate::paths::jobs_dir().unwrap();
+
+        let ray_env = |data: &std::path::Path| {
+            serde_json::json!({ "working_dir": "/srv/code", "env_vars": { "DATA": data } })
+                .to_string()
+        };
+        set("BLUT_RAY_RUNTIME_ENV", Some(ray_env(&ward.join("rec.edf"))));
+        let refused = launch("r-ward", LaunchTarget::Ray).map(|_| ());
+        set(
+            "BLUT_RAY_RUNTIME_ENV",
+            Some(ray_env(&sandbox.root().join("open"))),
+        );
+        let open = launch("r-open", LaunchTarget::Ray);
+        set(
+            "BLUT_RAY_RUNTIME_ENV",
+            Some(r#"{"working_dir": "."}"#.into()),
+        );
+        let relative = launch("r-rel", LaunchTarget::Ray).map(|_| ());
+        set("BLUT_RAY_RUNTIME_ENV", None);
+        set("BLUT_SLURM_PARTITION", Some(ward.display().to_string()));
+        let slurm = launch("s-ward", LaunchTarget::Slurm).map(|_| ());
+        let local = launch("l-ward", LaunchTarget::Local);
+        for (name, value) in saved {
+            set(name, value);
+        }
+
+        let refused = refused.expect_err("a restricted runtime env is refused");
+        assert!(refused.to_string().contains("cannot place"), "{refused}");
+        assert!(
+            !jobs.join("r-ward").exists(),
+            "refused before any job exists"
+        );
+        let open = open.expect("an Open runtime env is placed");
+        assert_eq!(open.verdict(), &crate::custody::Verdict::Open);
+        assert!(
+            open.inputs().values.iter().any(|(origin, value)| {
+                *origin == crate::custody::Origin::Cluster && value["env_vars"]["DATA"].is_string()
+            }),
+            "the runtime env is judged as Cluster: {:?}",
+            open.inputs().values
+        );
+        let relative = relative.expect_err("a relative upload is refused");
+        assert!(relative.to_string().contains("relative"), "{relative}");
+        let slurm = slurm.expect_err("a restricted partition string is refused");
+        assert!(slurm.to_string().contains("cannot place"), "{slurm}");
+        // A local launch hands the cluster nothing: its verdict ignores them.
+        assert_eq!(
+            local.expect("local").verdict(),
+            &crate::custody::Verdict::Open
+        );
+    }
+}

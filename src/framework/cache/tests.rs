@@ -284,6 +284,7 @@ fn lookup_downgrades_truncated_valid_entry_to_miss() {
         kind: FileArtifact::KIND.into(),
         schema: FileArtifact::SCHEMA,
         writer: None,
+        seal: None,
     };
     let good = encode_record(&record).unwrap();
     assert!(good.len() > 4, "fixture must be long enough to truncate");
@@ -1231,6 +1232,77 @@ fn the_global_cache_is_partitioned_by_custody() {
             .lookup(other, &FileStage, &consumer)
             .is_none()
     );
+}
+
+/// CACHE-3: a writer is a host name, a job id and the SHA-256 of the
+/// job's custody record, and every entry the job writes to a shared tier
+/// carries all three, so anyone who could write the tier could name an
+/// Open job of this host in a record of their own, for content of their
+/// own, and an Open launch here took it. A record that names a writer
+/// carries the seal its host's key gives it: one whose seal is not this
+/// host's, or that has none (version 2), is a miss, and an insert replaces
+/// it.
+#[test]
+fn an_entry_naming_a_writer_is_taken_only_under_its_hosts_seal() {
+    let td = tempfile::tempdir().unwrap();
+    let jobs = td.path().join("jobs");
+    let global = td.path().join("global");
+    let writer = open_job(&jobs, "writer");
+    let reader = open_job(&jobs, "reader");
+    let insert = |key, body: &[u8]| {
+        let producer = td
+            .path()
+            .join(format!("p-{}", uuid::Uuid::new_v4().simple()));
+        let (artifact, _) = file_artifact(&producer, body);
+        shared(td.path(), &global, &writer)
+            .insert(key, &FileStage, &artifact, &producer)
+            .unwrap()
+    };
+    let read = |key| {
+        let into = td
+            .path()
+            .join(format!("c-{}", uuid::Uuid::new_v4().simple()));
+        shared(td.path(), &global, &reader)
+            .lookup(key, &FileStage, &into)
+            .map(|hit| hit.content_id)
+    };
+    let key = invocation(b"sealed");
+    let genuine_content = insert(key, b"what the writer produced");
+    let other_content = insert(invocation(b"other"), b"what a tier writer wants run");
+    let store = BlockingObjectStore::filesystem(global.join("custody-v2").join("open"));
+    let record_key = ObjectKey::CacheInvocation(key);
+    let genuine = decode_record(&store.get(record_key).unwrap().unwrap()).unwrap();
+    assert_eq!(genuine.version, CACHE_RECORD_VERSION_WRITER);
+    assert!(genuine.seal.is_some(), "an Open entry is sealed");
+    assert!(
+        seal::key_path(&jobs).unwrap().is_file(),
+        "the key lives beside the jobs directory"
+    );
+    assert_eq!(read(key), Some(genuine_content), "a sealed entry is taken");
+
+    let plant = |record: &CacheRecord| {
+        store.remove(record_key).unwrap();
+        store
+            .put(record_key, &encode_record(record).unwrap())
+            .unwrap();
+    };
+    // The genuine writer and seal, other content.
+    let mut forged = genuine.clone();
+    forged.content_id = other_content;
+    plant(&forged);
+    assert_eq!(read(key), None, "a seal of other fields is a miss");
+    // Sealed by a key not this host's.
+    forged.seal = seal::seal(&[7; 32], &forged);
+    plant(&forged);
+    assert_eq!(read(key), None, "another key's seal is a miss");
+    // Version 2: a writer and no seal.
+    forged.version = 2;
+    forged.seal = None;
+    plant(&forged);
+    assert_eq!(read(key), None, "an unsealed writer is a miss");
+    // The writer's next insert replaces the forged entry.
+    assert_eq!(insert(key, b"what the writer produced"), genuine_content);
+    assert_eq!(read(key), Some(genuine_content));
 }
 
 /// An Open entry is taken only while the job that wrote it is still
