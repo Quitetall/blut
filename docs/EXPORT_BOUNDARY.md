@@ -260,15 +260,44 @@ Outside it, among others:
   shell's command may begin, falls outside the grammar
   (`ssh h cd /x \; cat y`, `watch . f`, `ssh h printf -v "$N" x`), and more
   than 128 such words;
-- after a program that runs its command with an environment other than
-  its own, any later word that holds a `$`: one that resets it (`sudo`,
-  `su`, `doas`, `runuser`, `env -i`, `env -u NAME`, `env -`), runs the
-  command elsewhere (`ssh`, a batch submitter, `tmux` and `screen`, whose
-  server has its own), or runs a startup file or hook first (`zsh`, `fish`,
-  `nix-shell`, `bash -l`, `sh -i`, `bash --rcfile f`). Only a POSIX shell
-  (`sh`, `bash`, `dash`, `ash`, `ksh`, …) with no login or interactive flag,
-  `env` without those flags, `flock` and `watch` keep the environment the
-  judge reads (`custody::shell::replaces_env`).
+- any `$` at all, anywhere in the script, when any command of it runs a
+  runner that may run its command with an environment other than its own:
+  text reaches that runner through its words, a pipe (`echo '…$X' | env
+  -i sh`) or a file (`echo '…$X' > s; sudo sh s`), so none of it is read
+  with the environment the judge knows. Such a runner resets it (`sudo`,
+  `su`, `doas`, `runuser`, `setpriv`, `env -i`, `env -u NAME`, `env -`),
+  runs the command elsewhere (`ssh`, a batch submitter or `srun`, `tmux`
+  and `screen`, whose server has its own, a container or namespace
+  launcher: `docker`, `podman`, `kubectl`, `systemd-run`, `chroot`,
+  `unshare`, `nsenter`, …), or runs a startup file, hook or `$SHELL` first
+  (`zsh`, `fish`, `nix-shell`, `conda`, `direnv`, `bash -l`, `sh -i`, `bash
+  --rcfile f`, `flock f -c`). The list is an allowlist of what keeps the
+  environment, read exactly (`custody::shell::replaces_env`); anything
+  else fails closed:
+  - a POSIX shell (`sh`, `bash`, `dash`, `ash`, `ksh`, …) whose flags before
+    its first operand are only `set`'s (`-euxvfC`, `-o` of those `set -o`
+    takes), `-c`, `-s`, `--norc`, `--noprofile` or `--posix`;
+  - `env` whose flags are only `-0`, `-v`, `--null`, `--debug`,
+    `--list-signal-handling`, `--block-signal`, `--default-signal`,
+    `--ignore-signal` (as GNU env spells them: an abbreviation such as
+    `--ignore-env` or `--unse=X` is not read, and `-S` in any spelling may
+    hold `-i`; `-a -sh` makes a login shell, `-C` moves the base) and `--`,
+    then assignments of names the shell does not read itself (`env
+    BASH_ENV=f bash` runs `f` first);
+  - `flock` running a command (not `-c`, which runs `$SHELL`), `watch`
+    (`sh -c`), and `busybox sh`.
+
+  A runner that is not the command's first word is read with that
+  environment only when the command runs it through wrappers that keep it,
+  each read exactly (`env`, `nice`, `nohup`, `timeout` and `flock` as
+  above: `nice -n 5 sh -c …`, `timeout 5 env sh -c …`); one any other
+  program runs (`docker run i sh -c …`, `stdbuf -oL sh -c …`) may be handed
+  any environment (`custody::shell::runs_through_wrappers`). A leaf that
+  holds a `$` is unjudgeable too when a reading of it the environment
+  filled runs such a runner (`$RUN 'cat $X'`, `RUN` being `sudo sh -c`).
+  This refuses a script that only mixes such a runner with a `$` it reads
+  itself (`cat $OUT && ssh h ls`), and `env -S '… ${X}'`, over-refusals
+  the allowlist accepts.
 
 A script is read once per text and depth, and at most 4 MiB of text in all,
 nested readings included; past that it is outside the grammar.
@@ -422,18 +451,29 @@ judge cannot know it reads the value the judge expands.
    larger than 1 MiB. A config that is not a regular file (a FIFO, a socket,
    a device), cannot be read or does not parse is unjudgeable; a directory
    so named is read as a directory. Its reads are the launch's reads; its
-   leaves are not recorded as leaves (§5.2). A config in the job's own
-   directory (its records, such as `launch.json` and `custody.json`, and
-   what the job wrote there) is open to the job and is not parsed: nothing
-   in it is an input the launch names, and a token of the plan (its
-   `launch` key) reads `launch.json` there by its prefix once the job has
-   started.
+   leaves are not recorded as leaves (§5.2). A record the engine keeps
+   directly in the job's own directory (`launch.json`, `plan.json`,
+   `hpo.json`, `provenance.json`, `custody.json`, `custody-inputs.json`,
+   `trial.json`, `k8s-plan.json`: `custody::judge::ENGINE_RECORDS`) is not
+   parsed when the judge found it by a guess at its name, not by a leaf
+   that names it as a config: it holds what the launch already says, and a
+   token of the plan (its `launch` key) reads `launch.json` there by its
+   prefix once the job has started. Every other config in the job's
+   directory is parsed: a node's output that a later node reads, a config
+   a token guesses that is no such record, and a record a leaf names
+   (`…/launch.json`).
    A `.toml` config that is a BLUT DAG file (it lowers to a plan as
    `blut run FILE.toml` lowers it, `commands::dag_file`) is judged with the
    DAG schema (`custody::config_files::dag_view`): each `[[node]]`'s `sh` is
    a shell script and its `run` an argv, read with the command environment
    the node runs with (`[defaults]`'s `env` and `env_pass` with the node's
-   own added, its `env` winning), as the plan's command nodes are. A reason
+   own added, its `env` winning), as the plan's command nodes are. A DAG
+   file a command node names (`blut run inner.toml` in its `shell`) is run
+   by a process with that node's environment, so its nodes' environments
+   are built from the outer node's, not the launch's
+   (`custody::StageEnv::nested`): a name the outer node does not hold is
+   unset in them, and a reference to it unjudgeable; the run-facts
+   variables, which the inner run sets anew, are unknown. A reason
    in such a file points at `/node/<i>/shell` or `/node/<i>/argv`. Any other
    config is judged as data: shell text in it under any key (a CI file's
    `run:`) is a leaf like any other, which its operators and redirections

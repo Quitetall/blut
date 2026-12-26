@@ -59,6 +59,13 @@ fn format_of(path: &Path) -> Option<Format> {
     }
 }
 
+/// Whether the leaf text `spelled` names a config by its own name
+/// (`x.json`), not by a guess the judge made at what it reads (a token
+/// that reads `x.json` by its prefix).
+pub(super) fn names_a_config(spelled: &str) -> bool {
+    format_of(Path::new(spelled)).is_some()
+}
+
 /// The format a read is a config in: the one the name the leaf spells it
 /// with (`spelled`, which may be a symlink) says, else the one its target's
 /// name (`canonical`) says; `None` when neither names a config.
