@@ -155,6 +155,20 @@ struct Leaf<'v> {
     env: usize,
 }
 
+/// The configs the engine writes directly in a job's own directory: its
+/// launch, plan, HPO results, provenance, custody record and inputs, trial
+/// and Kubernetes plan markers.
+const ENGINE_RECORDS: [&str; 8] = [
+    crate::cli::launch_options::LAUNCH_FILE,
+    "plan.json",
+    "hpo.json",
+    "provenance.json",
+    blut_types::trust::CUSTODY_RECORD,
+    blut_types::trust::CUSTODY_INPUTS,
+    crate::exp::marker::TRIAL_MARKER_FILE,
+    "k8s-plan.json",
+];
+
 /// The id of the stage environment in [`Judge::envs`]: what a leaf outside
 /// a command node expands from.
 const STAGE_ENV: usize = 0;
@@ -302,7 +316,15 @@ impl<'a> Judge<'a> {
             self.grow(&mut bases, &leaves)?;
             self.bases = bases;
             for (index, origin, value, leaves) in &origins {
-                self.judge_origin(Some(*index), origin, value, leaves, Vec::new(), 0)?;
+                self.judge_origin(
+                    Some(*index),
+                    origin,
+                    value,
+                    leaves,
+                    STAGE_ENV,
+                    Vec::new(),
+                    0,
+                )?;
             }
             self.judge_configs()?;
             self.judge_script_reads();
@@ -347,19 +369,29 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// Whether `path` lies, symlinks resolved, in the job's own directory.
-    /// A config there (the engine's records of the job, `launch.json`,
-    /// `custody.json`, and what the job wrote) is open to the job and is
-    /// no input the launch names, so it is not parsed (§3.3 item 7): a
-    /// token such as a plan's `launch` key reads `launch.json` there by its
-    /// prefix once the job has started, and its binary path and code hash
-    /// are not open.
-    fn in_own_job_dir(&self, path: &Path) -> bool {
+    /// Whether the config `path` (canonical) found by the leaf text
+    /// `spelled` is a record the engine keeps directly in the job's own
+    /// directory ([`ENGINE_RECORDS`]), found by a guess at its name, not
+    /// named as a config: a token such as a plan's `launch` key reads
+    /// `launch.json` there by its prefix once the job has started, and its
+    /// binary path and code hash are not open. Such a record holds what the
+    /// launch already says, so it is not parsed (§3.3 item 7). Every other
+    /// config in the job's directory, a node's output a later node reads
+    /// among them, is.
+    fn engine_record(&self, spelled: &str, path: &Path) -> bool {
+        if config_files::names_a_config(spelled)
+            || !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| ENGINE_RECORDS.contains(&name))
+        {
+            return false;
+        }
         match (
-            std::fs::canonicalize(path),
+            path.parent().map(std::fs::canonicalize),
             std::fs::canonicalize(&self.resolver.scope().job_dir),
         ) {
-            (Ok(path), Ok(job_dir)) => path.starts_with(job_dir),
+            (Some(Ok(parent)), Ok(job_dir)) => parent == job_dir,
             _ => false,
         }
     }
@@ -451,13 +483,61 @@ impl<'a> Judge<'a> {
         Ok(leaves)
     }
 
+    /// Every `argv` of `value` (and node stage's `run`) that runs a shell,
+    /// `value` read in the environment `env`: its pointer, its string
+    /// entries and the environment its command node starts with
+    /// ([`Self::env_of`]), as [`Self::collect`] reads its leaves.
+    fn shell_argvs<'v>(
+        &mut self,
+        value: &'v Value,
+        env: usize,
+    ) -> Vec<(String, Vec<&'v str>, usize)> {
+        let mut found = Vec::new();
+        let mut pending = vec![(value, String::new(), env)];
+        while let Some((value, pointer, env)) = pending.pop() {
+            match value {
+                Value::Object(object) => {
+                    let env = self.env_of(object, env);
+                    for (key, member) in object {
+                        let member_pointer = format!("{pointer}/{}", escape(key));
+                        if is_argv(object, key)
+                            && argv_runs_shell(member)
+                            && let Value::Array(entries) = member
+                        {
+                            found.push((
+                                member_pointer.clone(),
+                                entries.iter().filter_map(Value::as_str).collect(),
+                                env,
+                            ));
+                        }
+                        pending.push((member, member_pointer, env));
+                    }
+                }
+                Value::Array(values) => {
+                    for (i, member) in values.iter().enumerate() {
+                        pending.push((member, format!("{pointer}/{i}"), env));
+                    }
+                }
+                Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            }
+        }
+        found
+    }
+
     /// The environment the leaves of `object` are read in: a command
-    /// node's own when it is one, else `outer`'s.
+    /// node's own when it is one, else `outer`'s. A command node the stage environment's reader names starts with
+    /// what the stage gives it ([`StageEnv::command`]); one a command node
+    /// names (a DAG file it hands to `blut run`) with what that node's
+    /// environment gives it ([`StageEnv::nested`]).
     fn env_of(&mut self, object: &serde_json::Map<String, Value>, outer: usize) -> usize {
         if !is_command(object) {
             return outer;
         }
-        let env = self.stage.command(object);
+        let env = if outer == STAGE_ENV {
+            self.stage.command(object)
+        } else {
+            self.stage.nested(&self.envs[outer], object)
+        };
         match self.envs.iter().position(|known| *known == env) {
             Some(id) => id,
             None => {
@@ -476,15 +556,18 @@ impl<'a> Judge<'a> {
         Ok(())
     }
 
-    /// Judge one origin's value, whose leaves are `leaves`; `extra` are
-    /// bases only it has (a config's folder). Records each leaf's class
-    /// when the value is an input (`index`).
+    /// Judge one origin's value, whose leaves are `leaves`, read in the
+    /// environment `env` (the stage's, or that of the leaf that named a
+    /// config); `extra` are bases only it has (a config's folder). Records
+    /// each leaf's class when the value is an input (`index`).
+    #[allow(clippy::too_many_arguments)]
     fn judge_origin(
         &mut self,
         index: Option<usize>,
         origin: &Origin,
         value: &Value,
         leaves: &[Leaf<'_>],
+        env: usize,
         extra: Vec<At>,
         level: u32,
     ) -> Result<(), Halt> {
@@ -509,9 +592,8 @@ impl<'a> Judge<'a> {
         let set = self.base_set(bases);
         // An argv that runs a shell is read whole too, so a name bound in
         // one entry and read in another is seen (`env D=… sh -c '…$D'`).
-        for (pointer, entries, node) in shell_argvs(value) {
+        for (pointer, entries, env) in self.shell_argvs(value, env) {
             let text = shell::argv_script(entries);
-            let env = self.env_of(node, STAGE_ENV);
             let judged = self.script(&text, env, origin, &pointer);
             if !judged {
                 self.reason(ReasonCode::Unjudgeable, Some(origin), &pointer);
@@ -638,6 +720,17 @@ impl<'a> Judge<'a> {
                     codes.push(ReasonCode::Unjudgeable);
                 }
             }
+            // A reading the environment filled may run a runner that
+            // replaces the environment where the leaf names none (`$RUN
+            // 'cat $X'`, `RUN` being `sudo sh -c`): the `$` the leaf holds
+            // is not read with the environment the judge knows.
+            if leaf.text.contains('$')
+                && forms.iter().any(|form| {
+                    matches!(self.scripts.get(&form.text), Some(Some(script)) if script.replaces)
+                })
+            {
+                codes.push(ReasonCode::Unjudgeable);
+            }
         } else if leaf.env != STAGE_ENV {
             // Any other leaf of a command node is handed to a program that
             // may expand a `$NAME` itself (`env -S`, `os.path.expandvars`):
@@ -733,6 +826,7 @@ impl<'a> Judge<'a> {
                         &origin,
                         &value,
                         &leaves,
+                        pending.env,
                         folder.into_iter().collect(),
                         pending.level,
                     )?;
@@ -1082,12 +1176,12 @@ impl<'a> Judge<'a> {
                         Judged::Open(grants) => {
                             verdict.grants.extend(grants);
                             // A config by the name the leaf spells it with,
-                            // or by its target's, but for one in the job's
-                            // own directory.
+                            // or by its target's, but for an engine record a
+                            // guess at its name found.
+                            let spelled = &form[finding.span.clone()];
                             if let Read::Path { value, .. } = &read
-                                && let Some(format) =
-                                    config_files::config_format(&form[finding.span.clone()], value)
-                                && !self.in_own_job_dir(value)
+                                && let Some(format) = config_files::config_format(spelled, value)
+                                && !self.engine_record(spelled, value)
                             {
                                 verdict.files.push((value.clone(), format));
                             }
@@ -1212,40 +1306,6 @@ fn shell_env(value: &Value) -> Vec<String> {
                 }
                 for (key, member) in object {
                     pending.push((member, format!("{pointer}/{}", escape(key))));
-                }
-            }
-            Value::Array(values) => {
-                for (i, member) in values.iter().enumerate() {
-                    pending.push((member, format!("{pointer}/{i}")));
-                }
-            }
-            Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
-        }
-    }
-    found
-}
-
-/// Every `argv` of `value` (and node stage's `run`) that runs a shell: its
-/// pointer, its string entries and the command node that holds it.
-fn shell_argvs(value: &Value) -> Vec<(String, Vec<&str>, &serde_json::Map<String, Value>)> {
-    let mut found = Vec::new();
-    let mut pending = vec![(value, String::new())];
-    while let Some((value, pointer)) = pending.pop() {
-        match value {
-            Value::Object(object) => {
-                for (key, member) in object {
-                    let member_pointer = format!("{pointer}/{}", escape(key));
-                    if is_argv(object, key)
-                        && argv_runs_shell(member)
-                        && let Value::Array(entries) = member
-                    {
-                        found.push((
-                            member_pointer.clone(),
-                            entries.iter().filter_map(Value::as_str).collect(),
-                            object,
-                        ));
-                    }
-                    pending.push((member, member_pointer));
                 }
             }
             Value::Array(values) => {

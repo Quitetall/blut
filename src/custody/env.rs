@@ -10,7 +10,9 @@
 //! (`PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`), its `env_pass` names, its
 //! literal `env`, then the run-facts variables. A variable of the launching
 //! process that the node is not passed is unset in it, so the judge reads
-//! the node's text with that environment, not the launch's.
+//! the node's text with that environment, not the launch's. A command node
+//! of a DAG file a command node hands to `blut run` starts with what that
+//! outer node's environment gives it ([`StageEnv::nested`]).
 //!
 //! Some values are not known when the judge runs, so a reference to them
 //! is unjudgeable ([`StageEnv::unknown`]):
@@ -148,35 +150,7 @@ impl StageEnv {
     /// builds it. Nothing else of the launching process reaches it, and
     /// what the engine sets after the node's own is left out (unknown).
     pub fn command(&self, node: &Map<String, Value>) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        let mut pass = |name: &str| {
-            if let Some(value) = self.vars.get(name) {
-                env.insert(name.to_string(), value.clone());
-            }
-        };
-        for name in crate::commands::stage::BASE_ENV {
-            pass(name);
-        }
-        if let Some(Value::Array(passed)) = node.get("env_pass") {
-            for name in passed.iter().filter_map(Value::as_str) {
-                pass(name);
-            }
-        }
-        if let Some(Value::Object(literal)) = node.get("env") {
-            for (name, value) in literal {
-                if let Some(value) = value.as_str() {
-                    env.insert(name.clone(), value.to_string());
-                }
-            }
-        }
-        for name in crate::commands::stage::ENGINE_ENV {
-            env.remove(*name);
-        }
-        if is_node_args(node) {
-            for name in crate::commands::node::stage::NODE_ENV {
-                env.remove(*name);
-            }
-        }
+        let mut env = command_env(&self.vars, node);
         for name in &self.run {
             if let Some(value) = self.vars.get(name) {
                 env.insert(name.clone(), value.clone());
@@ -184,6 +158,65 @@ impl StageEnv {
         }
         env
     }
+
+    /// The environment the command node `node` starts with when a process
+    /// whose environment is `outer` runs it, such as a DAG file a command
+    /// node hands to `blut run`: built from `outer` as [`Self::command`]
+    /// builds it from the launching process, so a name `outer` does not
+    /// hold is unset in it. The run-facts variables are left out: the run
+    /// that process starts sets its own, whose values the judge does not
+    /// know.
+    pub fn nested(
+        &self,
+        outer: &BTreeMap<String, String>,
+        node: &Map<String, Value>,
+    ) -> BTreeMap<String, String> {
+        let mut env = command_env(outer, node);
+        for name in &self.run {
+            env.remove(name);
+        }
+        env
+    }
+}
+
+/// The environment `commands::stage` gives the command node `node` from a
+/// process environment `vars`, before the run facts: the base variables,
+/// its `env_pass` names and its literal `env`, but for what the engine sets
+/// after them.
+fn command_env(
+    vars: &BTreeMap<String, String>,
+    node: &Map<String, Value>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let mut pass = |name: &str| {
+        if let Some(value) = vars.get(name) {
+            env.insert(name.to_string(), value.clone());
+        }
+    };
+    for name in crate::commands::stage::BASE_ENV {
+        pass(name);
+    }
+    if let Some(Value::Array(passed)) = node.get("env_pass") {
+        for name in passed.iter().filter_map(Value::as_str) {
+            pass(name);
+        }
+    }
+    if let Some(Value::Object(literal)) = node.get("env") {
+        for (name, value) in literal {
+            if let Some(value) = value.as_str() {
+                env.insert(name.clone(), value.to_string());
+            }
+        }
+    }
+    for name in crate::commands::stage::ENGINE_ENV {
+        env.remove(*name);
+    }
+    if is_node_args(node) {
+        for name in crate::commands::node::stage::NODE_ENV {
+            env.remove(*name);
+        }
+    }
+    env
 }
 
 /// A process environment with no run-facts variables (a test's, a judge

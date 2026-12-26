@@ -5,7 +5,11 @@
 //! is judged with the DAG schema, a node stage's `run` is a command, the
 //! variables the engine sets after a command's own are unjudgeable, a
 //! program that resets or replaces the environment hides the variables
-//! after it, and the AL-R10 to AL-R15 gaps of the script grammar.
+//! after it, and the AL-R10 to AL-R15 gaps of the script grammar; and the
+//! five findings of the security review of that round: `env` flags read
+//! exactly, a `$` anywhere in a script that replaces the environment,
+//! launchers, configs in the job's own directory, and the environment of
+//! a DAG file a command node runs.
 
 use std::time::Duration;
 
@@ -127,7 +131,9 @@ sh = "cat {T}/srv/open/i${X}cu/rec.edf > out.txt"
         &w,
         &[
             json!({"plan": "cached"}),
-            json!({"argv": ["blut", "run", "cached.toml"]}),
+            // A command node that runs the DAG file hands it `PUB` (review
+            // round 2, finding 5: its nodes start with what it holds).
+            json!({"argv": ["blut", "run", "cached.toml"], "env_pass": ["PUB"]}),
         ],
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -154,20 +160,36 @@ sh = "cat {T}/srv/open/i${X}cu/rec.edf > out.txt"
 /// token of the plan (its `launch` key) reads the job's own `launch.json`
 /// by its prefix, and as a config its binary path and code hash were not
 /// open, so every DAG node launched on another host was withheld at its
-/// start (`route_ssh`). A config in the job's own directory is open to the
-/// job and is not parsed; the same file anywhere else is.
+/// start (`route_ssh`). A record the engine keeps directly in the job's
+/// directory, found by a guess at its name, is not parsed; the same file
+/// anywhere else is.
+///
+/// Review round 2, finding 4: that exemption covered every config in the
+/// job's directory, a node's output that a later node reads among them.
+/// Now a config there is parsed unless it is such a record found by a
+/// guess: a node's output, a config a token guesses that is no record, and
+/// a record a leaf names as a config are all judged.
 #[test]
-fn a_config_in_the_jobs_own_directory_is_not_parsed() {
+fn only_an_engine_record_a_token_guesses_in_the_jobs_directory_is_not_parsed() {
     let w = world();
     let own = w.t.join("jobs").join(super::world::OWN);
-    std::fs::create_dir_all(&own).expect("the job's directory");
-    std::fs::write(
-        own.join("launch.json"),
-        w.fill(r#"{"binary": "{T}/srv/ward7/rec.edf"}"#),
-    )
-    .expect("a file");
+    std::fs::create_dir_all(own.join("stages/0-a")).expect("the job's directory");
+    let ward = w.fill(r#"{"binary": "{T}/srv/ward7/rec.edf"}"#);
+    for name in ["launch.json", "stages/0-a/cfg.json", "cfg.json"] {
+        std::fs::write(own.join(name), &ward).expect("a file");
+    }
     let judgement = judge(&w, &json!({"launch": "ssh:fake"}));
     assert!(open(&judgement), "{:?}", judgement.verdict);
+    let failures = opened(
+        &w,
+        &[
+            json!({"config": "{T}/jobs/{OWN}/stages/0-a/cfg.json"}),
+            json!({"config": "stages/0-a/cfg.json"}),
+            json!({"name": "cfg"}),
+            json!({"config": "{T}/jobs/{OWN}/launch.json"}),
+        ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     let elsewhere = world();
     write(
         &elsewhere,
@@ -499,6 +521,174 @@ fn al_r15_a_glob_inside_a_list_or_call_is_read() {
             json!({"subjects": "notes.txt,other"}),
             json!({"question": "is it ready?"}),
         ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The clinical `icu` a script reads once a runner hides `X` (`zz`) from
+/// it, where the judge, reading `X` from the launch, sees the absent
+/// `izzcu` beside it.
+const ICU: &str = "cat {T}/srv/open/i${X}cu/rec.edf";
+
+/// `value` with `X` passed to it.
+fn passed(mut value: Value) -> Value {
+    value["env_pass"] = json!(["X"]);
+    value
+}
+
+/// Review round 2, finding 1: GNU `env` takes an abbreviation of a long
+/// flag (`--ignore-env`) and splits `-S`'s string into flags (`-S '-i
+/// …'`, in any spelling), `env -a -sh sh` runs a login shell, and `flock f
+/// -c` runs `$SHELL`, so the environment was cleared or replaced in ways
+/// the judge read as keeping it, and the shell read the clinical `icu`.
+/// Now a runner's flags are read against an allowlist, and one the judge
+/// does not read exactly hides every `$` of the script. (An abbreviation
+/// of `--unset` spells the name it unsets, which the judge already
+/// refused a reference to.) What keeps the environment stays Open.
+#[test]
+fn an_env_flag_the_judge_does_not_read_exactly_hides_the_environment() {
+    let w = world();
+    let failures = opened(
+        &w,
+        &[
+            passed(json!({"argv": ["env", "--ignore-env", "sh", "-c", ICU]})),
+            passed(json!({"argv": ["env", "--env0-from=f", "sh", "-c", ICU]})),
+            passed(json!({"argv": ["ksh", "-E", "-c", ICU]})),
+            passed(json!({"argv": ["env", "-S", format!("-i sh -c '{ICU}'")]})),
+            passed(json!({"argv": ["env", format!("--split-string=-i sh -c '{ICU}'")]})),
+            passed(json!({"argv": ["env", "-a", "-sh", "sh", "-c", ICU]})),
+            passed(json!({"argv": ["flock", "l", "-c", ICU]})),
+            passed(json!({"shell": format!("env --ignore-env sh -c '{ICU}'")})),
+            passed(json!({"shell": format!("env -a -sh sh -c '{ICU}'")})),
+        ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let failures = closed(
+        &w,
+        &[
+            json!({"argv": ["env", "-v", "sh", "-c", "cat $PUB/y.edf"], "env_pass": ["PUB"]}),
+            json!({"shell": "env -- sh -c 'cat $PUB/y.edf'", "env_pass": ["PUB"]}),
+        ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review round 2, finding 2: a `$` reaches a runner that replaces the
+/// environment through a pipe or a file as well as through its words, so
+/// `echo '…${X}…' | env -i sh` had its shell read the clinical `icu`. Now
+/// a script that runs such a runner reads no `$` anywhere.
+#[test]
+fn a_dollar_anywhere_in_a_script_that_replaces_the_environment_is_unjudgeable() {
+    let w = world();
+    let failures = opened(
+        &w,
+        &[
+            passed(json!({"shell": format!("echo '{ICU}' | env -i sh")})),
+            passed(json!({"shell": format!("echo '{ICU}' > s.sh && sudo sh s.sh")})),
+        ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let failures = closed(&w, &[json!({"shell": "echo x | sudo tee {T}/work/y.txt"})]);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review round 2, finding 3: a launcher the judge did not know runs its
+/// command as another user, in a container or namespace, or with an
+/// environment it sets up (`docker`, `systemd-run`, `setpriv
+/// --reset-env`, `kubectl exec`), and a shell it runs was read as if the
+/// script ran it. Now a runner is read with the environment the judge
+/// knows only when the command runs it through wrappers that keep it
+/// (`env`, `nice`, `nohup`, `timeout`, `flock`), and the known launchers
+/// replace it.
+#[test]
+fn a_runner_a_launcher_runs_is_read_with_an_unknown_environment() {
+    let w = world();
+    let failures = opened(
+        &w,
+        &[
+            passed(json!({"shell": format!("docker run i sh -c '{ICU}'")})),
+            passed(json!({"shell": format!("systemd-run --pipe --wait sh -c '{ICU}'")})),
+            passed(json!({"shell": format!("setpriv --reset-env sh -c '{ICU}'")})),
+            passed(json!({"shell": format!("stdbuf -oL sh -c '{ICU}'")})),
+            passed(json!({"argv": ["kubectl", "run", "p", "--image=i", "--", "sh", "-c", ICU]})),
+            passed(json!({"argv": ["nsenter", "-t", "1", "-m", "sh", "-c", ICU]})),
+            passed(json!({"argv": ["podman", "run", "i", "prog", "{T}/srv/open/i${X}cu"]})),
+        ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let failures = closed(
+        &w,
+        &[
+            json!({"shell": "nice -n 5 sh -c 'cat $PUB/y.edf'", "env_pass": ["PUB"]}),
+            json!({"shell": "timeout 5 env sh -c 'cat $PUB/y.edf'", "env_pass": ["PUB"]}),
+            json!({"argv": ["nohup", "bash", "-c", "cat $PUB/y.edf"], "env_pass": ["PUB"]}),
+        ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review round 2, finding 3 (a launcher the judge cannot see): a command
+/// a variable names may be such a launcher. The reading the environment
+/// fills runs one (`RUN` is `sudo sh -c`), where the leaf's own reading
+/// names none and the filled one holds no `$`, so `$RUN '…${X}…'` was
+/// Open while sudo's shell reads the clinical `icu`. A leaf with a `$`
+/// whose filled reading runs such a runner is unjudgeable.
+#[test]
+fn a_command_a_variable_names_may_be_a_launcher() {
+    let mut run = world();
+    run.env.insert("RUN".into(), "sudo sh -c".into());
+    let failures = opened(
+        &run,
+        &[json!({"shell": format!("$RUN '{ICU}'"), "env_pass": ["RUN", "X"]})],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Review round 2, finding 5: a DAG file a command node hands to `blut
+/// run` is run by a process with that node's environment, but its nodes
+/// were read with what the launch's process gives a command node, so a
+/// name the outer node is not passed (`X`) was read from the launch,
+/// where the inner node gets none and its shell reads the clinical `icu`.
+/// Now a command node a command node names starts with what the outer
+/// node's environment gives it; a name the outer node does not hold is
+/// unset, and a reference to it unjudgeable.
+#[test]
+fn a_dag_file_a_command_node_runs_is_read_with_that_nodes_environment() {
+    let w = world();
+    write(
+        &w,
+        "inner.toml",
+        r#"version = 1
+
+[[node]]
+id = "a"
+env_pass = ["X"]
+sh = "cat {T}/srv/open/i${X}cu/rec.edf > out.txt"
+"#,
+    );
+    write(
+        &w,
+        "pub.toml",
+        r#"version = 1
+
+[[node]]
+id = "a"
+env_pass = ["PUB"]
+sh = "cat $PUB/y.edf > out.txt"
+"#,
+    );
+    let failures = opened(
+        &w,
+        &[
+            json!({"shell": "blut run {T}/work/inner.toml"}),
+            json!({"argv": ["blut", "run", "inner.toml"]}),
+            json!({"argv": ["blut", "run", "pub.toml"]}),
+        ],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let failures = closed(
+        &w,
+        &[json!({"argv": ["blut", "run", "pub.toml"], "env_pass": ["PUB"]})],
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

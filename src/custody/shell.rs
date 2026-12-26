@@ -124,8 +124,12 @@ pub(super) fn redirect_prefix(word: &str) -> Option<usize> {
 /// themselves (§3.3): the shells, and the programs that run a command
 /// line they are given (`ssh h 'cmd'`, `sbatch --wrap 'cmd'`, `tmux new
 /// 'cmd'`, `nix-shell --run 'cmd'`, `runuser -c 'cmd'`, `parallel 'cmd'
-/// ::: x`, `npx -c 'cmd'`) or split and expand one (`env -S 'cmd ${X}'`).
-const SHELL_RUNNERS: [&str; 51] = [
+/// ::: x`, `npx -c 'cmd'`) or split and expand one (`env -S 'cmd ${X}'`),
+/// and the launchers that run a command, or a shell, as another user, in a
+/// container or namespace, elsewhere or in an environment they set up
+/// (`docker run i cmd`, `systemd-run`, `conda run`), which all replace the
+/// environment ([`replaces_env`]).
+const SHELL_RUNNERS: [&str; 83] = [
     // Shells.
     "sh",
     "bash",
@@ -179,6 +183,40 @@ const SHELL_RUNNERS: [&str; 51] = [
     "watchexec",
     "entr",
     "nodemon",
+    // Programs that run a command as another user, in a container or
+    // namespace, on other hosts, or in an environment they set up.
+    "systemd-run",
+    "systemd-nspawn",
+    "setpriv",
+    "pkexec",
+    "chroot",
+    "unshare",
+    "nsenter",
+    "firejail",
+    "bwrap",
+    "docker",
+    "podman",
+    "nerdctl",
+    "kubectl",
+    "lxc-attach",
+    "schroot",
+    "singularity",
+    "apptainer",
+    "flatpak",
+    "distrobox",
+    "toolbox",
+    "srun",
+    "salloc",
+    "mpirun",
+    "mpiexec",
+    "pdsh",
+    "clush",
+    "conda",
+    "mamba",
+    "micromamba",
+    "pipenv",
+    "direnv",
+    "dotenv",
 ];
 
 /// Whether a command's `argv` runs a shell, so that its elements are shell
@@ -330,6 +368,11 @@ pub(super) struct Script {
     /// The names it binds (`D=…`, `export D=…`, `export D`), as the shell
     /// reads them (`export D'X'=…` binds `DX`, AL-R10).
     pub binds: Vec<String>,
+    /// Whether it runs a runner that may replace the environment
+    /// ([`replaces_env`], [`runs_through_wrappers`]); such a script holds
+    /// no `$`, but a reading of a leaf whose `$NAME`s the environment
+    /// filled may be one (`$RUN 'cat $X'`).
+    pub replaces: bool,
 }
 
 /// How many bytes of text the grammar reads for one script, its nested
@@ -360,7 +403,10 @@ const MAX_READ: usize = 4 * 1024 * 1024;
 /// `env $N=…`); and, after a program that hands its arguments to a shell
 /// ([`SHELL_RUNNERS`]), any later word of [`NOT_COMMANDS`], more than
 /// [`MAX_RUNNER_WORDS`] words, or later words whose text, from any word
-/// where the shell's command may begin, is not a script itself.
+/// where the shell's command may begin, is not a script itself; and any
+/// `$` at all in a script that runs a runner which may replace the
+/// environment ([`replaces_env`]), or which its command runs through any
+/// program but a wrapper that keeps it ([`runs_through_wrappers`]).
 /// Each quoted part of a word is read as a script too (a program may hand
 /// it to a shell), [`MAX_NESTING`] levels deep.
 ///
@@ -368,12 +414,13 @@ const MAX_READ: usize = 4 * 1024 * 1024;
 /// a text read again at the same depth is not read twice (AL-R14).
 pub(super) fn script(text: &str) -> Option<Script> {
     let mut reader = Reader::default();
-    if !reader.check(text, 0) {
+    if !reader.check(text, 0) || (reader.replaces && text.contains('$')) {
         return None;
     }
     Some(Script {
         reads: reader.reads.into_iter().collect(),
         binds: reader.binds.into_iter().collect(),
+        replaces: reader.replaces,
     })
 }
 
@@ -429,7 +476,13 @@ struct Reader {
     reads: BTreeSet<String>,
     binds: BTreeSet<String>,
     read: usize,
-    checked: HashMap<(String, u32), bool>,
+    checked: HashMap<(String, u32, bool), bool>,
+    /// Whether any command of any reading runs a runner that may replace
+    /// the environment ([`replaces_env`], [`runs_through_wrappers`]).
+    replaces: bool,
+    /// Whether the text being read is the words after a runner, read from
+    /// one that may not be a command.
+    hypothetical: bool,
 }
 
 impl Reader {
@@ -437,7 +490,7 @@ impl Reader {
         if depth > MAX_NESTING {
             return false;
         }
-        let key = (text.to_string(), depth);
+        let key = (text.to_string(), depth, self.hypothetical);
         if let Some(held) = self.checked.get(&key) {
             return *held;
         }
@@ -875,8 +928,7 @@ pub(super) fn assignable(name: &str) -> bool {
 
 /// Whether `word` names a program of [`SHELL_RUNNERS`] by its file name.
 fn names_a_runner(word: &Word) -> bool {
-    let name = word.value.rsplit('/').next().unwrap_or(&word.value);
-    SHELL_RUNNERS.contains(&name)
+    SHELL_RUNNERS.contains(&program(word))
 }
 
 /// Whether `set` is given only [`SET_FLAGS`], `-o` with one of
@@ -1008,92 +1060,330 @@ impl Reader {
             {
                 return false;
             }
-            // A program that runs its command with an environment other than
-            // its own (`sudo`, `env -i`, `ssh`, `tmux`, a shell that reads
-            // startup files): a variable after it is not the one the judge
-            // knows (AL-E4).
-            if let Some(k) = (i + at..words.len())
-                .find(|&k| names_a_runner(words[k]) && replaces_env(&words[k..]))
-                && words[k + 1..].iter().any(|word| word.value.contains('$'))
-            {
-                return false;
+            // A runner that may run its command with an environment other
+            // than its own (`sudo`, `env -i`, `ssh`, `docker`, a shell that
+            // reads startup files), or one the command runs through any
+            // program but a wrapper that keeps it (`docker run i sh`): no
+            // `$` of the whole script is read with the environment the judge
+            // knows, since text reaches the runner through its arguments, a
+            // pipe or a file (AL-E4, [`script`]). A reading of the words
+            // after a runner from a word that is not a command does not run
+            // them through wrappers.
+            if (i + at..words.len()).any(|k| {
+                names_a_runner(words[k])
+                    && (replaces_env(&words[k..])
+                        || (!self.hypothetical && !runs_through_wrappers(&words[i..], k - i)))
+            }) {
+                self.replaces = true;
             }
+            let hypothetical = std::mem::replace(&mut self.hypothetical, true);
+            let mut held = true;
             for k in 0..after.len() {
                 if k > 0 && !begins_a_construct(after[k]) {
                     continue;
                 }
                 let joined: Vec<&str> = after[k..].iter().map(|word| word.value.as_str()).collect();
                 if !self.check(&joined.join(" "), depth + 1) {
-                    return false;
+                    held = false;
+                    break;
                 }
+            }
+            self.hypothetical = hypothetical;
+            if !held {
+                return false;
             }
         }
         true
     }
 }
 
-/// The runners that run a command with the environment they were given:
-/// the POSIX shells, which read no startup file unless they are a login or
-/// interactive shell, `env` unless told to clear or unset, `flock` and
-/// `watch` (which run `sh -c`). Every other runner resets the environment
-/// (`sudo`, `su`, `doas`, `runuser`, `machinectl`), runs the command
-/// elsewhere (`ssh`, `mosh`, `rsh`, a batch submitter, `tmux` and `screen`,
-/// whose server has its own environment), runs a startup file or hook that
-/// may set anything (`zsh`, `fish`, `csh`, `nix-shell`, `devbox`, `npm`) or
-/// runs `$SHELL` (`script`, `parallel`, `entr`).
-const KEEPS_ENV: [&str; 15] = [
+/// The POSIX shells, which read no startup file and run their command with
+/// the environment they were given, unless told otherwise
+/// ([`shell_keeps_env`]).
+const POSIX_SHELLS: [&str; 12] = [
     "sh", "bash", "dash", "ash", "ksh", "mksh", "yash", "posh", "pdksh", "oksh", "loksh", "rbash",
-    "env", "flock", "watch",
 ];
 
-/// Whether the runner `words[0]` runs its command with an environment other
-/// than its own ([`KEEPS_ENV`]): a runner not listed there; a POSIX shell
-/// given a login or interactive flag, or an rc file, anywhere after it
-/// (`bash -l`, `sh -ic`, `bash --rcfile f`); `env` given `-i`, `-`, `-u` or
-/// their long forms; `busybox` running anything but `sh` or `ash`.
+/// The file name of the program `word` names (`/bin/sh` is `sh`).
+fn program(word: &Word) -> &str {
+    word.value.rsplit('/').next().unwrap_or(&word.value)
+}
+
+/// Whether the runner `words[0]` may run its command with an environment
+/// other than its own. It keeps it only when the judge reads its words
+/// exactly as one of these (an allowlist; anything else fails closed):
+///
+/// - a POSIX shell given only flags that keep it ([`shell_keeps_env`]);
+/// - `env` given only flags that keep it and assignments of names a shell
+///   does not read itself ([`env_command`]);
+/// - `flock` running a command, not `-c` ([`flock_command`]);
+/// - `watch`, which runs `sh -c`;
+/// - `busybox` running `sh` or `ash` as one of these.
+///
+/// Every other runner resets the environment (`sudo`, `su`, `doas`,
+/// `setpriv`), runs the command elsewhere (`ssh`, a batch submitter,
+/// `tmux`, a container or namespace launcher), runs a startup file or hook
+/// that may set anything (`zsh`, `nix-shell`, `conda`, `direnv`), or runs
+/// `$SHELL` (`script`, `parallel`, `entr`, `flock -c`).
 fn replaces_env(words: &[&Word]) -> bool {
-    let name = words[0].value.rsplit('/').next().unwrap_or(&words[0].value);
-    match name {
-        "busybox" => match words.get(1) {
-            Some(applet) if matches!(applet.value.as_str(), "sh" | "ash") => {
-                replaces_env(&words[1..])
-            }
-            _ => true,
-        },
-        "env" => {
-            let mut k = 1;
-            while let Some(word) = words.get(k) {
-                let flag = word.value.as_str();
-                if flag == "--" || !flag.starts_with('-') {
-                    return false;
-                }
-                if flag == "-"
-                    || flag == "--ignore-environment"
-                    || flag.starts_with("--unset")
-                    || (!flag.starts_with("--") && flag[1..].contains(['i', 'u']))
-                {
-                    return true;
-                }
-                // The flags that take the next word.
-                k += if matches!(flag, "-C" | "-S" | "-P" | "--chdir" | "--split-string") {
-                    2
-                } else {
-                    1
-                };
-            }
-            false
+    match program(words[0]) {
+        "busybox" => {
+            !matches!(
+                words.get(1).map(|word| word.value.as_str()),
+                Some("sh" | "ash")
+            ) || replaces_env(&words[1..])
         }
-        name if KEEPS_ENV.contains(&name) && name != "env" => words[1..].iter().any(|word| {
-            let flag = word.value.as_str();
-            match flag {
-                "--login" | "--interactive" | "--rcfile" | "--init-file" => true,
-                _ if flag.starts_with("--") => false,
-                _ if flag.starts_with(['-', '+']) => flag[1..].contains(['l', 'i']),
-                _ => false,
-            }
-        }),
+        "env" => env_command(words).is_err(),
+        "flock" => flock_command(words).is_err(),
+        "watch" => false,
+        name if POSIX_SHELLS.contains(&name) => !shell_keeps_env(&words[1..]),
         _ => true,
     }
+}
+
+/// Whether a POSIX shell given `words` reads no startup file and is not
+/// interactive: every flag before its first operand is one of
+/// [`SET_FLAGS`], `-c`, `-s`, `-o` (last in its cluster) with one of
+/// [`SET_OPTIONS`], `--norc`, `--noprofile` or `--posix`, and no word up
+/// to that operand begins with a `$NAME` (it may expand to a flag). Any
+/// other flag fails closed: `-l`, `-i`, `--login`, `--rcfile`, `ksh -E`,
+/// `bash -k`.
+fn shell_keeps_env(words: &[&Word]) -> bool {
+    let mut owes_option = false;
+    for word in words {
+        if word.first_reference == Some(0) {
+            return false;
+        }
+        let flag = word.value.as_str();
+        if owes_option {
+            if !SET_OPTIONS.contains(&flag) {
+                return false;
+            }
+            owes_option = false;
+            continue;
+        }
+        match flag {
+            "--" | "-" => return true,
+            "--norc" | "--noprofile" | "--posix" => continue,
+            _ if flag.starts_with("--") => return false,
+            _ => {}
+        }
+        let Some(cluster) = flag.strip_prefix(['-', '+']) else {
+            return true;
+        };
+        for (n, c) in cluster.char_indices() {
+            match c {
+                'o' if n + 1 == cluster.len() => owes_option = true,
+                'c' | 's' if flag.starts_with('-') => {}
+                c if SET_FLAGS.contains(c) => {}
+                _ => return false,
+            }
+        }
+    }
+    !owes_option
+}
+
+/// The flags of GNU `env` that keep the environment, as it spells them:
+/// `-C` and `--chdir` move the command's base, `-a` and `--argv0` may name
+/// a login shell (`-sh`), and `-i`, `-`, `-u`, `-S` (whose string may hold
+/// `-i`), `--env0-from` and every abbreviation (`--ignore-env`, `--unse=X`)
+/// change it.
+const ENV_KEEPS: [&str; 8] = [
+    "-0",
+    "-v",
+    "--null",
+    "--debug",
+    "--list-signal-handling",
+    "--block-signal",
+    "--default-signal",
+    "--ignore-signal",
+];
+
+/// The flags of [`ENV_KEEPS`] that take an optional `=SIG`.
+const ENV_KEEPS_VALUED: [&str; 3] = ["--block-signal", "--default-signal", "--ignore-signal"];
+
+/// The index in `words` (an `env` command) of the command `env` runs with
+/// the environment it was given, plus its assignments (`None` when it runs
+/// none): every word before it is a flag of [`ENV_KEEPS`], `--`, or an
+/// assignment of a name a shell does not read itself (`env BASH_ENV=f bash`
+/// runs `f` first). `Err` for any other flag, or a word among them that
+/// begins with a `$NAME` (it may expand to a flag).
+fn env_command(words: &[&Word]) -> Result<Option<usize>, Unread> {
+    let mut k = 1;
+    while let Some(word) = words.get(k) {
+        if word.first_reference == Some(0) {
+            return Err(Unread);
+        }
+        let flag = word.value.as_str();
+        if flag == "--" {
+            k += 1;
+            break;
+        }
+        if !flag.starts_with('-') {
+            break;
+        }
+        let keeps = ENV_KEEPS.contains(&flag)
+            || ENV_KEEPS_VALUED.iter().any(|long| {
+                flag.strip_prefix(long)
+                    .is_some_and(|rest| rest.starts_with('='))
+            });
+        if !keeps {
+            return Err(Unread);
+        }
+        k += 1;
+    }
+    while let Some(word) = words.get(k) {
+        match assignment(word) {
+            Some(name) if assignable(name) => k += 1,
+            Some(_) => return Err(Unread),
+            None => break,
+        }
+    }
+    match words.get(k) {
+        None => Ok(None),
+        // `env` reads any word with an `=` before its command as an
+        // assignment.
+        Some(command) if command.value.contains('=') => Err(Unread),
+        Some(_) => Ok(Some(k)),
+    }
+}
+
+/// A wrapper's words the judge does not read exactly.
+#[derive(Debug)]
+struct Unread;
+
+/// The index in `words` (a `flock` command) of the command `flock` runs
+/// (`None` when it runs none): after its flags, as util-linux spells them,
+/// and its lock file. `Err` for `-c` or `--command` there, which runs
+/// `$SHELL` (any shell, with its startup files), and for any other flag or
+/// a computed word.
+fn flock_command(words: &[&Word]) -> Result<Option<usize>, Unread> {
+    let mut k = 1;
+    loop {
+        let Some(word) = words.get(k) else {
+            return Ok(None);
+        };
+        if word.computed {
+            return Err(Unread);
+        }
+        let flag = word.value.as_str();
+        match flag {
+            "--" => {
+                k += 1;
+                break;
+            }
+            "-s" | "-x" | "-e" | "-u" | "-n" | "-o" | "-F" | "--shared" | "--exclusive"
+            | "--unlock" | "--nonblock" | "--nb" | "--close" | "--no-fork" | "--verbose"
+            | "--fcntl" => k += 1,
+            "-w" | "-E" | "--timeout" | "--wait" | "--conflict-exit-code" => k += 2,
+            _ if ["--timeout=", "--wait=", "--conflict-exit-code="]
+                .iter()
+                .any(|long| flag.starts_with(long)) =>
+            {
+                k += 1;
+            }
+            _ if flag.starts_with('-') => return Err(Unread),
+            _ => break,
+        }
+    }
+    let command = k + 1;
+    match words.get(command).map(|word| word.value.as_str()) {
+        None => Ok(None),
+        Some("-c" | "--command") => Err(Unread),
+        Some(_) => Ok(Some(command)),
+    }
+}
+
+/// The index in `words` (a `nice` command) of the command `nice` runs,
+/// after `-n N`, `-nN`, `-N`, `--adjustment[=]N` or `--`; `None` otherwise.
+fn nice_command(words: &[&Word]) -> Option<usize> {
+    let mut k = 1;
+    loop {
+        let word = words.get(k)?;
+        if word.computed {
+            return None;
+        }
+        let flag = word.value.as_str();
+        let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        match flag {
+            "--" => {
+                k += 1;
+                break;
+            }
+            "-n" | "--adjustment" => k += 2,
+            _ if flag.starts_with("--adjustment=") => k += 1,
+            _ if flag.strip_prefix("-n").is_some_and(number)
+                || flag.strip_prefix('-').is_some_and(number) =>
+            {
+                k += 1;
+            }
+            _ if flag.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    words.get(k).map(|_| k)
+}
+
+/// The index in `words` (a `timeout` command) of the command `timeout`
+/// runs: after its flags, as GNU spells them, and its duration.
+fn timeout_command(words: &[&Word]) -> Option<usize> {
+    let mut k = 1;
+    loop {
+        let word = words.get(k)?;
+        if word.computed {
+            return None;
+        }
+        let flag = word.value.as_str();
+        match flag {
+            "--" => {
+                k += 1;
+                break;
+            }
+            "-f" | "-p" | "-v" | "--foreground" | "--preserve-status" | "--verbose" => k += 1,
+            "-k" | "-s" | "--kill-after" | "--signal" => k += 2,
+            _ if flag.starts_with("--kill-after=") || flag.starts_with("--signal=") => k += 1,
+            _ if flag.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    words.get(k + 1).map(|_| k + 1)
+}
+
+/// The index in `words` of the command the wrapper `words[0]` runs with the
+/// environment it was given, its words read exactly: `env`, `flock`,
+/// `nice`, `nohup` and `timeout`. `None` for any other program.
+fn wrapped(words: &[&Word]) -> Option<usize> {
+    match program(words[0]) {
+        "env" => env_command(words).ok().flatten(),
+        "flock" => flock_command(words).ok().flatten(),
+        "nice" => nice_command(words),
+        "timeout" => timeout_command(words),
+        "nohup" => {
+            let k = if words.get(1).is_some_and(|word| word.value == "--") {
+                2
+            } else {
+                1
+            };
+            let command = words.get(k)?;
+            (!command.computed && !command.value.starts_with('-')).then_some(k)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `words[k]` is the command `words[0]` runs: `words[0]` itself, or
+/// the command of a chain of wrappers from it ([`wrapped`]). A runner any
+/// other program runs (`docker run i sh`, `stdbuf -oL sh`, `xvfb-run sh`)
+/// may be handed an environment the judge does not know.
+fn runs_through_wrappers(words: &[&Word], k: usize) -> bool {
+    let mut at = 0;
+    while at < k {
+        match wrapped(&words[at..]) {
+            Some(next) => at += next,
+            None => return false,
+        }
+    }
+    at == k
 }
 
 /// How many words may follow a program that hands them to a shell.
@@ -1321,6 +1611,78 @@ mod tests {
         ] {
             assert_eq!(reads(text), None, "{text:?}");
         }
+    }
+
+    /// Review round 2: a script that runs a runner which may replace the
+    /// environment reads no `$` with the environment the judge knows,
+    /// wherever the `$` stands. Each text was read before the fix but the
+    /// three marked (two refused because the word held an `i`, one by the
+    /// reading of the words after `env`).
+    #[test]
+    fn a_runner_that_may_replace_the_environment_hides_every_dollar() {
+        let read: Vec<&str> = [
+            // Finding 1: an `env` flag GNU env reads but the judge does not
+            // read exactly (an abbreviation, `-S` in any spelling, which
+            // may hold `-i`), an argv0 that makes a login shell, an
+            // assignment the shell runs, and `flock -c` (`$SHELL`).
+            "env --ignore-env sh -c 'cat $OUT'",
+            "env --i sh -c 'cat $OUT'",
+            "env --unse=X sh -c 'cat $OUT'",
+            "env --u=X sh -c 'cat $OUT'",
+            "env -S '-i sh -c \"cat $OUT\"'",
+            "env -S'-i sh -c \"cat $OUT\"'", // refused before
+            "env --split-string='-i sh -c \"cat $OUT\"'",
+            "env --spl '-i sh -c \"cat $OUT\"'", // refused before
+            "env -a -sh sh -c 'cat $OUT'",
+            "env --env0-from=f sh -c 'cat $OUT'",
+            "env BASH_ENV=f bash -c 'cat $OUT'", // refused before
+            "flock l -c 'cat $OUT'",
+            "ksh -E -c 'cat $OUT'",
+            // Finding 2: the `$` reaches the runner through a pipe or a
+            // file, or stands in another command of the script.
+            "echo 'cat $OUT' | env -i sh",
+            "echo \"cat \\$OUT\" | sudo sh",
+            "printf 'cat $OUT' > s; ssh h sh s",
+            "cat $OUT/x && ssh h ls",
+            // Finding 3: a runner a launcher runs, or a launcher alone.
+            "docker run i sh -c 'cat $OUT'",
+            "podman run i prog '$OUT'",
+            "systemd-run --pipe sh -c 'cat $OUT'",
+            "kubectl run p --image=i -- sh -c 'cat $OUT'",
+            "setpriv --reset-env sh -c 'cat $OUT'",
+            "chroot /x sh -c 'cat $OUT'",
+            "unshare -m sh -c 'cat $OUT'",
+            "nsenter -t 1 -m sh -c 'cat $OUT'",
+            "stdbuf -oL sh -c 'cat $OUT'",
+            "nice -n 5 xvfb-run sh -c 'cat $OUT'",
+        ]
+        .into_iter()
+        .filter(|text| script(text).is_some())
+        .collect();
+        assert!(read.is_empty(), "read: {read:#?}");
+    }
+
+    /// The wrappers that keep the environment (`env`, `nice`, `nohup`,
+    /// `timeout`, `flock`) are read through to the runner they run.
+    #[test]
+    fn wrappers_that_keep_the_environment_are_read_through() {
+        let refused: Vec<&str> = [
+            "nice -n 5 sh -c 'cat $OUT'",
+            "nice -5 nohup bash -c 'cat $OUT'",
+            "timeout -s KILL 5 env sh -c 'cat $OUT'",
+            "timeout --signal=KILL 5s nice sh -c 'cat $OUT'",
+            "nohup -- bash -euo pipefail -c 'cat $OUT'",
+            "env -v -- A=1 sh -c 'cat $OUT'",
+            "flock -w 5 l sh -c 'cat $OUT'",
+            "sh -e -c 'cat $OUT'",
+            // An argv read whole: each entry is read alone too (`env`).
+            "'env' 'sh' '-c' 'cat $OUT'",
+            "'flock' 'l' 'sh' '-c' 'cat $OUT'",
+        ]
+        .into_iter()
+        .filter(|text| reads(text) != Some(vec!["OUT".to_string()]))
+        .collect();
+        assert!(refused.is_empty(), "refused: {refused:#?}");
     }
 
     /// AL-R10: the names a script binds, as the shell reads them.

@@ -113,7 +113,11 @@ fn a_variable_a_command_node_binds_is_unjudgeable_in_any_field() {
         &w,
         &[
             json!({"argv": ["python", "train.py", "--data", "{T}/srv/pub/y.edf"], "env": {"SEED": "1"}}),
-            json!({"argv": ["env", "-S", "python train.py --out ${OUT}/m.bin"], "env_pass": ["OUT"]}),
+            // `env -S` may clear the environment from its string, so since
+            // the security review of the final round a `$` beside it is
+            // unjudgeable (docs/EXPORT_BOUNDARY.md §3.3); without one it
+            // stays Open.
+            json!({"argv": ["env", "-S", "python train.py --out m.bin"], "env_pass": ["OUT"]}),
             json!({"argv": ["sbatch", "--wrap", "python train.py --data {T}/srv/pub/y.edf"]}),
         ],
     );
