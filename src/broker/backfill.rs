@@ -297,7 +297,7 @@ impl Plan {
             profile.add(
                 now,
                 lease_end(lease, now),
-                dims.amounts(&policy.gated(lease.class, &lease.needs)),
+                dims.amounts(&policy.held(lease)),
             );
         }
         let mut depth = policy.reserve_depth;

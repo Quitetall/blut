@@ -138,8 +138,9 @@ fn load_queue(path: &std::path::Path) -> anyhow::Result<QueueConfig> {
 /// The `[queue]` table the trace recorded (`null` is the empty table).
 ///
 /// A recorded table without an `admission` key was exported by a blut that
-/// had no `[queue.admission]` and gated cpu and ram on every host, so it
-/// replays with both gated: what that host did.
+/// had no `[queue.admission]` and gated cpu and ram on every host, billing
+/// a node only the RAM it declared, so it replays with both gated and no
+/// default footprint: what that host did.
 fn trace_queue(trace: &Trace) -> anyhow::Result<QueueConfig> {
     if trace.header.policy.is_null() {
         return Ok(QueueConfig::new());
@@ -150,7 +151,7 @@ fn trace_queue(trace: &Trace) -> anyhow::Result<QueueConfig> {
     {
         table.insert(
             "admission".into(),
-            serde_json::json!({ "cpu": true, "ram": true }),
+            serde_json::json!({ "cpu": true, "ram": true, "default_ram": 0 }),
         );
     }
     serde_json::from_value(policy)

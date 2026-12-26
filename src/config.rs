@@ -235,6 +235,14 @@ pub fn footprint_store_path() -> PathBuf {
     if let Some(p) = crate::paths::under_state_root("footprints.json") {
         return p;
     }
+    // A unit test that names no store gets one of its own: the host ledger
+    // records measured peaks on release (P14), and a test must never read or
+    // write the owner's store.
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("blut-test-footprints-{}.json", std::process::id()))
+    }
+    #[cfg(not(test))]
     dirs::config_dir()
         .unwrap_or_default()
         .join("blut")

@@ -229,6 +229,13 @@ mod linux {
                     fs::create_dir_all(sb.path().join(sub)).unwrap();
                 }
             }
+            // Memory admission (P14) reads what is in use from this fixture,
+            // not the host: 60 of 64 GiB free.
+            fs::write(
+                sb.path().join("meminfo"),
+                "MemTotal:       67108864 kB\nMemAvailable:   62914560 kB\n",
+            )
+            .unwrap();
             // oneoff and priority-build exec $HOME/.local/bin/heavy.
             std::os::unix::fs::symlink(contrib("heavy"), sb.path().join("home/.local/bin/heavy"))
                 .unwrap();
@@ -295,6 +302,10 @@ mod linux {
             env.insert("BLUT_SYSTEMCTL".into(), "/nonexistent/systemctl".into());
             env.insert("BLUT_SYSTEMD_RUN".into(), "/nonexistent/systemd-run".into());
             env.insert("CUDA_VISIBLE_DEVICES".into(), String::new());
+            env.insert(
+                "BLUT_MEMINFO".into(),
+                self.path().join("meminfo").display().to_string(),
+            );
             env.insert("STUB_ARGV".into(), self.out("argv").display().to_string());
             env.insert("STUB_ENV".into(), self.out("env").display().to_string());
             env

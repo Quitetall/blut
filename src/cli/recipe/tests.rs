@@ -1141,10 +1141,10 @@ mod launch_custody_input_tests {
     }
 }
 
-/// The launch-wide RAM admission on the host queue (the trace13 bakeoff of
-/// 2026-12-20, jobs p11 to p13): a class that does not gate `ram` is not held
-/// or refused for the box's free RAM; one that does is held within `--wait`,
-/// and is then admitted against the reading that ended the hold.
+/// The launch-wide RAM admission (the trace13 bakeoff of 2026-12-20, jobs
+/// p11 to p13; docs/PARTICIPATION.md P14): a launch is never held or
+/// refused for what the box has free at that instant. On the host queue its
+/// nodes wait, from their footprints, until they fit what BLUT may commit.
 #[cfg(test)]
 mod launch_ram_tests {
     use crate::broker::ResourceSnapshot;
@@ -1169,7 +1169,7 @@ mod launch_ram_tests {
     /// Scratch state with `broker` as broker.toml, so the host queue is on.
     fn scratch(td: &std::path::Path, broker: &str) -> EnvRestore {
         std::fs::write(td.join("broker.toml"), broker).unwrap();
-        let vars: [(&'static str, std::path::PathBuf); 11] = [
+        let vars: [(&'static str, std::path::PathBuf); 12] = [
             ("LAMU_TRAIN_JOBS_DIR", td.join("jobs")),
             ("LAMU_TRAIN_DATA_DIR", td.join("data")),
             ("XDG_DATA_HOME", td.join("xdg-data")),
@@ -1181,6 +1181,7 @@ mod launch_ram_tests {
             ("BLUT_BROKER_CONFIG", td.join("broker.toml")),
             ("BLUT_ADMISSION_DIR", td.join("admission")),
             ("BLUT_EXP_STATE_DIR", td.join("exp")),
+            ("BLUT_FOOTPRINT_PATH", td.join("footprints.json")),
         ];
         EnvRestore(
             vars.iter()
@@ -1194,19 +1195,11 @@ mod launch_ram_tests {
         )
     }
 
-    /// The box as p11 found it: 62.5G, 1.5G free (below the 6G floor).
+    /// The box as p11 found it: 62.5G, 1.5G free.
     fn busy() -> ResourceSnapshot {
         ResourceSnapshot {
             mem_total_gb: 62.5,
             mem_avail_gb: 1.5,
-            ..Default::default()
-        }
-    }
-
-    fn free() -> ResourceSnapshot {
-        ResourceSnapshot {
-            mem_total_gb: 62.5,
-            mem_avail_gb: 20.0,
             ..Default::default()
         }
     }
@@ -1245,47 +1238,62 @@ mod launch_ram_tests {
         .await
     }
 
-    /// No `[queue.admission]`: ram is not gated (the owner's default of
-    /// 2026-12-19), so a launch arriving while other jobs hold the box runs.
+    /// With or without the host queue, and whether `[queue.admission]`
+    /// gates ram or not, a launch arriving while the box has 1.5G free runs.
     /// It used to exit 1 ("effective RAM ceiling 0.000 GiB ... live 0.000
-    /// GiB"), and after #309 waited for free RAM it was never told to wait for.
+    /// GiB"), or wait on free RAM.
     // The env lock must span the awaited launch: the launch reads these vars.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn an_ungated_class_runs_while_the_box_is_short_of_free_ram() {
+    async fn a_launch_runs_while_the_box_is_short_of_free_ram() {
         let _g = crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "[queue.class.ci]\ncpu_weight = 20\n");
-        let options = ci_launch("0");
-        assert_eq!(
-            options.live_ram(),
-            crate::broker::tenant_quota::LiveRam::Shared
-        );
-        let readings = queue_launch_snapshots_for_test([busy()]);
-        let job_id = launch(options).await.expect("not refused or held for RAM");
-        assert_eq!(readings.left(), 0, "the launch read the short box");
-        assert!(crate::paths::job_dir(&job_id).unwrap().is_dir());
+        for broker in [
+            None,
+            Some(""),
+            Some("[queue.admission]\nram = true\n"),
+            Some("[queue.admission]\nram = false\n"),
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let _env = scratch(td.path(), broker.unwrap_or_default());
+            if broker.is_none() {
+                std::fs::remove_file(td.path().join("broker.toml")).unwrap();
+            }
+            let readings = queue_launch_snapshots_for_test([busy()]);
+            let job_id = launch(ci_launch("0"))
+                .await
+                .unwrap_or_else(|e| panic!("{broker:?}: refused or held for RAM: {e:#}"));
+            assert_eq!(readings.left(), 0, "the launch read the short box");
+            assert!(crate::paths::job_dir(&job_id).unwrap().is_dir());
+        }
     }
 
-    /// `[queue.admission] ram = true`: the launch is held on `free_ram`; with
-    /// `--wait 0` it is not admitted (exit 75), never failed (exit 1).
+    /// On the host queue a node waits for memory that is in use (P14):
+    /// `MemTotal - MemAvailable` counts against what BLUT may commit, and a
+    /// node billed the default footprint that does not fit is held on
+    /// `capacity.ram` (exit 75 with `--wait 0`), never failed (exit 1). The
+    /// same box with room runs it.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn a_ram_gated_class_is_held_not_failed() {
+    async fn a_node_waits_for_memory_in_use_on_the_host_queue() {
         let _g = crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        const G: u64 = 1 << 30;
         let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "[queue.admission]\nram = true\n");
-        let options = ci_launch("0");
-        assert_eq!(
-            options.live_ram(),
-            crate::broker::tenant_quota::LiveRam::Gate
+        let _env = scratch(td.path(), "");
+        let admission = td.path().join("admission");
+        let _meminfo = crate::broker::mem_admit::set_meminfo_for_test(
+            &admission,
+            crate::broker::mem_admit::MemInfo {
+                total: 64 * G,
+                available: 3 * G,
+            },
         );
-        let _readings = queue_launch_snapshots_for_test([busy()]);
-        let err = launch(options).await.expect_err("held, then not admitted");
+        let err = launch(ci_launch("0"))
+            .await
+            .expect_err("held, then not admitted");
         let holds = err
             .chain()
             .find_map(
@@ -1299,53 +1307,28 @@ mod launch_ram_tests {
             .unwrap_or_else(|| panic!("NotAdmitted, not {err:#}"));
         let err = crate::cli::exit::plan_exit(err);
         assert_eq!(crate::cli::exit_code_of(&err), 75, "{err:#}");
-        assert_eq!(holds[0].rule, "free_ram");
+        let ram = holds
+            .iter()
+            .find(|h| h.rule == "capacity.ram")
+            .unwrap_or_else(|| panic!("held on capacity.ram, not {holds:?}"));
         assert!(
-            crate::jobs::list_jobs().unwrap().is_empty(),
-            "no job was made"
+            ram.reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("outside BLUT"),
+            "{ram:?}"
         );
-    }
-
-    /// The hold ends on a free reading and the gates admit against that same
-    /// reading. They used to probe again, so a box that was short again a
-    /// moment later refused, with exit 1, what the hold had just let through.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn a_ram_gated_launch_is_admitted_on_the_reading_that_ended_its_hold() {
-        let _g = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "[queue.admission]\nram = true\n");
-        let readings = queue_launch_snapshots_for_test([free(), busy()]);
-        let job_id = launch(ci_launch("1m"))
+        drop(_meminfo);
+        let _meminfo = crate::broker::mem_admit::set_meminfo_for_test(
+            &admission,
+            crate::broker::mem_admit::MemInfo {
+                total: 64 * G,
+                available: 40 * G,
+            },
+        );
+        launch(ci_launch("0"))
             .await
-            .expect("admitted on the free reading");
-        assert_eq!(readings.left(), 1, "one reading, not a second probe");
-        assert!(crate::paths::job_dir(&job_id).unwrap().is_dir());
-    }
-
-    /// Without broker.toml there is no queue: the slice-1 refusal stands.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn without_the_host_queue_free_ram_still_gates() {
-        let _g = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "");
-        std::fs::remove_file(td.path().join("broker.toml")).unwrap();
-        let options = ci_launch("0");
-        assert_eq!(
-            options.live_ram(),
-            crate::broker::tenant_quota::LiveRam::Gate
-        );
-        let _readings = queue_launch_snapshots_for_test([busy()]);
-        let err = launch(options).await.expect_err("refused at once");
-        assert!(
-            format!("{err:#}").contains("effective RAM ceiling"),
-            "{err:#}"
-        );
+            .expect("fits once memory is free");
     }
 }
 

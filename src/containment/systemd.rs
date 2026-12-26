@@ -25,6 +25,16 @@
 //! BLUT owns these transient units, so setting their properties needs no
 //! one's consent. CPU weights and `cpu.idle` are work-conserving: an idle
 //! unit gets every CPU nothing else wants.
+//!
+//! **OOM backstop** (docs/PARTICIPATION.md P14). Every unit asks for
+//! `OOMScoreAdjust=500` (raised to the user manager's own, which an
+//! unprivileged manager cannot go below) and `OOMPolicy=kill` unless its
+//! class sets either ([`with_oom_backstop`]): when the host runs out of
+//! memory the kernel kills a BLUT job before the desktop's processes, which
+//! inherit the manager's 100, and kills every process of the unit at once
+//! (`memory.oom.group`), so its memory comes back in one step rather than
+//! one victim at a time (systemd's own default, `stop`, ends the unit only
+//! afterwards).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -349,6 +359,9 @@ impl SystemdCgroup {
         for note in unit_preflight(caps, version, user_manager_oom_score_adjust)? {
             tracing::warn!("{unit}: {note}");
         }
+        // After the preflight: the backstop's own score is never below the
+        // manager's, and an unread manager is no reason to warn on every unit.
+        let caps = &with_oom_backstop(caps, user_manager_oom_score_adjust);
         // Resolve each cgroup knob: TYPED bytes (wins) → env → default. The
         // typed field is the load-bearing transport — it MUST NOT travel via
         // the child env (`--setenv`, dead for the `-p MemoryMax=` param).
@@ -720,6 +733,37 @@ const MAX_UNIT_WEIGHT: u64 = 10_000;
 /// The largest `OOMScoreAdjust=` (the kernel's `oom_score_adj` range ends
 /// there). BLUT sets none below 0: an unprivileged user manager cannot.
 const MAX_OOM_SCORE_ADJUST: u16 = 1000;
+
+/// The `OOMScoreAdjust=` a unit gets when its class sets none (P14): well
+/// above the 100 a user manager's own processes (the desktop) inherit, so
+/// the kernel's OOM killer picks a BLUT job first.
+pub(crate) const DEFAULT_OOM_SCORE_ADJUST: u16 = 500;
+
+/// `caps` with the OOM backstop filled in where its class set nothing:
+/// `OOMScoreAdjust=` [`DEFAULT_OOM_SCORE_ADJUST`], raised to the user
+/// manager's own from `oom_floor` (read only then) so a default is never
+/// refused, and `OOMPolicy=kill`. What a class sets is kept as it is.
+pub(crate) fn with_oom_backstop(
+    caps: &CapSpec,
+    oom_floor: impl FnOnce() -> std::result::Result<i32, String>,
+) -> CapSpec {
+    let mut caps = caps.clone();
+    if caps.oom_score_adjust.is_none() {
+        let floor = oom_floor()
+            .ok()
+            .and_then(|f| u16::try_from(f).ok())
+            .unwrap_or(0);
+        caps.oom_score_adjust = Some(
+            DEFAULT_OOM_SCORE_ADJUST
+                .max(floor)
+                .min(MAX_OOM_SCORE_ADJUST),
+        );
+    }
+    if caps.oom_policy.is_none() {
+        caps.oom_policy = Some(OomPolicy::Kill);
+    }
+    caps
+}
 
 /// Refuse caps that systemd would reject or misread: a slice that is not a
 /// slice unit name ([`valid_slice_name`]), a CPU or IO weight outside
@@ -1743,6 +1787,56 @@ cpu_quota_from_needs = false
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_unit_with_no_oom_settings_gets_the_backstop() {
+        // Nothing set: 500 and kill, raised to a manager floor above 500,
+        // and never refused for it.
+        let caps = with_oom_backstop(&CapSpec::new(), || Ok(100));
+        assert_eq!(caps.oom_score_adjust, Some(DEFAULT_OOM_SCORE_ADJUST));
+        assert_eq!(caps.oom_policy, Some(OomPolicy::Kill));
+        let high = with_oom_backstop(&CapSpec::new(), || Ok(800));
+        assert_eq!(high.oom_score_adjust, Some(800));
+        assert!(unit_preflight(&high, Some(262), || Ok(800)).is_ok());
+        let unread = with_oom_backstop(&CapSpec::new(), || Err("no bus".into()));
+        assert_eq!(unread.oom_score_adjust, Some(DEFAULT_OOM_SCORE_ADJUST));
+        // A class's own settings are kept, and its floor is not read.
+        let class = CapSpec::new()
+            .with_oom_score_adjust(Some(200))
+            .with_oom_policy(Some(OomPolicy::Continue));
+        let kept = with_oom_backstop(&class, || -> std::result::Result<i32, String> {
+            panic!("read the floor for a class's own OOMScoreAdjust")
+        });
+        assert_eq!(kept.oom_score_adjust, Some(200));
+        assert_eq!(kept.oom_policy, Some(OomPolicy::Continue));
+        // The unit's command line carries them.
+        let wr = SystemdCgroup
+            .wrap_in_manager(
+                Path::new("sleep"),
+                &["1".into()],
+                Path::new("/tmp/job"),
+                &[],
+                "blut-job-stage",
+                &class.clone().with_oom_score_adjust(None),
+                None,
+                || Ok(Vec::new()),
+            )
+            .unwrap();
+        let argv: Vec<String> = wr
+            .command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(argv.contains(&"OOMPolicy=continue".to_string()), "{argv:?}");
+        assert!(
+            argv.iter().any(|a| a
+                .strip_prefix("OOMScoreAdjust=")
+                .and_then(|n| n.parse::<u16>().ok())
+                .is_some_and(|n| n >= DEFAULT_OOM_SCORE_ADJUST)),
+            "{argv:?}"
+        );
     }
 
     #[test]

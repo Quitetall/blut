@@ -892,17 +892,19 @@ mode = "report"
     }
 
     #[test]
-    fn admission_defaults_off_and_a_class_overrides_either_way() {
+    fn admission_gates_ram_by_default_and_a_class_overrides_either_way() {
         use crate::config::broker::policy::AdmissionOverride;
         let doc: Doc = toml::from_str("").unwrap();
         assert_eq!(doc.queue.admission(), AdmissionConfig::new());
         for class in [QueueClass::Interactive, QueueClass::Ci, QueueClass::Batch] {
             let gates = doc.queue.admission_for(class);
-            assert!(!gates.cpu && !gates.ram, "{class} gated by default");
+            assert!(!gates.cpu, "{class} gated on cpu by default");
+            assert!(gates.ram, "{class} not gated on ram by default (P14)");
         }
         let text = r#"
 [queue.admission]
 cpu = true
+ram = false
 
 [queue.class.batch.admission]
 cpu = false
@@ -912,7 +914,8 @@ ram = true
 cpu_weight = 200
 "#;
         let doc: Doc = toml::from_str(text).unwrap();
-        assert_eq!(doc.queue.admission(), AdmissionConfig::new().with_cpu(true));
+        let base = AdmissionConfig::new().with_cpu(true).with_ram(false);
+        assert_eq!(doc.queue.admission(), base);
         assert_eq!(
             doc.queue.admission_for(QueueClass::Batch),
             AdmissionConfig::new().with_ram(true),
@@ -920,13 +923,10 @@ cpu_weight = 200
         );
         assert_eq!(
             doc.queue.admission_for(QueueClass::Ci),
-            AdmissionConfig::new().with_cpu(true),
+            base,
             "a class table without an override inherits"
         );
-        assert_eq!(
-            doc.queue.admission_for(QueueClass::Interactive),
-            AdmissionConfig::new().with_cpu(true)
-        );
+        assert_eq!(doc.queue.admission_for(QueueClass::Interactive), base);
         assert_eq!(
             doc.queue
                 .class_settings(QueueClass::Batch)

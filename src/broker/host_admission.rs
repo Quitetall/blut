@@ -148,6 +148,11 @@ pub struct HostLease {
     /// The participation profile in force when the layer admitted the node
     /// (the ledger names it when `[presence]` is configured).
     pub profile: Option<String>,
+    /// The layer admitted the node's memory (docs/PARTICIPATION.md P14):
+    /// its footprint fit beside what the host had committed. False when no
+    /// layer looked at memory (no ledger, a class with `ram = false`, or a
+    /// host whose RAM could not be read).
+    pub ram_admitted: bool,
     guards: Vec<Box<dyn Any + Send + Sync>>,
 }
 
@@ -158,8 +163,15 @@ impl HostLease {
             layer: layer.into(),
             grant: None,
             profile: None,
+            ram_admitted: false,
             guards: Vec::new(),
         }
+    }
+
+    /// Say whether the layer admitted the node's memory.
+    pub fn with_ram_admitted(mut self, admitted: bool) -> Self {
+        self.ram_admitted = admitted;
+        self
     }
 
     /// Set the grant.
@@ -183,7 +195,7 @@ impl HostLease {
     /// One lease holding both leases' guards. The grant is the first lease's,
     /// with the second's GPU devices and pools added and the larger CPU and
     /// RAM grant; either grant alone passes through. The profile is the first
-    /// one named.
+    /// one named. Memory is admitted when either layer admitted it.
     pub fn merge(mut self, other: HostLease) -> Self {
         self.layer = if self.layer.is_empty() {
             other.layer
@@ -209,6 +221,7 @@ impl HostLease {
             }
         };
         self.profile = self.profile.take().or(other.profile);
+        self.ram_admitted |= other.ram_admitted;
         self.guards.extend(other.guards);
         self
     }
@@ -220,6 +233,7 @@ impl fmt::Debug for HostLease {
             .field("layer", &self.layer)
             .field("grant", &self.grant)
             .field("profile", &self.profile)
+            .field("ram_admitted", &self.ram_admitted)
             .field("guards", &self.guards.len())
             .finish()
     }

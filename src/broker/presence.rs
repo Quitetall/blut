@@ -806,8 +806,8 @@ fn fmt_amount(v: f64) -> String {
 }
 
 /// A `presence.gpu` hold when `used` plus `need` exceeds the GPU cap of
-/// `caps`, unless GPU is already in `held`. CPU and RAM are no admission
-/// resources of the envelope: they are participation caps on BLUT's slice
+/// `caps`, unless GPU is already in `held`. CPU is no admission resource of
+/// the envelope (RAM is, [`ram_cap_hold`]): it is a participation cap on BLUT's slice
 /// (PT-CAP, `broker::presence_caps`), which the kernel enforces.
 fn cap_holds(
     out: &mut Vec<HoldReason>,
@@ -840,13 +840,50 @@ fn cap_holds(
     );
 }
 
+/// A `presence.ram` hold when the leases of the capped classes plus `need`
+/// would not fit the profile's RAM cap `cap` (P14, the 2026-12-24 decision:
+/// while present, BLUT's jobs fit the profile's `ram`). A lease counts the
+/// larger of its footprint and what its units use now. The cap is the
+/// slice's `MemoryMax=` (PT-CAP), so a node started over it would be killed
+/// for memory there; it waits instead, until a lease ends or the owner
+/// leaves.
+fn ram_cap_hold(
+    out: &mut Vec<HoldReason>,
+    cap: u64,
+    leases: &[&LeaseView],
+    need: u64,
+    scope: &str,
+) {
+    let in_use = leases.iter().fold(0u64, |acc, l| {
+        acc.saturating_add(l.needs.ram_bytes.max(l.ram_actual.unwrap_or(0)))
+    });
+    if need == 0 || in_use.saturating_add(need) <= cap {
+        return;
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let round = |v: f64| (v * 100.0).round() / 100.0;
+    out.push(
+        HoldReason::new("presence.ram", HoldKind::Presence)
+            .with_resource("ram")
+            .with_current(round(gib(in_use)))
+            .with_limit("<=", round(gib(cap)))
+            .with_unit("G")
+            .with_numbers(HoldNumbers::Cap)
+            .with_reason(format!(
+                "needs {}G; {scope}, and its jobs fit that profile's ram",
+                fmt_amount(round(gib(need)))
+            )),
+    );
+}
+
 /// The presence holds of `t` at `now_ms`, given the live `leases`: for a
 /// ticket of a class the profile in force caps, `presence.gpu` where the
 /// leases of those classes plus the ticket exceed the profile's GPU cap (or
-/// the class's own sub-cap), or for GPU work while present and `gpu_hold`
-/// reads high. CPU and RAM are never held here (PT-CAP). Nested tickets and interactive work are never
-/// held. A presence hold is external: the ticket keeps its place and
-/// reserves nothing.
+/// the class's own sub-cap), `presence.ram` where their RAM would not fit
+/// the profile's `ram` (P14), or for GPU work while present and `gpu_hold`
+/// reads high. CPU is never held here (PT-CAP). Nested tickets and
+/// interactive work are never held. A presence hold is external: the ticket
+/// keeps its place and reserves nothing.
 pub(crate) fn envelope_holds(
     dir: &Path,
     cfg: &BrokerConfig,
@@ -878,6 +915,13 @@ pub(crate) fn envelope_holds(
         classes.join(", ")
     );
     cap_holds(&mut out, &mut held, &profile.caps, &group, &t.needs, &scope);
+    if let Some(cap) = profile.slice_caps.ram_bytes {
+        let capped: Vec<&LeaseView> = leases
+            .iter()
+            .filter(|l| !l.outside && l.class.is_some_and(|c| profile.caps_class(c)))
+            .collect();
+        ram_cap_hold(&mut out, cap, &capped, t.needs.ram_bytes, &scope);
+    }
     if let Some(sub) = profile.class_caps.get(&t.class) {
         let mine: Vec<&ResourceNeeds> = leases
             .iter()
@@ -1591,18 +1635,29 @@ mod tests {
         );
         assert_eq!(rules(&held), ["presence.gpu"]);
         assert!(held[0].reason.as_deref().unwrap().contains("batch alone"));
-        // CPU and RAM are participation caps on the slice, never holds
-        // (PT-CAP): far above the profile's 40% and 8G, nothing waits.
+        // CPU is a participation cap on the slice, never a hold (PT-CAP):
+        // far above the profile's 40%, nothing waits.
         assert!(
             envelope_holds(
                 dir.path(),
                 &cfg,
-                &ticket(QueueClass::Ci, "cpu=64,ram=64G"),
+                &ticket(QueueClass::Ci, "cpu=64"),
                 &leases,
                 NOW
             )
             .is_empty()
         );
+        // RAM fits the profile's 8G (P14): a node that would not waits.
+        let held = envelope_holds(
+            dir.path(),
+            &cfg,
+            &ticket(QueueClass::Ci, "ram=64G"),
+            &leases,
+            NOW,
+        );
+        assert_eq!(rules(&held), ["presence.ram"]);
+        assert_eq!(held[0].kind, HoldKind::Presence);
+        assert_eq!(held[0].limit, Some(8.0));
         // Interactive is never capped; a nested ticket is never held.
         assert!(
             envelope_holds(
@@ -1634,6 +1689,69 @@ mod tests {
                 dir.path(),
                 &BrokerConfig::default(),
                 &ticket(QueueClass::Ci, "gpu=64"),
+                &leases,
+                NOW
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn present_jobs_fit_the_profiles_ram_and_away_jobs_do_not() {
+        let _env = Env::without_seams();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = broker(CAPS);
+        const G: u64 = 1 << 30;
+        let leases = [
+            // Billed 4G, using 5G now: counts 5G.
+            lease(QueueClass::Batch, "ram=4G").with_ram_actual(Some(5 * G)),
+            // Not a capped class, and not BLUT's: neither counts.
+            lease(QueueClass::Interactive, "ram=40G"),
+            LeaseView::outside_ram(40 * G),
+        ];
+        let ram = |held: &[HoldReason]| -> Vec<String> {
+            rules(held)
+                .into_iter()
+                .filter(|r| r == "presence.ram")
+                .collect()
+        };
+        // Present (unknown uses it): 5 + 3 fits 8, 5 + 4 does not.
+        let fits = envelope_holds(
+            dir.path(),
+            &cfg,
+            &ticket(QueueClass::Ci, "ram=3G"),
+            &leases,
+            NOW,
+        );
+        assert!(ram(&fits).is_empty(), "{fits:?}");
+        let held = envelope_holds(
+            dir.path(),
+            &cfg,
+            &ticket(QueueClass::Ci, "ram=4G"),
+            &leases,
+            NOW,
+        );
+        assert_eq!(ram(&held), ["presence.ram"]);
+        assert_eq!((held[0].current, held[0].limit), (Some(5.0), Some(8.0)));
+        assert!(held[0].reason.as_deref().unwrap().contains("needs 4G"));
+        // Interactive work is never held for it.
+        assert!(
+            envelope_holds(
+                dir.path(),
+                &cfg,
+                &ticket(QueueClass::Interactive, "ram=64G"),
+                &leases,
+                NOW
+            )
+            .is_empty()
+        );
+        // Away: the away profile sets no ram, so only the host bounds it.
+        store_record(dir.path(), &record(Away, NOW)).unwrap();
+        assert!(
+            envelope_holds(
+                dir.path(),
+                &cfg,
+                &ticket(QueueClass::Ci, "ram=40G"),
                 &leases,
                 NOW
             )

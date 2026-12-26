@@ -53,7 +53,8 @@ pub fn decide(snap: &ResourceSnapshot, fp: &Footprint, floor_gib: f64) -> AdmitD
         return AdmitDecision::Refuse {
             reason: format!(
                 "RAM footprint {need_gb:.1}G exceeds box capacity \
-                 ({total_gb:.1}G total − {floor:.0}G floor)"
+                 ({total_gb:.1}G total − {floor:.1}G reserve): it can never run \
+                 here; declare a smaller ram= or run it on a larger host"
             ),
         };
     }

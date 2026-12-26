@@ -18,6 +18,11 @@
 //!   leases, tickets and fair-share usage, until a pass admits nothing. A
 //!   ticket whose needs do not fit what the leases leave free is skipped
 //!   without asking, since `decide` holds every such ticket;
+//! - **memory** is admitted as the ledger admits it (docs/PARTICIPATION.md
+//!   P14) from footprints alone: a node is billed its declared `ram=`, or
+//!   `[queue.admission] default_ram` when it declares none, against the
+//!   trace's capacity. A trace holds no reading of what was in use outside
+//!   BLUT, so none is counted;
 //! - **durations** come from the record; a cache hit costs nothing and
 //!   files no ticket. A failed node stops its job (`fail_fast`: waiting
 //!   tickets are withdrawn, running nodes cancelled) or only its
@@ -346,11 +351,22 @@ impl<'a> Sim<'a> {
                 .map(|(i, n)| (n.idx, base + i))
                 .collect();
             for tn in &tj.nodes {
+                // Billed as the ledger bills it (P14): a node with no RAM
+                // need gets `[queue.admission] default_ram`, at most the
+                // host's RAM. A trace has no measured peaks, so its declared
+                // need is the footprint.
+                let mut needs = tn.needs.clone();
+                needs.ram_bytes = super::mem_admit::billed_ram(
+                    needs.ram_bytes,
+                    None,
+                    policy.default_ram(),
+                    trace.header.capacity.ram_bytes,
+                );
                 nodes.push(Node {
                     job: j,
                     idx: tn.idx,
                     workload: tn.workload.clone(),
-                    needs: tn.needs.clone(),
+                    needs,
                     preds: tn
                         .preds
                         .iter()
@@ -984,9 +1000,9 @@ impl<'a> Sim<'a> {
         let needs = self.policy.gated(Some(class), needs);
         let needs = needs.as_ref();
         let used = |get: &dyn Fn(&ResourceNeeds) -> u64| {
-            self.leases.iter().fold(0u64, |acc, l| {
-                acc.saturating_add(get(&self.policy.gated(l.class, &l.needs)))
-            })
+            self.leases
+                .iter()
+                .fold(0u64, |acc, l| acc.saturating_add(get(&self.policy.held(l))))
         };
         let fits = |need: u64, cap: u64, get: &dyn Fn(&ResourceNeeds) -> u64| {
             need == 0 || used(get).saturating_add(need) <= cap
@@ -1342,8 +1358,11 @@ mod tests {
     fn opts(queue: QueueConfig, estimates: Estimates) -> SimOptions {
         SimOptions {
             // These tests are about capacity holds: cpu and ram gated, as
-            // before 2026-12-19 (off by default since).
-            queue: queue.with_admission(crate::config::broker::policy::AdmissionConfig::gate_all()),
+            // before 2026-12-19 (cpu off by default since), on declared
+            // needs only (no default footprint, P14).
+            queue: queue.with_admission(
+                crate::config::broker::policy::AdmissionConfig::gate_all().with_default_ram(0),
+            ),
             estimates,
             poll_ms: 0,
         }
@@ -1443,6 +1462,54 @@ mod tests {
         assert_eq!(at(&out, "wide2", 0).admit_ms, Some(100));
         // Four cores from 150: the third starts beside the second.
         assert_eq!(at(&out, "wide3", 0).admit_ms, Some(150));
+    }
+
+    /// P14: a node that declares no ram= is billed `default_ram`, as the
+    /// ledger bills it, and waits until that fits; one that declares more is
+    /// billed what it declares; one beyond the RAM capacity is refused. CPU
+    /// is not gated by default, so only memory orders these.
+    #[test]
+    fn memory_is_admitted_from_footprints_with_a_default_for_the_undeclared() {
+        const G: u64 = 1 << 30;
+        let h = TraceHeader::new("sim-host", cpu(64).with_ram_bytes(5 * G), 0, 1_000_000);
+        let node = |ram: u64| TraceNode::new(0, "work", cpu(1).with_ram_bytes(ram), 100);
+        let jobs = vec![
+            TraceJob::new("a", 0, QueueClass::Batch).with_node(node(0)),
+            TraceJob::new("b", 0, QueueClass::Batch).with_node(node(0)),
+            TraceJob::new("c", 0, QueueClass::Batch).with_node(node(0)),
+            // After c, so the order among them is arrival, not name.
+            TraceJob::new("big", 1, QueueClass::Batch).with_node(node(4 * G)),
+            TraceJob::new("never", 1, QueueClass::Batch).with_node(node(6 * G)),
+        ];
+        // The default policy: ram gated, cpu not, 2G for an undeclared node.
+        let defaults = SimOptions {
+            queue: QueueConfig::new(),
+            estimates: Estimates::Causal,
+            poll_ms: 0,
+        };
+        let out = simulate(&Trace::new(h.clone(), jobs.clone()), &defaults).unwrap();
+        // Two 2G nodes fit 5G; the third waits for one to end; the 4G node
+        // waits for room after it, and 6G never fits.
+        assert_eq!(at(&out, "a", 0).admit_ms, Some(0));
+        assert_eq!(at(&out, "b", 0).admit_ms, Some(0));
+        assert_eq!(at(&out, "c", 0).admit_ms, Some(100));
+        assert!(at(&out, "big", 0).admit_ms.unwrap() >= 100);
+        assert_eq!(at(&out, "never", 0).outcome, "refused");
+        // ram = false: memory is not admitted, and all but nothing waits.
+        let off = SimOptions {
+            queue: QueueConfig::new().with_admission(
+                crate::config::broker::policy::AdmissionConfig::new().with_ram(false),
+            ),
+            estimates: Estimates::Causal,
+            poll_ms: 0,
+        };
+        let out = simulate(&Trace::new(h, jobs), &off).unwrap();
+        for job in ["a", "b", "c"] {
+            assert_eq!(at(&out, job, 0).admit_ms, Some(0), "{job}");
+        }
+        for job in ["big", "never"] {
+            assert_eq!(at(&out, job, 0).admit_ms, Some(1), "{job}");
+        }
     }
 
     #[test]

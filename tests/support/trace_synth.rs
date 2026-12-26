@@ -80,7 +80,8 @@ fn host() -> ResourceNeeds {
 
 /// The header of a synthetic trace: `policy` as its `[queue]` table, with cpu
 /// and ram admission on. The fixtures were made to exercise capacity holds,
-/// which are off by default since 2026-12-19.
+/// which are off by default since 2026-12-19, on declared needs: a node is
+/// billed only the ram= it declares (`default_ram = 0`; P14 bills 2 GiB).
 fn header(policy: serde_json::Value) -> TraceHeader {
     let mut table = match policy {
         serde_json::Value::Object(map) => map,
@@ -88,7 +89,7 @@ fn header(policy: serde_json::Value) -> TraceHeader {
     };
     table.insert(
         "admission".into(),
-        serde_json::json!({ "cpu": true, "ram": true }),
+        serde_json::json!({ "cpu": true, "ram": true, "default_ram": 0 }),
     );
     TraceHeader::new("synth-host", host(), T0, T0 + 24 * 60 * MIN)
         .with_policy(serde_json::Value::Object(table))
@@ -482,9 +483,12 @@ pub fn recorded_fifo(jobs: usize, slots: u32, seed: u64) -> Trace {
         }
         out.push(job);
     }
-    // A host that gated cpu, as the model's `slots` servers assume.
+    // A host that gated cpu, as the model's `slots` servers assume, and
+    // billed a node only the ram= it declares.
     let header = TraceHeader::new("recorded-host", cpu(u64::from(slots)), T0, T0 + 86_400_000)
-        .with_policy(serde_json::json!({ "admission": { "cpu": true, "ram": true } }));
+        .with_policy(
+            serde_json::json!({ "admission": { "cpu": true, "ram": true, "default_ram": 0 } }),
+        );
     let mut trace = Trace::new(header, out);
     fifo_model(&mut trace, slots as usize);
     trace

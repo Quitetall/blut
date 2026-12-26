@@ -52,6 +52,7 @@ pub mod gpu;
 pub mod history;
 pub mod host_admission;
 pub mod ledger;
+pub(crate) mod mem_admit;
 pub(crate) mod nested;
 pub mod node_identity;
 pub(crate) mod objective;

@@ -218,19 +218,13 @@ command's own code); 2 usage or spec error; 75 a node was not admitted within
 `plan run`: 75 when a node is not admitted within `--wait`; otherwise as
 before.
 
-On the host queue, the box's free RAM holds a local launch only when its
-class gates `ram` (`[queue.admission]`, off by default:
-[HOST_SCHEDULING.md](HOST_SCHEDULING.md#owner-decision-of-2026-12-19-admission-does-not-limit-by-default)).
-Such a launch is held, before any node, while the box's free RAM is below the
-6 GiB floor plus the plan's footprint (at least 1 GiB): the hold is
-`free_ram`, probed every 5 seconds, for at most `--wait` (exit 75 when it
-ends; each node's own wait starts afterwards), and the launch is then
-admitted against the reading that ended the hold. A class that does not gate
-`ram` is neither held nor refused for what other jobs use at that instant:
-its executor budget is the tenant's share of the box (`MemTotal` less the
-floor). Either way a footprint larger than the box less the floor is refused
-at once. Without `broker.toml` a launch is refused at once when the free RAM
-is short (the slice-1 contract).
+No launch is held or refused for the box's free RAM (docs/PARTICIPATION.md
+P14, 2026-12-26): its executor budget is the tenant's share of the box
+(`MemTotal` less `[queue.admission] reserve`), and only a footprint larger
+than that is refused, at once. On the host queue each node waits for memory
+instead: it is held on `capacity.ram` while its footprint does not fit beside
+what is committed, for at most `--wait` (exit 75 when it ends). Without
+`broker.toml` nothing waits for memory.
 
 Library callers read the code from the error: `blut::cli::run_from` never
 exits the process, and `blut::cli::exit_code_of(&err)` gives the code.
@@ -380,12 +374,15 @@ process polls.
   set) and a `release` record, each with `at_ms`. It moves to
   `events.jsonl.1` at 8 MiB.
 
-Capacity: `cpu` is `available_parallelism` cores, `ram` is MemTotal, `gpu`
-the probed devices; `[queue].capacity` overrides each. Only the gated
-resources count: GPU devices and pools always, `cpu` and `ram` only where
-`[queue.admission]` (or `[queue.class.<class>.admission]`) turns them on,
-which is off by default (HOST_SCHEDULING.md, owner decision 2026-12-19). An
-ungated need is recorded but never held or refused. IO is not an admitted
+Capacity: `cpu` is `available_parallelism` cores, `ram` is MemTotal less
+`[queue.admission] reserve` (2 GiB), `gpu` the probed devices;
+`[queue].capacity` overrides each. Only the gated resources count: GPU
+devices and pools always, `ram` unless `[queue.admission]` (or
+`[queue.class.<class>.admission]`) turns it off, and `cpu` only where it
+turns that on (HOST_SCHEDULING.md, owner decisions of 2026-12-19 and
+2026-12-26). With the capacity probed, memory in use outside BLUT's leases
+counts against `ram` too (docs/PARTICIPATION.md P14). An ungated need is
+recorded but never held or refused. IO is not an admitted
 resource: a node's `io` weight is passed as systemd `IOWeight=`
 (P138-slices), which has no effect unless the block device uses the BFQ
 scheduler or the cgroup iocost controller is configured (`io.cost.qos`). On
@@ -454,8 +451,8 @@ With the ledger active a launch does not take the job-wide `scheduler.lock`:
 each GPU node's ledger lease takes its devices and shares the box-wide lock
 instead. The tenant RAM reservation (`broker/tenant_quota.rs`) is still
 taken once per launch and stays authoritative. With `[queue.admission] ram`
-on, the ledger admits each node's declared RAM need against the host's
-capacity, a separate account, so nothing is counted twice. Without a `broker.toml` a launch runs exactly as
+on (the default), the ledger admits each node's footprint against the
+host's capacity, a separate account, so nothing is counted twice. Without a `broker.toml` a launch runs exactly as
 before.
 
 ### Rules

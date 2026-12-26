@@ -27,6 +27,31 @@ release has had.
   `DeliverError` gains `Unjudged` (the engine gave no verdict on the names)
   and an off-box delivery needs the engine's CLI
   (`Custody::judging_names_with`).
+- **Memory is admitted by default (docs/PARTICIPATION.md P14, owner decision
+  2026-12-26).** `[queue.admission] ram` now defaults to `true`, for every
+  class: on the host queue a node is billed a footprint (its declared `ram=`
+  raised to its step's measured peak, else that peak, else the new
+  `[queue.admission] default_ram`, 2 GiB) and waits on `capacity.ram` until
+  BLUT's committed memory (each running node at the larger of its footprint
+  and its units' use now, plus `MemTotal - MemAvailable` outside them) and
+  its footprint fit the probed RAM less the new `[queue.admission] reserve`
+  (2 GiB), or `[queue.capacity] ram` as it is. A measured or default
+  footprint is billed at most that, and only a declared `ram=` above it is
+  refused. While present, a profile's `ram` is also an admission cap for
+  its classes (`presence.ram`). `ram = false` (globally or per class) turns
+  it off. CPU stays ungated. `blut queue simulate` bills the default
+  footprint too, except for a trace recorded before `[queue.admission]`
+  existed. `AdmissionConfig` gains `reserve` and `default_ram`.
+- **The launch-wide RAM gates no longer take a floor or read free RAM.**
+  `TenantAdmission::executor_budget_gib()` and `TenantAdmission::reserve(fp)`
+  lose their `floor_gib` argument: the executor's budget is the tenant's
+  share of `MemTotal` less `[queue.admission] reserve`, and a reservation is
+  refused only when the footprint could never fit that.
+  `live_headroom_hold` and `wait_for_live_headroom` are removed, and no
+  launch is held on `free_ram` any more (a `[[rules]]` rule of that name
+  still holds as configured). Of this cycle's additions, `LiveRam` and
+  `wait_for_live_headroom_reading` are gone again, and
+  `TenantAdmission::prepare_from(tenant, snapshot)` takes no `LiveRam`.
 - **`StageError::Preempted { detail }` and `run_ledger::Outcome::Preempted`
   are new variants** (GPU release modes, P12). Neither enum is
   `#[non_exhaustive]`, so an exhaustive `match` on them needs an arm. A stage
@@ -533,22 +558,34 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
-- **A launch on the host queue is no longer held or refused for the box's
-  free RAM unless its class gates `ram`.** With no `[queue.admission]` (the
-  default since the owner's decision of 2026-12-19), `blut run`, `plan run`,
-  `recipe run`, `plan resume` and `hpo run` read the box as a whole: the
-  executor's memory budget is the tenant's share of `MemTotal` less the 6 GiB
-  floor, and only a footprint larger than that is refused. Before, a launch
+- **A launch is no longer refused or held for the box's free RAM.** `blut
+  run`, `plan run`, `recipe run`, `plan resume`, `hpo run` and a partition
+  backfill read the box as a whole: the executor's memory budget is the
+  tenant's share of `MemTotal` less `[queue.admission] reserve`, and only a
+  footprint larger than that is refused, with a message that says it can
+  never run there. A p2p worker does the same for a peer's stage whose
+  memory its host ledger admitted (`HostLease::ram_admitted`, new); one no
+  ledger looked at cannot wait there, and is still checked against the
+  memory free now and refused (`no_memory`) for its submitter to place
+  elsewhere (`TenantAdmission::reserve_now`, new). Before, a launch
   that arrived while other jobs held the box failed with exit 1 ("effective
   RAM ceiling 0.000 GiB ... live 0.000 GiB": jobs p11 to p13 of the recorded
-  trace13 bake-off of 2026-12-20, at 1.5 GiB free) and, after #309, waited
-  for free RAM it had not been told to wait for. A class that gates ram is
-  still held on `free_ram` within `--wait`, and is now admitted against the
-  reading that ended the hold: a second probe used to refuse, with exit 1,
-  what the hold had just let through. Without `broker.toml` nothing changes.
-  New: `broker::tenant_quota::LiveRam`, `TenantAdmission::prepare_from` and
-  `TenantAdmission::live_ram`, and `wait_for_live_headroom_reading`, which
-  returns the reading that ended the hold.
+  trace13 bake-off of 2026-12-20, at 1.5 GiB free; `tests/command_cache.rs`
+  and `tests/command_nodes.rs` on 2026-12-25, at 7.9 GiB free) and, after
+  #309, waited for free RAM it had not been told to wait for. On the host
+  queue each node now waits for memory instead (P14, under Breaking).
+- **An overrun kills the BLUT job, not the desktop.** Every systemd unit
+  BLUT starts asks for `OOMScoreAdjust=500` (or the user manager's own, if
+  higher) and `OOMPolicy=kill` unless its class sets either, so under host
+  memory pressure the kernel's OOM killer picks a BLUT unit first and takes
+  the whole unit. When a node's lease is released, the peak its command
+  stage measured (`usage.json`) is recorded for its step in
+  `footprints.json`, so the next run is admitted with room for it: a
+  successful run's peak, when it stayed below 90% of its declared cap, as
+  the step's footprint; an OOM kill as a bound the next run is billed a
+  quarter above; a run that failed, or rode its cap, only as a bound above
+  what it was billed, so a crash or an early exit never lowers a step below
+  the default or an earlier bound.
 - **A launch that supersedes others finishes cancelling them before it
   ends.** The cancel ran as a task on the launch's own runtime, so a launch
   whose job ended first (a quick job, or one that failed) took it down: the

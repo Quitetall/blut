@@ -109,6 +109,8 @@ impl Sandbox {
         sandbox.set("LAMU_TRAIN_JOBS_DIR", root.join("jobs"));
         sandbox.set("BLUT_BOOT_ID", "boot-1".into());
         sandbox.set("BLUT_SYSTEMCTL", root.join("no-systemctl"));
+        // P14 records measured footprints on release: the sandbox's own.
+        sandbox.set("BLUT_FOOTPRINT_PATH", root.join("footprints.json"));
         sandbox
     }
 
@@ -351,4 +353,207 @@ fn a_lease_names_the_profile_it_was_admitted_under() {
         panic!("admitted");
     };
     assert_eq!(lease.profile, None, "no [presence], no profile");
+}
+
+// ── Memory admission (P14) ──────────────────────────────────────────────
+
+#[cfg(unix)]
+const GIB: u64 = 1 << 30;
+
+#[cfg(unix)]
+fn ram_holds(verdict: &HostVerdict) -> Vec<HoldReason> {
+    match verdict {
+        HostVerdict::Hold(holds) => holds
+            .iter()
+            .filter(|h| h.rule == "capacity.ram")
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A node with no `ram=` is billed `default_ram` and waits, never refused,
+/// until it fits; only a footprint above the capacity is refused; `ram =
+/// false` turns it off.
+#[cfg(unix)]
+#[test]
+fn memory_admission_bills_the_default_and_waits_rather_than_refuses() {
+    let host = "[queue]\nlegacy_gpu_lock = false\n\n\
+                [queue.capacity]\ncpu = 64\nram = \"5G\"\ngpu = 0\n";
+    let sb = Sandbox::new(host);
+    let ledger = sb.ledger();
+    let HostVerdict::Admit(a) = ledger.try_admit(&query("a", "cpu=1", QueueClass::Batch), &[])
+    else {
+        panic!("2G of 5G fits");
+    };
+    assert!(a.ram_admitted, "the ledger admitted its memory");
+    let HostVerdict::Admit(_b) = ledger.try_admit(&query("b", "cpu=1", QueueClass::Ci), &[]) else {
+        panic!("4G of 5G fits");
+    };
+    let c = query("c", "cpu=1", QueueClass::Batch);
+    let held = ledger.try_admit(&c, &[]);
+    let ram = ram_holds(&held);
+    assert_eq!(ram.len(), 1, "{held:?}");
+    assert_eq!((ram[0].current, ram[0].limit), (Some(4.0), Some(5.0)));
+    // Declared needs are billed as declared: 6G can never fit, and says so.
+    match ledger.try_admit(&query("huge", "ram=6G", QueueClass::Batch), &[]) {
+        HostVerdict::Refuse(why) => assert!(why.contains("RAM capacity"), "{why}"),
+        other => panic!("refused, not {other:?}"),
+    }
+    // The ticket's entry keeps what was declared and what was billed.
+    let tickets = read_entries(&sb.dir.path().join("admission").join(TICKETS));
+    let (_, entry) = tickets.iter().find(|(_, e)| e.job_id == "c").unwrap();
+    assert_eq!(entry.needs.ram_bytes, 0);
+    assert_eq!(entry.ram_billed, Some(2 * GIB));
+    drop(a);
+    assert!(matches!(ledger.try_admit(&c, &[]), HostVerdict::Admit(_)));
+    drop(ledger);
+    drop(sb);
+
+    // ram = false: nothing waits for memory.
+    let off = Sandbox::new(&format!("{host}\n[queue.admission]\nram = false\n"));
+    let ledger = off.ledger();
+    let leases: Vec<_> = (0..4)
+        .map(|i| {
+            match ledger.try_admit(&query(&format!("n{i}"), "cpu=1", QueueClass::Batch), &[]) {
+                HostVerdict::Admit(lease) => lease,
+                other => panic!("n{i}: {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(leases.len(), 4);
+    assert!(
+        leases.iter().all(|l| !l.ram_admitted),
+        "a class with ram = false has its memory admitted by no one"
+    );
+}
+
+/// With the RAM capacity probed, what is in use outside BLUT's leases
+/// (`MemTotal - MemAvailable`) counts against it, from the reading that
+/// admits; with `[queue.capacity] ram` set, nothing outside is read.
+#[cfg(unix)]
+#[test]
+fn memory_in_use_outside_blut_holds_a_node_until_it_is_free() {
+    let probed = "[queue]\nlegacy_gpu_lock = false\n\n[queue.capacity]\ncpu = 64\ngpu = 0\n";
+    let sb = Sandbox::new(probed);
+    let admission = sb.dir.path().join("admission");
+    let ledger = sb.ledger();
+    let q = query("a", "cpu=1", QueueClass::Ci);
+    {
+        // 10G, 7G in use: capacity 8G (the 2G reserve), 7 + 2 > 8.
+        let _reading = crate::broker::mem_admit::set_meminfo_for_test(
+            &admission,
+            crate::broker::mem_admit::MemInfo {
+                total: 10 * GIB,
+                available: 3 * GIB,
+            },
+        );
+        let held = ledger.try_admit(&q, &[]);
+        let ram = ram_holds(&held);
+        assert_eq!(ram.len(), 1, "{held:?}");
+        assert_eq!(ram[0].limit, Some(8.0));
+        assert!(
+            ram[0]
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("7G of it is in use outside BLUT"),
+            "{:?}",
+            ram[0].reason
+        );
+    }
+    {
+        // 5G in use: 5 + 2 fits 8.
+        let _reading = crate::broker::mem_admit::set_meminfo_for_test(
+            &admission,
+            crate::broker::mem_admit::MemInfo {
+                total: 10 * GIB,
+                available: 5 * GIB,
+            },
+        );
+        assert!(matches!(ledger.try_admit(&q, &[]), HostVerdict::Admit(_)));
+    }
+    drop(ledger);
+    drop(sb);
+
+    // The owner's number: the same reading is not consulted.
+    let fixed = Sandbox::new(&format!("{probed}ram = \"8G\"\n"));
+    let _reading = crate::broker::mem_admit::set_meminfo_for_test(
+        &fixed.dir.path().join("admission"),
+        crate::broker::mem_admit::MemInfo {
+            total: 10 * GIB,
+            available: GIB,
+        },
+    );
+    assert!(matches!(
+        fixed
+            .ledger()
+            .try_admit(&query("b", "cpu=1", QueueClass::Ci), &[]),
+        HostVerdict::Admit(_)
+    ));
+}
+
+/// A node's measured peak is recorded for its step when its lease is
+/// released, and the step's next node is billed it; an OOM kill raises the
+/// next footprint above where it died.
+#[cfg(unix)]
+#[test]
+fn a_released_lease_teaches_its_step_its_footprint() {
+    let host = "[queue]\nlegacy_gpu_lock = false\n\n\
+                [queue.capacity]\ncpu = 64\nram = \"16G\"\ngpu = 0\n";
+    let sb = Sandbox::new(host);
+    let ledger = sb.ledger();
+    let step =
+        |job: &str| query(job, "cpu=1", QueueClass::Batch).with_label(Some("build".to_string()));
+    let usage = |job: &str, peak: u64, ooms: u64, exit: i32| {
+        let dir = crate::paths::job_dir(job)
+            .unwrap()
+            .join("logs/0-stage/attempt-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("usage.json"),
+            serde_json::json!({
+                "peak_ram_bytes": peak, "oom_kills": ooms, "exit_code": exit, "wall_ms": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let billed = |job: &str| {
+        read_entries(&sb.dir.path().join("admission").join(LEASES))
+            .into_iter()
+            .find(|(_, e)| e.job_id == job)
+            .and_then(|(_, e)| e.ram_billed)
+    };
+    let HostVerdict::Admit(first) = ledger.try_admit(&step("j1"), &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(billed("j1"), Some(2 * GIB), "nothing known: the default");
+    usage("j1", 5 * GIB, 0, 0);
+    drop(first);
+    let HostVerdict::Admit(second) = ledger.try_admit(&step("j2"), &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(billed("j2"), Some(5 * GIB), "the measured peak");
+    usage("j2", 6 * GIB, 1, 137);
+    drop(second);
+    let HostVerdict::Admit(third) = ledger.try_admit(&step("j3"), &[]) else {
+        panic!("admitted");
+    };
+    let after_oom = billed("j3").unwrap();
+    assert!(after_oom > 6 * GIB, "above where it died: {after_oom}");
+    // j3 failed early, at 1G: that proves nothing, and lowers nothing.
+    usage("j3", GIB, 0, 1);
+    drop(third);
+    let HostVerdict::Admit(fourth) = ledger.try_admit(&step("j4"), &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(billed("j4"), Some(after_oom), "a failed run lowers nothing");
+    drop(fourth);
+    // Another step learns nothing from this one.
+    let other = query("o", "cpu=1", QueueClass::Batch).with_label(Some("lint".to_string()));
+    let HostVerdict::Admit(_o) = ledger.try_admit(&other, &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(billed("o"), Some(2 * GIB));
 }

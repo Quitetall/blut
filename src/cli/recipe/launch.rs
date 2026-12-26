@@ -651,7 +651,7 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
     let run_facts = launch.run_facts.clone().unwrap_or_default();
     ctx = ctx.with_run_env(run_facts.env(&job_id, &job_dir, run_facts.resume_attempt.unwrap_or(1)));
     if let Some(budget) = tenant_admission
-        .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
+        .executor_budget_gib()
         .map_err(|error| anyhow!("tenant admission: {error}"))?
     {
         ctx = ctx.with_memory_budget(budget);
@@ -785,9 +785,7 @@ pub(in crate::cli) async fn launch_compiled_plan(
     experiment: Option<String>,
     launch: super::launch_options::LaunchOptions,
 ) -> Result<String> {
-    let tenant_admission = std::sync::Arc::new(
-        launch_tenant_admission(name, &plan, launch_target, &launch, tenant.clone()).await?,
-    );
+    let tenant_admission = std::sync::Arc::new(launch_tenant_admission(tenant.clone())?);
     let prepared = prepare_compiled_plan_launch(
         reg,
         name,
@@ -809,77 +807,19 @@ pub(in crate::cli) async fn launch_compiled_plan(
     Box::pin(prepared.execute()).await
 }
 
-/// The launch-wide tenant admission of a local launch, against one reading
-/// of the box.
+/// The launch-wide tenant admission of a launch, against one reading of the
+/// box.
 ///
-/// On the host queue, a class that does not gate `ram` (the default,
-/// [`LaunchOptions::live_ram`](super::launch_options::LaunchOptions::live_ram))
-/// is never held or refused because other jobs use RAM right now: the
-/// launch-wide gates read the box as a whole. The recorded trace13 bakeoff
-/// (2026-12-20) had p11 to p13 exit 1 with "effective RAM ceiling 0.000 GiB
-/// (tenant 56.554 GiB, live 0.000 GiB)": they arrived while the jobs started
-/// before them held the box (MemAvailable 1.5G, less the 6G floor).
-///
-/// A class that gates `ram` is held, within the launch's `--wait`, while the
-/// box's free RAM is below the floor plus the plan's footprint (at least the
-/// executor's 1 GiB quantum), and fails as not admitted (exit 75) when the
-/// wait ends; the gates then admit against the reading that ended the hold,
-/// not a second probe that could refuse what the hold just let through.
-///
-/// Without the host queue the launch keeps the old contract (no `--wait`; a
-/// refusal is final), and a launch that does not run here is not this box's
-/// to hold.
-pub(in crate::cli) async fn launch_tenant_admission(
-    name: &str,
-    plan: &crate::framework::plan::CompiledPlan,
-    launch_target: crate::config::launcher::LaunchTarget,
-    launch: &super::launch_options::LaunchOptions,
+/// It never reads what the box has free (docs/PARTICIPATION.md P14,
+/// 2026-12-26): the executor's budget is the tenant's share of the box less
+/// `[queue.admission] reserve`, and only a footprint that could never fit
+/// that is refused. Waiting for memory other jobs use is the host queue's,
+/// node by node. The recorded trace13 bakeoff (2026-12-20) had p11 to p13
+/// exit 1 with "effective RAM ceiling 0.000 GiB (tenant 56.554 GiB, live
+/// 0.000 GiB)": they arrived while the jobs started before them held the box.
+pub(in crate::cli) fn launch_tenant_admission(
     tenant: crate::tenant::Tenant,
 ) -> Result<crate::broker::tenant_quota::TenantAdmission> {
-    use crate::broker::tenant_quota::{LiveRam, TenantAdmission, launch_snapshot};
-    let live = launch.live_ram();
-    let snapshot = if launch.gpu_via_ledger
-        && live == LiveRam::Gate
-        && launch_target == crate::config::launcher::LaunchTarget::Local
-    {
-        wait_for_launch_ram(name, plan, launch).await?
-    } else {
-        launch_snapshot()
-    };
-    TenantAdmission::prepare_from(tenant, live, snapshot)
+    crate::broker::tenant_quota::TenantAdmission::prepare(tenant)
         .map_err(|error| anyhow!("tenant admission: {error}"))
-}
-
-/// Hold until the box's free RAM covers the floor plus the plan's footprint,
-/// within the launch's `--wait`, and return the reading that ended the hold.
-async fn wait_for_launch_ram(
-    name: &str,
-    plan: &crate::framework::plan::CompiledPlan,
-    launch: &super::launch_options::LaunchOptions,
-) -> Result<crate::broker::ResourceSnapshot> {
-    let declared = plan.max_declared_envelope();
-    let warm = warm_context(plan.exec_view().recipe_args);
-    let need_gib = footprint_or_floor(
-        plan_footprint_declared(declared.as_ref(), name, None, warm),
-        name,
-    )?
-    .ram_bytes as f64
-        / crate::broker::GIB as f64;
-    crate::broker::tenant_quota::wait_for_live_headroom_reading(
-        need_gib,
-        crate::broker::admission::DEFAULT_FLOOR_GIB,
-        launch.admission_wait(),
-        std::time::Duration::from_secs(5),
-        crate::broker::tenant_quota::launch_snapshot,
-    )
-    .await
-    .map_err(|held| {
-        let (waited, hold) = *held;
-        anyhow::Error::new(crate::framework::PlanError::NotAdmitted {
-            node_idx: 0,
-            stage: "launch.ram".to_string(),
-            waited,
-            holds: vec![hold],
-        })
-    })
 }

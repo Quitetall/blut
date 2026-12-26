@@ -577,7 +577,7 @@ pub(super) async fn run_partition(
                     .map_err(|error| anyhow!("tenant admission: {error}"))?,
             );
             let budget_gib = tenant_admission
-                .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
+                .executor_budget_gib()
                 .map_err(|error| anyhow!("tenant admission: {error}"))?
                 .unwrap_or(0);
             let mem_sem =
@@ -1210,6 +1210,7 @@ mod cell_override_and_truncate_tests {
 
         let tenant = crate::tenant::Tenant::default();
         let admission = Arc::new(
+            // A 4-GiB envelope: 10G less a 6G reserve.
             crate::broker::tenant_quota::TenantAdmission::from_snapshot_for_test(
                 tenant.clone(),
                 1.0,
@@ -1218,14 +1219,10 @@ mod cell_override_and_truncate_tests {
                     mem_avail_gb: 10.0,
                     ..Default::default()
                 },
-            ),
+            )
+            .with_reserve_gib(6.0),
         );
-        assert_eq!(
-            admission
-                .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
-                .unwrap(),
-            Some(4)
-        );
+        assert_eq!(admission.executor_budget_gib().unwrap(), Some(4));
         let mut registry = crate::framework::Catalog::new();
         registry.register(Box::new(AsyncPartitionCookbook));
         let prepare = |corpus: &str, sync_io: bool| {

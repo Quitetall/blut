@@ -657,14 +657,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             ensure_resume_registry_snapshot(&marker, &args)?;
             let r = recipe::lookup_recipe(reg, &marker.name)?;
             let plan = (r.compile_fn)(args.clone()).map_err(|e| anyhow!("recipe compile: {e}"))?;
-            let tenant_admission = recipe::launch_tenant_admission(
-                &marker.name,
-                &plan,
-                launch_target,
-                &launch,
-                tenant.clone(),
-            )
-            .await?;
+            let tenant_admission = recipe::launch_tenant_admission(tenant.clone())?;
             let snapshot = tenant_admission.snapshot();
             let declared = plan.max_declared_envelope();
             let admitted_workers =
@@ -685,7 +678,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 .with_sync_io(sync_io)
                 .with_launch_target(launch_target);
             if let Some(budget) = tenant_admission
-                .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
+                .executor_budget_gib()
                 .map_err(|e| anyhow!("tenant admission: {e}"))?
             {
                 ctx = ctx.with_memory_budget(budget);
