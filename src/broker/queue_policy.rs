@@ -439,8 +439,15 @@ impl Policy {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Decision {
     /// Start now. `backfilled` is true exactly when unheld tickets were ahead
-    /// of it.
-    Admit { backfilled: bool },
+    /// of it. `ram_unchecked` is true when it runs alone (P14, M1): its
+    /// estimated RAM did not fit beside what is in use outside BLUT and was
+    /// let through, so this is no admission of its memory
+    /// (`HostLease::ram_admitted` is false, and a mesh worker checks the
+    /// stage against free memory itself).
+    Admit {
+        backfilled: bool,
+        ram_unchecked: bool,
+    },
     /// Not yet, for these reasons.
     Hold(Vec<HoldReason>),
     /// Never: the needs exceed the host's capacity.
@@ -666,8 +673,10 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         .fold(0u64, |acc, l| acc.saturating_add(l.needs.ram_bytes));
     // An estimate-billed node runs alone rather than never (P14, M1): its
     // RAM is not held back by what is in use outside BLUT while no BLUT
-    // lease holds RAM. What is in use outside BLUT is never part of what
-    // "can ever fit" (above: the capacity alone).
+    // lease holds RAM, as long as some memory is free beyond the reserve
+    // now (the live reading: with none, starting it would only OOM). What
+    // is in use outside BLUT is never part of what "can ever fit" (above:
+    // the capacity alone).
     let alone = candidate.ram_estimated
         && !held
             .iter()
@@ -686,6 +695,7 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
     );
 
     let mut holds = Vec::new();
+    let mut ram_unchecked = false;
     for dim in &dims {
         let need = dim.get(&me);
         if need == 0 {
@@ -693,7 +703,8 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         }
         let cap = dim.get(capacity);
         let used = sum(dim, leases.iter().copied());
-        if *dim == Dim::Ram && alone {
+        if used.saturating_add(need) > cap && *dim == Dim::Ram && alone && used < cap {
+            ram_unchecked = true;
             continue;
         }
         if used.saturating_add(need) > cap {
@@ -711,7 +722,10 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
     }
     if blocking.is_empty() {
         return if holds.is_empty() {
-            Decision::Admit { backfilled: false }
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked,
+            }
         } else {
             Decision::Hold(holds)
         };
@@ -724,7 +738,10 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
     match policy.backfill {
         BackfillMode::Off => Decision::Hold(vec![behind]),
         BackfillMode::Easy => match super::backfill::check(candidate, ctx, policy, &blocking) {
-            Ok(()) => Decision::Admit { backfilled: true },
+            Ok(()) => Decision::Admit {
+                backfilled: true,
+                ram_unchecked,
+            },
             Err(holds) => Decision::Hold(holds),
         },
         // Conservative backfill: fit after reserving every unheld ticket
@@ -739,7 +756,10 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
                         <= dim.get(capacity)
             });
             if fits {
-                Decision::Admit { backfilled: true }
+                Decision::Admit {
+                    backfilled: true,
+                    ram_unchecked,
+                }
             } else {
                 Decision::Hold(vec![behind])
             }
@@ -1370,6 +1390,51 @@ mod tests {
         }
     }
 
+    /// An alone admission (M1) is not an admission of the node's memory:
+    /// it says so, and the ledger's lease does not claim it, so a mesh
+    /// worker checks the stage against free memory itself. A node that fits
+    /// is admitted as before, and with nothing free beyond the reserve now
+    /// no node runs alone: it would only OOM.
+    #[test]
+    fn an_alone_admission_says_its_memory_was_not_checked() {
+        const G: u64 = 1 << 30;
+        let policy =
+            Policy::from_config(&crate::config::broker::pools::QueueConfig::new()).unwrap();
+        let cap = ResourceNeeds::new()
+            .with_cpu_millis(4000)
+            .with_ram_bytes(60 * G);
+        let ram = |g: u64| ResourceNeeds::new().with_ram_bytes(g * G);
+        let decide_with = |outside: u64, me: &Waiting| {
+            let leases = [LeaseView::outside_ram(outside * G)];
+            let ctx = OrderCtx {
+                capacity: &cap,
+                leases: &leases,
+                waiting: std::slice::from_ref(me),
+                fair: &NO_FAIR,
+                now_ms: 1,
+            };
+            decide(&ctx, me, &policy)
+        };
+        let big = ticket("a", QueueClass::Batch, ram(55), 0).with_ram_estimated(true);
+        assert_eq!(
+            decide_with(8, &big),
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked: true
+            }
+        );
+        let small = ticket("a", QueueClass::Batch, ram(10), 0).with_ram_estimated(true);
+        assert_eq!(
+            decide_with(8, &small),
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked: false
+            }
+        );
+        assert!(matches!(decide_with(60, &big), Decision::Hold(_)));
+        assert!(matches!(decide_with(60, &small), Decision::Hold(_)));
+    }
+
     /// M1 (P14: "runs alone rather than never"): a node billed by an
     /// estimate more than fits beside what is in use outside BLUT is
     /// admitted once no BLUT lease holds RAM, and holds the queue behind it
@@ -1791,7 +1856,10 @@ mod tests {
         let tickets = [head.clone(), small.clone()];
         assert_eq!(
             decide_at(&cap(4, 0), &[lic], &tickets, &small, 3, &POLICY),
-            Decision::Admit { backfilled: true }
+            Decision::Admit {
+                backfilled: true,
+                ram_unchecked: false
+            }
         );
         assert_eq!(
             decide_at(
@@ -1802,7 +1870,10 @@ mod tests {
                 3,
                 &POLICY
             ),
-            Decision::Admit { backfilled: false }
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked: false
+            }
         );
     }
 }

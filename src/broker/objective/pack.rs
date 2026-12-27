@@ -298,7 +298,10 @@ mod tests {
         };
         assert_eq!(
             decide(&off, &host(), &leases, &waiting, &waiting[1]),
-            Decision::Admit { backfilled: false }
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked: false
+            }
         );
         assert_eq!(
             decide(&off, &host(), &leases, &waiting, &waiting[0]),

@@ -56,7 +56,9 @@ as possible when you're not online."
   than the memory cap of the unit it runs in (`MemoryMax=`, which no bill
   raises). Such a node runs alone rather than never: when it does not fit
   beside what is in use outside BLUT, it is admitted as soon as no BLUT
-  lease holds RAM, however much the desktop uses, and until then it keeps
+  lease holds RAM and some memory is free beyond the reserve (the ledger's
+  live reading: with none, it would only OOM), however much the desktop
+  uses, and until then it keeps
   its place (the queue behind it waits for the leases running now to end,
   not forever). Only a declared `ram=` can be refused for size, and what is
   in use outside BLUT never makes a node "never fit".
@@ -72,9 +74,12 @@ as possible when you're not online."
   box's RAM less the OS reserve (`[queue.admission] reserve`, 2 GiB).
   Otherwise it waits on `capacity.ram` in the queue: never refused. A node
   that declares its footprint is never started into swap. One billed by an
-  estimate (measured or default) waits only while a BLUT lease holds RAM:
-  with none, it starts alone, whatever is in use outside BLUT, since that
-  use may never drop; if the desktop then grows, the backstop below kills
+  estimate (measured or default) waits only while a BLUT lease holds RAM
+  or nothing is free beyond the reserve: otherwise it starts alone,
+  whatever else is in use outside BLUT, since that use may never drop.
+  Such a start is not an admission of its memory (`ram_admitted` is false
+  on its lease, so a mesh worker checks a peer's stage against free memory
+  itself, below); if the desktop then grows, the backstop below kills
   the BLUT unit, not the desktop, and that kill raises nothing. A declared
   footprint larger than the box less the reserve is refused at once, saying
   so. With `[queue.capacity] ram` set, that number
@@ -89,13 +94,17 @@ as possible when you're not online."
   is billed as the ledger bills a node with nothing learned: its envelope's
   RAM, else `default_ram`. When the worker's ledger admitted its memory
   (`HostLease::ram_admitted`), only a footprint the box can never hold is
-  refused, as for a local launch. Otherwise (no `broker.toml`, or its class
-  has `ram = false`) nothing there looked at memory, so the worker checks
+  refused, as for a local launch. Otherwise (no `broker.toml`, its class
+  has `ram = false`, or it was let through to run alone) nothing there
+  checked it against free memory, so the worker checks
   the stage against what is free now and refuses it (`no_memory`) for its
   submitter to place elsewhere. Each stage it admitted that way counts
   against what is free only until its memory shows up: the stages run in
-  the worker's process, and what that process has grown by since the first
-  of them started is already out of `MemAvailable`. A `BLUT_MEMINFO` that
+  the worker's process, and while one such stage is live, what that
+  process (not the box) has grown by since it started, at most its own
+  footprint, is already out of `MemAvailable`. With several live, growth
+  cannot be told apart and each counts whole; so does one left after
+  others ended, whose growth the allocator may keep. A `BLUT_MEMINFO` that
   cannot be read is logged and `/proc/meminfo` is read instead, so RAM is
   never left ungated by it.
 - **Present.** The same, and, for a class the profile in force caps, the
