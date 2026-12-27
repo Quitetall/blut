@@ -846,6 +846,11 @@ struct Fold<'a> {
     verdicts: Vec<(usize, &'a VerdictRecorded)>,
     /// The moves of the model's `@champion`, whichever experiment wrote them.
     moves: Vec<(usize, &'a ChampionChanged)>,
+    /// For an export, the checkpoints whose newest move went for the
+    /// verdict it rests on ([`withhold_moves`]).
+    champion_out: BTreeSet<&'a str>,
+    /// For an export, the places of the moves shown from such a checkpoint.
+    from_out: BTreeSet<usize>,
     refusals: Vec<(usize, &'a TrialRefused)>,
     paused: bool,
     /// The trial fold each trial id's records go to now.
@@ -891,6 +896,8 @@ fn fold_experiments<'a>(read: &'a ExpLedgerRead, wanted: &[&'a ExperimentDeclare
             scorecards: Vec::new(),
             verdicts: Vec::new(),
             moves: Vec::new(),
+            champion_out: BTreeSet::new(),
+            from_out: BTreeSet::new(),
             refusals: Vec::new(),
             paused: false,
             current: HashMap::new(),
@@ -954,7 +961,7 @@ fn fold_judged<'a>(
     let mut ledger = fold_experiments(read, wanted);
     if let Some(boundary) = judge {
         for f in &mut ledger.folds {
-            withhold(f, boundary)?;
+            withhold(read, f, boundary)?;
         }
     }
     Ok(ledger)
@@ -982,11 +989,13 @@ fn fold_judged<'a>(
 ///   parse), or that names a seed of a trial that went (one that rejects an
 ///   arm for a seed that diverged or stopped early lists no scorecard of
 ///   it): its sentence is drawn from them;
-/// - a move of the champion to a checkpoint the boundary withholds: the
-///   champion, an arm's promotion, the curves' champion arm and a verdict's
-///   staleness are drawn from the moves shown, and a move shown from that
-///   checkpoint reads as the move from the champion shown before it
-///   ([`typed_change`]);
+/// - a move of the champion to a checkpoint the boundary withholds, and one
+///   that rests on a verdict the export of the experiment that wrote it
+///   does not show (one it leaves out, and one the ledger holds no record
+///   of: [`withhold_moves`]): the champion, an arm's promotion, the curves'
+///   champion arm, the changes listed and a verdict's staleness are drawn
+///   from the moves shown, and a move shown from such a checkpoint reads as
+///   the move from the champion shown before it ([`typed_change`]);
 /// - a preflight any of whose jobs the boundary withholds, and a refusal
 ///   for a failed preflight that may be drawn from it: the refusal names the
 ///   codes of the newest preflight of the trial's config on a suite and a
@@ -994,17 +1003,116 @@ fn fold_judged<'a>(
 ///
 /// A job is shown when the export may name it
 /// ([`crate::export::cloud::admit_run`]).
-fn withhold<'a>(f: &mut Fold<'a>, boundary: &ExportBoundary<'_>) -> Result<()> {
+fn withhold<'a>(
+    read: &'a ExpLedgerRead,
+    f: &mut Fold<'a>,
+    boundary: &ExportBoundary<'_>,
+) -> Result<()> {
+    let judged = withhold_records(f, boundary)?;
+    withhold_moves(read, f, judged, boundary)
+}
+
+/// The verdicts of one experiment's export, by id: those it shows, and
+/// those of which it leaves a record out.
+struct VerdictsJudged<'a> {
+    shown: BTreeSet<&'a str>,
+    out: BTreeSet<&'a str>,
+}
+
+impl VerdictsJudged<'_> {
+    /// Whether a move may rest on the verdict `id`: the export shows a
+    /// record of it and leaves none out. One the ledger holds no record of
+    /// (a kind a newer writer added, a line that does not parse) backs
+    /// nothing.
+    fn backs(&self, id: &str) -> bool {
+        self.shown.contains(id) && !self.out.contains(id)
+    }
+}
+
+/// Leave out of `f` the moves of the champion an export may not show
+/// ([`withhold`]), once its verdicts are judged (`judged`):
+///
+/// - one to a checkpoint the boundary withholds;
+/// - one that names a verdict the export of the experiment that wrote it
+///   does not show ([`VerdictsJudged::backs`]): the move is that verdict's
+///   outcome (a challenger beat the champion), drawn from what it was
+///   computed from (docs/EXPORT_BOUNDARY.md §9). A move another experiment
+///   of the same model wrote is judged by that experiment's export;
+/// - one that names no verdict (a rollback, a re-pin, a move outside
+///   `blut exp`) back to a checkpoint such a move moved to: it says the
+///   checkpoint was the champion.
+///
+/// A checkpoint whose newest move went in the second or third way is kept
+/// in [`Fold::champion_out`]: the registry's pointer at it is the move's
+/// outcome too, and no export shows it. A move shown from such a
+/// checkpoint is kept in [`Fold::from_out`] and reads as the move from the
+/// champion shown before it.
+fn withhold_moves<'a>(
+    read: &'a ExpLedgerRead,
+    f: &mut Fold<'a>,
+    judged: VerdictsJudged<'a>,
+    boundary: &ExportBoundary<'_>,
+) -> Result<()> {
+    let (tenant, experiment) = (f.declared.tenant.as_str(), f.declared.experiment.as_str());
+    // The verdicts of the other experiments the moves name, judged once.
+    let mut others: BTreeMap<&'a str, Option<VerdictsJudged<'a>>> = BTreeMap::new();
+    let mut out: BTreeSet<&'a str> = BTreeSet::new();
+    let mut moves = Vec::with_capacity(f.moves.len());
+    for (pos, c) in std::mem::take(&mut f.moves) {
+        let to = c.to.model_id.as_str();
+        if !boundary.allows(Subject::Hash(to))? {
+            continue;
+        }
+        let backed = match c.verdict_id.as_deref() {
+            None => !out.contains(to),
+            Some(id) if c.tenant == tenant && c.experiment == experiment => judged.backs(id),
+            Some(id) => {
+                if !others.contains_key(c.experiment.as_str()) {
+                    let other = match declarations(read)
+                        .into_iter()
+                        .find(|d| d.tenant == c.tenant && d.experiment == c.experiment)
+                    {
+                        Some(declared) => {
+                            let mut folded = fold_experiments(read, &[declared]);
+                            Some(withhold_records(&mut folded.folds[0], boundary)?)
+                        }
+                        // No experiment declared it: nothing judges its verdicts.
+                        None => None,
+                    };
+                    others.insert(c.experiment.as_str(), other);
+                }
+                others[c.experiment.as_str()]
+                    .as_ref()
+                    .is_some_and(|other| other.backs(id))
+            }
+        };
+        if !backed {
+            out.insert(to);
+            continue;
+        }
+        if c.from
+            .as_ref()
+            .is_some_and(|from| out.contains(from.model_id.as_str()))
+        {
+            f.from_out.insert(pos);
+        }
+        out.remove(to);
+        moves.push((pos, c));
+    }
+    f.moves = moves;
+    f.champion_out = out;
+    Ok(())
+}
+
+/// [`withhold`] of every record but the moves of the champion; the
+/// verdicts it shows and leaves out, for [`withhold_moves`].
+fn withhold_records<'a>(
+    f: &mut Fold<'a>,
+    boundary: &ExportBoundary<'_>,
+) -> Result<VerdictsJudged<'a>> {
     let job_shown = |job: &str| -> Result<bool> {
         Ok(crate::export::cloud::admit_run(boundary, job)?.is_some())
     };
-    let mut moves = Vec::with_capacity(f.moves.len());
-    for (pos, c) in std::mem::take(&mut f.moves) {
-        if boundary.allows(Subject::Hash(&c.to.model_id))? {
-            moves.push((pos, c));
-        }
-    }
-    f.moves = moves;
     // Preflights first: a refusal may be drawn from one.
     let mut preflights: Vec<(usize, &'a PreflightRecorded, bool)> = Vec::new();
     for arm in f.arms.values_mut() {
@@ -1138,6 +1246,7 @@ fn withhold<'a>(f: &mut Fold<'a>, boundary: &ExportBoundary<'_>) -> Result<()> {
         .collect();
 
     let mut verdicts = Vec::with_capacity(f.verdicts.len());
+    let mut verdicts_out = BTreeSet::new();
     for (pos, v) in std::mem::take(&mut f.verdicts) {
         let verdict = &v.verdict;
         let from_cards_shown = verdict
@@ -1159,10 +1268,19 @@ fn withhold<'a>(f: &mut Fold<'a>, boundary: &ExportBoundary<'_>) -> Result<()> {
             && boundary.allows(Subject::Hash(&verdict.champion_model_id))?
         {
             verdicts.push((pos, v));
+        } else {
+            verdicts_out.insert(v.verdict_id.as_str());
         }
     }
     f.verdicts = verdicts;
-    Ok(())
+    Ok(VerdictsJudged {
+        shown: f
+            .verdicts
+            .iter()
+            .map(|(_, v)| v.verdict_id.as_str())
+            .collect(),
+        out: verdicts_out,
+    })
 }
 
 /// What an export of an experiment shows ([`withhold`]) of the scorecards
@@ -1175,6 +1293,9 @@ pub(crate) struct Shown<'a> {
     cards: Vec<&'a ScorecardRecorded>,
     /// The verdict records, by their place in the ledger.
     verdicts: BTreeSet<usize>,
+    /// The checkpoints `@champion` moved to last by a move the export
+    /// leaves out ([`Fold::champion_out`]).
+    champion_out: BTreeSet<&'a str>,
 }
 
 impl Shown<'_> {
@@ -1187,6 +1308,12 @@ impl Shown<'_> {
     pub(crate) fn verdict(&self, pos: usize) -> bool {
         self.verdicts.contains(&pos)
     }
+
+    /// Whether the export may show that the model's `@champion` points at
+    /// `hash`: not when the move that moved it there is left out.
+    pub(crate) fn champion_at(&self, hash: &str) -> bool {
+        !self.champion_out.contains(hash)
+    }
 }
 
 /// [`Shown`] of `declared`, as `boundary` judges it.
@@ -1197,10 +1324,11 @@ pub(crate) fn shown<'a>(
 ) -> Result<Shown<'a>> {
     let mut ledger = fold_experiments(read, &[declared]);
     let f = &mut ledger.folds[0];
-    withhold(f, boundary)?;
+    withhold(read, f, boundary)?;
     Ok(Shown {
         cards: std::mem::take(&mut f.scorecards),
         verdicts: f.verdicts.iter().map(|&(pos, _)| pos).collect(),
+        champion_out: std::mem::take(&mut f.champion_out),
     })
 }
 
@@ -2151,6 +2279,8 @@ fn typed_champion(
     f: &Fold<'_>,
     pointer: Option<&str>,
 ) -> Result<Option<cloud::ChampionView<OpenIds>>> {
+    // A pointer a move left out moved there is that move's outcome.
+    let pointer = pointer.filter(|hash| !f.champion_out.contains(hash));
     let pointer_shown = match pointer {
         Some(hash) => facts.model(hash)?,
         None => None,
@@ -2556,8 +2686,8 @@ fn typed_verdicts(
     }
     let mut champion_changes = Vec::new();
     let mut before = None;
-    for &(_, c) in &f.moves {
-        champion_changes.extend(typed_change(facts, f, c, before)?);
+    for &(pos, c) in &f.moves {
+        champion_changes.extend(typed_change(facts, f, pos, c, before)?);
         before = Some(c);
     }
     Ok(Some(cloud::VerdictHistory {
@@ -2576,13 +2706,23 @@ fn typed_verdicts(
 fn typed_change(
     facts: &Typer<'_, '_>,
     f: &Fold<'_>,
+    pos: usize,
     c: &ChampionChanged,
     before: Option<&ChampionChanged>,
 ) -> Result<Option<cloud::ChampionChangeRow<OpenIds>>> {
     let to = shown!(facts.model(&c.to.model_id)?);
     let about = [Subject::Hash(c.to.model_id.as_str())];
+    // From a checkpoint a move left out moved to ([`withhold_moves`]): it
+    // reads as the boundary's withholding it.
+    let from_shown = |id: &str| -> Result<Option<_>> {
+        if f.from_out.contains(&pos) {
+            Ok(None)
+        } else {
+            facts.model(id)
+        }
+    };
     let from = match &c.from {
-        Some(from) => match (facts.model(&from.model_id)?, before) {
+        Some(from) => match (from_shown(&from.model_id)?, before) {
             (Some(open), _) => Some(open),
             (None, Some(before)) => facts.model(&before.to.model_id)?,
             (None, None) => None,
@@ -3137,7 +3277,8 @@ mod tests {
 
     /// E4: no verdict whose champion the boundary withholds is exported, in
     /// the verdict history, on an arm or as the newest; no move of the
-    /// champion to it either, and a move from it does not name it.
+    /// champion to it either, nor the promotion from it, which rests on a
+    /// verdict left out (EXP-1).
     #[test]
     fn an_export_shows_no_verdict_against_a_withheld_champion() {
         // The verdicts list none of the champion's scorecards: their
@@ -3151,25 +3292,19 @@ mod tests {
         assert_eq!(local.verdicts.len(), 2);
         let exported = verdicts_of(&fx);
         assert!(exported.get("verdicts").is_none(), "{exported}");
-        // The move to the withheld champion is left out; the promotion from
-        // it stays, naming neither it nor the verdict left out.
-        let moves = exported["champion_changes"].as_array().unwrap();
-        let to_shown = local
-            .champion_changes
-            .iter()
-            .filter(|c| c.to != id(FIRST_CHAMPION))
-            .count();
-        assert!(to_shown < local.champion_changes.len());
-        assert_eq!(moves.len(), to_shown, "{exported}");
-        for m in moves {
-            assert!(
-                m.get("verdict_id").is_none() && m.get("from").is_none(),
-                "{m}"
-            );
-        }
+        // The move to the withheld champion is left out, and so is the
+        // promotion from it: it rests on d1, which is left out.
+        assert_eq!(local.champion_changes.len(), 2);
+        let moves = exported
+            .get("champion_changes")
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(moves.is_empty(), "{exported}");
         assert!(!exported.to_string().contains(&hash(FIRST_CHAMPION)));
         let board = board_of(&fx);
         assert!(board["experiment"].get("last_verdict").is_none());
+        assert_ne!(arm_of(&board, "conv")["state"], "promoted", "{board}");
         for arm in board["arms"].as_array().unwrap() {
             assert!(arm.get("verdict").is_none(), "{arm}");
         }
@@ -3542,6 +3677,113 @@ mod tests {
             for withheld in ["e0e0e0e0", "d1d1d1d1", "d2d2d2d2", "0.875", "12.0"] {
                 assert!(!text.contains(withheld), "{mark:?}: {withheld} in {text}");
             }
+        }
+    }
+
+    /// EXP-1: a move of the champion rests on the verdict it names. An
+    /// export that leaves that verdict out (here d1, computed from e0, a
+    /// scorecard drawn from lines marked restricted, or whose record has no
+    /// mark), or that names a verdict the ledger holds no record of (d9),
+    /// leaves the move out too, though the checkpoint it moved to (conv's
+    /// a0) is open: no `champion_changes` row is it, no arm reads as
+    /// promoted, the champion is the move shown before it, its cause is not
+    /// `promote`, the registry's `@champion` pointer at a0 is not shown and
+    /// the curves name no champion arm. The local view shows the move.
+    #[test]
+    fn an_export_leaves_out_a_champion_move_whose_verdict_it_withholds() {
+        let d1 = id("d1");
+        // e0's record (the champion's scorecard, which d1 cites) marked
+        // `mark` (or with no mark, for `None`); the promote line kept.
+        let marked = |mark: Option<bool>| {
+            move |ledger: String| -> String {
+                let mut promotes = 0;
+                let out: String = ledger
+                    .lines()
+                    .map(|l| {
+                        let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                        if v["cause"] == "promote" {
+                            promotes += 1;
+                            assert_eq!(v["verdict_id"], id("d1").as_str());
+                        }
+                        if v["kind"] == "scorecard_recorded"
+                            && v["scorecard"]["provenance"]["eval_job_id"] == CHAMPION_EVAL_JOB
+                        {
+                            let p = v["scorecard"]["provenance"].as_object_mut().unwrap();
+                            match mark {
+                                Some(m) => p.insert("restricted".into(), m.into()),
+                                None => p.remove("restricted"),
+                            };
+                        }
+                        format!("{v}\n")
+                    })
+                    .collect();
+                assert_eq!(promotes, 1);
+                out
+            }
+        };
+        let pointer_at_a0 = |fx: &ExportFixture| {
+            let conn = crate::model_registry::open_at(&fx.src.registry_db).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pointers (tenant, name, alias, model_hash, updated_at) \
+                 VALUES ('default', 'digits', 'champion', ?1, 1)",
+                rusqlite::params![id(CHAMPION)],
+            )
+            .unwrap();
+        };
+        let promotes = |history: &serde_json::Value| -> usize {
+            history["champion_changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["cause"] == "promote" || c["to"] == hash(CHAMPION))
+                .count()
+        };
+        // Shown: the export draws from the move.
+        let open = ExportFixture::with_ledger(&[], &[], marked(Some(false)));
+        pointer_at_a0(&open);
+        assert_eq!(promotes(&verdicts_of(&open)), 1);
+        let shown = board_of(&open);
+        assert_eq!(arm_of(&shown, "conv")["state"], "promoted", "{shown}");
+        assert_eq!(
+            shown["experiment"]["champion"]["model_hash"],
+            hash(CHAMPION)
+        );
+        assert_eq!(shown["experiment"]["champion"]["pointer"], hash(CHAMPION));
+        assert_eq!(curves_of(&open, "ctrl")["champion_arm"], "conv");
+
+        let unrecorded = ExportFixture::with_ledger(&[], &[], |ledger| {
+            let promote = |l: &str| l.contains("\"cause\":\"promote\"");
+            assert_eq!(ledger.lines().filter(|l| promote(l)).count(), 1);
+            ledger
+                .lines()
+                .map(|l| match promote(l) {
+                    true => format!("{}\n", l.replace(&d1, &id("d9"))),
+                    false => format!("{l}\n"),
+                })
+                .collect()
+        });
+        let marked_true = ExportFixture::with_ledger(&[], &[], marked(Some(true)));
+        let unmarked = ExportFixture::with_ledger(&[], &[], marked(None));
+        for (case, fx) in [
+            ("marked", &marked_true),
+            ("no mark", &unmarked),
+            ("no record", &unrecorded),
+        ] {
+            pointer_at_a0(fx);
+            let local = board(&fx.src, "digits", &opts()).unwrap().unwrap();
+            assert_eq!(arm(&local, "conv").state, ArmStatus::Promoted, "{case}");
+            let history = verdicts_of(fx);
+            assert_eq!(promotes(&history), 0, "{case}: {history}");
+            let exported = board_of(fx);
+            let b = &exported;
+            assert_ne!(arm_of(b, "conv")["state"], "promoted", "{case}: {b}");
+            let champion = &b["experiment"]["champion"];
+            assert_eq!(champion["model_hash"], hash(FIRST_CHAMPION), "{case}: {b}");
+            assert_ne!(champion["cause"], "promote", "{case}: {b}");
+            assert!(champion.get("pointer").is_none(), "{case}: {b}");
+            assert!(champion.get("arm").is_none(), "{case}: {b}");
+            let curves = curves_of(fx, "ctrl");
+            assert!(curves.get("champion_arm").is_none(), "{case}: {curves}");
         }
     }
 

@@ -1742,12 +1742,22 @@ whose types are in `blut_types::cloud::experiment`:
   scorecard records the experiment's export shows: a record, not an id, so
   another record under the id of one shown is not shown with it.
 - A champion change is shown only when the checkpoint it moved to is
-  admitted. Nothing is drawn from a change that is not shown: the champion,
-  an arm's `promoted` state, the curves' champion arm and a verdict's
-  staleness come from the changes shown. A change shown from a checkpoint
-  that is not admitted reads as the change from the champion of the change
-  shown before it, as it reads when the change not shown was never
-  recorded.
+  admitted, and, when it names a verdict, the export of the experiment that
+  wrote it shows that verdict and leaves out no record under its id (EXP-1):
+  a promotion is its verdict's outcome, drawn from the scorecards the
+  verdict was computed from. A verdict id the ledger holds no record of
+  backs nothing. A change that names no verdict (a rollback, a re-pin, a
+  move outside `blut exp`) back to a checkpoint such a change moved to is
+  not shown either: it says the checkpoint was the champion. Nothing is
+  drawn from a change that is not shown: the champion, an arm's `promoted`
+  state, the `champion_changes` rows, the curves' champion arm and a
+  verdict's staleness come from the changes shown. A change shown from a
+  checkpoint that is not admitted, or that a change not shown moved to,
+  reads as the change from the champion of the change shown before it, as
+  it reads when the change not shown was never recorded. The registry's
+  `@champion` pointer at a checkpoint whose newest change is not shown for
+  its verdict is not shown: the board names no pointer, and `exp card`
+  resolves `@champion` to nothing and lists no `@champion` pointer for it.
 - Arm hypotheses and reasons are never shown.
 - A refusal is a kind plus fixed text (`{kind, text}`), with no amount, code
   or reason.
@@ -1851,8 +1861,12 @@ the mark; nothing judged it, so it reads as restricted. Its readers:
   (`provenance.restricted`, always written; a record without the field
   reads as restricted): set when any point it folds is marked, or its mark
   is not known (`MetricRow::restricted`). A scorecard from a block is
-  drawn from the eval job's reports, which carry no line, and is marked
-  open; the job is judged as any other. The mark is not part of the
+  drawn from the eval job's reports, which carry no line, but the job's
+  own metric lines still say whether the evaluation touched restricted
+  data: it is marked when any metric row of the job
+  (`fold_metrics_at`) is marked, or when the job's lines cannot be read
+  (EXP-2). A block job with no metric lines gives an open scorecard, and
+  the job is judged as any other. The mark is not part of the
   scorecard's id. No export shows a marked scorecard (§8), nor a verdict
   computed from it, and the notify relay sends no notice of it and backs
   no verdict or champion move with it. The local views show it (§11). A
@@ -2281,6 +2295,19 @@ These risks remain:
   relative `pip` requirements file or `conda` environment file against the
   submitting directory too; only the upload fields are held to absolute
   paths (§4.4).
+- **Startup files the base environment selects** (EXP-3). A command
+  starts with only the base variables (`PATH`, `HOME`, `USER`, `LANG`,
+  `TMPDIR`), its `env_pass` and its `env` (§3.2), so the launching
+  process's own `SSH_CLIENT`/`SSH2_CLIENT` (blut started over SSH) never
+  reach it, and Debian's bash sources no `~/.bashrc` for its `bash -c`;
+  a launch that hands one on makes its scripts unjudgeable (§3.3). But
+  zsh reads `$HOME/.zshenv` (and `/etc/zshenv`) at every start whatever
+  the environment, as other runners that read startup files do (fish,
+  `nix-shell`, `conda`, `direnv`). The judge refuses any `$` in a script
+  such a runner runs, but reads its relative paths against the node's
+  base: a startup file that changes directory (`cd`, `pushd`) moves the
+  base they are read from. The host's own startup files are the owner's;
+  keep them from changing directory for non-interactive shells.
 - **Timing and resource side channels.**
 
 ## 15. Guards and tests

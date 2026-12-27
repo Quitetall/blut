@@ -127,14 +127,21 @@ pub fn from_eval_job_at(
     let eval_code = eval_code(job_dir, job_id)?;
 
     let reports = reports(job_dir)?;
-    // A block's values are its reports' (artifacts of the eval job, which
-    // an export judges by the job); final metric values are drawn from
-    // status lines and track records, each of which carries the mark (§9).
+    // Final metric values are drawn from status lines and track records,
+    // each of which carries the mark (§9). A block's values are its reports'
+    // (artifacts of the eval job, which an export judges by the job), but
+    // the job's own metric lines still say whether the evaluation touched
+    // restricted data: one marked marks the scorecard, and lines that cannot
+    // be read leave the mark unknown, so marked (fail closed).
     let ((metrics, mut comparability, hashes), restricted) = if reports.is_empty() {
         let (metrics, restricted) = final_metrics(job_dir, job_id)?;
         ((metrics, BTreeMap::new(), Vec::new()), restricted)
     } else {
-        (merge(&reports, &marker.tenant, state_dir)?, false)
+        let restricted = match crate::framework::lineage::fold_metrics_at(job_dir) {
+            Ok(rows) => rows.iter().any(|row| row.restricted),
+            Err(_) => true,
+        };
+        (merge(&reports, &marker.tenant, state_dir)?, restricted)
     };
     if let Some(theirs) = comparability.get(EVAL_CODE_KEY)
         && *theirs != eval_code

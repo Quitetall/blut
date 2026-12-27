@@ -1160,6 +1160,19 @@ mod tests {
                     "{case} of a scorecard marked {mark:?}"
                 );
             }
+            // EXP-1: a move that names a verdict the ledger holds no record
+            // of rests on nothing, whatever the scorecards are marked.
+            let unrecorded = match &moved {
+                ExpRecord::ChampionChanged(c) => {
+                    ExpRecord::from(c.clone().with_verdict_id(Some("v-none".into())))
+                }
+                _ => unreachable!(),
+            };
+            let value = serde_json::to_value(&unrecorded).unwrap();
+            assert!(
+                ledger_notice(&value, &mut admit, &backing).is_none(),
+                "a move resting on no recorded verdict, scorecard marked {mark:?}"
+            );
         }
     }
 
