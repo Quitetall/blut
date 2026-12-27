@@ -698,6 +698,172 @@ fn a_scorecard_from_a_block_carries_the_mark_of_its_jobs_lines() {
     assert_eq!(mark(&card), json!(true), "unreadable lines");
 }
 
+/// The mark is an allowlist over the eval job's raw records, on both paths
+/// (a block's reports, or the final values its lines report): a scorecard
+/// is open only when every status line and track record is read, parses
+/// and is positively unmarked. Each record here is one that folding the
+/// job's metrics never sees, and each marks the scorecard: a marked line
+/// with no numeric value, a line that does not parse, a `StepGap`, a
+/// marked summary, parameters or identity record, a track record of no
+/// mark, a gap record, a track line that does not parse, and a track file
+/// that cannot be read. The same records marked open leave it open.
+#[test]
+fn a_scorecard_is_open_only_when_every_record_of_its_job_is_open() {
+    use blut_types::track::{
+        IdentityRecord, MetricValue, ParamOrigin, ParamRecord, SummaryRecord, TrackIdentity,
+        TrackLine,
+    };
+    let sb = Sandbox::new();
+    eval_ledger(&sb);
+    let mark = |card: &blut_types::experiment::Scorecard| {
+        serde_json::to_value(card).unwrap()["provenance"]["restricted"].clone()
+    };
+    let line = |track: TrackLine| serde_json::to_string(&track).unwrap();
+    let summary = |restricted: bool| {
+        let values = BTreeMap::from([("acc".to_string(), MetricValue::Number(0.5))]);
+        let mut record = SummaryRecord::new(1, 0, "eval_digits", values);
+        record.restricted = restricted;
+        line(TrackLine::Summary(record))
+    };
+    let params = |restricted: bool| {
+        let values = BTreeMap::from([("lr".to_string(), json!(0.1))]);
+        let mut record = ParamRecord::new(1, ParamOrigin::Trainer, values);
+        record.restricted = restricted;
+        line(TrackLine::Params(record))
+    };
+    let identity = |restricted: bool| {
+        let mut record = IdentityRecord::new(1, 0, "eval_digits", TrackIdentity::new());
+        record.restricted = restricted;
+        line(TrackLine::Identity(record))
+    };
+    let unmarked_summary = {
+        let mut value: Value = serde_json::from_str(&summary(false)).unwrap();
+        value.as_object_mut().unwrap().remove("restricted");
+        value.to_string()
+    };
+    let step = |update: Value| {
+        json!({"kind": "stage_step", "node_idx": 0, "stage_name": "eval_digits", "update": update})
+            .to_string()
+    };
+    // (what, status lines added, track/metrics.jsonl lines, track/params.jsonl
+    // lines, whether the scorecard stays open)
+    type Case = (&'static str, Vec<String>, Vec<String>, Vec<String>, bool);
+    let cases: Vec<Case> = vec![
+        (
+            "open records",
+            vec![step(json!({"note": "x"}))],
+            vec![summary(false), identity(false)],
+            vec![params(false)],
+            true,
+        ),
+        (
+            "a marked line with no number",
+            vec![step(json!({"note": "x", "data_class": "restricted"}))],
+            vec![],
+            vec![],
+            false,
+        ),
+        (
+            "a line that does not parse",
+            vec!["{not json".into()],
+            vec![],
+            vec![],
+            false,
+        ),
+        (
+            "a line of no kind this build knows",
+            vec![json!({"kind": "later_kind"}).to_string()],
+            vec![],
+            vec![],
+            false,
+        ),
+        (
+            "a StepGap",
+            vec![json!({"kind": "step_gap", "dropped": 3}).to_string()],
+            vec![],
+            vec![],
+            false,
+        ),
+        (
+            "a marked summary",
+            vec![],
+            vec![summary(true)],
+            vec![],
+            false,
+        ),
+        (
+            "a summary of no mark",
+            vec![],
+            vec![unmarked_summary],
+            vec![],
+            false,
+        ),
+        (
+            "marked parameters",
+            vec![],
+            vec![],
+            vec![params(true)],
+            false,
+        ),
+        (
+            "a marked identity",
+            vec![],
+            vec![identity(true)],
+            vec![],
+            false,
+        ),
+        (
+            "a gap",
+            vec![],
+            vec![json!({"kind": "gap", "at_ms": 1, "dropped": 2, "reason": "full"}).to_string()],
+            vec![],
+            false,
+        ),
+        (
+            "a track line that does not parse",
+            vec![],
+            vec!["{".into()],
+            vec![],
+            false,
+        ),
+    ];
+    for (base, block) in [(BLOCK_JOB, true), (PLAIN_JOB, false)] {
+        sb.copy_job(base, base);
+        let plain = scorecard::from_eval_job(base).unwrap();
+        assert_eq!(mark(&plain), json!(false), "{base}");
+        for (i, (what, status, metrics, params, open)) in cases.iter().enumerate() {
+            let as_id = format!("20261201-130000-000009{}{i:02}", u8::from(block));
+            let dir = sb.copy_job(base, &as_id);
+            let mut lines = std::fs::read_to_string(dir.join("status.jsonl")).unwrap_or_default();
+            for l in status {
+                lines.push_str(l);
+                lines.push('\n');
+            }
+            std::fs::write(dir.join("status.jsonl"), lines).unwrap();
+            let track = dir.join("track");
+            std::fs::create_dir_all(&track).unwrap();
+            for (file, body) in [("metrics.jsonl", metrics), ("params.jsonl", params)] {
+                if !body.is_empty() {
+                    std::fs::write(track.join(file), body.join("\n") + "\n").unwrap();
+                }
+            }
+            let card = scorecard::from_eval_job(&as_id).unwrap();
+            assert_eq!(card.metrics, plain.metrics, "{what}, block {block}");
+            assert_eq!(mark(&card), json!(!open), "{what}, block {block}");
+        }
+        // A track file that cannot be read.
+        let as_id = format!("20261201-130000-000009{}99", u8::from(block));
+        let dir = sb.copy_job(base, &as_id);
+        std::fs::create_dir_all(dir.join("track/metrics.jsonl")).unwrap();
+        let card = scorecard::from_eval_job(&as_id).unwrap();
+        assert_eq!(
+            mark(&card),
+            json!(true),
+            "unreadable track file, block {block}"
+        );
+    }
+}
+
 // ── the experiment ──────────────────────────────────────────────────
 
 /// What `experiment.toml` declares beyond the ledger: five seeds, and eight

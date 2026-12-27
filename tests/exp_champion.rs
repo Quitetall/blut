@@ -1620,6 +1620,73 @@ fn a_card_shows_no_champion_a_withheld_verdict_promoted() {
     }
 }
 
+/// `@champion` is shown only at the checkpoint the newest move the export
+/// shows moved to (an allowlist): with the promote line missing from the
+/// ledger, or cut short so it does not parse, no move accounts for the
+/// registry's pointer, so the card of `@champion` points at nothing and
+/// the checkpoint's card lists no `@champion` pointer.
+#[test]
+fn a_card_shows_no_champion_no_move_shown_accounts_for() {
+    for cut in [false, true] {
+        let sb = Sandbox::new();
+        sb.append(declared(PromotionPolicy::Approve, SUITE));
+        let (a, b) = (h('a'), h('b'));
+        let a_card = bootstrap_base(&sb, &a);
+        arm(&sb, "conv", false, None);
+        let b_card = trained(&sb, "conv", 7, 0, &b);
+        verdict(
+            &sb,
+            "conv",
+            (&a, &a_card),
+            &b_card,
+            Decision::Promote,
+            VerdictAction::AwaitingApproval,
+        );
+        lineage_artifact(&sb, "job-conv-s7", &b);
+        indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+        run(champion::promote_manual(
+            &sb.src(),
+            None,
+            EXP,
+            "conv",
+            "win",
+            "tester",
+            false,
+        ))
+        .unwrap();
+        let lists_champion = |card: &blut::export::cloud::Card| {
+            card.pointers
+                .iter()
+                .any(|p| p.as_str() == "model://digits@champion")
+        };
+        assert!(champion::card(&sb.src(), None, EXP, "champion").is_ok());
+        let before = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        assert!(lists_champion(&before), "{:?}", before.pointers);
+
+        let path = sb.src().exp_ledger;
+        let ledger = std::fs::read_to_string(&path).unwrap();
+        let promote = |l: &str| l.contains("\"cause\":\"promote\"");
+        assert_eq!(ledger.lines().filter(|l| promote(l)).count(), 1);
+        let edited: String = ledger
+            .lines()
+            .filter_map(|l| match (promote(l), cut) {
+                (false, _) => Some(format!("{l}\n")),
+                (true, true) => Some(format!("{}\n", &l[..l.len() / 2])),
+                (true, false) => None,
+            })
+            .collect();
+        std::fs::write(&path, edited).unwrap();
+
+        let err = format!(
+            "{:#}",
+            champion::card(&sb.src(), None, EXP, "champion").unwrap_err()
+        );
+        assert!(err.contains("points at nothing"), "cut {cut}: {err}");
+        let after = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        assert!(!lists_champion(&after), "cut {cut}: {:?}", after.pointers);
+    }
+}
+
 /// A card shows a verdict only when an export of the experiment shows it
 /// (AL-V2): not one computed from the scorecard of a checkpoint the export
 /// boundary withholds (seed 8's, which a clinical job also produced), and

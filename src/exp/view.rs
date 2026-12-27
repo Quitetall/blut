@@ -846,11 +846,6 @@ struct Fold<'a> {
     verdicts: Vec<(usize, &'a VerdictRecorded)>,
     /// The moves of the model's `@champion`, whichever experiment wrote them.
     moves: Vec<(usize, &'a ChampionChanged)>,
-    /// For an export, the checkpoints whose newest move went for the
-    /// verdict it rests on ([`withhold_moves`]).
-    champion_out: BTreeSet<&'a str>,
-    /// For an export, the places of the moves shown from such a checkpoint.
-    from_out: BTreeSet<usize>,
     refusals: Vec<(usize, &'a TrialRefused)>,
     paused: bool,
     /// The trial fold each trial id's records go to now.
@@ -896,8 +891,6 @@ fn fold_experiments<'a>(read: &'a ExpLedgerRead, wanted: &[&'a ExperimentDeclare
             scorecards: Vec::new(),
             verdicts: Vec::new(),
             moves: Vec::new(),
-            champion_out: BTreeSet::new(),
-            from_out: BTreeSet::new(),
             refusals: Vec::new(),
             paused: false,
             current: HashMap::new(),
@@ -1042,11 +1035,11 @@ impl VerdictsJudged<'_> {
 ///   `blut exp`) back to a checkpoint such a move moved to: it says the
 ///   checkpoint was the champion.
 ///
-/// A checkpoint whose newest move went in the second or third way is kept
-/// in [`Fold::champion_out`]: the registry's pointer at it is the move's
-/// outcome too, and no export shows it. A move shown from such a
-/// checkpoint is kept in [`Fold::from_out`] and reads as the move from the
-/// champion shown before it.
+/// What is drawn from the moves is drawn from those left (an allowlist):
+/// the registry's `@champion` pointer is shown only at the checkpoint the
+/// newest move left moved to ([`Shown::champion_at`], [`typed_champion`]),
+/// and a move left moved from the checkpoint the move left before it moved
+/// to ([`typed_change`]).
 fn withhold_moves<'a>(
     read: &'a ExpLedgerRead,
     f: &mut Fold<'a>,
@@ -1090,17 +1083,10 @@ fn withhold_moves<'a>(
             out.insert(to);
             continue;
         }
-        if c.from
-            .as_ref()
-            .is_some_and(|from| out.contains(from.model_id.as_str()))
-        {
-            f.from_out.insert(pos);
-        }
         out.remove(to);
         moves.push((pos, c));
     }
     f.moves = moves;
-    f.champion_out = out;
     Ok(())
 }
 
@@ -1293,9 +1279,9 @@ pub(crate) struct Shown<'a> {
     cards: Vec<&'a ScorecardRecorded>,
     /// The verdict records, by their place in the ledger.
     verdicts: BTreeSet<usize>,
-    /// The checkpoints `@champion` moved to last by a move the export
-    /// leaves out ([`Fold::champion_out`]).
-    champion_out: BTreeSet<&'a str>,
+    /// The checkpoint the newest move of `@champion` the export shows
+    /// moved to ([`withhold_moves`]).
+    champion: Option<&'a str>,
 }
 
 impl Shown<'_> {
@@ -1310,9 +1296,11 @@ impl Shown<'_> {
     }
 
     /// Whether the export may show that the model's `@champion` points at
-    /// `hash`: not when the move that moved it there is left out.
+    /// `hash`: only when the newest move it shows moved it there. A pointer
+    /// no move shown accounts for (its move left out, missing from the
+    /// ledger or unreadable) may be the outcome of a verdict withheld.
     pub(crate) fn champion_at(&self, hash: &str) -> bool {
-        !self.champion_out.contains(hash)
+        self.champion == Some(hash)
     }
 }
 
@@ -1328,7 +1316,7 @@ pub(crate) fn shown<'a>(
     Ok(Shown {
         cards: std::mem::take(&mut f.scorecards),
         verdicts: f.verdicts.iter().map(|&(pos, _)| pos).collect(),
-        champion_out: std::mem::take(&mut f.champion_out),
+        champion: f.moves.last().map(|&(_, c)| c.to.model_id.as_str()),
     })
 }
 
@@ -2279,13 +2267,15 @@ fn typed_champion(
     f: &Fold<'_>,
     pointer: Option<&str>,
 ) -> Result<Option<cloud::ChampionView<OpenIds>>> {
-    // A pointer a move left out moved there is that move's outcome.
-    let pointer = pointer.filter(|hash| !f.champion_out.contains(hash));
+    let newest = f.moves.last().map(|&(_, c)| c);
+    // Only a pointer the newest move shown accounts for (an allowlist,
+    // [`Shown::champion_at`]): any other may be the outcome of a move left
+    // out, or of one the ledger lost.
+    let pointer = pointer.filter(|hash| newest.is_some_and(|c| c.to.model_id == *hash));
     let pointer_shown = match pointer {
         Some(hash) => facts.model(hash)?,
         None => None,
     };
-    let newest = f.moves.last().map(|&(_, c)| c);
     let model_hash = match newest {
         Some(c) => facts.model(&c.to.model_id)?,
         None => None,
@@ -2686,8 +2676,8 @@ fn typed_verdicts(
     }
     let mut champion_changes = Vec::new();
     let mut before = None;
-    for &(pos, c) in &f.moves {
-        champion_changes.extend(typed_change(facts, f, pos, c, before)?);
+    for &(_, c) in &f.moves {
+        champion_changes.extend(typed_change(facts, f, c, before)?);
         before = Some(c);
     }
     Ok(Some(cloud::VerdictHistory {
@@ -2698,36 +2688,23 @@ fn typed_verdicts(
 }
 
 /// A move of the champion, typed: `None` when the boundary does not admit
-/// the checkpoint it moved to. It moved from the checkpoint it names when
-/// the boundary admits that; else from the checkpoint of the move shown
-/// before it (`before`), as it reads when the move the boundary withholds
-/// was never recorded: a `from` left out after an earlier move would say
-/// that one was withheld.
+/// the checkpoint it moved to. It moved from the checkpoint the move shown
+/// before it (`before`) moved to, whatever checkpoint it names (an
+/// allowlist): as it reads when every move left out was never recorded. A
+/// `from` it names that no move shown accounts for may be one a move left
+/// out moved to, and a `from` left out after an earlier move would say that
+/// one was withheld.
 fn typed_change(
     facts: &Typer<'_, '_>,
     f: &Fold<'_>,
-    pos: usize,
     c: &ChampionChanged,
     before: Option<&ChampionChanged>,
 ) -> Result<Option<cloud::ChampionChangeRow<OpenIds>>> {
     let to = shown!(facts.model(&c.to.model_id)?);
     let about = [Subject::Hash(c.to.model_id.as_str())];
-    // From a checkpoint a move left out moved to ([`withhold_moves`]): it
-    // reads as the boundary's withholding it.
-    let from_shown = |id: &str| -> Result<Option<_>> {
-        if f.from_out.contains(&pos) {
-            Ok(None)
-        } else {
-            facts.model(id)
-        }
-    };
-    let from = match &c.from {
-        Some(from) => match (from_shown(&from.model_id)?, before) {
-            (Some(open), _) => Some(open),
-            (None, Some(before)) => facts.model(&before.to.model_id)?,
-            (None, None) => None,
-        },
-        None => None,
+    let from = match (&c.from, before) {
+        (Some(_), Some(before)) => facts.model(&before.to.model_id)?,
+        _ => None,
     };
     let verdict_id = match c.verdict_id.as_deref() {
         Some(id) if f.verdicts.iter().any(|(_, v)| v.verdict_id == id) => {
@@ -3784,6 +3761,56 @@ mod tests {
             assert!(champion.get("arm").is_none(), "{case}: {b}");
             let curves = curves_of(fx, "ctrl");
             assert!(curves.get("champion_arm").is_none(), "{case}: {curves}");
+        }
+    }
+
+    /// The registry's `@champion` pointer is shown only at the checkpoint
+    /// the newest move shown moved to (an allowlist): with the promote line
+    /// missing from the ledger, or cut short so it does not parse, the
+    /// pointer at a0 is accounted for by no move, and the board names no
+    /// pointer; the champion is the move shown (c0).
+    #[test]
+    fn an_export_shows_no_champion_pointer_no_move_shown_accounts_for() {
+        let promote = |l: &str| l.contains("\"cause\":\"promote\"");
+        let removed = |ledger: String| -> String {
+            assert_eq!(ledger.lines().filter(|l| promote(l)).count(), 1);
+            ledger
+                .lines()
+                .filter(|l| !promote(l))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        let corrupted = |ledger: String| -> String {
+            ledger
+                .lines()
+                .map(|l| match promote(l) {
+                    true => format!("{}\n", &l[..l.len() / 2]),
+                    false => format!("{l}\n"),
+                })
+                .collect()
+        };
+        let pointer_at_a0 = |fx: &ExportFixture| {
+            let conn = crate::model_registry::open_at(&fx.src.registry_db).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pointers (tenant, name, alias, model_hash, updated_at) \
+                 VALUES ('default', 'digits', 'champion', ?1, 1)",
+                rusqlite::params![id(CHAMPION)],
+            )
+            .unwrap();
+        };
+        let open = ExportFixture::new(&[], &[]);
+        pointer_at_a0(&open);
+        let shown = board_of(&open);
+        assert_eq!(shown["experiment"]["champion"]["pointer"], hash(CHAMPION));
+        let gone = ExportFixture::with_ledger(&[], &[], removed);
+        let cut = ExportFixture::with_ledger(&[], &[], corrupted);
+        for (case, fx) in [("removed", &gone), ("corrupted", &cut)] {
+            pointer_at_a0(fx);
+            let b = board_of(fx);
+            let champion = &b["experiment"]["champion"];
+            assert!(champion.get("pointer").is_none(), "{case}: {b}");
+            assert_eq!(champion["model_hash"], hash(FIRST_CHAMPION), "{case}: {b}");
+            assert_ne!(champion["consistent"], true, "{case}: {b}");
         }
     }
 
