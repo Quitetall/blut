@@ -870,8 +870,11 @@ the launch is Restricted, so it is refused.
     speculative node's output (§10);
   - `recipe run --launcher k8s`, right before `kubectl create` and before
     each status read of the follower (§4.4);
-  - a running node of a launcher that runs the plan off the box (slurm,
-    ray, cloud), every two seconds while it runs (§4.4).
+  - a running node that runs off the box, every two seconds while it runs:
+    one a launcher that runs the plan off the box sends there (slurm, ray,
+    cloud), and one placed off the box whatever the plan's launcher (by an
+    adapter on a mesh peer or a cloud queue, or on an SSH host) (§4.3,
+    §4.4).
 
   An adapter that refuses to send for this answers a custody refusal
   (`EXECUTION_CUSTODY`): the node is placed again, as a node whose job
@@ -933,7 +936,12 @@ the launch is Restricted, so it is refused.
   and an SSH host as the node's events go back (at most a second apart,
   and right before each event that carries the stage's own text: a
   failure, a retry's error, a prune's reason, a checkpoint's detail, a
-  pause's reason, a step's update) and before its output does. When the epoch moved since, the work is judged
+  pause's reason, a step's update) and before its output does. The
+  submitter watches such a node too: while a node placed on a mesh peer, a
+  cloud queue or an SSH host runs, its job's custody is asked every two
+  seconds, and once it may not leave the node is cancelled there (the
+  adapter cancels its job, the SSH run is stopped), given 30 seconds, and
+  fails, withdrawn, whatever the plan's launcher. When the epoch moved since, the work is judged
   again; one no longer Open is stopped, and its output stays on the worker
   (`EXECUTION_WITHHELD`, not retryable). A stage's failure goes back off
   the host too, and its text can quote what the stage read: an SSH host, a

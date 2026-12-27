@@ -363,22 +363,37 @@ pub(super) async fn withdrawn_when_closed<T>(
         .unwrap_or_else(|Withdrawn| Err(crate::broker::placement::refusal(what())))
 }
 
-/// The leave check a node of a launcher that runs the plan off this
-/// machine is watched by while it runs: its job's recorded custody.
-pub(super) fn off_box_check(env: &NodeEnv) -> Option<Arc<dyn crate::custody::gate::LeaveCheck>> {
+/// The leave check a node this machine drives is watched by while it runs:
+/// its job's recorded custody when the launcher runs the plan off this
+/// machine (slurm, ray, cloud: the stage sends itself to the cluster), none
+/// when the node runs here.
+pub(super) fn launched_off_box_check(
+    env: &NodeEnv,
+) -> Option<Arc<dyn crate::custody::gate::LeaveCheck>> {
     env.launch_target
         .runs_plan_off_box()
-        .then(|| env.custody.run().cloned())
+        .then(|| placed_off_box_check(env))
         .flatten()
+}
+
+/// The leave check a node placed off this machine (by an execution adapter:
+/// a mesh peer, a cloud queue; or on an SSH host) is watched by while it
+/// runs there: its job's recorded custody, whatever the plan's launcher.
+pub(super) fn placed_off_box_check(
+    env: &NodeEnv,
+) -> Option<Arc<dyn crate::custody::gate::LeaveCheck>> {
+    env.custody
+        .run()
+        .cloned()
         .map(|run| run as Arc<dyn crate::custody::gate::LeaveCheck>)
 }
 
-/// The refusal a withdrawn node of `env`'s launcher fails with.
-pub(super) fn withdrawn_refusal(env: &NodeEnv, idx: u32, stage_name: &str) -> String {
+/// The refusal a withdrawn node fails with; `how` says how it runs off
+/// this machine.
+pub(super) fn withdrawn_refusal(idx: u32, stage_name: &str, how: &str) -> String {
     format!(
-        "node {idx} ({stage_name}): --launcher {} runs it off this machine and its job's \
-         custody is no longer Open; it was withdrawn",
-        env.launch_target.as_str()
+        "node {idx} ({stage_name}): {how} runs it off this machine and its job's custody is \
+         no longer Open; it was withdrawn"
     )
 }
 

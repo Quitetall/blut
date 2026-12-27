@@ -1497,6 +1497,51 @@ async fn cancelling_the_plan_stops_the_remote_node() {
     );
 }
 
+/// Launch-review follow-up of L6: the withdrawal watcher was chosen by the
+/// plan's launcher, so a node an SSH host ran while the plan's launcher was
+/// local ran on there after its job stopped being Open. Its job's custody
+/// is asked while it runs on the host: the node is stopped there and fails,
+/// withdrawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ssh_node_is_withdrawn_when_its_job_tightens_while_it_runs() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+    let job = sandbox.job("job-gr144-withdrawn");
+    let mut plan = compile(vec![(Arc::new(Wait), text(""))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let ctx = context(&job, Some(remote(&transport)));
+    let custody = ctx.run_custody.clone().expect("a recorded custody");
+    let tightens = custody.clone();
+    let tightener = tokio::spawn(async move {
+        let deadline = Instant::now() + BOUND;
+        while !WAIT_STARTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tightens
+            .tighten(
+                crate::custody::Cause::Node {
+                    node: "another".into(),
+                },
+                Vec::new(),
+            )
+            .unwrap();
+    });
+    let (result, lines) = run(plan, ctx).await;
+    tightener.await.unwrap();
+    assert!(
+        WAIT_STARTED.load(Ordering::SeqCst),
+        "the node ran on the host"
+    );
+    assert!(!custody.is_open(), "its job tightened");
+    assert!(result.is_err(), "{lines:?}");
+    let error = failure(&lines, 0);
+    assert!(
+        error.contains("an SSH host runs it off this machine") && error.contains("withdrawn"),
+        "{error}"
+    );
+    assert!(WAIT_STOPPED.load(Ordering::SeqCst), "the host stopped it");
+}
+
 // ── stopping a cancelled remote node ────────────────────────────────────
 
 /// Each spawned child's argv and exit code, and every kill.

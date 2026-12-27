@@ -1001,6 +1001,7 @@ async fn an_off_box_node_is_withdrawn_when_its_job_tightens_while_it_runs() {
 /// cancel is recorded.
 #[cfg(feature = "p2p")]
 struct TightensOnTheQueue {
+    mode: crate::framework::execution::ExecutionMode,
     run: Arc<crate::custody::gate::RunCustody>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1033,7 +1034,7 @@ impl crate::framework::execution::ExecutionHandle for RunsUntilCancelled {
 #[async_trait]
 impl crate::framework::execution::ExecutionAdapter for TightensOnTheQueue {
     fn mode(&self) -> crate::framework::execution::ExecutionMode {
-        crate::framework::execution::ExecutionMode::Cloud
+        self.mode
     }
 
     async fn submit(
@@ -1051,14 +1052,12 @@ impl crate::framework::execution::ExecutionAdapter for TightensOnTheQueue {
                 Vec::new(),
             )
             .unwrap();
-        let lifecycle = crate::framework::execution::ExecutionLifecycle::new(
-            crate::framework::execution::ExecutionMode::Cloud,
-        );
+        let lifecycle = crate::framework::execution::ExecutionLifecycle::new(self.mode);
         lifecycle
             .transition(
                 crate::framework::execution::ExecutionPhase::Assigned,
                 Some(crate::framework::execution::Assignment::new(
-                    "cloud-worker",
+                    "off-box-worker",
                     1,
                 )),
             )
@@ -1073,6 +1072,46 @@ impl crate::framework::execution::ExecutionAdapter for TightensOnTheQueue {
     }
 }
 
+/// Run one node an adapter of `mode` places off this machine under the
+/// plan launcher `target`, while submitting it tightens its job; answers
+/// the plan's error and whether the adapter's job was cancelled.
+#[cfg(feature = "p2p")]
+async fn withdrawn_placed(
+    mode: crate::framework::execution::ExecutionMode,
+    target: crate::config::launcher::LaunchTarget,
+    id: &str,
+) -> (String, bool) {
+    use super::seeded::SeededDispatchable;
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    let run = open_run(td.path(), id);
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ctx = ExecCtx::new(td.path().join(id))
+        .with_run_custody(run.clone())
+        .with_launch_target(target)
+        .with_execution_adapter(
+            Arc::new(super::lifecycle::MockDispatchPolicy {
+                dispatchable: "seeded_dispatchable",
+            }),
+            Arc::new(TightensOnTheQueue {
+                mode,
+                run: run.clone(),
+                cancelled: cancelled.clone(),
+            }),
+        );
+    let plan = Plan::<(), LamuTrainerBackend>::new("custody_withdrawn", serde_json::json!({}))
+        .start(SeededDispatchable, EmptyArgs)
+        .finish()
+        .into_compiled();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), execute_plan(plan, ctx))
+        .await
+        .expect("withdrawn while it ran, not left to run")
+        .unwrap_err()
+        .to_string();
+    assert!(!run.is_open(), "its job tightened");
+    (error, cancelled.load(Ordering::SeqCst))
+}
+
 /// L6, placed: under `--launcher cloud` an adapter put the node on the queue
 /// while its job was Open, and a job that tightened while the node ran
 /// there was left running: only a node the stage itself sends off was
@@ -1081,39 +1120,35 @@ impl crate::framework::execution::ExecutionAdapter for TightensOnTheQueue {
 #[cfg(feature = "p2p")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cloud_placed_node_is_withdrawn_when_its_job_tightens_while_it_runs() {
-    use super::seeded::SeededDispatchable;
-    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let td = tempfile::tempdir().unwrap();
-    let run = open_run(td.path(), "cloud-withdrawn");
-    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ctx = ExecCtx::new(td.path().join("cloud-withdrawn"))
-        .with_run_custody(run.clone())
-        .with_launch_target(crate::config::launcher::LaunchTarget::Cloud)
-        .with_execution_adapter(
-            Arc::new(super::lifecycle::MockDispatchPolicy {
-                dispatchable: "seeded_dispatchable",
-            }),
-            Arc::new(TightensOnTheQueue {
-                run: run.clone(),
-                cancelled: cancelled.clone(),
-            }),
-        );
-    let plan =
-        Plan::<(), LamuTrainerBackend>::new("custody_cloud_withdrawn", serde_json::json!({}))
-            .start(SeededDispatchable, EmptyArgs)
-            .finish()
-            .into_compiled();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(20), execute_plan(plan, ctx))
-        .await
-        .expect("withdrawn while it ran, not left to run")
-        .unwrap_err()
-        .to_string();
+    let (error, cancelled) = withdrawn_placed(
+        crate::framework::execution::ExecutionMode::Cloud,
+        crate::config::launcher::LaunchTarget::Cloud,
+        "cloud-withdrawn",
+    )
+    .await;
     assert!(
-        error.contains("no longer Open") && error.contains("withdrawn"),
+        error.contains("its placement runs it off this machine") && error.contains("withdrawn"),
         "{error}"
     );
+    assert!(cancelled, "the job was cancelled on the queue");
+}
+
+/// The watcher was chosen by the plan's launcher: a node a mesh peer took
+/// while the plan's launcher is local ran on there after its job stopped
+/// being Open. It is chosen by where the node runs: the peer's job is
+/// cancelled and the node fails, withdrawn.
+#[cfg(feature = "p2p")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_placed_node_of_a_local_plan_is_withdrawn_when_its_job_tightens() {
+    let (error, cancelled) = withdrawn_placed(
+        crate::framework::execution::ExecutionMode::P2p,
+        crate::config::launcher::LaunchTarget::Local,
+        "p2p-withdrawn",
+    )
+    .await;
     assert!(
-        cancelled.load(Ordering::SeqCst),
-        "the job was cancelled on the queue"
+        error.contains("its placement runs it off this machine") && error.contains("withdrawn"),
+        "{error}"
     );
+    assert!(cancelled, "the peer's job was cancelled");
 }
