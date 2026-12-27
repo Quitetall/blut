@@ -574,7 +574,10 @@ release has had.
   does not fit beside what is in use outside BLUT, which is never 0, waited
   on `capacity.ram` for good, and under conservative backfill held every
   ticket behind it, contrary to "such a node runs alone rather than never".
-  It now starts as soon as no BLUT lease holds RAM. An OOM bound is never
+  It now starts as soon as no BLUT lease holds RAM and some memory is free
+  beyond the reserve. Such a start says so (`Decision::Admit::ram_unchecked`)
+  and its lease does not claim the memory admitted (`ram_admitted` false),
+  so a mesh worker still checks a peer's stage against free memory. An OOM bound is never
   billed above the unit's `MemoryMax=` (a step killed at 44G was billed
   55G, which fits only beside 5G of outside use), and an OOM kill under
   host pressure no longer raises the bill.
@@ -600,7 +603,9 @@ release has had.
 - **A mesh worker's free-RAM check counts a peer stage once (P14).** A
   stage reserved against what is free now was subtracted from
   `MemAvailable` for its whole life, after its memory already showed there;
-  it now counts only until the worker process grows by it. A peer stage
+  it now counts only until the worker process grows by it, and only while
+  it is the one such stage live: with several live, or one left after
+  others ended, growth cannot be told whose and each counts whole. A peer stage
   with no envelope RAM is billed `default_ram`, not 1 GiB. A `BLUT_MEMINFO`
   that cannot be read is logged and `/proc/meminfo` read instead, where it
   left RAM capacity unbounded.

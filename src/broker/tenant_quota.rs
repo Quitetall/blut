@@ -180,13 +180,28 @@ struct TrackerInner {
 /// The live [`TenantQuotaTracker::reserve_now`] reservations (M6).
 #[derive(Debug, Default)]
 struct NowReserved {
-    /// What they reserve, GiB.
-    gib: f64,
-    /// What this process used (anonymous memory, GiB) when the first of
-    /// them was made, before its stage started: what it has grown by since
-    /// is their memory showing up, already out of `MemAvailable`. `None`
-    /// when unread: every reservation is then counted whole.
-    base_gib: Option<f64>,
+    /// Each by its id: what it reserves, GiB, and what this process used
+    /// (anonymous memory, GiB) when it was made, before its stage started.
+    live: HashMap<u64, (f64, Option<f64>)>,
+    next: u64,
+}
+
+impl NowReserved {
+    /// What the live reservations hold that `MemAvailable` may not show
+    /// yet, with this process using `used` GiB now. Only while exactly one
+    /// is live can what this process has grown by since be its stage's
+    /// memory showing up (at most its own size): with several, growth
+    /// cannot be told apart, and every one counts whole (fail closed), as
+    /// with `used` or its base unknown.
+    fn counted(&self, used: Option<f64>) -> f64 {
+        let whole: f64 = self.live.values().map(|(gib, _)| gib).sum();
+        match (self.live.values().next(), used) {
+            (Some(&(gib, Some(base))), Some(used)) if self.live.len() == 1 => {
+                gib - (used - base).clamp(0.0, gib)
+            }
+            _ => whole,
+        }
+    }
 }
 
 /// Process-wide-capable tenant RAM accountant. Clones share the same state.
@@ -248,7 +263,7 @@ impl TenantQuotaTracker {
                 inner: self.inner.clone(),
                 tenant: tenant.clone(),
                 reserved_gib,
-                now_gib: 0.0,
+                now_id: None,
             });
         }
 
@@ -272,7 +287,7 @@ impl TenantQuotaTracker {
             inner: self.inner.clone(),
             tenant: tenant.clone(),
             reserved_gib,
-            now_gib: 0.0,
+            now_id: None,
         })
     }
 
@@ -281,10 +296,13 @@ impl TenantQuotaTracker {
     /// process uses now (anonymous memory, GiB, when known). What the live
     /// reservations made here hold is taken off its `MemAvailable` first,
     /// so concurrent calls cannot each fit into the same free memory, but
-    /// only until their stages' memory shows up: what this process has
-    /// grown by since the first of them was made (the stages run in it) is
-    /// in `MemAvailable` already, and is not counted twice (M6). A stage
-    /// whose memory is elsewhere (a child process) stays counted whole.
+    /// only until a stage's memory shows up (M6): while one reservation is
+    /// live, what this process (its `RssAnon`, not the box's: the desktop's
+    /// memory never counts) has grown by since it was made, at most its own
+    /// size, is in `MemAvailable` already and is not counted twice. With
+    /// several live, growth cannot be told apart and every one counts
+    /// whole; so does one left after others ended (what they grew by may be
+    /// kept) and a stage whose memory is elsewhere (a child process).
     pub fn reserve_now(
         &self,
         read: impl FnOnce() -> (ResourceSnapshot, Option<f64>),
@@ -299,21 +317,15 @@ impl TenantQuotaTracker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (mut snapshot, used) = read();
-        let counted = match (now_gib.base_gib, used) {
-            (Some(base), Some(used)) if now_gib.gib > 0.0 => {
-                (now_gib.gib - (used - base).max(0.0)).max(0.0)
-            }
-            _ => now_gib.gib,
-        };
+        let counted = now_gib.counted(used);
         if snapshot.mem_total_gb > 0.0 {
             snapshot.mem_avail_gb = (snapshot.mem_avail_gb - counted).max(0.0);
         }
         let mut reservation = self.reserve(&snapshot, footprint, floor_gib, tenant, fraction)?;
-        reservation.now_gib = reservation.reserved_gib;
-        if now_gib.gib <= f64::EPSILON {
-            now_gib.base_gib = used;
-        }
-        now_gib.gib += reservation.reserved_gib;
+        let id = now_gib.next;
+        now_gib.next += 1;
+        now_gib.live.insert(id, (reservation.reserved_gib, used));
+        reservation.now_id = Some(id);
         Ok(reservation)
     }
 
@@ -335,22 +347,28 @@ pub struct TenantQuotaReservation {
     inner: Arc<TrackerInner>,
     tenant: Tenant,
     reserved_gib: f64,
-    /// Of it, what [`TenantQuotaTracker::reserve_now`] counts against free
-    /// memory.
-    now_gib: f64,
+    /// Its id among the live [`TenantQuotaTracker::reserve_now`]
+    /// reservations, when it is one.
+    now_id: Option<u64>,
 }
 
 impl Drop for TenantQuotaReservation {
     fn drop(&mut self) {
-        if self.now_gib > 0.0 {
+        if let Some(id) = self.now_id {
             let mut now = self
                 .inner
                 .now_gib
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            now.gib = (now.gib - self.now_gib).max(0.0);
-            if now.gib <= f64::EPSILON {
-                *now = NowReserved::default();
+            now.live.remove(&id);
+            // What this process grew by while others were live may be
+            // theirs, kept by the allocator after they ended: a reservation
+            // left alone is never credited with it. Its base is unknown, so
+            // it counts whole.
+            if now.live.len() == 1 {
+                for (_, base) in now.live.values_mut() {
+                    *base = None;
+                }
             }
         }
         let mut state = self
@@ -631,6 +649,60 @@ mod tests {
                 .reserve_now(|| (snap(62.5, 12.0), Some(30.0)), &fp, 2.0, &tenant, 1.0)
                 .expect("nothing live"),
         );
+    }
+
+    /// M6: growth of this process is credited only to the one reservation
+    /// it can belong to. With two live it cannot be told apart (a stage's,
+    /// or something else's in this process), so both count whole; one left
+    /// after the other ended is not credited with what grew meanwhile,
+    /// which the allocator may keep.
+    #[test]
+    fn growth_is_credited_only_to_a_reservation_it_can_belong_to() {
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let tenant = Tenant::default();
+        let tracker = TenantQuotaTracker::new();
+        let at = |avail: f64, used: f64| move || (snap(62.5, avail), Some(used));
+        let a = tracker
+            .reserve_now(at(40.0, 1.0), &fp, 2.0, &tenant, 1.0)
+            .expect("fits");
+        let b = tracker
+            .reserve_now(at(40.0, 1.0), &fp, 2.0, &tenant, 1.0)
+            .expect("40 - 8 - 2 fits");
+        // Grown 10G with two live: 22 - 16 - 2 leaves 4G, too little.
+        assert!(
+            tracker
+                .reserve_now(at(22.0, 11.0), &fp, 2.0, &tenant, 1.0)
+                .is_err(),
+            "growth with several live is credited to none"
+        );
+        drop(b);
+        // `a` alone, the growth seen while `b` was live not its: 17 - 8 - 2.
+        assert!(
+            tracker
+                .reserve_now(at(17.0, 11.0), &fp, 2.0, &tenant, 1.0)
+                .is_err(),
+            "a reservation left alone is not credited with others' growth"
+        );
+        drop(a);
+        // One live from the start: its own growth, at most its size.
+        let c = tracker
+            .reserve_now(at(40.0, 1.0), &fp, 2.0, &tenant, 1.0)
+            .expect("fits");
+        drop(
+            tracker
+                .reserve_now(at(11.0, 21.0), &fp, 2.0, &tenant, 1.0)
+                .expect("its memory shows up: 11 - 0 - 2 fits"),
+        );
+        assert!(
+            tracker
+                .reserve_now(at(17.0, 1.0), &fp, 2.0, &tenant, 1.0)
+                .is_err(),
+            "not yet grown: counted whole"
+        );
+        drop(c);
     }
 
     #[test]

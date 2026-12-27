@@ -431,7 +431,7 @@ mod tests {
 
     fn rules(d: &Decision) -> Vec<String> {
         match d {
-            Decision::Admit { backfilled } => vec![format!("admit backfilled={backfilled}")],
+            Decision::Admit { backfilled, .. } => vec![format!("admit backfilled={backfilled}")],
             Decision::Hold(h) => h.iter().map(|h| h.rule.clone()).collect(),
             Decision::Refuse(m) => vec![format!("refuse: {m}")],
         }

@@ -471,6 +471,10 @@ fn memory_in_use_outside_blut_holds_a_node_until_it_is_free() {
         let HostVerdict::Admit(alone) = ledger.try_admit(&undeclared, &[]) else {
             panic!("an estimate-billed node runs alone");
         };
+        assert!(
+            !alone.ram_admitted,
+            "run alone, its memory was not admitted: a mesh worker checks it itself"
+        );
         // While it runs, it holds RAM: the next one waits.
         let next = ledger.try_admit(&query("v", "cpu=1", QueueClass::Ci), &[]);
         assert_eq!(ram_holds(&next).len(), 1, "{next:?}");

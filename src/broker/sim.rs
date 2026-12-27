@@ -1073,7 +1073,7 @@ impl<'a> Sim<'a> {
                     queue_policy::decide(&ctx, &self.waiting[self.nodes[n].wpos], &self.policy)
                 };
                 match decision {
-                    Decision::Admit { backfilled } => {
+                    Decision::Admit { backfilled, .. } => {
                         self.admit(n, t, backfilled);
                         admitted = true;
                     }

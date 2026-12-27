@@ -632,7 +632,10 @@ impl Ledger {
                 return Ok(HostVerdict::Refuse(format!("host ledger: {message}")));
             }
             Decision::Hold(holds) => holds,
-            Decision::Admit { backfilled } => match self.grant(
+            Decision::Admit {
+                backfilled,
+                ram_unchecked,
+            } => match self.grant(
                 &dir,
                 ticket,
                 q,
@@ -647,7 +650,9 @@ impl Ledger {
                     }
                     let mut lease = HostLease::new(LAYER)
                         .with_grant(grant)
-                        .with_ram_admitted(ram_admitted)
+                        // Run alone (M1): its memory was let through,
+                        // not admitted.
+                        .with_ram_admitted(ram_admitted && !ram_unchecked)
                         .with_guard(guard);
                     // The run history keys the node's run by the profile it
                     // was admitted under (PT-EST).
