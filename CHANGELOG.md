@@ -624,7 +624,9 @@ release has had.
   send to start); another commit for a path in use is answered `busy`, and
   the submitter holds the node (`tree_in_use`) and sends again. A node whose
   tree moved before it started is refused, not run in the other tree. Each
-  receive prunes by the host's `[trees]`.
+  receive prunes by the host's `[trees]`. The marker names a commit only
+  over a whole tree (`unsettled` while one is swapped in or pruned), and a
+  tree is never received inside or around another indexed tree.
 - **A remote host's node units get that host's memory caps.** Every command
   node got `MemoryMax=44G`/`MemoryHigh=40G`, the launcher's built-in figures
   for a 62 GB box, whatever the RAM of the host it ran on (11 GB on the

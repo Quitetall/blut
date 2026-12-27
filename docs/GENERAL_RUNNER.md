@@ -1136,6 +1136,16 @@ there in the same `cwd`. Rules:
   is refused with "no longer at commit"; its `retry` sends it again. The
   path is the same on both hosts throughout: no node runs in a tree mapped
   elsewhere, so the submitter and the host judge the same `cwd`.
+- The marker names a commit only over a whole tree. Before a tree is
+  swapped in or pruned, the host rewrites `.<name>.blut-tree` to
+  `unsettled` (synced), and writes the new commit only once the new tree
+  is in place; a stop part way leaves an `unsettled` path that no node
+  runs in and that the next receive replaces or the next prune removes. A
+  receive takes the exclusive `.use` lock on every install, a new path
+  included.
+- A tree is never received inside or around another tree the host has in
+  its index (refused, naming the other): pruning or replacing the outer one
+  would remove the inner one under its nodes.
 - Each receive prunes the host's received trees by its own `[trees]` in
   `broker.toml` (the receiving host's file, not the submitter's):
 

@@ -29,6 +29,10 @@
 //!   answered [`TreeResult::Busy`] and nothing is replaced: the submitter
 //!   holds the node and sends again. A node whose tree is no longer at its
 //!   commit when it starts is refused, never run in another tree.
+//! - The marker names a commit only over a whole tree: it is rewritten to
+//!   `unsettled` before a tree is swapped in or pruned, and names the new
+//!   commit only once the tree is in place. A tree is never received inside
+//!   or around another indexed tree.
 //! - Every tree received is listed in the host's index
 //!   (`<admission state dir>/received-trees/`), and each receive prunes
 //!   ([`prune`]) by the host's own `[trees]` (`broker.toml`): a tree unused
@@ -475,6 +479,17 @@ impl Beside {
         })
     }
 
+    /// Mark the tree as no tree at any commit before it is changed: the
+    /// marker names [`UNSETTLED`], durably, so a crash part way through a
+    /// swap or a removal never leaves a marker naming a commit over a
+    /// partial tree. A tree so marked is never run in, and the next receive
+    /// or prune replaces or removes it.
+    fn unsettle(&self) -> Result<(), String> {
+        crate::framework::cache::write_atomic(&self.marker, format!("{UNSETTLED}\n").as_bytes())
+            .and_then(|()| sync_dir(self.marker.parent().unwrap_or(Path::new("/"))))
+            .map_err(|e| format!("write {}: {e}", self.marker.display()))
+    }
+
     /// The commit the tree is at, when this host received one there.
     fn held(&self) -> Option<String> {
         std::fs::read_to_string(&self.marker)
@@ -551,6 +566,28 @@ impl Beside {
             )),
         }
     }
+}
+
+/// What a marker names while its tree is being swapped or removed: never a
+/// commit id (those are hex).
+const UNSETTLED: &str = "unsettled";
+
+/// Make the renames and the marker in `dir` durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// The indexed tree that lies inside `path` or holds it, other than
+/// `path` itself: a tree is never received there, since pruning or
+/// replacing one would remove the other under its nodes.
+fn nested_tree(index: &Path, path: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(index)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<TreeRecord>(&bytes).ok())
+        .map(|record| record.path)
+        .find(|other| other != path && (other.starts_with(path) || path.starts_with(other)))
 }
 
 /// The record of one received tree in the host's index.
@@ -645,8 +682,22 @@ pub(crate) fn prune(
             continue;
         };
         let is_dir = std::fs::symlink_metadata(&record.path).is_ok_and(|m| m.is_dir());
-        if !is_dir || beside.held().as_deref() != Some(record.commit.as_str()) {
-            let _ = std::fs::remove_file(&file);
+        let held = beside.held();
+        let unsettled = held.as_deref() == Some(UNSETTLED);
+        if !unsettled && (!is_dir || held.as_deref() != Some(record.commit.as_str())) {
+            // Gone, or another commit: drop the record, unless a receive
+            // holds the path (it writes the record before the tree).
+            if let Ok(Some(_lock)) =
+                Beside::open(&beside.lock).and_then(crate::fslock::try_lock_exclusive)
+            {
+                let held = beside.held();
+                let is_dir = std::fs::symlink_metadata(&record.path).is_ok_and(|m| m.is_dir());
+                if held.as_deref() != Some(UNSETTLED)
+                    && (!is_dir || held.as_deref() != Some(record.commit.as_str()))
+                {
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
             continue;
         }
         let bytes = dir_bytes(&record.path);
@@ -654,13 +705,13 @@ pub(crate) fn prune(
         if keep == Some(record.path.as_path()) {
             continue;
         }
-        candidates.push((beside.used(), bytes, beside, record, file));
+        candidates.push((beside.used(), bytes, unsettled, beside, record, file));
     }
     candidates.sort_by_key(|(used, ..)| *used);
     let max_age = policy.max_age.get();
-    for (used, bytes, beside, record, file) in candidates {
+    for (used, bytes, unsettled, beside, record, file) in candidates {
         let expired = now.duration_since(used).is_ok_and(|age| age > max_age);
-        if !expired && total <= policy.max_bytes {
+        if !unsettled && !expired && total <= policy.max_bytes {
             continue;
         }
         if remove_tree(&beside, &record.commit, now) {
@@ -686,13 +737,26 @@ fn remove_tree(beside: &Beside, commit: &str, now: std::time::SystemTime) -> boo
     else {
         return false;
     };
-    if beside.pinned(now).is_some() || beside.held().as_deref() != Some(commit) {
+    let held = beside.held();
+    if beside.pinned(now).is_some()
+        || (held.as_deref() != Some(commit) && held.as_deref() != Some(UNSETTLED))
+    {
+        return false;
+    }
+    // The marker stops naming the commit first; then the tree goes.
+    if beside.unsettle().is_err() {
         return false;
     }
     if std::fs::symlink_metadata(&beside.path).is_ok_and(|m| m.is_dir())
         && std::fs::remove_dir_all(&beside.path).is_err()
     {
         return false;
+    }
+    for leftover in [&beside.staging, &beside.old] {
+        if std::fs::symlink_metadata(leftover).is_ok() && std::fs::remove_dir_all(leftover).is_err()
+        {
+            return false;
+        }
     }
     let _ = std::fs::remove_file(&beside.marker);
     let _ = std::fs::remove_dir_all(&beside.pins);
@@ -824,6 +888,15 @@ where
         ));
     }
 
+    if let Some(other) = nested_tree(&cfg.tree_index, &path) {
+        return Err(format!(
+            "{} lies inside or around {}, a tree this host received; a tree is never \
+             received inside another",
+            path.display(),
+            other.display()
+        ));
+    }
+
     let lock = {
         let parent = parent.clone();
         let lock_path = beside.lock.clone();
@@ -854,8 +927,10 @@ where
             path.display()
         ));
     }
-    // Replacing a tree: only while no node runs in it or was just sent it.
-    let usage = if exists {
+    // Installing a tree: only while no node runs in what is there or was
+    // just sent it. Taken on every install, so no node starts in the path
+    // while it changes.
+    let usage = {
         let usage = Beside::open(&beside.usage)
             .and_then(crate::fslock::try_lock_exclusive)
             .map_err(|e| format!("lock {}: {e}", beside.usage.display()))?;
@@ -878,9 +953,7 @@ where
                 None,
             ));
         }
-        Some(usage)
-    } else {
-        None
+        usage
     };
     // Room first: what [trees] lets go goes before the new tree comes.
     prune_logged(cfg, Some(path.clone())).await;
@@ -901,22 +974,53 @@ where
             return Err(error);
         }
     };
-    if exists {
-        std::fs::rename(&path, &beside.old).map_err(|e| format!("move the old tree aside: {e}"))?;
+    // Indexed first, so a prune finds the path even if this stops part way;
+    // then the marker stops naming the old commit (durably) before the
+    // swap, and names the new one only once the tree is whole in place.
+    if let Err(error) = write_record(&cfg.tree_index, &path, commit) {
+        let _ = std::fs::remove_dir_all(&beside.staging);
+        return Err(error);
     }
-    std::fs::rename(&beside.staging, &path).map_err(|e| format!("put the tree in place: {e}"))?;
-    if exists {
-        let _ = std::fs::remove_dir_all(&beside.old);
+    if let Err(error) = beside.unsettle() {
+        let _ = std::fs::remove_dir_all(&beside.staging);
+        return Err(error);
     }
+    install(&beside, exists)?;
     crate::framework::cache::write_atomic(&beside.marker, format!("{commit}\n").as_bytes())
+        .and_then(|()| sync_dir(&parent))
         .map_err(|e| format!("write {}: {e}", beside.marker.display()))?;
     let pin = beside.pin();
     beside.touch();
-    write_record(&cfg.tree_index, &path, commit)?;
     drop(usage);
     drop(lock);
     prune_logged(cfg, Some(path)).await;
     Ok((TreeResult::Received { bytes }, pin))
+}
+
+/// Swap the unpacked tree in at its path (the marker already unsettled).
+/// A test seam stops it part way ([`STOP_INSTALL`]).
+fn install(beside: &Beside, exists: bool) -> Result<(), String> {
+    if exists {
+        std::fs::rename(&beside.path, &beside.old)
+            .map_err(|e| format!("move the old tree aside: {e}"))?;
+    }
+    #[cfg(test)]
+    if STOP_INSTALL.with(|stop| stop.get()) {
+        return Err("stopped part way (test)".into());
+    }
+    std::fs::rename(&beside.staging, &beside.path)
+        .map_err(|e| format!("put the tree in place: {e}"))?;
+    if exists {
+        let _ = std::fs::remove_dir_all(&beside.old);
+    }
+    sync_dir(beside.path.parent().unwrap_or(Path::new("/")))
+        .map_err(|e| format!("sync {}: {e}", beside.path.display()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stop [`install`] after moving the old tree aside: a crash there.
+    static STOP_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Unpack the gzipped tar on `reader` into `dir` with `tar`; the bytes read.
@@ -1169,6 +1273,102 @@ mod tests {
             matches!(again.result, TreeResult::Received { .. }),
             "{again:?}"
         );
+    }
+
+    /// Review finding (2026-12-27): the marker named its commit while the
+    /// tree under it was half swapped (install) or half deleted (prune). It
+    /// now names no commit before either starts, so a stop part way leaves
+    /// a tree no node runs in, which the next receive or prune clears.
+    #[tokio::test]
+    async fn a_marker_never_names_a_commit_over_a_partial_tree() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let td = tempfile::tempdir().unwrap();
+        let src = checkout(&td.path().join("src-repo"));
+        let one = prepare(&src).unwrap();
+        std::fs::write(src.join("src/lib.rs"), "fn b() {}\n").unwrap();
+        commit_all(&src, "two");
+        let two = prepare(&src).unwrap();
+        let cfg = cfg(td.path(), crate::custody::gate::testing::RuleJudge::new());
+        let dest = td.path().join("there/work");
+        let marker = td.path().join("there/.work.blut-tree");
+        let sent = send(&cfg, &dest, &one).await;
+        drop(start(&dest, &one, &sent).unwrap());
+
+        // Install stops after the old tree moved aside.
+        STOP_INSTALL.with(|stop| stop.set(true));
+        let stopped = send(&cfg, &dest, &two).await;
+        STOP_INSTALL.with(|stop| stop.set(false));
+        assert!(
+            matches!(stopped.result, TreeResult::Refused { .. }),
+            "{stopped:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), UNSETTLED);
+        for tree in [&one, &two] {
+            let refused = start(&dest, tree, &stopped).unwrap_err();
+            assert!(refused.contains("no longer at commit"), "{refused}");
+        }
+        // The next receive puts it right.
+        let sent = send(&cfg, &dest, &two).await;
+        assert!(
+            matches!(sent.result, TreeResult::Received { .. }),
+            "{sent:?}"
+        );
+        assert_eq!(lib(&dest), "fn b() {}\n");
+        drop(start(&dest, &two, &sent).unwrap());
+
+        // Prune stops part way through deleting (a directory it cannot
+        // empty): the marker already names no commit.
+        let stuck = dest.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let all = crate::config::broker::trees::TreesConfig::new().with_max_bytes(0);
+        let pruned = prune(&cfg.tree_index, &all, None, std::time::SystemTime::now());
+        assert!(pruned.removed.is_empty(), "{pruned:?}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), UNSETTLED);
+        let refused = start(&dest, &two, &sent).unwrap_err();
+        assert!(refused.contains("no longer at commit"), "{refused}");
+        // An unsettled tree goes at the next prune, whatever [trees] says.
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let keep_all = crate::config::broker::trees::TreesConfig::new();
+        let pruned = prune(
+            &cfg.tree_index,
+            &keep_all,
+            None,
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(pruned.removed, vec![dest.clone()]);
+        assert!(!dest.exists() && !marker.exists());
+    }
+
+    /// Review finding (2026-12-27): pruning or replacing a tree removed any
+    /// tree received inside it, in use or not. A tree is never received
+    /// inside or around another indexed tree.
+    #[tokio::test]
+    async fn a_tree_is_never_received_inside_or_around_another() {
+        let td = tempfile::tempdir().unwrap();
+        let src = checkout(&td.path().join("src-repo"));
+        let tree = prepare(&src).unwrap();
+        let cfg = cfg(td.path(), crate::custody::gate::testing::RuleJudge::new());
+        let outer = td.path().join("there/outer");
+        let sent = send(&cfg, &outer, &tree).await;
+        assert!(matches!(sent.result, TreeResult::Received { .. }));
+        for nested in [outer.join("src/inner"), td.path().join("there")] {
+            let reply = send(&cfg, &nested, &tree).await;
+            assert!(
+                matches!(&reply.result, TreeResult::Refused { message }
+                    if message.contains("never received inside another")),
+                "{reply:?}"
+            );
+        }
+        assert!(!outer.join("src/inner").exists());
+        // A sibling is fine, and so is the same path again.
+        let sibling = send(&cfg, &td.path().join("there/outer2"), &tree).await;
+        assert!(
+            matches!(sibling.result, TreeResult::Received { .. }),
+            "{sibling:?}"
+        );
+        assert_eq!(send(&cfg, &outer, &tree).await.result, TreeResult::Present);
     }
 
     /// `[trees] max_age`: a tree unused that long goes even under
