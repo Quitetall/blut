@@ -1140,9 +1140,9 @@ there in the same `cwd`. Rules:
   swapped in or pruned, the host rewrites `.<name>.blut-tree` to
   `unsettled` (synced), and writes the new commit only once the new tree
   is in place; a stop part way leaves an `unsettled` path that no node
-  runs in and that the next receive replaces or the next prune removes. A
-  receive takes the exclusive `.use` lock on every install, a new path
-  included.
+  runs in and that the next receive replaces or the next prune removes
+  (what there is the host's, by its token). A receive takes the exclusive
+  `.use` lock on every install, a new path included.
 - The host resolves the path before anything else (its deepest existing
   folder with symlinks followed, the rest appended) and uses that for every
   check, its index and every file it touches, so two spellings of one
@@ -1150,16 +1150,19 @@ there in the same `cwd`. Rules:
   `.<name>.blut-tree*` name is refused.
 - A tree is never received inside or around another tree the host has in
   its index (refused, naming the other): pruning or replacing the outer one
-  would remove the inner one under its nodes. The check and a reservation
-  of the path in the index happen under one index-wide lock
-  (`received-trees/.lock`) before anything is unpacked; a receive that
-  fails removes its reservation. Prune keeps a record younger than 5
-  minutes whose tree is not in place (it may be a reservation).
-- The `unsettled` marker names the device and inode of the directories the
-  host put at the path (the old tree and the new one). An unsettled path is
-  replaced or removed only when what is there is one of them; a directory
-  anyone else put there stays, only the `.new`/`.old` leftovers go, and the
-  marker is dropped, so every later receive leaves that folder alone.
+  would remove the inner one under its nodes. One receive or prune runs at
+  a time on a host: an index-wide lock (`received-trees/.lock`) covers each
+  whole, from the nesting check through the unpack, swap and record
+  (receives are seconds and rare). Running nodes hold only their own
+  shared `.use` locks.
+- Each tree the host installs holds a random token in `.blut-tree-id` at
+  its top (an untracked file the node sees in its `cwd`; a commit that
+  holds one is refused), and the marker names it (`<commit> <token>`,
+  `unsettled <token>...` part way). A folder at the path is replaced or
+  deleted only when its token is one the marker names; anything else there
+  is left alone and dropped from the index, and only `.new`/`.old`
+  leftovers that carry a token are removed. A tree received by a build
+  before tokens (no `.blut-tree-id`) is left alone too: delete it by hand.
 - Each receive prunes the host's received trees by its own `[trees]` in
   `broker.toml` (the receiving host's file, not the submitter's):
 
@@ -1176,8 +1179,8 @@ there in the same `cwd`. Rules:
   never touched. The trees are listed in the host's index,
   `<admission state dir>/received-trees/` (one JSON file per path); a tree
   received by a build before this index existed is not listed and stays
-  until it is deleted by hand. A pruned tree's empty `.lock` and `.use`
-  files stay beside its path (a process waiting on one must not find a new
+  until it is deleted by hand. A pruned tree's empty `.use` file stays
+  beside its path (a process waiting on one must not find a new
   file in its place). Where a host keeps trees in RAM (an open root on a
   tmpfs, such as `/dev/shm`), a restart drops them and the index together,
   and the next node sends its tree again.

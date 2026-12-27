@@ -626,10 +626,11 @@ release has had.
   tree moved before it started is refused, not run in the other tree. Each
   receive prunes by the host's `[trees]`. The marker names a commit only
   over a whole tree (`unsettled` while one is swapped in or pruned), and a
-  tree is never received inside or around another indexed tree (checked
-  and reserved under an index-wide lock, on the resolved path); an
-  unsettled path is removed only when it is the directory the host put
-  there (device and inode in the marker).
+  tree is never received inside or around another indexed tree (one
+  index-wide lock covers each whole receive and prune; paths are
+  resolved). A folder is replaced or deleted only when its `.blut-tree-id`
+  token is the one the marker names; a tree received by an earlier build
+  has none and is left alone.
 - **A remote host's node units get that host's memory caps.** Every command
   node got `MemoryMax=44G`/`MemoryHigh=40G`, the launcher's built-in figures
   for a 62 GB box, whatever the RAM of the host it ran on (11 GB on the
