@@ -2148,6 +2148,11 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
         // holds the view to the stores' refusal and to one answer in both
         // worlds; tests/host_page.rs drives it with GPU jobs of both kinds.
         ExportSurface::WebHostPresence => vec![get("/api/host/presence".into())],
+        // The slot wrappers' outside jobs: a local view of the owner only;
+        // every typed answer is one fixed refusal, in both worlds, and
+        // tests/host_page.rs plants an outside job and checks that none of
+        // it leaves.
+        ExportSurface::WebHostOutside => vec![get("/api/host/outside".into())],
         // The GUI's runs: a launch of a workspace plan (its `sha256` is the
         // file's, which the child fills in), refused where the plan reads
         // restricted data, a marker or a path in an expansion template
@@ -3922,7 +3927,8 @@ fn every_export_surface_is_listed_once() {
             | ExportSurface::WebRun
             | ExportSurface::WebCost
             | ExportSurface::WebPlanRun
-            | ExportSurface::WebHostPresence => EXPORT_SURFACES.contains(&s),
+            | ExportSurface::WebHostPresence
+            | ExportSurface::WebHostOutside => EXPORT_SURFACES.contains(&s),
         }
     };
     for &surface in EXPORT_SURFACES {
@@ -3930,7 +3936,7 @@ fn every_export_surface_is_listed_once() {
     }
     assert_eq!(
         EXPORT_SURFACES.len(),
-        19,
+        20,
         "a new surface: list it and drive it"
     );
 }
@@ -6739,6 +6745,8 @@ fn every_launch_surface_refuses_every_form_and_an_unknown_reference() {
         // fixed text): it launches nothing and carries no word of the
         // caller's.
         ExportSurface::WebHostPresence => false,
+        // Reads the outside jobs for the owner; launches nothing.
+        ExportSurface::WebHostOutside => false,
     };
     assert_eq!(EXPORT_SURFACES.iter().filter(|s| driven(**s)).count(), 2);
     let answers = ask_world(&root, &asks);

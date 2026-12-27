@@ -92,14 +92,42 @@ fn stores() -> &'static Path {
             ("BLUT_TRAIN_JOBS_DIR", dir.join("train-jobs")),
             ("BLUT_REGISTRY_DB", dir.join("registry.db")),
             ("BLUT_MEMORY_DB", dir.join("conversations.db")),
+            ("BLUT_OUTSIDE_DIR", dir.join("outside")),
         ] {
             // SAFETY: set once, by the first fixture, before any test of
             // this binary builds an app or reads these.
             unsafe { std::env::set_var(key, value) };
         }
+        // One outside job of the slot wrappers, waiting, its wrapper this
+        // test process (alive while the tests run).
+        let note = blut::queue::outside::Note {
+            id: "outside-1".into(),
+            pool: "oneoff".into(),
+            pid: std::process::id(),
+            command: ["cargo", "test", "-p", OUTSIDE_SECRET]
+                .map(String::from)
+                .to_vec(),
+            cwd: Some(PathBuf::from(format!(
+                "/home/someone/{OUTSIDE_SECRET}-folder"
+            ))),
+            ..Default::default()
+        };
+        blut::queue::outside::note_at(
+            &dir.join("outside"),
+            blut::queue::outside::Phase::Wait,
+            &note,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        )
+        .unwrap();
         dir
     })
 }
+
+/// A word only the planted outside job holds: its command and its folder.
+const OUTSIDE_SECRET: &str = "outside-secret-crate";
 
 /// The fake CLI, written once, in the directory the fixtures are made in.
 fn fake_cli() -> &'static Path {
@@ -1983,4 +2011,140 @@ fn the_computer_page_alone_refuses_allow_remote_gui() {
         );
         assert!(stderr.contains("this machine only"), "{args:?}: {stderr}");
     }
+}
+
+// ── outside jobs ───────────────────────────────────────────────────
+
+/// The slot wrappers' outside jobs are the owner's local view: the launch
+/// token on a server only this machine reaches gets them whole; a store
+/// token, a proxied request, a server other machines reach and the typed
+/// queue get the one fixed refusal or nothing of them (never exported).
+#[tokio::test]
+async fn outside_jobs_are_shown_to_the_owner_only_and_never_leave() {
+    for mode in [Mode::Alone, Mode::Gui] {
+        let fx = fixture(mode);
+        let (status, text) = fx.call("GET", "/api/host/outside", None, Some(HEX)).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["local"], true, "{body}");
+        assert_eq!(body["schema"], "blut.outside-jobs/v1", "{body}");
+        let job = &body["jobs"][0];
+        assert_eq!(job["state"], "waiting", "{body}");
+        assert_eq!(job["pool"], "oneoff", "{body}");
+        assert!(
+            job["command"].as_str().unwrap().contains(OUTSIDE_SECRET),
+            "{body}"
+        );
+    }
+    let refused = |mode: Mode, status: StatusCode, text: &str| {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{mode:?}: {text}");
+        assert!(!text.contains(OUTSIDE_SECRET), "{mode:?}: {text}");
+        assert!(!text.contains("oneoff"), "{mode:?}: {text}");
+    };
+    for mode in [Mode::Alone, Mode::Gui] {
+        let fx = fixture(mode);
+        // A store token, whatever its role or id.
+        for bearer in ["viewer-secret", "op-secret", "namesake-secret"] {
+            let (status, text) = fx
+                .call("GET", "/api/host/outside", None, Some(bearer))
+                .await;
+            refused(mode, status, &text);
+            assert!(text.contains("local view"), "{text}");
+        }
+        // The launch token through a proxy.
+        let (status, text) = fx
+            .call_with(
+                "GET",
+                "/api/host/outside",
+                None,
+                Some(HEX),
+                &[("x-forwarded-for", "203.0.113.9")],
+            )
+            .await;
+        refused(mode, status, &text);
+    }
+    // A server other machines may reach: the launch token too.
+    for mode in [Mode::Proxy, Mode::Wide, Mode::AloneBesideRemote] {
+        let fx = fixture(mode);
+        for bearer in [HEX, "op-secret"] {
+            let (status, text) = fx
+                .call("GET", "/api/host/outside", None, Some(bearer))
+                .await;
+            refused(mode, status, &text);
+        }
+    }
+    // The controls off: the route is off.
+    let fx = fixture(Mode::Off);
+    let (status, text) = fx.call("GET", "/api/host/outside", None, Some(HEX)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+    assert!(!text.contains(OUTSIDE_SECRET), "{text}");
+    // The typed queue (an export) names no outside job, to any token.
+    for mode in [Mode::Alone, Mode::Proxy] {
+        let fx = fixture(mode);
+        for uri in [
+            "/api/queue",
+            "/api/queue?all=true",
+            "/api/queue?format=text",
+        ] {
+            for bearer in ["viewer-secret", "op-secret"] {
+                let (status, text) = fx.call("GET", uri, None, Some(bearer)).await;
+                assert!(
+                    !text.contains(OUTSIDE_SECRET),
+                    "{mode:?} {uri} {status}: {text}"
+                );
+                assert!(
+                    !text.contains("outside-1"),
+                    "{mode:?} {uri} {status}: {text}"
+                );
+            }
+        }
+    }
+}
+
+/// The page's rows of the outside jobs, under node.
+#[test]
+fn the_page_lists_outside_jobs_from_the_local_view() {
+    let list = json!({
+        "schema": "blut.outside-jobs/v1",
+        "generated_unix_ms": NOW,
+        "jobs": [
+            {"id": "a", "pool": "oneoff", "state": "waiting", "pid": 1,
+             "command": "cargo test -p x", "cwd": "/w", "session": "blut/feat",
+             "queued_unix_ms": NOW - 125_000},
+            {"id": "b", "pool": "wd", "state": "ended", "pid": 2, "exit_code": 101,
+             "command": "cargo build", "queued_unix_ms": NOW - 600_000,
+             "started_unix_ms": NOW - 540_000, "ended_unix_ms": NOW - 60_000}
+        ]
+    });
+    let Some(rows) = node(&format!(
+        "console.log(JSON.stringify([outsideRows({list}), outsideRows(null), outsideRows({{}})]));"
+    )) else {
+        return;
+    };
+    assert_eq!(
+        rows[0],
+        json!([
+            [
+                "oneoff",
+                "waiting",
+                "2 min",
+                "-",
+                "blut/feat",
+                "cargo test -p x"
+            ],
+            [
+                "wd",
+                "ended (exit 101)",
+                "1 min",
+                "8 min",
+                "-",
+                "cargo build"
+            ]
+        ])
+    );
+    assert_eq!(rows[1], json!([]));
+    assert_eq!(rows[2], json!([]));
+    // The page asks for them only in the owner's local view.
+    let page = blut_web::host::page::template();
+    assert!(page.contains("if (!local) { section.hidden = true; return; }"));
 }

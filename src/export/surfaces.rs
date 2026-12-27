@@ -33,6 +33,7 @@ pub enum ExportSurface {
     WebCost,
     WebPlanRun,
     WebHostPresence,
+    WebHostOutside,
 }
 
 /// Every [`ExportSurface`], once.
@@ -56,6 +57,7 @@ pub const EXPORT_SURFACES: &[ExportSurface] = &[
     ExportSurface::WebCost,
     ExportSurface::WebPlanRun,
     ExportSurface::WebHostPresence,
+    ExportSurface::WebHostOutside,
 ];
 
 /// How a command, route or primitive is classified.
@@ -254,6 +256,13 @@ pub const CLI_COMMANDS: &[(&str, Class)] = &[
     ("queue simulate", LOCAL),
     ("queue trace export", LOCAL),
     ("queue prune-jobs", WRITE),
+    ("queue outside wait", WRITE),
+    ("queue outside run", WRITE),
+    ("queue outside end", WRITE),
+    (
+        "queue outside list",
+        Local("the slot wrappers' outside jobs on this box: command lines and folders, local only"),
+    ),
     ("node show", ENGINE),
     ("node calibrate", WRITE),
     ("node-exec", DISPATCH),
@@ -412,6 +421,11 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
     // local view instead, as O9 makes the workspace routes (O18,
     // EXPORT_BOUNDARY §11).
     ("/api/host/presence", Export(S::WebHostPresence)),
+    // The slot wrappers' outside jobs (command lines, folders): to the
+    // launch token on a server no other machine can reach, a local view
+    // (O18, EXPORT_BOUNDARY §11); to anyone else a fixed refusal, with
+    // nothing read. They have no typed form: nothing of them leaves.
+    ("/api/host/outside", Export(S::WebHostOutside)),
     (
         "/api/host/{*rest}",
         NoTenantData("the Computer page's controls are off"),

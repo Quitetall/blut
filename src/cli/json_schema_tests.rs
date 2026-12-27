@@ -860,6 +860,11 @@ const CASES: &[Case] = &[
         Expect::Ok("blut.queue-prune-jobs/v1"),
     ),
     (
+        "queue outside list",
+        &["queue", "outside", "list", "--json"],
+        Expect::Ok("blut.outside-jobs/v1"),
+    ),
+    (
         "node show",
         &["node", "show", "--json"],
         Expect::Ok("blut.node/v1"),
@@ -1055,6 +1060,18 @@ const NO_JSON: &[(&str, &str)] = &[
         "drives one trial for the unit that runs it, which reads its exit code",
     ),
     ("queue install-tick", "plumbing for the presence timer"),
+    (
+        "queue outside wait",
+        "plumbing for the slot wrappers; prints nothing",
+    ),
+    (
+        "queue outside run",
+        "plumbing for the slot wrappers; prints nothing",
+    ),
+    (
+        "queue outside end",
+        "plumbing for the slot wrappers; prints nothing",
+    ),
     (
         "queue trace export",
         "writes a trace file, JSON lines under blut.trace/v1",

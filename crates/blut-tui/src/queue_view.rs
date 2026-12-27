@@ -7,6 +7,9 @@
 //! The data is `blut::queue::snapshot_with`, read when the view opens and on
 //! every refresh tick while it is open; no other view reads it, and
 //! `blut tui --check` renders a built-in sample instead ([`QueueView::sample`]).
+//! Below the pools it lists the slot wrappers' outside jobs
+//! (`blut::queue::outside`, the lines `blut queue status` prints under the
+//! same heading): read-only, never selectable, no action reaches them.
 //!
 //! blut-tui links `blut` but not `blut-types`, so it cannot name
 //! `QueueSnapshot`. The view model is therefore built from the snapshot's JSON
@@ -68,6 +71,9 @@ pub(crate) struct QueueModel {
     pub(crate) rows: Vec<QueueRow>,
     /// One line per pool.
     pub(crate) pools: Vec<String>,
+    /// The outside jobs of the slot wrappers: a heading, the column header
+    /// and one line each; empty when there are none.
+    pub(crate) outside: Vec<String>,
 }
 
 impl QueueModel {
@@ -130,6 +136,7 @@ impl QueueModel {
             heading,
             rows,
             pools,
+            outside: Vec::new(),
         })
     }
 }
@@ -237,9 +244,38 @@ fn cancel(job: &str) -> Result<(), String> {
     done.map_err(|e| e.to_string())
 }
 
-/// Read the queue through `source`; `all` adds the finished jobs. Blocks.
-pub(crate) fn read(source: Source, all: bool) -> Result<QueueModel, String> {
-    source(all).and_then(QueueModel::from_json)
+/// Reads the outside jobs as lines (the cockpit's: [`read_outside`]).
+pub(crate) type OutsideSource = fn() -> Vec<String>;
+
+/// [`OutsideSource`] of the cockpit: `blut::queue::outside::list`, as
+/// `blut queue status` prints it. A failed read is one line saying why.
+pub(crate) fn read_outside() -> Vec<String> {
+    match blut::queue::outside::list() {
+        Ok(list) => render::outside_table(&list.jobs, list.generated_unix_ms)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+        Err(e) => vec![format!("outside jobs unreadable: {e}")],
+    }
+}
+
+/// No outside jobs: the default under test, so a test never reads this
+/// host's records.
+pub(crate) fn no_outside() -> Vec<String> {
+    Vec::new()
+}
+
+/// Read the queue through `source` and the outside jobs through `outside`;
+/// `all` adds the finished jobs. Blocks.
+pub(crate) fn read(
+    source: Source,
+    outside: OutsideSource,
+    all: bool,
+) -> Result<QueueModel, String> {
+    let mut model = source(all).and_then(QueueModel::from_json)?;
+    model.outside = outside();
+    Ok(model)
 }
 
 /// The Queue view's state, held by the App.
@@ -260,6 +296,7 @@ pub(crate) struct QueueView {
     outcome_tx: mpsc::Sender<String>,
     outcome_rx: mpsc::Receiver<String>,
     pub(crate) source: Source,
+    pub(crate) outside: OutsideSource,
     pub(crate) runner: Runner,
 }
 
@@ -277,6 +314,7 @@ impl QueueView {
             outcome_tx,
             outcome_rx,
             source: read_snapshot,
+            outside: if cfg!(test) { no_outside } else { read_outside },
             runner: run_action,
         }
     }
@@ -313,6 +351,11 @@ impl QueueView {
                 },
             ],
             pools: vec!["pool example: 0 of 1 slots used, 0 by legacy holders, 1 free".into()],
+            outside: vec![
+                render::OUTSIDE_HEADING.into(),
+                "POOL    STATE    WAITED  RAN    PID   SESSION       COMMAND".into(),
+                "oneoff  waiting  2m10s   -      4242  example/feat  cargo test -p example".into(),
+            ],
         };
         view.cursor = 1;
         view.confirm = view.action_on_selected(ActionKind::Pause);
@@ -321,7 +364,7 @@ impl QueueView {
 
     /// Read the queue again. A failed read keeps the rows it had and says why.
     pub(crate) fn reload(&mut self) {
-        let read = read(self.source, self.all);
+        let read = read(self.source, self.outside, self.all);
         self.apply_read(read);
     }
 
@@ -546,6 +589,10 @@ fn table_lines(view: &QueueView, height: usize) -> Vec<Line<'static>> {
             0
         } else {
             view.model.pools.len() + 1
+        } + if view.model.outside.is_empty() {
+            0
+        } else {
+            view.model.outside.len() + 1
         };
         let room = height.saturating_sub(lines.len() + pool_lines).max(1);
         let start = (view.cursor + 1).saturating_sub(room);
@@ -578,6 +625,17 @@ fn table_lines(view: &QueueView, height: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
         for pool in &view.model.pools {
             lines.push(Line::from(Span::styled(pool.clone(), theme::dim())));
+        }
+    }
+    if !view.model.outside.is_empty() {
+        lines.push(Line::from(""));
+        for (i, line) in view.model.outside.iter().enumerate() {
+            let style = if i == 0 {
+                theme::heading()
+            } else {
+                theme::dim()
+            };
+            lines.push(Line::from(Span::styled(format!("  {line}"), style)));
         }
     }
     lines

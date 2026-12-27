@@ -157,6 +157,7 @@ pub(crate) static ROUTES: &[Route] = &[
     off("/api/comfy/{*rest}"),
     host("/api/host/session", || get(host::session)),
     host("/api/host/presence", || get(host::show).post(host::change)),
+    host("/api/host/outside", || get(host::outside)),
     host_off("/api/host/{*rest}", || any(host::off)),
 ];
 

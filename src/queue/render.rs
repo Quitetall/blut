@@ -247,9 +247,59 @@ pub fn table(snap: &QueueSnapshot) -> String {
     out
 }
 
+/// The heading of [`outside_table`].
+pub const OUTSIDE_HEADING: &str = "outside (slot wrappers; read-only, not scheduled by blut)";
+
+/// The column headers of [`outside_rows`], in order.
+pub const OUTSIDE_COLUMNS: [&str; 7] = [
+    "POOL", "STATE", "WAITED", "RAN", "PID", "SESSION", "COMMAND",
+];
+
+/// The cells of the outside jobs (`super::outside`), at `now_ms`: one row
+/// each. A local view's only: these never join a snapshot or an export.
+pub fn outside_rows(jobs: &[super::outside::OutsideJob], now_ms: u64) -> Vec<[String; 7]> {
+    let time = |ms: Option<u64>| ms.map(elapsed).unwrap_or_else(|| "-".into());
+    jobs.iter()
+        .map(|j| {
+            let mut state = j.state.word().to_string();
+            if let Some(code) = j.exit_code {
+                state.push_str(&format!(" ({code})"));
+            }
+            [
+                j.pool.clone(),
+                state,
+                time(j.waited_ms(now_ms)),
+                time(j.ran_ms(now_ms)),
+                j.pid.to_string(),
+                j.session.clone().unwrap_or_else(|| "-".into()),
+                j.command.clone().unwrap_or_else(|| "-".into()),
+            ]
+        })
+        .collect()
+}
+
+/// The outside jobs as `blut queue status` and `view` print them, under
+/// [`OUTSIDE_HEADING`]; empty when there are none.
+pub fn outside_table(jobs: &[super::outside::OutsideJob], now_ms: u64) -> String {
+    if jobs.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<Vec<String>> = outside_rows(jobs, now_ms)
+        .into_iter()
+        .map(Vec::from)
+        .collect();
+    format!("\n{OUTSIDE_HEADING}\n{}", align(&OUTSIDE_COLUMNS, &rows))
+}
+
 /// One frame of `blut queue view`: a heading naming the host, the snapshot
 /// time and (when it redraws) the interval, then [`table`], then [`FOOTER`].
 pub fn frame(snap: &QueueSnapshot, every: Option<Duration>) -> String {
+    frame_with(snap, every, "")
+}
+
+/// [`frame`] with `local` (a local view's own lines, such as
+/// [`outside_table`]) between the table and the footer.
+pub fn frame_with(snap: &QueueSnapshot, every: Option<Duration>, local: &str) -> String {
     let at = i64::try_from(snap.generated_unix_ms)
         .ok()
         .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
@@ -266,6 +316,7 @@ pub fn frame(snap: &QueueSnapshot, every: Option<Duration>) -> String {
     }
     out.push_str("\n\n");
     out.push_str(&table(snap));
+    out.push_str(local);
     out.push('\n');
     out.push_str(FOOTER);
     out.push('\n');
