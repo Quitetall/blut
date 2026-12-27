@@ -385,6 +385,8 @@ impl<J: Judge> Builder<'_, J> {
                 None => Arg::Fixed(Template::WITHHELD),
             },
             Some(LeafClass::Text) => Arg::Fixed(Template::TEXT),
+            // An engine-owned field that names something: never shown.
+            Some(LeafClass::Engine) => Arg::Fixed(Template::WITHHELD),
             Some(LeafClass::Reads { reads }) => {
                 let mut named = Vec::with_capacity(reads.len());
                 for read in reads {

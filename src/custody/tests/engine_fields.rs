@@ -12,7 +12,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::world::{World, codes, open, path_text};
-use crate::custody::{LaunchBase, LaunchInputs, Origin, ReasonCode};
+use crate::custody::{LaunchBase, LaunchInputs, LeafClass, Origin, ReasonCode};
 
 /// The world with two names in the open root `{T}/srv/pub` that read
 /// what is not open: `ward7` (a link to the withheld `{T}/srv/ward7`) and
@@ -49,21 +49,28 @@ fn dag_inputs(w: &World, name: &str, text: &str) -> LaunchInputs {
     let spec = crate::commands::dag_file::lower_file(&path).expect("the DAG lowers");
     let mut inputs = LaunchInputs::default();
     for (i, node) in spec.nodes.iter().enumerate() {
-        inputs
-            .values
-            .push((Origin::Node { id: i.to_string() }, node.args.clone()));
+        let origin = Origin::Node { id: i.to_string() };
+        inputs.push_staged(origin, node.args.clone(), Some(&node.stage));
     }
     inputs.add_plan_spec(&spec).expect("the PlanSpec encodes");
     inputs
 }
 
-/// `value` (filled in) as one node's args.
+/// `value` (filled in) as the args of one node of the command stage.
 fn node(w: &World, value: &Value) -> LaunchInputs {
-    let filled: Value = serde_json::from_str(&w.fill(&value.to_string())).expect("json");
-    LaunchInputs {
-        values: vec![(Origin::Node { id: "0".into() }, filled)],
-    }
+    staged(w, value, Some(COMMAND))
 }
+
+/// `value` (filled in) as one node's args, of the registered `stage`.
+fn staged(w: &World, value: &Value, stage: Option<&str>) -> LaunchInputs {
+    let filled: Value = serde_json::from_str(&w.fill(&value.to_string())).expect("json");
+    let mut inputs = LaunchInputs::default();
+    inputs.push_staged(Origin::Node { id: "0".into() }, filled, stage);
+    inputs
+}
+
+/// The command stage's registered name.
+const COMMAND: &str = "command";
 
 /// The reasons of a judgement, as `code origin pointer` lines.
 fn reasons(judgement: &crate::custody::Judgement) -> Vec<String> {
@@ -133,11 +140,14 @@ cache = "never"
         "the plan's name reads the DAG file: {:?}",
         judgement.reads
     );
-    // The ids are recorded as tokens, so an export may still show them.
-    assert_eq!(
-        judgement.leaves.get("/1/node_id"),
-        Some(&crate::custody::LeafClass::Token)
-    );
+    // An id that names nothing is a token, which an export may show; one
+    // that names something (`ward7` reads the withheld `srv/ward7`, `local`
+    // the uncovered `other`) is `Engine`, which no export shows.
+    let class = |pointer: &str| judgement.leaves.get(pointer).cloned();
+    assert_eq!(class("/0/node_id"), Some(LeafClass::Token), "remote");
+    assert_eq!(class("/1/node_id"), Some(LeafClass::Engine), "ward7");
+    assert_eq!(class("/2/node_id"), Some(LeafClass::Engine), "local");
+    assert_eq!(class("/3/nodes/1/launch"), Some(LeafClass::Engine), "local");
 }
 
 /// The same leaves under a node's own args: a command node's `node_id`
@@ -256,6 +266,7 @@ fn a_node_id_outside_a_command_nodes_args_is_judged() {
                 Origin::RecipeArgs,
                 json!({"node_id": "ward7", "argv": ["true"], "cwd": path_text(Path::new(&w.t.join("srv/pub/w")))}),
             )],
+            ..Default::default()
         },
         "recipe args",
     );
@@ -267,4 +278,94 @@ fn a_node_id_outside_a_command_nodes_args_is_judged() {
         ),
         "not a command spec",
     );
+}
+
+/// Issue 2 of the review: the stage decides, not the shape alone. The same
+/// command args handed to a stage the engine did not record, or to another
+/// stage, are judged leaf by leaf: their id is a reason.
+#[test]
+fn a_command_shaped_value_of_another_stage_is_judged() {
+    let w = world();
+    let launch = launch(&w);
+    let value = json!({"node_id": "ward7", "argv": ["uname", "-n"], "cwd": "{T}/srv/pub/w"});
+    let open_one = w.judge_with(&launch, &node(&w, &value), crate::custody::Bounds::DEFAULT);
+    assert!(open(&open_one), "{:#?}", reasons(&open_one));
+    for stage in [None, Some("node"), Some("cb.command")] {
+        let judgement = w.judge_with(
+            &launch,
+            &staged(&w, &value, stage),
+            crate::custody::Bounds::DEFAULT,
+        );
+        assert!(
+            reasons(&judgement).iter().any(|r| r.ends_with(" /node_id")),
+            "{stage:?}: {:#?}",
+            reasons(&judgement)
+        );
+    }
+    // In a PlanSpec, a node of another stage with the same args.
+    let mut inputs = LaunchInputs::default();
+    let spec = crate::framework::plan_spec::PlanSpec {
+        name: "p".into(),
+        nodes: vec![crate::framework::plan_spec::SpecNode::new(
+            "other",
+            serde_json::from_str(&w.fill(&value.to_string())).expect("json"),
+        )],
+        edges: Vec::new(),
+        expansions: Vec::new(),
+        condition_gates: Vec::new(),
+        version: crate::framework::plan_spec::PLAN_SPEC_VERSION,
+    };
+    inputs.add_plan_spec(&spec).expect("the PlanSpec encodes");
+    let judgement = w.judge_with(&launch, &inputs, crate::custody::Bounds::DEFAULT);
+    assert!(
+        reasons(&judgement)
+            .iter()
+            .any(|r| r.ends_with(" /nodes/0/args/node_id")),
+        "{:#?}",
+        reasons(&judgement)
+    );
+}
+
+/// Issue 3 of the review: a DAG file's engine-owned members are dropped
+/// only when the engine reads the file (the launch's own, or a `blut run`
+/// operand). Another program that names it reads its ids as it likes, so
+/// they stay leaves.
+#[test]
+fn a_dag_file_another_program_reads_keeps_its_ids_judged() {
+    let w = world();
+    let launch = launch(&w);
+    std::fs::write(
+        w.t.join("srv/pub/other.toml"),
+        "version = 1\n\n[[node]]\nid = \"ward7\"\nrun = [\"uname\", \"-n\"]\n",
+    )
+    .expect("a DAG file");
+    let judge =
+        |value: Value| w.judge_with(&launch, &node(&w, &value), crate::custody::Bounds::DEFAULT);
+    // `blut run` reads it: its id names nothing.
+    for argv in [
+        json!(["blut", "run", "{T}/srv/pub/other.toml"]),
+        json!([
+            "{T}/srv/pub/w/bin/blut",
+            "run",
+            "--fail-fast",
+            "{T}/srv/pub/other.toml"
+        ]),
+    ] {
+        let judgement = judge(json!({"node_id": "a", "argv": argv, "cwd": "{T}/srv/pub/w"}));
+        assert!(open(&judgement), "{argv}: {:#?}", reasons(&judgement));
+    }
+    // Any other program: its id is a leaf of the config.
+    for value in [
+        json!({"node_id": "a", "argv": ["python", "f.py", "{T}/srv/pub/other.toml"],
+               "cwd": "{T}/srv/pub/w"}),
+        json!({"node_id": "a", "shell": "blut run {T}/srv/pub/other.toml",
+               "cwd": "{T}/srv/pub/w"}),
+    ] {
+        let judgement = judge(value.clone());
+        assert!(
+            codes(&judgement).contains(&ReasonCode::RestrictedRecord),
+            "{value}: {:#?}",
+            reasons(&judgement)
+        );
+    }
 }

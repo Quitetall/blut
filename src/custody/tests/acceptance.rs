@@ -189,6 +189,7 @@ fn corpus(w: &World) -> Vec<Case> {
                         Origin::Node { id: "train".into() },
                         json!({"argv": ["python", "train.py", "--data", format!("../{file}")]}),
                     )],
+                    ..Default::default()
                 },
                 &launch,
                 reach(),
@@ -199,6 +200,7 @@ fn corpus(w: &World) -> Vec<Case> {
                 "bare name in a node's cwd",
                 LaunchInputs {
                     values: vec![(Origin::Node { id: "n".into() }, json!({"argv": ["cat", n]}))],
+                    ..Default::default()
                 },
                 &in_node,
                 reach(),
@@ -218,6 +220,7 @@ fn corpus(w: &World) -> Vec<Case> {
                         },
                         json!(p),
                     )],
+                    ..Default::default()
                 },
                 &launch,
                 reach(),
@@ -255,6 +258,7 @@ fn corpus(w: &World) -> Vec<Case> {
                 "hpo space",
                 LaunchInputs {
                     values: vec![(Origin::HpoSpace, json!({"data": {"choice": [p, "x"]}}))],
+                    ..Default::default()
                 },
                 &launch,
                 reach(),
@@ -269,6 +273,7 @@ fn corpus(w: &World) -> Vec<Case> {
                         },
                         json!({"data": p}),
                     )],
+                    ..Default::default()
                 },
                 &launch,
                 reach(),
@@ -283,6 +288,7 @@ fn corpus(w: &World) -> Vec<Case> {
                         },
                         json!({"args": {"in": p}}),
                     )],
+                    ..Default::default()
                 },
                 &launch,
                 reach(),
@@ -294,6 +300,7 @@ fn corpus(w: &World) -> Vec<Case> {
                         Origin::Spawn { seq: 1 },
                         json!({"nodes": [{"stage": "s", "args": {"data": p}}]}),
                     )],
+                    ..Default::default()
                 },
                 &launch,
                 reach(),
@@ -359,6 +366,7 @@ fn corpus(w: &World) -> Vec<Case> {
                         },
                         json!(ident),
                     )],
+                    ..Default::default()
                 },
                 &launch,
                 Reach::Read(read.clone()),
@@ -594,6 +602,7 @@ fn corpus(w: &World) -> Vec<Case> {
     );
     let node = |value: Value| LaunchInputs {
         values: vec![(Origin::Node { id: "n".into() }, value)],
+        ..Default::default()
     };
     add(
         "cd script",
@@ -658,6 +667,7 @@ fn corpus(w: &World) -> Vec<Case> {
                 Origin::HpoSpace,
                 json!({"classification": "choice(internal,clinical)"}),
             )],
+            ..Default::default()
         },
         ReasonCode::Marker,
         Reach::Code,
@@ -669,6 +679,7 @@ fn corpus(w: &World) -> Vec<Case> {
                 Origin::HpoSpace,
                 json!({"clinical": {"choice": [false, true]}}),
             )],
+            ..Default::default()
         },
         ReasonCode::Marker,
         Reach::Code,
@@ -683,6 +694,7 @@ fn corpus(w: &World) -> Vec<Case> {
                 },
                 json!({"args": {"clinical": true}}),
             )],
+            ..Default::default()
         },
         ReasonCode::Marker,
         Reach::Code,
@@ -691,6 +703,7 @@ fn corpus(w: &World) -> Vec<Case> {
         "marker in a spawned sub-plan",
         LaunchInputs {
             values: vec![(Origin::Spawn { seq: 2 }, json!({"restricted": true}))],
+            ..Default::default()
         },
         ReasonCode::Marker,
         Reach::Code,
@@ -704,6 +717,7 @@ fn corpus(w: &World) -> Vec<Case> {
                 },
                 json!({"tenant": "clinical/prod"}),
             )],
+            ..Default::default()
         },
         ReasonCode::Marker,
         Reach::Code,
@@ -717,6 +731,7 @@ fn corpus(w: &World) -> Vec<Case> {
                 Origin::Node { id: "n".into() },
                 json!({"argv": ["cat", "001"]}),
             )],
+            ..Default::default()
         },
         launch: in_ward,
         code: rr,
@@ -1045,6 +1060,7 @@ fn shell() {
     let w = World::new();
     let node = |value: Value| LaunchInputs {
         values: vec![(Origin::Node { id: "n".into() }, value)],
+        ..Default::default()
     };
     for value in [
         json!({"shell": "cd data && tar czf a.tgz ward7"}),

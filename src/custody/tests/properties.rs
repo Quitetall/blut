@@ -162,6 +162,7 @@ fn property_embedded_restricted_never_open() {
                 let value = place(leaf.clone(), &path, as_key);
                 let judgement = w.judge(&LaunchInputs {
                     values: vec![(origin(origin_n), value.clone())],
+                    ..Default::default()
                 });
                 if open(&judgement) {
                     return Err(TestCaseError::fail(format!("Open: {value}")));

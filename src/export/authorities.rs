@@ -66,6 +66,7 @@ impl ExportBoundary<'_> {
         };
         let inputs = crate::custody::LaunchInputs {
             values: vec![(origin, value)],
+            ..Default::default()
         };
         crate::custody::judge::judge_launch(
             &crate::custody::judge::JudgeBase {

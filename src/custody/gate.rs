@@ -940,7 +940,7 @@ impl RunCustody {
         let (verdict, inputs) = if let Ok(Some(found)) = record::read_record(job_dir) {
             let seq = next_seq(job_dir, RuntimeInputs::Resume);
             let mut inputs = LaunchInputs::runtime(plan, &Origin::Resume { seq });
-            inputs.values.extend(options.values);
+            inputs.append(options);
             let (mut recorded, env_entries, unread) = recorded_inputs(job_dir, &found);
             let mut names = super::inputs::env_pass_names(plan);
             names.extend(env_entries.iter().map(|(name, _)| name.clone()));
@@ -1018,7 +1018,7 @@ impl RunCustody {
             if !recorded.values.is_empty() {
                 kept = Some((found.base.clone(), recorded.clone()));
             }
-            recorded.values.extend(inputs.values);
+            recorded.append(inputs);
             (verdict, recorded)
         } else {
             // No record to judge against (legacy, §12): withheld, and
@@ -1295,7 +1295,7 @@ impl RunCustody {
                 Some(Verdict::Open) | None => {
                     if keep && !added.values.is_empty() {
                         state.judged.extend(added.leaf_digests());
-                        state.inputs.values.extend(added.values.iter().cloned());
+                        state.inputs.append(added.clone());
                         state.generation = state.generation.wrapping_add(1);
                     }
                     None
@@ -1398,6 +1398,18 @@ impl RunCustody {
     /// otherwise. `Err` when a tightening cannot be logged: the run is
     /// cancelled, and the node must not start.
     pub fn gate_node(&self, node: &str, args: &serde_json::Value) -> Result<Option<[u8; 32]>> {
+        self.gate_staged_node(node, None, args)
+    }
+
+    /// [`Self::gate_node`] for a node of the registered stage `stage`, so
+    /// its args are read as the launch read them (§3.3, "Engine-owned
+    /// fields"). With no stage they are judged leaf by leaf.
+    pub fn gate_staged_node(
+        &self,
+        node: &str,
+        stage: Option<&str>,
+        args: &serde_json::Value,
+    ) -> Result<Option<[u8; 32]>> {
         if !self.is_open() {
             return Ok(None);
         }
@@ -1434,8 +1446,8 @@ impl RunCustody {
             }
         };
         let mut inputs = LaunchInputs::default();
-        inputs.push(origin, args.clone());
-        inputs.values.extend(env.values);
+        inputs.push_staged(origin, args.clone(), stage);
+        inputs.append(env);
         let settled = self.settle(&inputs, &stage_env, unjudged || env_unjudged);
         let Some(judgement) = settled.judgement else {
             // What was judged before is no longer Open.
@@ -1541,7 +1553,7 @@ fn recorded_inputs(
     for entry in files.into_iter().flat_map(|file| file.inputs) {
         match entry.origin {
             Origin::Env { name } => names.push((name, entry.digest)),
-            origin => inputs.push(origin, entry.value),
+            origin => inputs.push_staged(origin, entry.value, entry.stage.as_deref()),
         }
     }
     (inputs, names, unread)

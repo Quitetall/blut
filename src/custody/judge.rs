@@ -200,6 +200,10 @@ struct PendingConfig {
     pointer: String,
     /// The environment of the leaf that named it: what its reader has.
     env: usize,
+    /// Whether the engine reads it as a DAG file: it is the launch's own
+    /// (the PlanSpec's name reads it) or a `blut run` operand. Only then
+    /// are its engine-owned fields dropped (`config_files::dag_view`).
+    engine_reads: bool,
 }
 
 struct Judge<'a> {
@@ -227,7 +231,10 @@ struct Judge<'a> {
     base_sets: Vec<Vec<At>>,
     verdicts: HashMap<(String, usize, Field, bool), FormVerdict>,
     configs: VecDeque<PendingConfig>,
-    configs_seen: HashSet<(PathBuf, Format, usize)>,
+    configs_seen: HashSet<(PathBuf, Format, usize, bool)>,
+    /// The pointers of the current origin's leaves whose config the engine
+    /// reads itself ([`engine_fields::engine_reads`]).
+    engine_reads: BTreeSet<String>,
     /// Directories the leaves of configs name that no base was.
     config_dirs: Vec<At>,
     /// Every name the inputs' leaves spell outside a `$NAME` reference.
@@ -270,6 +277,7 @@ impl<'a> Judge<'a> {
             verdicts: HashMap::new(),
             configs: VecDeque::new(),
             configs_seen: HashSet::new(),
+            engine_reads: BTreeSet::new(),
             config_dirs: Vec::new(),
             input_names: HashSet::new(),
             spelled: HashSet::new(),
@@ -296,7 +304,7 @@ impl<'a> Judge<'a> {
     fn run(&mut self, inputs: &LaunchInputs) -> Result<(), Halt> {
         let mut origins = Vec::with_capacity(inputs.values.len());
         for (index, (origin, value)) in inputs.values.iter().enumerate() {
-            let engine = engine_fields::pointers(origin, value);
+            let engine = engine_fields::pointers(origin, value, inputs.stage(index));
             let leaves = self.collect(value, STAGE_ENV, &engine)?;
             let names = self.spelled_names(&leaves);
             self.input_names.extend(names);
@@ -631,6 +639,7 @@ impl<'a> Judge<'a> {
         for pointer in shell_env(value) {
             self.reason(ReasonCode::Unjudgeable, Some(origin), &pointer);
         }
+        self.engine_reads = engine_fields::engine_reads(origin, value);
         for leaf in leaves {
             let class = self.judge_leaf(origin, leaf, set, level)?;
             if let Some(index) = index {
@@ -720,9 +729,11 @@ impl<'a> Judge<'a> {
     ) -> Result<LeafClass, Halt> {
         self.budget.check()?;
         // An engine-owned field is read by the engine alone, never handed
-        // to a command: it names nothing (§3.3, "Engine-owned fields").
+        // to a command: what it names restricts nothing, but it is still
+        // looked at, so its text leaves only when it names nothing (§3.3,
+        // "Engine-owned fields").
         if leaf.engine {
-            return Ok(class_of_text(leaf.text));
+            return self.engine_class(leaf, set);
         }
         let mut codes = Vec::new();
         if holds_control(leaf.text) {
@@ -793,10 +804,11 @@ impl<'a> Judge<'a> {
                     self.grants.push(grant);
                 }
             }
+            let engine_reads = self.engine_reads.contains(&leaf.pointer);
             for (path, format) in verdict.files {
                 if !self
                     .configs_seen
-                    .contains(&(path.clone(), format, leaf.env))
+                    .contains(&(path.clone(), format, leaf.env, engine_reads))
                 {
                     self.configs.push_back(PendingConfig {
                         path,
@@ -805,6 +817,7 @@ impl<'a> Judge<'a> {
                         origin: origin.clone(),
                         pointer: leaf.pointer.clone(),
                         env: leaf.env,
+                        engine_reads,
                     });
                 }
             }
@@ -824,16 +837,38 @@ impl<'a> Judge<'a> {
         })
     }
 
+    /// The class of the engine-owned `leaf`: each of its forms is judged as
+    /// any leaf's is, against the base set `set`, but nothing found is a
+    /// reason, a read or a grant of the launch, and no config it names is
+    /// parsed. A leaf whose every form names nothing and finds no reason is
+    /// a token or text; any other (one that names a path, a run, a hash, a
+    /// record, or what cannot be judged) is [`LeafClass::Engine`], which no
+    /// export shows.
+    fn engine_class(&mut self, leaf: &Leaf<'_>, set: usize) -> Result<LeafClass, Halt> {
+        if holds_control(leaf.text) || self.forms_result(leaf).is_err() {
+            return Ok(LeafClass::Engine);
+        }
+        for form in self.forms_of(leaf) {
+            let verdict = self.judge_form(&form, set, leaf.field)?;
+            if !verdict.reads.is_empty() || !verdict.codes.is_empty() || !verdict.files.is_empty() {
+                return Ok(LeafClass::Engine);
+            }
+        }
+        Ok(class_of_text(leaf.text))
+    }
+
     /// Judge the configs the reads named, level by level.
     fn judge_configs(&mut self) -> Result<(), Halt> {
         while let Some(pending) = self.configs.pop_front() {
-            if !self
-                .configs_seen
-                .insert((pending.path.clone(), pending.format, pending.env))
-            {
+            if !self.configs_seen.insert((
+                pending.path.clone(),
+                pending.format,
+                pending.env,
+                pending.engine_reads,
+            )) {
                 continue;
             }
-            match config_files::read(&pending.path, pending.format) {
+            match config_files::read(&pending.path, pending.format, pending.engine_reads) {
                 Config::Directory => {}
                 Config::Unjudgeable => {
                     self.reason(
@@ -1424,7 +1459,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// `key` escaped as one JSON pointer token (RFC 6901).
-fn escape(key: &str) -> String {
+pub(super) fn escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
