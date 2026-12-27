@@ -2710,3 +2710,68 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
     // No stores to judge by: every breach stays on the box.
     assert!(class(None).iter().all(|(_, admitted)| !admitted));
 }
+
+/// A node another host sent, which `blut node-exec` here refused (or whose
+/// output it withheld) for this host's stores, keeps why in its job
+/// directory here: `blut export why <job>.n<idx>` prints each reason, its
+/// pointer into the node's args, and the directory stays withheld. A record
+/// that cannot be read is a `store` reason.
+#[test]
+fn a_node_exec_refusal_is_why_its_directory_is_withheld() {
+    use crate::ssh::refusal::{REFUSAL_RECORD, Refusal, Refused};
+    let w = World::new();
+    let id = format!("{}.n0", job(1));
+    let dir = w.job_dir(&id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let verdict = Verdict::Restricted(vec![
+        Reason {
+            code: ReasonCode::Unresolvable,
+            origin: Some(Origin::Node {
+                id: "command".into(),
+            }),
+            pointer: "/cwd".into(),
+        },
+        Reason {
+            code: ReasonCode::RestrictedRecord,
+            origin: Some(Origin::Env {
+                name: "DATA".into(),
+            }),
+            pointer: String::new(),
+        },
+    ]);
+    Refusal::new(
+        &job(1),
+        0,
+        "command",
+        Refused::Node,
+        &verdict,
+        &serde_json::json!({ "cwd": "/dev/shm/w" }),
+    )
+    .write_in(&dir)
+    .unwrap();
+    let reasons = w.reasons(&id);
+    let summary: Vec<(ReasonCode, &str)> = reasons
+        .iter()
+        .map(|reason| (reason.code, reason.pointer.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (ReasonCode::Unresolvable, "/args/cwd"),
+            (ReasonCode::RestrictedRecord, "env:DATA"),
+        ]
+    );
+    assert!(
+        reasons[0]
+            .detail
+            .contains("refused to run node 0 (command)"),
+        "{reasons:?}"
+    );
+    assert!(!w.allows_job(&id));
+
+    std::fs::write(dir.join(REFUSAL_RECORD), b"{not json").unwrap();
+    let reasons = w.reasons(&id);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert_eq!(reasons[0].code, ReasonCode::Store);
+    assert!(!w.allows_job(&id));
+}

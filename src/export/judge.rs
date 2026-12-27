@@ -199,6 +199,57 @@ impl ExportBoundary<'_> {
         })
     }
 
+    /// The reasons `blut node-exec` kept when this host refused, or
+    /// withheld the output of, the node another host sent into the job
+    /// directory of `job` (`crate::ssh::refusal`): `None` when it holds no
+    /// such record. The pointers are into the record's `args` (`env:NAME`
+    /// for an environment value the node is handed). Such a
+    /// directory is always withheld; a record that cannot be read is a
+    /// `store` reason.
+    fn node_exec_refusal(&self, job: &str) -> Option<Vec<Withholding>> {
+        use crate::ssh::refusal::{Refusal, Refused};
+        let dir = self.job_dir(job)?;
+        let refusal = match Refusal::read_in(&dir)? {
+            Ok(refusal) => refusal,
+            Err(error) => {
+                tracing::debug!("node-exec refusal of {job}: {error}");
+                return Some(vec![why(
+                    ReasonCode::Store,
+                    "",
+                    "its node-exec refusal record cannot be read",
+                )]);
+            }
+        };
+        let what = match refusal.refused {
+            Refused::Node => "refused to run",
+            Refused::Output => "withheld the output of",
+        };
+        let detail = format!(
+            "node-exec on this host {what} node {} ({}) of job {}, sent from another host",
+            refusal.node_idx, refusal.stage, refusal.job_id
+        );
+        let mut out: Vec<Withholding> = refusal
+            .reasons
+            .iter()
+            .map(|reason| {
+                // A leaf of the args, or of an environment value the node
+                // is handed by name, or the whole node.
+                let pointer = match &reason.origin {
+                    Some(crate::custody::Origin::Env { name }) => {
+                        format!("env:{name}{}", reason.pointer)
+                    }
+                    Some(_) => format!("/args{}", reason.pointer),
+                    None => reason.pointer.clone(),
+                };
+                why(reason.code, pointer, detail.clone())
+            })
+            .collect();
+        if out.is_empty() {
+            out.push(why(ReasonCode::WithheldJob, "", detail));
+        }
+        Some(out)
+    }
+
     /// The job directory of `job`, when the id can name one and it exists.
     pub(super) fn job_dir(&self, job: &str) -> Option<PathBuf> {
         let dir = self.jobs_dir.join(job);
@@ -272,6 +323,9 @@ impl ExportBoundary<'_> {
     fn compute_job(&self, job: &str) -> Result<Vec<Withholding>> {
         if !safe_job_component(job) {
             return Ok(vec![why(ReasonCode::UnknownJob, "", "not a job id")]);
+        }
+        if let Some(refused) = self.node_exec_refusal(job) {
+            return Ok(refused);
         }
         let custody = match self.custody_of(job)? {
             Ok(custody) => custody,

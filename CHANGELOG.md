@@ -235,6 +235,14 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **`sync = "git"`: a command node placed on an SSH host takes its code
+  with it** (docs/GENERAL_RUNNER.md, "Placement"). The submitter sends the
+  commit of the git checkout that holds the node's `cwd` (tracked files,
+  no uncommitted changes) to the same path on the host
+  (`node-exec --receive-tree`), once per commit; the host unpacks it only
+  into an open root of its own and replaces only a tree it received.
+  `CommandSpec::sync` (`TreeSync::Git`, absent by default, so no other
+  node's cache key moves).
 - **Outside jobs: the slot wrappers' work shows in the queue views, read-only
   (docs/HOST_SCHEDULING.md "Outside jobs", owner decision 2026-12-27).**
   Jobs that `heavy`, `oneoff` and `priority-build` run in their own flock
@@ -588,6 +596,19 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
+- **A host whose work lives in `/dev/shm` can run nodes sent to it.** The
+  path walker took everything under `/dev` as magic (devices), so an open
+  root, a job directory or a node's `cwd` in `/dev/shm`, the POSIX
+  shared-memory tmpfs a RAM-only host (a WSL laptop) keeps its work in, was
+  `unresolvable` and every node sent there was refused. `/dev/shm` is now
+  judged like any folder; a symlink there to a device stays unresolvable.
+- **A host's refusal of a node can be diagnosed there.** The submitter's
+  error pointed at `blut export why <its own job>`, which knows nothing of
+  the host's reasons, and the host kept none (`unknown-job`). The host now
+  keeps them in `node-exec-refused.json` in the node's job directory there,
+  and the error names that directory: `blut export why <job_id>.n0` on the
+  host prints each reason with its leaf. Only the reason codes reach the
+  submitter.
 - **Every Slurm spelling of `--chdir` and `--output` in the launcher's `extra` is read (L5).** Only `--chdir=DIR` and `-D=DIR` (not Slurm syntax) were: `-D DIR`, `-DDIR` or `--chdir DIR` got a second `--chdir` (the job's directory) beside the caller's, and the batch log was looked for where the job did not start; an `-o FILE` also got the default `--output` line. A value given apart from its option joins its `#SBATCH` line (docs/SLURM.md).
 - **Memory admission: a node billed near capacity no longer waits forever
   (P14).** An estimate-billed node (measured or default, not declared) that
@@ -793,6 +814,12 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **A host refuses a node another host sent it, Open by the sender, when
+  the node names a relative path its `cwd` holds restricted.** The host
+  judged a node's relative text against `node-exec`'s own folder and the
+  node's job directory only; the command runs in, and reads relative paths
+  from, its `cwd`. The host now resolves it there too, as a launch's own
+  nodes are (docs/EXPORT_BOUNDARY.md §4.3).
 - **blut-web on a loopback bind checks where every request comes from
   (W1).** The read API (`/api/*`) and the static pages had no host or
   origin check: with no token store (the shipped

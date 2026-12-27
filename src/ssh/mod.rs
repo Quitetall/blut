@@ -22,7 +22,9 @@
 //! `<job_id>.n<node_idx>` (`.1`, `.2`, ... when that exists already).
 
 pub(crate) mod protocol;
+pub(crate) mod refusal;
 pub(crate) mod transport;
+pub(crate) mod tree;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -323,6 +325,58 @@ fn check_job_id(job_id: &str) -> Result<(), String> {
 
 /// Create `<root>/<job_id>.n<node_idx>`, or the first free `.1`, `.2`, ...
 /// suffix of it.
+/// Keep why this host refused `request` (`refused`, for `verdict`) on this
+/// host: in the node's job directory `dir`, or one made for it. The
+/// submitter is told only the verdict line, whose reason codes say what
+/// kind of reasons they are and which names that directory for
+/// `blut export why` here; the reasons themselves, with the leaves they are
+/// about, never leave this host.
+fn record_refusal(
+    cfg: &ServeConfig,
+    request: &NodeExecRequest,
+    refused: refusal::Refused,
+    verdict: &crate::custody::Verdict,
+    dir: Option<&Path>,
+) -> String {
+    let record = refusal::Refusal::new(
+        &request.job_id,
+        request.node_idx,
+        &request.stage,
+        refused,
+        verdict,
+        &request.args,
+    );
+    let written = match dir {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => create_job_dir(&cfg.jobs_root, &request.job_id, request.node_idx),
+    }
+    .and_then(|dir| {
+        record
+            .write_in(&dir)
+            .map(|()| dir)
+            .map_err(|e| e.to_string())
+    });
+    match written {
+        Ok(dir) => {
+            let name = dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            verdict.stderr_line(&name)
+        }
+        Err(error) => {
+            tracing::warn!(
+                "node-exec: why node {} of job {} was refused could not be kept: {error}",
+                request.node_idx,
+                request.job_id
+            );
+            verdict
+                .stderr_line(&request.job_id)
+                .replace("; blut export why", "; not recorded here; blut export why")
+        }
+    }
+}
+
 fn create_job_dir(root: &Path, job_id: &str, node_idx: u32) -> Result<PathBuf, String> {
     std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
     let base = format!("{job_id}.n{node_idx}");
@@ -435,13 +489,11 @@ where
     };
     let verdict = judged.verdict();
     if verdict != crate::custody::Verdict::Open {
+        let line = record_refusal(cfg, &request, refusal::Refused::Node, &verdict, None);
         return Err(format!(
-            "stage '{}' of job {} is not Open by {}'s own stores ({}), and restricted data \
-             never leaves the host that holds it",
-            request.stage,
-            request.job_id,
-            cfg.host,
-            verdict.stderr_line(&request.job_id)
+            "stage '{}' of job {} is not Open by {}'s own stores ({line}), and restricted \
+             data never leaves the host that holds it",
+            request.stage, request.job_id, cfg.host,
         ));
     }
     let input = match &request.input {
@@ -582,13 +634,17 @@ where
         }
     }
     let withheld = || {
+        let line = record_refusal(
+            cfg,
+            &request,
+            refusal::Refused::Output,
+            &judged.verdict(),
+            Some(&job_dir),
+        );
         format!(
-            "the output of stage '{}' of job {} is not Open by {}'s own stores ({}), and \
+            "the output of stage '{}' of job {} is not Open by {}'s own stores ({line}), and \
              restricted data never leaves the host that holds it",
-            request.stage,
-            request.job_id,
-            cfg.host,
-            judged.verdict().stderr_line(&request.job_id)
+            request.stage, request.job_id, cfg.host,
         )
     };
     if still.withheld {
@@ -1486,6 +1542,128 @@ mod tests {
         assert!(!dir.join(blut_types::trust::CUSTODY_RECORD).exists());
     }
 
+    /// A node this host refused for its own stores ran nothing here: its
+    /// job directory holds only why, for `blut export why <dir>` here. The
+    /// submitter is told the reason codes and that directory, never what
+    /// the reasons are about (`withheld`, a path restricted here).
+    fn refused_here(dir: &Path, err: &RemoteExecError, withheld: &Path) {
+        let names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [refusal::REFUSAL_RECORD], "nothing ran");
+        let record = refusal::Refusal::read_in(dir).unwrap().unwrap();
+        assert_eq!(record.refused, refusal::Refused::Node);
+        assert!(
+            record
+                .reasons
+                .iter()
+                .any(|reason| reason.code == crate::custody::ReasonCode::RestrictedRecord),
+            "{record:?}"
+        );
+        let message = err.to_string();
+        let name = dir.file_name().unwrap().to_string_lossy();
+        assert!(
+            message.contains(&format!("restricted-record; blut export why {name})")),
+            "{message}"
+        );
+        assert!(!message.contains(&*withheld.to_string_lossy()), "{message}");
+    }
+
+    /// `sync = "git"`: the submitter sends a node's checkout over the same
+    /// transport (`node-exec --receive-tree`); the host's answer comes back
+    /// as received, present, or a refusal that names the host, and a host
+    /// running other code is refused naming both digests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_is_sent_over_the_transport() {
+        let sandbox = Sandbox::new();
+        let src = sandbox.dir.path().join("src-repo");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "a\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let mut tree = tree::prepare(&src).unwrap();
+        // Here and there share one filesystem: send it elsewhere.
+        tree.path = sandbox.dir.path().join("there/src-repo");
+
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let remote = executor(&transport, IDENTITY);
+        let sent = tokio::time::timeout(BOUND, remote.ship_tree(&target(), &tree))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(sent, tree::TreeResult::Received { .. }),
+            "{sent:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tree.path.join("a.txt")).unwrap(),
+            "a\n"
+        );
+        let again = tokio::time::timeout(BOUND, remote.ship_tree(&target(), &tree))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, tree::TreeResult::Present);
+        assert!(transport.spawned().iter().any(|(_, argv)| argv[1..]
+            == [
+                "node-exec",
+                "--receive-tree",
+                tree.path.to_str().unwrap(),
+                "--commit",
+                tree.commit.as_str()
+            ]));
+
+        let mine = sandbox.dir.path().join("there/mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let refused = tree::TreeShip {
+            path: mine,
+            ..tree.clone()
+        };
+        let err = tokio::time::timeout(BOUND, remote.ship_tree(&target(), &refused))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, RemoteExecError::Remote { host, message }
+                if host == "gpu-box" && message.contains("was not received")),
+            "{err:?}"
+        );
+
+        let other = executor(&transport, "another-build");
+        let err = tokio::time::timeout(BOUND, other.ship_tree(&target(), &tree))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteExecError::IdentityMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
     /// R1.2: the host asked to run a node judged nothing of it by its own
     /// stores: an arg that names what it holds restricted, or a variable of
     /// its own environment its stage is handed (`judged_env`, `env_pass`)
@@ -1524,7 +1702,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
-        assert!(!dir("job-arg").exists(), "a refused node leaves nothing");
+        refused_here(&dir("job-arg"), &err, &ward);
 
         // This host's environment names it, by a variable its stages are
         // handed.
@@ -1538,7 +1716,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
-        assert!(!dir("job-env").exists(), "a refused node leaves nothing");
+        refused_here(&dir("job-env"), &err, &ward);
 
         // A node naming nothing restricted here runs.
         let request = say("job-ok", "hi".into());

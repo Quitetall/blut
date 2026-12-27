@@ -8,7 +8,8 @@
 //! admitted by this host's `broker.toml` (rules and ledger), runs as a
 //! one-node plan in a job directory of its own, and its events stream back.
 //! `--probe` instead reads one `{needs, class}` line and answers what this
-//! host's admission says now.
+//! host's admission says now. `--receive-tree PATH --commit SHA` instead
+//! reads a node's checkout (`sync = "git"`, [`crate::ssh::tree`]).
 //!
 //! It reads standard input until the result is written or the input ends,
 //! and the end of input before the result cancels the node, so every caller
@@ -31,14 +32,26 @@ use tokio::sync::mpsc;
 pub(crate) struct NodeExecArgs {
     /// Read one `{needs, class}` line, answer what this host's admission says
     /// about it now, and exit. Takes no lease and runs nothing.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "receive_tree")]
     pub probe: bool,
+    /// Receive a checkout at this path: a gzipped tar of its commit on
+    /// standard input (`sync = "git"`). The path must be Open here as a
+    /// place to write.
+    #[arg(long, value_name = "PATH", requires = "commit")]
+    pub receive_tree: Option<String>,
+    /// The commit the received checkout is at.
+    #[arg(long, value_name = "SHA", requires = "receive_tree")]
+    pub commit: Option<String>,
 }
 
 /// Run `blut node-exec`.
 pub(crate) async fn run(reg: &crate::framework::Catalog, args: NodeExecArgs) -> anyhow::Result<()> {
     let cfg = crate::ssh::ServeConfig::from_host()?;
     let reader = tokio::io::BufReader::new(stdin_reader());
+    if let (Some(path), Some(commit)) = (&args.receive_tree, &args.commit) {
+        return crate::ssh::tree::serve_receive(path, commit, reader, tokio::io::stdout(), &cfg)
+            .await;
+    }
     crate::ssh::run_node_exec(args.probe, reader, tokio::io::stdout(), reg, &cfg).await
 }
 

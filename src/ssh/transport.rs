@@ -410,9 +410,17 @@ pub(crate) mod loopback {
                 .lock()
                 .unwrap()
                 .push((target.host.clone(), argv.to_vec()));
-            let probe = match argv.get(1..).unwrap_or_default() {
-                [cmd] if cmd == "node-exec" => false,
-                [cmd, flag] if cmd == "node-exec" && flag == "--probe" => true,
+            // `None` serves a node or a probe; `Some` a tree.
+            let (probe, tree) = match argv.get(1..).unwrap_or_default() {
+                [cmd] if cmd == "node-exec" => (false, None),
+                [cmd, flag] if cmd == "node-exec" && flag == "--probe" => (true, None),
+                [cmd, flag, path, commit_flag, commit]
+                    if cmd == "node-exec"
+                        && flag == "--receive-tree"
+                        && commit_flag == "--commit" =>
+                {
+                    (false, Some((path.clone(), commit.clone())))
+                }
                 other => bail!("loopback serves only node-exec, not {other:?}"),
             };
             let (client_in, server_in) = tokio::io::duplex(1 << 16);
@@ -435,7 +443,20 @@ pub(crate) mod loopback {
                     .expect("loopback runtime");
                 let code = rt.block_on(async move {
                     let reader = tokio::io::BufReader::new(server_in);
-                    let serve = crate::ssh::run_node_exec(probe, reader, server_out, &reg, &cfg);
+                    let serve = async {
+                        match &tree {
+                            Some((path, commit)) => {
+                                crate::ssh::tree::serve_receive(
+                                    path, commit, reader, server_out, &cfg,
+                                )
+                                .await
+                            }
+                            None => {
+                                crate::ssh::run_node_exec(probe, reader, server_out, &reg, &cfg)
+                                    .await
+                            }
+                        }
+                    };
                     tokio::select! {
                         result = serve => i32::from(result.is_err()),
                         _ = stop.cancelled() => KILLED,

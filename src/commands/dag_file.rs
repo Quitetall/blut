@@ -34,10 +34,13 @@
 //! `preemptible` (true lets a GPU node give its GPU back by checkpointing
 //! and exiting when a participation profile takes the GPU, then resume;
 //! needs `checkpoint`) and `drain` (true says the command can also stop at
-//! its next checkpoint when asked, CONTRACT.md §13; needs `preemptible`).
+//! its next checkpoint when asked, CONTRACT.md §13; needs `preemptible`)
+//! and `sync` (`"git"` sends the committed tree of the git checkout holding
+//! `cwd` to the same path on an SSH host the node is placed on, before it
+//! runs there; docs/GENERAL_RUNNER.md, "Placement").
 //! A node's `env` adds to the default `env`, its `env_pass` to the default
 //! `env_pass`; its `needs`, `timeout`, `retry`, `cwd`, `checkpoint`,
-//! `preemptible` and `drain` replace the defaults.
+//! `preemptible`, `drain` and `sync` replace the defaults.
 //!
 //! Lowering refuses, naming the node and its line: a missing or unsupported
 //! `version`, an unknown key, a bad or duplicate id, an `after` id that names
@@ -56,7 +59,7 @@ use blut_types::semantics::Effect;
 use serde::Deserialize;
 use toml::Spanned;
 
-use super::spec::CommandSpec;
+use super::spec::{CommandSpec, TreeSync};
 use super::stage::{CommandGpuStage, CommandStage};
 use crate::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
 use crate::framework::retry::{Backoff, RetryOn, RetryPolicy, StageTimeout};
@@ -97,6 +100,7 @@ struct Defaults {
     checkpoint: Option<bool>,
     preemptible: Option<bool>,
     drain: Option<bool>,
+    sync: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +133,7 @@ struct NodeToml {
     checkpoint: Option<bool>,
     preemptible: Option<bool>,
     drain: Option<bool>,
+    sync: Option<String>,
 }
 
 /// 1-based line of byte `offset` in `text`.
@@ -459,6 +464,11 @@ fn lower_node(
         .with_checkpoint(node.checkpoint.or(defaults.checkpoint).unwrap_or(false))
         .with_preemptible(node.preemptible.or(defaults.preemptible).unwrap_or(false))
         .with_drain(node.drain.or(defaults.drain).unwrap_or(false));
+    if let Some(word) = node.sync.as_deref().or(defaults.sync.as_deref()) {
+        let sync = TreeSync::parse(word)
+            .ok_or_else(|| anyhow!("sync '{word}': the one kind is \"git\""))?;
+        command = command.with_sync(Some(sync));
+    }
     if let Some(codes) = &node.success_codes {
         command = command.with_success_codes(codes.clone());
     }
@@ -840,5 +850,34 @@ label = "a node"
         assert_eq!(a.cache, Some(CachePolicy::Never));
         assert_eq!(a.launch, Some(NodeLaunch::Local));
         assert_eq!(a.args["label"], "a node");
+    }
+
+    /// `sync = "git"`, in a node or the defaults, sends the checkout to an
+    /// SSH host first; a node without it sends nothing (and moves no other
+    /// node's cache key: the key is absent); another word is refused.
+    #[test]
+    fn sync_is_a_node_key_and_a_default() {
+        let spec = lower(
+            r#"
+version = 1
+[defaults]
+sync = "git"
+[[node]]
+id = "a"
+run = ["true"]
+launch = "ssh:laptop"
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.nodes[0].args["sync"], "git");
+        let spec =
+            lower("version = 1\n[[node]]\nid = \"a\"\nrun = [\"true\"]\nsync = \"git\"\n").unwrap();
+        assert_eq!(spec.nodes[0].args["sync"], "git");
+        let spec = lower("version = 1\n[[node]]\nid = \"a\"\nrun = [\"true\"]\n").unwrap();
+        assert!(spec.nodes[0].args.get("sync").is_none());
+        assert!(
+            err("version = 1\n[[node]]\nid = \"a\"\nrun = [\"true\"]\nsync = \"rsync\"\n")
+                .contains("sync 'rsync'")
+        );
     }
 }

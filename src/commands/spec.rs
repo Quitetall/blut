@@ -136,6 +136,34 @@ pub struct CommandSpec {
     /// so it moves no other node's cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_max_bytes: Option<u64>,
+    /// What a host the node is placed on over SSH gets of `cwd` first
+    /// (#144): `git` sends the committed tree of the git checkout that holds
+    /// `cwd` to the same path there. Nothing is sent when absent, or when
+    /// the node runs on this host. Left out of the JSON when absent, so it
+    /// moves no other node's cache key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<TreeSync>,
+}
+
+/// What [`CommandSpec::sync`] sends.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeSync {
+    /// The commit the git checkout holding `cwd` is at (`git archive HEAD`),
+    /// once its tracked files hold no uncommitted change. Untracked and
+    /// ignored files are not sent, nor is `.git`.
+    Git,
+}
+
+impl TreeSync {
+    /// Its word in a DAG file (`sync = "git"`).
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "git" => Some(Self::Git),
+            _ => None,
+        }
+    }
 }
 
 /// The wire form of [`CommandSpec`], deserialized before validation.
@@ -176,6 +204,8 @@ struct RawCommandSpec {
     drain: bool,
     #[serde(default)]
     log_max_bytes: Option<u64>,
+    #[serde(default)]
+    sync: Option<TreeSync>,
 }
 
 impl<'de> Deserialize<'de> for CommandSpec {
@@ -200,6 +230,7 @@ impl<'de> Deserialize<'de> for CommandSpec {
             preemptible: raw.preemptible,
             drain: raw.drain,
             log_max_bytes: raw.log_max_bytes,
+            sync: raw.sync,
         };
         spec.validate().map_err(serde::de::Error::custom)?;
         Ok(spec)
@@ -232,6 +263,7 @@ impl CommandSpec {
             preemptible: false,
             drain: false,
             log_max_bytes: None,
+            sync: None,
         }
     }
 
@@ -333,6 +365,12 @@ impl CommandSpec {
     /// [`log_max_bytes`](Self::log_max_bytes)).
     pub fn with_log_max_bytes(mut self, bytes: Option<u64>) -> Self {
         self.log_max_bytes = bytes;
+        self
+    }
+
+    /// Send `sync` of `cwd` to a host the node is placed on over SSH.
+    pub fn with_sync(mut self, sync: Option<TreeSync>) -> Self {
+        self.sync = sync;
         self
     }
 

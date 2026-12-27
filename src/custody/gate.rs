@@ -377,10 +377,12 @@ fn add_env(
 /// host's stores and filesystem: its `args` (origin [`Origin::Node`],
 /// `node` its stage), and the values of this host's stage environment it
 /// is handed by name (its `env_pass` names and this host's `judged_env`
-/// list), resolved against this host's bases in `scope`. The origin judged
-/// it by its own stores; a path or a variable open there may name what is
-/// restricted here. A `judged_env` list that cannot be read makes it
-/// Restricted (`store`).
+/// list), resolved against this host's bases in `scope`: this process's
+/// folder, the node's job directory and, as a launch's own nodes are, the
+/// node's `cwd`, where its command runs and reads relative paths. The
+/// origin judged it by its own stores; a path or a variable open there may
+/// name what is restricted here. A `judged_env` list that cannot be read
+/// makes it Restricted (`store`).
 pub fn judge_remote_node(
     judge: &dyn LaunchJudge,
     node: &str,
@@ -389,7 +391,8 @@ pub fn judge_remote_node(
     scope: &JobScope,
 ) -> Verdict {
     let env = stage_env(&[]);
-    let base = launch_base(None, &env);
+    let mut base = launch_base(None, &env);
+    base.node_cwds = super::inputs::node_cwds_of([args], &base.cwd);
     let mut inputs = LaunchInputs::default();
     inputs.push(
         Origin::Node {

@@ -435,6 +435,51 @@ fn t7_a_walk_into_dev_fd_is_unresolvable() {
     }
 }
 
+/// `/dev/shm` is a tmpfs of ordinary files, not a magic directory: a file
+/// and a write target in an open root there are Open (a host that keeps its
+/// work in RAM, such as a WSL laptop, declares its open root there), while
+/// a symlink there to a device, `/dev/fd` and `/proc` stay unresolvable.
+#[cfg(target_os = "linux")]
+#[test]
+fn shm_is_an_ordinary_directory_but_dev_is_not() {
+    let Ok(shm) = tempfile::tempdir_in("/dev/shm") else {
+        return; // no /dev/shm on this host
+    };
+    let root = std::fs::canonicalize(shm.path()).expect("its canonical path");
+    std::fs::write(root.join("x.txt"), b"x").expect("a file");
+    let mut w = World::new();
+    w.fake.open_roots.push(root.clone());
+    for value in [
+        json!({ "f": format!("{}/x.txt", root.display()) }),
+        json!({ "out": format!("{}/new/out.bin", root.display()) }),
+        json!({ "dir": root.display().to_string() }),
+    ] {
+        let judgement = judge(&w, &value);
+        assert!(open(&judgement), "{value}: {:?}", judgement.verdict);
+    }
+    // A link there to a device is followed to it, and so is one inside a
+    // directory read.
+    std::os::unix::fs::symlink("/dev/null", root.join("null")).expect("a symlink");
+    for value in [
+        json!({ "f": format!("{}/null", root.display()) }),
+        json!({ "dir": root.display().to_string() }),
+        json!({ "f": "/dev/null" }),
+        json!({ "f": "/dev/fd/3/rec.edf" }),
+    ] {
+        let judgement = judge(&w, &value);
+        assert!(!open(&judgement), "{value}: Open");
+        assert!(
+            codes(&judgement)
+                .iter()
+                .any(|code| matches!(code, ReasonCode::Unresolvable | ReasonCode::Unjudgeable)),
+            "{value}: {:?}",
+            judgement.verdict
+        );
+    }
+    // `/dev` itself, which a walk to `/dev/shm` passes, is never Open.
+    assert!(!open(&judge(&w, &json!({ "f": "/dev" }))));
+}
+
 /// A script may not run a builtin that runs a command or a function it is
 /// given: `compgen -C`, `compgen -F`, `complete -C`.
 #[test]

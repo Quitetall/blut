@@ -661,6 +661,8 @@ pub(crate) struct SshRun {
     pub name: String,
     /// The node, as the host runs it.
     pub request: NodeExecRequest,
+    /// The checkout sent to the host before the node (`sync = "git"`).
+    pub tree: Option<crate::ssh::tree::TreeShip>,
 }
 
 /// Place a node whose `launch` is `ssh:` or `auto` (any other launch is
@@ -730,12 +732,17 @@ pub(crate) async fn place_node(
     };
     match placement {
         Placement::Ssh(target) => {
+            let tree = match tree_to_send(&site).await {
+                Ok(tree) => tree,
+                Err(why) => return here(why),
+            };
             let name = remote.name_of(&target).to_string();
             emit_placed(wait, Some(&name));
             Ok(Some(SshRun {
                 target,
                 name,
                 request,
+                tree,
             }))
         }
         Placement::Local => {
@@ -743,6 +750,46 @@ pub(crate) async fn place_node(
             Ok(None)
         }
     }
+}
+
+/// The checkout a command node with `sync = "git"` sends to the host it is
+/// placed on ([`crate::ssh::tree`]), or `None` for any other node. Only a
+/// checkout this host's stores judge Open is sent: the node's `cwd` was
+/// judged with its launch, but the checkout around it may hold more.
+async fn tree_to_send(site: &NodeSite<'_>) -> Result<Option<crate::ssh::tree::TreeShip>, String> {
+    use crate::commands::spec::{CommandSpec, TreeSync};
+    let Ok(spec) = serde_json::from_value::<CommandSpec>(site.args.clone()) else {
+        return Ok(None);
+    };
+    let Some(TreeSync::Git) = spec.sync else {
+        return Ok(None);
+    };
+    let tenant = site.tenant.clone();
+    let scope = crate::custody::JobScope {
+        job_id: site.job_id.to_string(),
+        job_dir: site.job_dir.to_path_buf(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let tree = crate::ssh::tree::prepare(&spec.cwd)?;
+        let verdict = crate::custody::gate::HostJudged::launch_option(
+            crate::custody::gate::launch_judge(),
+            &serde_json::json!(tree.path.display().to_string()),
+            &tenant,
+            &scope,
+        )
+        .verdict();
+        if verdict != crate::custody::Verdict::Open {
+            return Err(format!(
+                "its checkout {} is not Open by this host's stores ({}), and only Open data \
+                 leaves it",
+                tree.path.display(),
+                verdict.stderr_line(&scope.job_id)
+            ));
+        }
+        Ok(Some(tree))
+    })
+    .await
+    .map_err(|e| format!("pack its checkout: {e}"))?
 }
 
 /// The run-history ranking of an `auto` node over this host and `hosts`
@@ -923,6 +970,23 @@ pub(crate) async fn run_on_host(
         Done(T),
         Deadline,
         Timeout(Duration),
+    }
+    if let Some(tree) = &attempt.run.tree {
+        let sent = tokio::select! {
+            sent = attempt.remote.ship_tree(&attempt.run.target, tree) => sent,
+            _ = attempt.cancel.cancelled() => return Err(RunStop::Stage(StageError::Cancelled)),
+            _ = sleep_until_opt(attempt.deadline) => return Err(RunStop::Deadline),
+        };
+        match sent {
+            Ok(result) => tracing::info!(
+                "node {}: checkout {} at {} on ssh host {}: {result:?}",
+                attempt.run.request.node_idx,
+                tree.path.display(),
+                tree.commit,
+                attempt.run.name
+            ),
+            Err(error) => return Err(RunStop::Stage(remote_stage_error(error))),
+        }
     }
     let started = Instant::now();
     let stop = attempt.cancel.child_token();
