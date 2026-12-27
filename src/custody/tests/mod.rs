@@ -5,6 +5,8 @@
 //!
 //! - `world`: the filesystem, the fake stores, and the helpers that judge
 //!   text in it;
+//! - `engine_fields`: the fields the engine alone reads (node ids, edges,
+//!   scheduling metadata) and the same text where a command reads it;
 //! - `acceptance`: the conformance corpus, the open controls and the rest of
 //!   the package's acceptance tests;
 //! - `findings`: one test per finding the resolver closes;
@@ -15,6 +17,7 @@
 //! - `spec_rows`: the rows of the review of the judge against its spec.
 
 mod acceptance;
+mod engine_fields;
 mod fake;
 mod final_round;
 mod findings;
