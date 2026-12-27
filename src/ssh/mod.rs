@@ -1681,7 +1681,7 @@ mod tests {
         // Restricted here after it was judged: asked again right before the
         // send, it does not leave, and nothing is spawned for it.
         let spawned = transport.spawned().len();
-        judge.restrict(src.join("a.txt").display().to_string());
+        judge.restrict(src.display().to_string());
         judge.bump_epoch();
         let err = tokio::time::timeout(BOUND, remote.ship_tree(&target(), &tree))
             .await

@@ -1102,8 +1102,12 @@ there in the same `cwd`. Rules:
   assume-unchanged), no submodule, no symlink whose target leaves the
   checkout, and no path whose `export-subst` or `export-ignore` attribute
   is set (which `git archive` would rewrite or leave out).
-- Only a checkout this host's stores judge Open is sent: the checkout and
-  every path of the commit, as it lies here. That judgement is asked again
+- Only a checkout this host's stores judge Open is sent: the checkout, read
+  as a whole directory, which is withheld for any record, job directory or
+  symlink inside it that is not Open, and so covers every path of the
+  commit (each lies inside it). A path is not judged as a read of its own,
+  which would read a JSON, YAML or TOML file as a config and judge what its
+  text names. That judgement is asked again
   right before each send; a tree no longer Open is not sent. The host
   judges the path by its own stores too, as a place to write: it must lie
   in an open root there.

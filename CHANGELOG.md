@@ -246,9 +246,9 @@ release has had.
   commit of the git checkout that holds the node's `cwd` (tracked files,
   no uncommitted changes) to the same path on the host
   (`node-exec --receive-tree`), once per commit. Every path of the commit
-  is judged Open here (in parts of at most 256 paths, so a checkout of
-  thousands of files stays within the judge's bounds), and asked again
-  right before each send; a checkout
+  lies inside the checkout, which is judged Open here as a whole-directory
+  read (withheld for any withheld record, job or link inside it), and
+  asked again right before each send; a checkout
   whose archive could differ from its files (skip-worktree or
   assume-unchanged entries, submodules, symlinks out of it, `export-subst`
   or `export-ignore`) is refused. The host unpacks it only

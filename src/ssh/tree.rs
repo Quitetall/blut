@@ -49,13 +49,14 @@ pub(crate) struct TreeShip {
     /// `git archive --format=tar.gz <commit>`.
     pub archive: Vec<u8>,
     /// Every path of the commit, as it lies in the checkout here: what the
-    /// archive holds, judged before it is sent ([`judge`]).
+    /// archive holds. [`prepare`] proved each lies inside `path` (no
+    /// submodule, no symlink out of it), so the judgement of `path` as a
+    /// whole covers them ([`judge`]).
     pub files: Vec<PathBuf>,
-    /// The judgement of the checkout and `files` by this host's stores, in
-    /// parts of at most [`FILES_PER_JUDGEMENT`] paths, each asked again
-    /// right before each send; empty until [`judge`]d, and a tree never
+    /// The judgement of the checkout by this host's stores, asked again
+    /// right before each send; `None` until [`judge`]d, and a tree never
     /// judged is never sent.
-    pub judged: Vec<std::sync::Arc<crate::custody::gate::HostJudged>>,
+    pub judged: Option<std::sync::Arc<crate::custody::gate::HostJudged>>,
 }
 
 impl std::fmt::Debug for TreeShip {
@@ -65,7 +66,10 @@ impl std::fmt::Debug for TreeShip {
             .field("commit", &self.commit)
             .field("archive_bytes", &self.archive.len())
             .field("files", &self.files.len())
-            .field("judged", &self.judged.len())
+            .field(
+                "judged",
+                &self.judged.as_ref().map(|judged| judged.verdict()),
+            )
             .finish()
     }
 }
@@ -268,7 +272,7 @@ pub(crate) fn prepare(cwd: &Path) -> Result<TreeShip, String> {
         commit,
         archive,
         files,
-        judged: Vec::new(),
+        judged: None,
     })
 }
 
@@ -293,17 +297,17 @@ fn inside(link: &Path, target: &str) -> bool {
     true
 }
 
-/// The most paths of a checkout one judgement covers. A judgement spends a
-/// bounded number of candidate spans (§3.6), and each absolute path spends
-/// several: a checkout of a few thousand files judged whole is `bound`.
-pub(crate) const FILES_PER_JUDGEMENT: usize = 256;
-
-/// Judge `tree` by this host's stores (`judge`): the checkout and every path
-/// of its commit as it lies here, which is what the archive holds, in parts
-/// of at most [`FILES_PER_JUDGEMENT`] paths. Keeps the judgements in `tree`,
-/// which [`RemoteExecutor::ship_tree`] asks again right before each send;
-/// the verdict now: Open when every part is, else the first part's that is
-/// not.
+/// Judge `tree` by this host's stores (`judge`): its checkout, a read of
+/// the whole directory. That read is withheld for a record the stores
+/// withhold at or inside it, for a job directory inside or around it that
+/// is not Open, and for a symlink inside it to what is not Open
+/// (docs/EXPORT_BOUNDARY.md §3.4), so it covers every path of the commit,
+/// all of which [`prepare`] proved lie inside it. Each path is not judged
+/// as a read of its own: that would read each JSON, YAML or TOML file as a
+/// config the command reads and judge what its text names, which is not
+/// what sending the file does. Keeps the judgement in `tree`, which
+/// [`RemoteExecutor::ship_tree`] asks again right before each send; the
+/// verdict now.
 ///
 /// [`RemoteExecutor::ship_tree`]: crate::framework::remote_exec::RemoteExecutor::ship_tree
 pub(crate) fn judge(
@@ -312,33 +316,13 @@ pub(crate) fn judge(
     tenant: &crate::tenant::Tenant,
     scope: &crate::custody::JobScope,
 ) -> crate::custody::Verdict {
-    let checkout = tree.path.display().to_string();
-    let files: Vec<String> = tree
-        .files
-        .iter()
-        .map(|file| file.display().to_string())
-        .collect();
-    let mut parts: Vec<&[String]> = files.chunks(FILES_PER_JUDGEMENT).collect();
-    if parts.is_empty() {
-        parts.push(&[]);
-    }
-    tree.judged = parts
-        .into_iter()
-        .map(|part| {
-            let value = serde_json::json!({ "checkout": checkout, "files": part });
-            std::sync::Arc::new(crate::custody::gate::HostJudged::launch_option(
-                judge.clone(),
-                &value,
-                tenant,
-                scope,
-            ))
-        })
-        .collect();
-    tree.judged
-        .iter()
-        .map(|judged| judged.verdict())
-        .find(|verdict| *verdict != crate::custody::Verdict::Open)
-        .unwrap_or(crate::custody::Verdict::Open)
+    let value = serde_json::json!({ "checkout": tree.path.display().to_string() });
+    let judged = std::sync::Arc::new(crate::custody::gate::HostJudged::launch_option(
+        judge, &value, tenant, scope,
+    ));
+    let verdict = judged.verdict();
+    tree.judged = Some(judged);
+    verdict
 }
 
 /// Serve `node-exec --receive-tree PATH --commit COMMIT`: read the archive
@@ -816,11 +800,14 @@ mod tests {
         }
     }
 
-    /// A symlink inside the checkout is sent, and the judgement covers every
-    /// path of the commit: a restricted file in it makes the tree
-    /// Restricted.
+    /// A symlink inside the checkout is sent, every path of the commit is
+    /// listed, and the checkout is judged as a whole: restricted, the tree
+    /// is Restricted. (That a whole-directory read is withheld for a record
+    /// or link inside it is the stores' rule, tested in
+    /// `export::tests::a_record_at_inside_or_around_a_restricted_record_is_withheld`
+    /// and `custody::tests::findings::a_directory_read_judges_the_links_inside_it`.)
     #[test]
-    fn every_path_of_the_commit_is_judged() {
+    fn every_path_of_the_commit_is_listed_and_the_checkout_judged() {
         let td = tempfile::tempdir().unwrap();
         let dir = checkout(&td.path().join("inside"));
         std::os::unix::fs::symlink("../.gitignore", dir.join("src/ignore")).unwrap();
@@ -847,8 +834,8 @@ mod tests {
             super::judge(&mut tree, judge.clone(), &tenant, &scope),
             crate::custody::Verdict::Open
         );
-        assert_eq!(tree.judged.len(), 1);
-        judge.restrict(dir.join("src/lib.rs").display().to_string());
+        assert!(tree.judged.is_some());
+        judge.restrict(dir.display().to_string());
         let verdict = super::judge(&mut tree, judge.clone(), &tenant, &scope);
         assert!(
             verdict
@@ -857,35 +844,6 @@ mod tests {
                 .any(|reason| reason.code == crate::custody::ReasonCode::RestrictedRecord),
             "{verdict:?}"
         );
-    }
-
-    /// A checkout of more paths than one judgement covers is judged in
-    /// parts, and a restricted path in the last part still restricts it.
-    #[test]
-    fn a_large_checkout_is_judged_in_parts() {
-        let td = tempfile::tempdir().unwrap();
-        let dir = checkout(&td.path().join("large"));
-        for i in 0..FILES_PER_JUDGEMENT + 10 {
-            std::fs::write(dir.join(format!("src/f{i:04}.txt")), "x\n").unwrap();
-        }
-        commit_all(&dir, "many");
-        let mut tree = prepare(&dir).unwrap();
-        let judge = crate::custody::gate::testing::RuleJudge::new();
-        let scope = crate::custody::JobScope {
-            job_id: "j".into(),
-            job_dir: td.path().join("jobs/j"),
-        };
-        let tenant = crate::tenant::Tenant::default();
-        assert_eq!(
-            super::judge(&mut tree, judge.clone(), &tenant, &scope),
-            crate::custody::Verdict::Open
-        );
-        assert_eq!(tree.judged.len(), 2);
-        let mut last = tree.files.clone();
-        last.sort();
-        judge.restrict(last.last().unwrap().display().to_string());
-        let verdict = super::judge(&mut tree, judge.clone(), &tenant, &scope);
-        assert_ne!(verdict, crate::custody::Verdict::Open);
     }
 
     #[test]

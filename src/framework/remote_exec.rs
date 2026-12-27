@@ -468,10 +468,10 @@ impl RemoteExecutor {
         let host = self.name_of(target).to_string();
         // What leaves is judged again now: the registry may have moved since
         // the tree was judged. A tree never judged never leaves.
-        let mut leaves = !tree.judged.is_empty();
-        for judged in &tree.judged {
-            leaves = leaves && crate::custody::gate::may_leave_off_thread(judged.clone()).await;
-        }
+        let leaves = match &tree.judged {
+            Some(judged) => crate::custody::gate::may_leave_off_thread(judged.clone()).await,
+            None => false,
+        };
         if !leaves {
             return Err(RemoteExecError::Remote {
                 host,

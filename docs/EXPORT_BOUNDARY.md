@@ -985,11 +985,13 @@ the launch is Restricted, so it is refused.
   there. A checkout a node sends ahead of itself (`sync = "git"`,
   `node-exec --receive-tree`) is sent only as what its files hold (a clean
   checkout, no skip-worktree or assume-unchanged entry, no submodule, no
-  symlink out of it, no `export-subst` or `export-ignore` path). The
-  checkout and every path of its commit are judged Open by the submitter's
-  stores, in parts of at most 256 paths (one judgement of a few thousand
-  absolute paths runs out of candidate spans, §3.6), each asked again right
-  before each send (`HostJudged`), and its path
+  symlink out of it, no `export-subst` or `export-ignore` path). Every
+  path of its commit lies inside the checkout, which is judged Open by the
+  submitter's stores as a whole-directory read (§3.4: withheld for a
+  withheld record, a job not Open or a link to what is not Open inside it;
+  each path is not judged as a read of its own, which would read a config
+  file's text as names), asked again right before each send
+  (`HostJudged`), and its path
   is judged by the host's as a place to write before anything is
   unpacked. Cloud workers receive
   the effective custody (the job's class at dispatch) and refuse anything
