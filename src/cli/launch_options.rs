@@ -141,6 +141,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) top_level: bool,
     /// What `[queue.class.<class>]` sets for the nodes' units.
     pub(crate) node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// What BLUT may commit of this host's RAM (the nodes' memory caps).
+    pub(crate) node_ram_ceiling: Option<u64>,
     /// Whether declared `cpu=` takes in-process CPU permits
     /// (`[queue.admission] cpu` for the class).
     pub(crate) node_cpu_admission: bool,
@@ -683,6 +685,7 @@ impl LaunchOptions {
             self.ticket_meta.project = Some(project);
         }
         self.node_class_settings = crate::config::broker::classes::class_settings_for(cfg, class);
+        self.node_ram_ceiling = crate::broker::mem_admit::host_ram_ceiling(cfg);
         let admission = cfg.queue.admission_for(class);
         self.node_cpu_admission = admission.cpu;
         if self.default_needs.is_none()
@@ -726,6 +729,7 @@ impl LaunchOptions {
     fn apply_sched(&self, ctx: crate::framework::ExecCtx) -> crate::framework::ExecCtx {
         let mut ctx = ctx.with_ticket_meta(self.ticket_meta.clone());
         ctx.node_class_settings = self.node_class_settings.clone();
+        ctx.node_ram_ceiling = self.node_ram_ceiling;
         ctx.node_cpu_admission = self.node_cpu_admission;
         ctx
     }

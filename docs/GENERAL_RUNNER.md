@@ -1075,7 +1075,12 @@ whose advert does not count is recorded under its short peer id and no node. A n
 job's graph snapshot gives each placed node its `host`. An SSH-placed node
 takes no local lease:
 the remote host's `broker.toml` admits it and runs it in that host's slice
-for its class. Its events stream back under the submitter's node index.
+for its class, under that host's memory caps: the launcher's built-in
+`MemoryMax=44G`/`MemoryHigh=40G` are lowered to what BLUT may commit of
+that host's RAM (its probed `MemTotal` less its `[queue.admission]
+reserve`, or its `[queue.capacity] ram`; `MemoryHigh` to seven eighths of
+it), then its `[queue.class.<class>]` memory settings and the node's
+`ram=` apply as on any host. Its events stream back under the submitter's node index.
 Cancelling the plan, or passing its deadline, closes the remote's input,
 which cancels the node there; its `ssh` process is killed if it has not
 exited 10 s later. A failure on the remote host is a stage failure that
@@ -1116,11 +1121,69 @@ there in the same `cwd`. Rules:
   and writes the commit into `.<name>.blut-tree` beside it. It replaces only
   a tree it received before; a directory it did not put there is refused. A
   tree already at that commit is kept, so the nodes of one plan send it
-  once. A second plan that sends another commit to the same path replaces
-  the tree under any node still running in it.
-- The host keeps received trees until they are deleted there. Where a host
-  keeps them in RAM (an open root on a tmpfs, such as `/dev/shm`), a restart
-  drops them, and the next node sends its tree again.
+  once.
+- A tree is never replaced under a node. It is in use while a node runs in
+  it (the node holds a shared lock on `.<name>.blut-tree.use` for its whole
+  run) and from the moment it is sent for a node until that node starts (a
+  pin in `.<name>.blut-tree.pins/`, named in the host's reply; the node's
+  request names it and the node removes it when it starts; a pin older than
+  5 minutes no longer counts). Another commit sent to a path in use is
+  answered `busy` and nothing changes there: the submitter holds the node
+  (`stage_held`, a host hold `tree_in_use` naming the host, shown by `blut
+  queue view`) and sends again every 5 s until the tree goes in, then
+  reports `stage_admitted`. A node whose tree is no longer at the commit it
+  was sent with when it starts (replaced after its pin lapsed, or pruned)
+  is refused with "no longer at commit"; its `retry` sends it again. The
+  path is the same on both hosts throughout: no node runs in a tree mapped
+  elsewhere, so the submitter and the host judge the same `cwd`.
+- The marker names a commit only over a whole tree. Before a tree is
+  swapped in or pruned, the host rewrites `.<name>.blut-tree` to
+  `unsettled` (synced), and writes the new commit only once the new tree
+  is in place; a stop part way leaves an `unsettled` path that no node
+  runs in and that the next receive replaces or the next prune removes
+  (what there is the host's, by its token). A receive takes the exclusive
+  `.use` lock on every install, a new path included.
+- The host resolves the path before anything else (its deepest existing
+  folder with symlinks followed, the rest appended) and uses that for every
+  check, its index and every file it touches, so two spellings of one
+  folder are one tree; the judge is asked about both. A path through a
+  `.<name>.blut-tree*` name is refused.
+- A tree is never received inside or around another tree the host has in
+  its index (refused, naming the other): pruning or replacing the outer one
+  would remove the inner one under its nodes. One receive or prune runs at
+  a time on a host: an index-wide lock (`received-trees/.lock`) covers each
+  whole, from the nesting check through the unpack, swap and record
+  (receives are seconds and rare). Running nodes hold only their own
+  shared `.use` locks.
+- Each tree the host installs holds a random token in `.blut-tree-id` at
+  its top (an untracked file the node sees in its `cwd`; a commit that
+  holds one is refused), and the marker names it (`<commit> <token>`,
+  `unsettled <token>...` part way). A folder at the path is replaced or
+  deleted only when its token is one the marker names; anything else there
+  is left alone and dropped from the index, and only `.new`/`.old`
+  leftovers that carry a token are removed. A tree received by a build
+  before tokens (no `.blut-tree-id`) is left alone too: delete it by hand.
+- Each receive prunes the host's received trees by its own `[trees]` in
+  `broker.toml` (the receiving host's file, not the submitter's):
+
+  ```toml
+  [trees]
+  max_bytes = "4G"   # default: all received trees together, measured on disk
+  max_age = "7d"     # default: a tree unused this long goes
+  ```
+
+  First every tree unused for `max_age` goes, then the least recently used
+  (last received, sent again or run in) until the rest fit in
+  `max_bytes`. A tree in use is kept, and so is the one being received,
+  even alone over `max_bytes`. A directory the host did not receive is
+  never touched. The trees are listed in the host's index,
+  `<admission state dir>/received-trees/` (one JSON file per path); a tree
+  received by a build before this index existed is not listed and stays
+  until it is deleted by hand. A pruned tree's empty `.use` file stays
+  beside its path (a process waiting on one must not find a new
+  file in its place). Where a host keeps trees in RAM (an open root on a
+  tmpfs, such as `/dev/shm`), a restart drops them and the index together,
+  and the next node sends its tree again.
 
 When a host refuses a node because its own stores do not judge it Open, the
 submitter's error names the host, the reason codes and a job directory

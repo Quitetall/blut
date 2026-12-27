@@ -457,12 +457,14 @@ impl RemoteExecutor {
     /// already (`node-exec --receive-tree`, [`crate::ssh::tree`]). The tree's
     /// judgement is asked again first: one no longer Open here (or never
     /// judged) is not sent. A refusal, here or there, is a
-    /// [`RemoteExecError::Remote`].
+    /// [`RemoteExecError::Remote`]; a host that keeps another commit there
+    /// for a node answers [`TreeResult::Busy`](crate::ssh::tree::TreeResult::Busy).
+    /// With the result comes the pin the node names when it starts.
     pub(crate) async fn ship_tree(
         &self,
         target: &SshTarget,
         tree: &crate::ssh::tree::TreeShip,
-    ) -> Result<crate::ssh::tree::TreeResult, RemoteExecError> {
+    ) -> Result<(crate::ssh::tree::TreeResult, Option<String>), RemoteExecError> {
         use crate::ssh::tree::{TreeReply, TreeResult};
         use tokio::io::AsyncWriteExt;
         let host = self.name_of(target).to_string();
@@ -560,7 +562,7 @@ impl RemoteExecutor {
                 host,
                 message: format!("the checkout {path} was not received: {message}"),
             }),
-            other => Ok(other),
+            other => Ok((other, reply.pin)),
         }
     }
 }

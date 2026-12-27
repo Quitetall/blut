@@ -112,6 +112,12 @@ pub(crate) struct NodeExecRequest {
     /// node, as it has no record to point at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_record: Option<String>,
+    /// The checkout the node runs in, when it was sent with it (`sync =
+    /// "git"`): the server runs the node only while that tree is still at
+    /// the commit sent, and keeps it there while the node runs
+    /// ([`super::tree::hold_for_node`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<super::tree::TreeUse>,
 }
 
 /// A request that names no custody is Restricted.
@@ -142,6 +148,7 @@ impl NodeExecRequest {
             tenant: crate::tenant::Tenant::default(),
             custody: restricted(),
             origin_record: None,
+            tree: None,
         }
     }
 
@@ -183,6 +190,12 @@ impl NodeExecRequest {
     /// Bound the node by `timeout`.
     pub(crate) fn with_timeout(mut self, timeout: StageTimeout) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Run in the checkout `tree`, sent before it.
+    pub(crate) fn with_tree(mut self, tree: Option<super::tree::TreeUse>) -> Self {
+        self.tree = tree;
         self
     }
 }

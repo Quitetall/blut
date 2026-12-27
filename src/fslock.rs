@@ -72,6 +72,17 @@ pub(crate) fn try_lock_exclusive(file: File) -> std::io::Result<Option<Guard>> {
     }
 }
 
+/// Take a shared advisory lock, waiting until no exclusive lock is held:
+/// any number of shared holders at once, and [`try_lock_exclusive`] fails
+/// while one holds it.
+#[cfg(unix)]
+pub(crate) fn lock_shared(file: File) -> std::io::Result<Guard> {
+    use nix::fcntl::{Flock, FlockArg};
+    Flock::lock(file, FlockArg::LockShared)
+        .map(|inner| Guard { inner })
+        .map_err(|(_file, errno)| std::io::Error::from(errno))
+}
+
 /// Windows: an exclusive `LockFileEx` lock, held until the guard drops. It
 /// is the same cross-process exclusion `flock` gives on Unix, so checked
 /// curation works here too.
@@ -99,6 +110,16 @@ pub(crate) fn try_lock_exclusive(file: File) -> std::io::Result<Option<Guard>> {
         LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
     };
     windows_lock(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)
+}
+
+/// Windows: a shared `LockFileEx` lock (no `LOCKFILE_EXCLUSIVE_LOCK`),
+/// waiting until no exclusive lock is held.
+#[cfg(windows)]
+pub(crate) fn lock_shared(file: File) -> std::io::Result<Guard> {
+    match windows_lock(file, 0)? {
+        Some(guard) => Ok(guard),
+        None => Err(std::io::Error::other("lock not acquired")),
+    }
 }
 
 #[cfg(windows)]
@@ -196,6 +217,12 @@ pub(crate) fn lock_exclusive(file: File) -> std::io::Result<Guard> {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn try_lock_exclusive(file: File) -> std::io::Result<Option<Guard>> {
     Ok(Some(Guard { inner: file }))
+}
+
+/// Neither Unix nor Windows: always "acquired" (see [`lock_exclusive`]).
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn lock_shared(file: File) -> std::io::Result<Guard> {
+    Ok(Guard { inner: file })
 }
 
 /// Open (creating it if needed) the file at `path` and lock it exclusively,

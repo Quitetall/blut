@@ -206,6 +206,12 @@ pub struct ExecCtx {
     pub(crate) ticket_meta: blut_types::sched::TicketMeta,
     /// What `[queue.class.<class>]` sets for the units of the job's nodes.
     pub(crate) node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// What BLUT may commit of this host's RAM, which every node's
+    /// containment caps are lowered to ([`NodeScope::ram_ceiling`]); set
+    /// from the host's own `broker.toml` and probed RAM.
+    ///
+    /// [`NodeScope::ram_ceiling`]: crate::jobs::NodeScope::ram_ceiling
+    pub(crate) node_ram_ceiling: Option<u64>,
     /// Whether a node's declared `cpu=` takes that many in-process CPU
     /// permits (`[queue.admission] cpu` for the job's class). Off (the
     /// default), a declared `cpu=` takes no CPU permit beyond what the stage
@@ -311,6 +317,7 @@ impl ExecCtx {
             run_env: Arc::new(Vec::new()),
             ticket_meta: blut_types::sched::TicketMeta::default(),
             node_class_settings: None,
+            node_ram_ceiling: None,
             node_cpu_admission: false,
             run_custody: None,
         }

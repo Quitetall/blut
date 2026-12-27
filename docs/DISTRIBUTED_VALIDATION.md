@@ -1628,14 +1628,78 @@ No row above moves to Validated until a rerun after those changes passes.
 Exact test counts belong to CI at a commit SHA and are intentionally omitted;
 counts drift while capability evidence should remain auditable.
 
-## SSH placement across two hosts (P144-route): run; the remote rule is pending
+## SSH placement across two hosts (P144-route): run
 
 The required run: two real hosts over real `ssh`, a command DAG with one
 `launch = "ssh:<host>"` node and one local node after it, and a `[[rules]]`
 entry in the remote host's own `broker.toml` that first holds the ssh node and
-then admits it. The two hosts, the DAG and the local node after it ran on
-2026-12-27 (below). The remote `[[rules]]` hold-then-admit has not run on two
-hosts yet; it is rehearsed through fake ssh below.
+then admits it. All of it ran on 2026-12-27: the DAG and the local node after
+it at `a248b576`, and the remote rule's hold-then-admit at `fdfe6f7d`
+(both below). It was rehearsed through fake ssh first (further below).
+
+**The remote rule on two hosts (2026-12-27, commit `fdfe6f7d`, toolchain
+1.100.1).** Same two hosts and bridge as the run below. Both sides ran one
+debug build of the `blut_cli` example (`cargo build --locked -p blut
+--example blut_cli`, SHA-256 `2b4a246a…d0e5c8` on both). The submitter's
+`BLUT_BROKER_CONFIG` was a copy of its `broker.toml` whose
+`[hosts.surface] blut_bin` was `/dev/shm/blut-dev/blut-node-dev`, a wrapper
+on the laptop that sets `BLUT_NODE_BIN` to that build and
+`BLUT_BROKER_CONFIG` to a copy of the laptop's `broker.toml` with this
+rule (and `[trees] max_bytes = "1M"`, for the pruning check below):
+
+```toml
+[[rules]]
+name = "dev_gate"
+metric = { command = { argv = ["cat", "/dev/shm/blut-dev/gate"], timeout_secs = 5 } }
+cmp = ">="
+limit = 1
+reason = "the dev gate is closed"
+on_missing = "hold"
+on_error = "hold"
+```
+
+The DAG, run from a scratch checkout under the open root
+(`/mnt/4tb/tmp/blut-worktrees/surface-tiny`, `sync = "git"`, `cache =
+"never"`): `gated`, `launch = "ssh:surface"`, `sh probe.sh` (prints the
+tree's token, its unit's `memory.max`/`memory.high` and `MemTotal`); `after`,
+`launch = "local"`, after `gated`: `git rev-parse HEAD`. With the gate at 0,
+`blut run` started at 15:37:00 UTC and the gate went to 1 at 15:37:21. The
+submitter's `status.jsonl` for node 0, in order:
+
+- `stage_held`, one hold: rule `dev_gate`, `kind: host`, `resource:
+  "command:cat /dev/shm/blut-dev/gate"`, `current` 0, `limit` 1 (`>=`);
+- `stage_admitted`, `waited_ms` 25378 (the first probe after the gate
+  opened);
+- `stage_placed {target: ssh, host: surface}`, then the checkout:
+  `Received { bytes: 412 }`;
+- the laptop's own forwarded `stage_admitted` (`waited_ms` 4), then
+  `stage_end` (2.27 s);
+- node 1 (local) `stage_begin`, `stage_admitted`, `stage_end`; it printed
+  `4fc5214d…`. The plan exited 0 in 27.8 s.
+
+On the laptop the node printed `memory.max=9321005056
+memory.high=8155877376` and `MemTotal: 12248272 kB`: its unit was capped at
+the laptop's RAM less its own `[queue.admission] reserve = "3G"`
+(12,542,230,528 − 3 GiB) and seven eighths of that (rounded to a page),
+where the build before gave every node `MemoryMax=44G`/`MemoryHigh=40G`.
+
+The same setup checked the tree rules on the laptop:
+
+- A plan ran `sh long.sh` (`start=$(cat a.txt)`, `sleep 45`,
+  `end=$(cat a.txt)`) there; 15 s in, a new commit changed `a.txt` and a
+  second plan ran `cat a.txt` at the same path. The second plan's node 0
+  got `stage_held` with host hold `tree_in_use` ("a node runs in
+  /dev/shm/blut-worktrees/surface-tiny at another commit"), then
+  `stage_admitted` after `waited_ms` 36141, one second after the first
+  plan ended; its checkout was then `Received`. The first node printed
+  `start=one`, `end=one`; the second printed `two`.
+- A third plan sent a 2 MB checkout to another path
+  (`surface-tiny2`). The receive pruned `surface-tiny` (unused, and the
+  two trees were over `max_bytes = "1M"`): its folder, marker and index
+  record were gone, and its empty `.use` file stayed. `surface-tiny2`
+  stayed (the tree being received is kept even alone over the cap), and
+  `yellow`, a tree an earlier build received (no index entry, no token),
+  was not touched.
 
 **Run on two hosts (2026-12-27, commit `a248b576`, toolchain 1.100.1).**
 The submitter was the CI box (32 threads, load average 44 to 52 from a

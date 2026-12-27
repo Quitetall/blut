@@ -415,6 +415,7 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         run_env: Arc::new(Vec::new()),
         ticket_meta: blut_types::sched::TicketMeta::default(),
         node_class_settings: None,
+        node_ram_ceiling: None,
         node_cpu_admission: false,
         plan_facts: Arc::new(Vec::new()),
     };
@@ -555,6 +556,7 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         run_env: Arc::new(Vec::new()),
         ticket_meta: blut_types::sched::TicketMeta::default(),
         node_class_settings: None,
+        node_ram_ceiling: None,
         node_cpu_admission: false,
         plan_facts: Arc::new(Vec::new()),
     };
@@ -686,6 +688,7 @@ async fn a_speculative_node_publishes_under_the_key_its_reads_salted() {
         run_env: Arc::new(Vec::new()),
         ticket_meta: blut_types::sched::TicketMeta::default(),
         node_class_settings: None,
+        node_ram_ceiling: None,
         node_cpu_admission: false,
         plan_facts: Arc::new(Vec::new()),
     };
@@ -805,6 +808,7 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         run_env: Arc::new(Vec::new()),
         ticket_meta: blut_types::sched::TicketMeta::default(),
         node_class_settings: None,
+        node_ram_ceiling: None,
         node_cpu_admission: false,
         plan_facts: Arc::new(Vec::new()),
     };

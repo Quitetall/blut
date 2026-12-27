@@ -7,8 +7,8 @@
 //! admission is off and every launch behaves as before. The top-level keys
 //! are fixed: `[pools.<name>]`, `[queue]` (with `[queue.slices]`,
 //! `[queue.capacity]`, `[queue.class.<class>]` and the scheduling tables of
-//! [`policy`]), `[[rules]]`, `[hosts.<name>]`, `[presence]` and
-//! `[protect]`; an unknown key is an error that names the file.
+//! [`policy`]), `[[rules]]`, `[hosts.<name>]`, `[presence]`, `[protect]`
+//! and `[trees]`; an unknown key is an error that names the file.
 //!
 //! Version note (0.4 scheduling track): no published release parses
 //! `broker.toml`. Tags `blut-v0.2.0-alpha.2` and `blut-v0.3.0-alpha.1` have
@@ -33,6 +33,7 @@ pub mod pools;
 pub mod presence;
 pub mod protect;
 pub mod rules;
+pub mod trees;
 
 /// The parsed `broker.toml`.
 #[non_exhaustive]
@@ -53,6 +54,8 @@ pub struct BrokerConfig {
     /// `[protect]`: not implemented in this build (S1c); must be absent or
     /// empty.
     pub protect: protect::ProtectConfig,
+    /// `[trees]`: what this host keeps of the checkouts nodes sent it.
+    pub trees: trees::TreesConfig,
     /// The file this was read from; `None` when there is no file.
     #[serde(skip)]
     pub source: Option<PathBuf>,

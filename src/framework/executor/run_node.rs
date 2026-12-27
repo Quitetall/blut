@@ -1048,6 +1048,7 @@ pub(super) async fn run_node_with_admission(
                         status: &env.status,
                         cancel: &stage_cancel,
                         deadline: env.deadline,
+                        tree_poll: crate::broker::placement::HOLD_POLL,
                     }),
                     super::node::placed_off_box_check(&env),
                     &stage_cancel,
@@ -1145,7 +1146,8 @@ pub(super) async fn run_node_with_admission(
                     crate::jobs::NodeScope::new(idx, env.class)
                         .with_slice(env.node_slice.clone())
                         .with_needs(task.control.needs.clone())
-                        .with_class_settings(env.node_class_settings.clone()),
+                        .with_class_settings(env.node_class_settings.clone())
+                        .with_ram_ceiling(env.node_ram_ceiling),
                     run_fut,
                 );
                 let timed_fut = run_with_timeout(

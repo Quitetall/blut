@@ -29,6 +29,12 @@ pub struct NodeScope {
     pub needs: Option<blut_types::admission::ResourceNeeds>,
     /// What `[queue.class.<class>]` sets for the node's units (0.4).
     pub class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// What BLUT may commit of the RAM of the host the node runs on (its
+    /// probed RAM less its `[queue.admission] reserve`, or its
+    /// `[queue.capacity] ram`): the launcher's built-in memory caps are
+    /// lowered to it ([`crate::containment::node_caps`]). `None` bounds
+    /// nothing.
+    pub ram_ceiling: Option<u64>,
 }
 
 impl NodeScope {
@@ -40,6 +46,7 @@ impl NodeScope {
             slice: None,
             needs: None,
             class_settings: None,
+            ram_ceiling: None,
         }
     }
 
@@ -61,6 +68,12 @@ impl NodeScope {
         settings: Option<crate::config::broker::classes::ClassSettings>,
     ) -> Self {
         self.class_settings = settings;
+        self
+    }
+
+    /// Set (or clear) the host's RAM ceiling (bytes).
+    pub fn with_ram_ceiling(mut self, ceiling: Option<u64>) -> Self {
+        self.ram_ceiling = ceiling;
         self
     }
 }

@@ -45,6 +45,28 @@ pub(crate) fn ram_capacity(over: Option<u64>, probed_total: u64, reserve: u64) -
     }
 }
 
+/// What BLUT may commit of this host's RAM by its own `broker.toml`
+/// ([`ram_capacity`] of its `[queue.capacity] ram`, its probed `MemTotal`
+/// and its `[queue.admission] reserve`): what the launcher's built-in memory
+/// caps of a node's units are lowered to. `None` when nothing bounds it
+/// (no capacity set and no reading).
+pub(crate) fn host_ram_ceiling(cfg: &crate::config::broker::BrokerConfig) -> Option<u64> {
+    let total = super::probe::meminfo_text()
+        .and_then(|text| parse_meminfo(&text))
+        .map_or(0, |info| info.total);
+    ram_ceiling(cfg, total)
+}
+
+/// [`host_ram_ceiling`] with the probed `MemTotal` given (0: no reading).
+pub(crate) fn ram_ceiling(cfg: &crate::config::broker::BrokerConfig, total: u64) -> Option<u64> {
+    let ceiling = ram_capacity(
+        cfg.queue.capacity().ram_bytes,
+        total,
+        cfg.queue.admission().reserve,
+    );
+    (ceiling != u64::MAX && ceiling > 0).then_some(ceiling)
+}
+
 /// The RAM a node is billed: `declared` (0: none) raised to `measured`, its
 /// step's measured footprint; with nothing declared, `measured`; with
 /// neither, `default`. An estimate (measured or default) is billed at most
