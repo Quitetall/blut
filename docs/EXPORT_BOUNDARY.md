@@ -1751,13 +1751,15 @@ whose types are in `blut_types::cloud::experiment`:
   not shown either: it says the checkpoint was the champion. Nothing is
   drawn from a change that is not shown: the champion, an arm's `promoted`
   state, the `champion_changes` rows, the curves' champion arm and a
-  verdict's staleness come from the changes shown. A change shown from a
-  checkpoint that is not admitted, or that a change not shown moved to,
-  reads as the change from the champion of the change shown before it, as
-  it reads when the change not shown was never recorded. The registry's
-  `@champion` pointer at a checkpoint whose newest change is not shown for
-  its verdict is not shown: the board names no pointer, and `exp card`
-  resolves `@champion` to nothing and lists no `@champion` pointer for it.
+  verdict's staleness come from the changes shown. A change shown reads as
+  the change from the checkpoint the change shown before it moved to (none,
+  for the first), whatever checkpoint it names: as it reads when every
+  change not shown was never recorded. The registry's `@champion` pointer
+  is shown only at the checkpoint the newest change shown moved to (an
+  allowlist): a pointer no change shown accounts for (its change not
+  shown, missing from the ledger, or a line that does not parse) may be a
+  withheld verdict's outcome, so the board names no pointer, and `exp
+  card` resolves `@champion` to nothing and lists no `@champion` pointer.
 - Arm hypotheses and reasons are never shown.
 - A refusal is a kind plus fixed text (`{kind, text}`), with no amount, code
   or reason.
@@ -1859,14 +1861,21 @@ the mark; nothing judged it, so it reads as restricted. Its readers:
 - A scorecard of an eval job's final metric values (a job without a
   scorecard block, `exp::scorecard`) carries the mark in its record
   (`provenance.restricted`, always written; a record without the field
-  reads as restricted): set when any point it folds is marked, or its mark
-  is not known (`MetricRow::restricted`). A scorecard from a block is
-  drawn from the eval job's reports, which carry no line, but the job's
-  own metric lines still say whether the evaluation touched restricted
-  data: it is marked when any metric row of the job
-  (`fold_metrics_at`) is marked, or when the job's lines cannot be read
-  (EXP-2). A block job with no metric lines gives an open scorecard, and
-  the job is judged as any other. The mark is not part of the
+  reads as restricted). A scorecard from a block is drawn from the eval
+  job's reports, which carry no line, but the job's own lines still say
+  whether the evaluation touched restricted data (EXP-2). On both paths
+  the mark is an allowlist over the job's raw records
+  (`exp::scorecard::job_lines_open`): the scorecard is open only when
+  every line of `status.jsonl` (and its rotated `.1`) parses as a stage
+  event or trainer status update, is no `StepGap` and is not marked (on
+  the line or the update it forwards), and every line of
+  `track/metrics.jsonl` and `track/params.jsonl` is a metric point,
+  parameters, summary or identity record whose `restricted` is `false`.
+  Anything else marks it: a marked line with no numeric value, a marked
+  summary, parameters or identity record, a gap record, a line or record
+  of a kind this build does not know or that does not parse, and a file
+  that is there but cannot be read. A job with no lines gives an open
+  scorecard, and the job is judged as any other. The mark is not part of the
   scorecard's id. No export shows a marked scorecard (§8), nor a verdict
   computed from it, and the notify relay sends no notice of it and backs
   no verdict or champion move with it. The local views show it (§11). A

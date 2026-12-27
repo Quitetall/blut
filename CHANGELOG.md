@@ -753,9 +753,21 @@ release has had.
   scorecard built from a scorecard block was always marked open, though
   the same job's metric lines marked restricted (the trainer's own word
   that the evaluation touched restricted data) would have marked the same
-  numbers without a block. It is now marked when any of the job's metric
-  rows is marked, or when its lines cannot be read (docs/EXPORT_BOUNDARY.md
+  numbers without a block. On both paths the mark is now an allowlist over
+  the job's raw status lines and track records: the scorecard is open only
+  when every one is read, parses as a kind this build knows and is
+  positively unmarked. A marked line with no numeric value, a marked
+  summary, parameters or identity record, a `StepGap` or gap record, a
+  line that does not parse and a file that cannot be read each mark it;
+  the folded metric rows used before never saw them (docs/EXPORT_BOUNDARY.md
   §9).
+- **`@champion` is shown only where a move shown put it.** The pointer was
+  hidden only when a move left out named its checkpoint, so with the
+  promote line missing from the ledger, or cut short, the board and `exp
+  card` still showed `@champion` at the promoted checkpoint. It is now
+  shown only at the checkpoint the newest move the export shows moved to,
+  and a move shown reads as moving from the checkpoint the move shown
+  before it moved to (docs/EXPORT_BOUNDARY.md §8).
 - **The web side closes five gaps of the export attack round (EMIT-1 to EMIT-5).** With `--allow-remote-gui` on a loopback bind, the TLS-proxy deployment docs/GUI.md §2 recommends, a client on another machine reached the workspace routes as a loopback peer, and they served every answer unjudged, because the bind decided whether clients were remote: now the flag decides (`GuiState::remote`), so `/api/plan/file`, `/files`, `/apply`, `/check`, `/catalog`, `/star` and `/api/comfy/import` are judged on any bind with it (EMIT-1). `/api/queue?all=true` windowed the last 20 finished jobs before admission, so how many fewer were shown counted the withheld ones among the recent; the window now counts admitted jobs only (`blut::queue::snapshot_admitted`, EMIT-2). The `comfy.prompt` cookbook node runs `blut-web comfy run`, which posted its prompt to any server: the engine now sets `BLUT_MAY_LEAVE_BOX` (`1` or `0`, from `StageContext::may_leave_box`) on every command and cookbook node after the node's own environment, and `comfy run` sends to a server on another machine only when it is exactly `1`; otherwise only to a loopback address or `localhost` (connected to at its loopback addresses only), and any other server is refused with exit 77 before a connection opens. The operator's own ComfyUI on this machine works from a shell as before; one on another machine needs `BLUT_MAY_LEAVE_BOX=1` there. The `EGRESS` entry now says what runs it (EMIT-3). A GUI that remote clients may use answers `GET /api/gui/session` with the principal and its role only, without the workspace's absolute path or the principal's tenant (EMIT-4). A queue pool hold leaves as its kind alone, never naming its pool, which beside the pool's `used` over the jobs shown said that withheld jobs hold its slots (EMIT-5). docs/EXPORT_BOUNDARY.md §8, §10; docs/GUI.md §2 item 7, §5.
 - **The launch judge holds to its spec where a review found it Open.**
   (1) A `node` or `node_gpu` stage whose program is a Python function

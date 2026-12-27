@@ -127,21 +127,17 @@ pub fn from_eval_job_at(
     let eval_code = eval_code(job_dir, job_id)?;
 
     let reports = reports(job_dir)?;
-    // Final metric values are drawn from status lines and track records,
-    // each of which carries the mark (§9). A block's values are its reports'
-    // (artifacts of the eval job, which an export judges by the job), but
-    // the job's own metric lines still say whether the evaluation touched
-    // restricted data: one marked marks the scorecard, and lines that cannot
-    // be read leave the mark unknown, so marked (fail closed).
+    // Whether the evaluation touched restricted data is the eval job's own
+    // lines' word, whichever path the values come from (a block's reports,
+    // or the final values its lines report): the scorecard is open only
+    // when every status line and track record of the job is read, parses
+    // and is positively unmarked ([`job_lines_open`], §9).
+    let open = job_lines_open(job_dir);
     let ((metrics, mut comparability, hashes), restricted) = if reports.is_empty() {
         let (metrics, restricted) = final_metrics(job_dir, job_id)?;
-        ((metrics, BTreeMap::new(), Vec::new()), restricted)
+        ((metrics, BTreeMap::new(), Vec::new()), restricted || !open)
     } else {
-        let restricted = match crate::framework::lineage::fold_metrics_at(job_dir) {
-            Ok(rows) => rows.iter().any(|row| row.restricted),
-            Err(_) => true,
-        };
-        (merge(&reports, &marker.tenant, state_dir)?, restricted)
+        (merge(&reports, &marker.tenant, state_dir)?, !open)
     };
     if let Some(theirs) = comparability.get(EVAL_CODE_KEY)
         && *theirs != eval_code
@@ -586,6 +582,66 @@ fn rename_columns(bytes: &[u8], renamed: &BTreeMap<&str, &str>) -> anyhow::Resul
         out.push(b'\n');
     }
     Ok(out)
+}
+
+/// Whether every record of the eval job at `job_dir` a scorecard may rest
+/// on is positively open (an allowlist, docs/EXPORT_BOUNDARY.md §9): each
+/// line of `status.jsonl` (and its rotated `.1`) is a JSON object that
+/// parses as a stage event or a trainer status update, is not a `StepGap`
+/// (lines not recorded, whose marks are not known), and is not marked
+/// restricted, on the line or on the update it forwards; each line of the
+/// track files is a metric point, parameters, summary or identity record
+/// whose `restricted` is `false` (a record without it reads as marked), and
+/// not a gap, a kind this build does not know or a line that does not
+/// parse. A file that is there but cannot be read is not open. A job with
+/// no lines is open.
+fn job_lines_open(job_dir: &Path) -> bool {
+    use crate::framework::status::StageEvent;
+    use crate::framework::track::{METRICS_FILE, PARAMS_FILE, TRACK_DIR};
+    use blut_types::track::TrackLine;
+    let Ok(lines) = crate::jobs::read_status_lines_at(job_dir) else {
+        return false;
+    };
+    for line in &lines {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        if !value.is_object() || blut_types::trust::line_marked_restricted(&value) {
+            return false;
+        }
+        let read = match serde_json::from_value::<StageEvent>(value.clone()) {
+            Ok(StageEvent::StepGap { .. }) => false,
+            Ok(_) => true,
+            Err(_) => serde_json::from_value::<crate::protocol::StatusUpdate>(value).is_ok(),
+        };
+        if !read {
+            return false;
+        }
+    }
+    let track = job_dir.join(TRACK_DIR);
+    for name in [METRICS_FILE, PARAMS_FILE] {
+        let body = match std::fs::read(track.join(name)) {
+            Ok(body) => body,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        for line in body.split(|b| *b == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let open = match serde_json::from_slice::<TrackLine>(line) {
+                Ok(TrackLine::Metric(point)) => !point.restricted,
+                Ok(TrackLine::Params(params)) => !params.restricted,
+                Ok(TrackLine::Summary(summary)) => !summary.restricted,
+                Ok(TrackLine::Identity(identity)) => !identity.restricted,
+                _ => false,
+            };
+            if !open {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The final value of each metric the job's nodes reported: for an eval job
