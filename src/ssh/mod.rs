@@ -537,7 +537,7 @@ where
                         continue;
                     }
                 };
-                if !still.open().await {
+                if !still.open_for(&event).await {
                     if !cancel.is_cancelled() {
                         tracing::info!("node-exec: the node is no longer Open here; cancelling it");
                         cancel.cancel();
@@ -570,7 +570,7 @@ where
             Err(TryRecvError::Lagged(dropped)) => StageEvent::StepGap { dropped },
             Err(_) => break,
         };
-        if !still.open().await {
+        if !still.open_for(&event).await {
             break;
         }
         if writer_ok
@@ -656,13 +656,18 @@ impl Still {
         }
     }
 
-    async fn open(&mut self) -> bool {
+    /// Whether `event` may go back now. An event that carries the stage's
+    /// own text (an error, a reason, a detail: [`carries_stage_text`]) is
+    /// asked about right before it goes, never on a cached answer: its text
+    /// can quote what the stage read, as a failure's does.
+    async fn open_for(&mut self, event: &StageEvent) -> bool {
         if self.withheld {
             return false;
         }
-        if self
-            .checked
-            .is_some_and(|checked| checked.elapsed() < EVENT_RECHECK)
+        if !carries_stage_text(event)
+            && self
+                .checked
+                .is_some_and(|checked| checked.elapsed() < EVENT_RECHECK)
         {
             return true;
         }
@@ -670,6 +675,21 @@ impl Still {
         self.checked = Some(std::time::Instant::now());
         self.withheld = !open;
         open
+    }
+}
+
+/// Whether `event` carries text the stage wrote (an error, a reason, a
+/// checkpoint's detail, a step's `update`, which is whatever JSON the stage
+/// reports), not only names, numbers and states (§4.3).
+fn carries_stage_text(event: &StageEvent) -> bool {
+    match event {
+        StageEvent::StageFailed { .. }
+        | StageEvent::StageRetrying { .. }
+        | StageEvent::StagePruned { .. }
+        | StageEvent::StageStep { .. } => true,
+        StageEvent::StageCheckpoint { detail, .. } => detail.is_some(),
+        StageEvent::StagePaused { reason, .. } => reason.is_some(),
+        _ => false,
     }
 }
 
@@ -1636,6 +1656,15 @@ mod tests {
             message.contains("is not Open by loopback-host's own stores"),
             "{message}"
         );
+        // Nor did an event carry it off the host (the node's `StageFailed`,
+        // sent on the event check of the second before), whatever the
+        // client keeps of the events it reads.
+        let wire = transport.wire();
+        assert!(
+            wire.contains("\"event\""),
+            "the node's events went back: {wire}"
+        );
+        assert!(!wire.contains("bad row"), "{wire}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

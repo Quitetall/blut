@@ -297,6 +297,91 @@ pub(super) type AttemptRunResult = Result<
     StageError,
 >;
 
+/// How often a running node of a launcher that runs the plan off this
+/// machine (slurm, ray, cloud) asks whether its job's bytes may still leave
+/// (docs/EXPORT_BOUNDARY.md §4.2, §4.4).
+pub(super) const WITHDRAW_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a withdrawn node is given to stop once it is told to.
+const WITHDRAW_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why [`withdraw_when_closed`] stopped waiting for a node.
+#[derive(Debug)]
+pub(super) struct Withdrawn;
+
+/// Run `run_fut`, a node a launcher sends off this machine (a stage that
+/// submits itself to a cluster, or an attempt an adapter placed on a cloud
+/// queue), and withdraw it once `check` (its job's custody, with the
+/// restriction epoch settled) says its bytes may no longer leave: a job
+/// tightened, revoked or restricted in the registry while the node runs
+/// there. The node is told to stop (`stage_cancel`: a stage stops its
+/// cluster job, an adapter cancels its queued or running job, and the
+/// executor cancels a Slurm job of the node), given [`WITHDRAW_GRACE`] to do
+/// so, and the answer is [`Withdrawn`]. With no `check` (a job with no
+/// recorded custody, which never runs off the box), `run_fut` runs as it
+/// is.
+pub(super) async fn withdraw_when_closed<F: std::future::Future>(
+    run_fut: F,
+    check: Option<Arc<dyn crate::custody::gate::LeaveCheck>>,
+    stage_cancel: &CancellationToken,
+    poll: std::time::Duration,
+) -> Result<F::Output, Withdrawn> {
+    let Some(check) = check else {
+        return Ok(run_fut.await);
+    };
+    tokio::pin!(run_fut);
+    let mut tick = tokio::time::interval(poll);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is now: the node-start gate has just asked.
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            res = &mut run_fut => return Ok(res),
+            _ = tick.tick() => {
+                if crate::custody::gate::may_leave_off_thread(check.clone()).await {
+                    continue;
+                }
+                stage_cancel.cancel();
+                let _ = tokio::time::timeout(WITHDRAW_GRACE, &mut run_fut).await;
+                return Err(Withdrawn);
+            }
+        }
+    }
+}
+
+/// [`withdraw_when_closed`] for a stage run: withdrawn, the node fails with
+/// the refusal `what` says, not to be retried.
+pub(super) async fn withdrawn_when_closed<T>(
+    run_fut: impl std::future::Future<Output = Result<T, StageError>>,
+    check: Option<Arc<dyn crate::custody::gate::LeaveCheck>>,
+    stage_cancel: &CancellationToken,
+    poll: std::time::Duration,
+    what: impl FnOnce() -> String,
+) -> Result<T, StageError> {
+    withdraw_when_closed(run_fut, check, stage_cancel, poll)
+        .await
+        .unwrap_or_else(|Withdrawn| Err(crate::broker::placement::refusal(what())))
+}
+
+/// The leave check a node of a launcher that runs the plan off this
+/// machine is watched by while it runs: its job's recorded custody.
+pub(super) fn off_box_check(env: &NodeEnv) -> Option<Arc<dyn crate::custody::gate::LeaveCheck>> {
+    env.launch_target
+        .runs_plan_off_box()
+        .then(|| env.custody.run().cloned())
+        .flatten()
+        .map(|run| run as Arc<dyn crate::custody::gate::LeaveCheck>)
+}
+
+/// The refusal a withdrawn node of `env`'s launcher fails with.
+pub(super) fn withdrawn_refusal(env: &NodeEnv, idx: u32, stage_name: &str) -> String {
+    format!(
+        "node {idx} ({stage_name}): --launcher {} runs it off this machine and its job's \
+         custody is no longer Open; it was withdrawn",
+        env.launch_target.as_str()
+    )
+}
+
 /// Bound one stage attempt by an optional soft/hard timeout (D2). With
 /// neither set, awaits the run directly. The SOFT deadline fires
 /// `stage_cancel` (cooperative wind-down — a Python trainer SIGTERMs its
@@ -310,53 +395,6 @@ pub(super) type AttemptRunResult = Result<
 /// deadlines move by the paused total and neither fires while the node is
 /// paused. `plan_deadline` stays wall-clock: the hard deadline never moves
 /// past it, paused or not. `elapsed` in a `Timeout` is the unpaused time.
-/// How often a running node of a launcher that runs the plan off this
-/// machine (slurm, ray, cloud) asks whether its job's bytes may still leave
-/// (docs/EXPORT_BOUNDARY.md §4.2, §4.4).
-pub(super) const WITHDRAW_POLL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// How long a withdrawn node is given to stop once it is told to.
-const WITHDRAW_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Run `run_fut`, a node a launcher sends off this machine, and withdraw it
-/// once `check` (its job's custody, with the restriction epoch settled)
-/// says its bytes may no longer leave: a job tightened, revoked or
-/// restricted in the registry while the node runs on the cluster. The stage
-/// is told to stop (`stage_cancel`: it stops its cluster job, and the
-/// executor cancels a Slurm job of the node), given [`WITHDRAW_GRACE`] to
-/// do so, and the node fails, not to be retried. With no `check` (a job
-/// with no recorded custody, which never runs off the box), `run_fut`
-/// runs as it is.
-pub(super) async fn withdrawn_when_closed<T>(
-    run_fut: impl std::future::Future<Output = Result<T, StageError>>,
-    check: Option<Arc<dyn crate::custody::gate::LeaveCheck>>,
-    stage_cancel: &CancellationToken,
-    poll: std::time::Duration,
-    what: impl FnOnce() -> String,
-) -> Result<T, StageError> {
-    let Some(check) = check else {
-        return run_fut.await;
-    };
-    tokio::pin!(run_fut);
-    let mut tick = tokio::time::interval(poll);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first tick is now: the node-start gate has just asked.
-    tick.tick().await;
-    loop {
-        tokio::select! {
-            res = &mut run_fut => return res,
-            _ = tick.tick() => {
-                if crate::custody::gate::may_leave_off_thread(check.clone()).await {
-                    continue;
-                }
-                stage_cancel.cancel();
-                let _ = tokio::time::timeout(WITHDRAW_GRACE, &mut run_fut).await;
-                return Err(crate::broker::placement::refusal(what()));
-            }
-        }
-    }
-}
-
 pub(super) async fn run_with_timeout<T>(
     run_fut: impl std::future::Future<Output = Result<T, StageError>>,
     stage_cancel: &CancellationToken,

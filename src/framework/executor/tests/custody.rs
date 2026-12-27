@@ -995,3 +995,125 @@ async fn an_off_box_node_is_withdrawn_when_its_job_tightens_while_it_runs() {
         );
     }
 }
+
+/// A cloud job that runs until it is cancelled: submitting it tightens its
+/// job (as another node's gate would while it waits on the queue), and its
+/// cancel is recorded.
+#[cfg(feature = "p2p")]
+struct TightensOnTheQueue {
+    run: Arc<crate::custody::gate::RunCustody>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "p2p")]
+struct RunsUntilCancelled {
+    snapshot: crate::framework::execution::ExecutionSnapshot,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "p2p")]
+#[async_trait]
+impl crate::framework::execution::ExecutionHandle for RunsUntilCancelled {
+    async fn snapshot(
+        &self,
+    ) -> Result<
+        crate::framework::execution::ExecutionSnapshot,
+        crate::framework::execution::ExecutionFailure,
+    > {
+        Ok(self.snapshot.clone())
+    }
+
+    async fn cancel(&self) -> Result<(), crate::framework::execution::ExecutionFailure> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "p2p")]
+#[async_trait]
+impl crate::framework::execution::ExecutionAdapter for TightensOnTheQueue {
+    fn mode(&self) -> crate::framework::execution::ExecutionMode {
+        crate::framework::execution::ExecutionMode::Cloud
+    }
+
+    async fn submit(
+        &self,
+        _request: crate::framework::execution::ExecutionRequest,
+    ) -> Result<
+        Box<dyn crate::framework::execution::ExecutionHandle>,
+        crate::framework::execution::ExecutionFailure,
+    > {
+        self.run
+            .tighten(
+                crate::custody::Cause::Node {
+                    node: "another".into(),
+                },
+                Vec::new(),
+            )
+            .unwrap();
+        let lifecycle = crate::framework::execution::ExecutionLifecycle::new(
+            crate::framework::execution::ExecutionMode::Cloud,
+        );
+        lifecycle
+            .transition(
+                crate::framework::execution::ExecutionPhase::Assigned,
+                Some(crate::framework::execution::Assignment::new(
+                    "cloud-worker",
+                    1,
+                )),
+            )
+            .unwrap();
+        lifecycle
+            .transition(crate::framework::execution::ExecutionPhase::Running, None)
+            .unwrap();
+        Ok(Box::new(RunsUntilCancelled {
+            snapshot: lifecycle.snapshot(),
+            cancelled: self.cancelled.clone(),
+        }))
+    }
+}
+
+/// L6, placed: under `--launcher cloud` an adapter put the node on the queue
+/// while its job was Open, and a job that tightened while the node ran
+/// there was left running: only a node the stage itself sends off was
+/// watched. A placed node is watched the same way: its job is cancelled on
+/// the queue, and the node fails.
+#[cfg(feature = "p2p")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cloud_placed_node_is_withdrawn_when_its_job_tightens_while_it_runs() {
+    use super::seeded::SeededDispatchable;
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    let run = open_run(td.path(), "cloud-withdrawn");
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ctx = ExecCtx::new(td.path().join("cloud-withdrawn"))
+        .with_run_custody(run.clone())
+        .with_launch_target(crate::config::launcher::LaunchTarget::Cloud)
+        .with_execution_adapter(
+            Arc::new(super::lifecycle::MockDispatchPolicy {
+                dispatchable: "seeded_dispatchable",
+            }),
+            Arc::new(TightensOnTheQueue {
+                run: run.clone(),
+                cancelled: cancelled.clone(),
+            }),
+        );
+    let plan =
+        Plan::<(), LamuTrainerBackend>::new("custody_cloud_withdrawn", serde_json::json!({}))
+            .start(SeededDispatchable, EmptyArgs)
+            .finish()
+            .into_compiled();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), execute_plan(plan, ctx))
+        .await
+        .expect("withdrawn while it ran, not left to run")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no longer Open") && error.contains("withdrawn"),
+        "{error}"
+    );
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "the job was cancelled on the queue"
+    );
+}
