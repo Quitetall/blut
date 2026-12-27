@@ -987,8 +987,9 @@ there is not.
 `{"code_identity":..,"host":..,"verdict":"admit"|"hold"|"refuse",..}` with
 what that host's admission says now. It takes no lease and leaves no ticket.
 
-No files are copied: a node's typed input and output travel in the
-conversation, and nothing else does (see Placement).
+A node's typed input and output travel in the conversation. The only files
+copied are a git checkout a command node asks for with `sync = "git"` (see
+Placement).
 
 Tests stand in for ssh with `tests/fixtures/ssh/fake-ssh.sh`, which drops
 every option up to `--` and runs the rest through `sh` on the same host. A
