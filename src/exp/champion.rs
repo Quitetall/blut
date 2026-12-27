@@ -1128,7 +1128,9 @@ pub fn alias_of(arm: Option<&str>, seed: Option<u64>) -> String {
 /// its run in the experiment's tenant, else that of the job that produced
 /// it. The experiment section has no scorecard or verdict that an export of
 /// the experiment leaves out ([`super::view`]), and no verdict whose
-/// champion the boundary withholds.
+/// champion the boundary withholds. `@champion` moved to the checkpoint by
+/// a move such an export leaves out reads as pointing at nothing, and is
+/// no pointer of the card.
 pub fn card(
     src: &Sources,
     tenant: Option<&str>,
@@ -1162,7 +1164,10 @@ pub fn card(
     let points_at_nothing = || not_found(format!("model://{model}@{alias} points at nothing"));
     let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(points_at_nothing)?;
     let hash = mr::resolve_pointer(&registry, t, model, alias)?.ok_or_else(points_at_nothing)?;
-    if boundary.admit_model(t, &hash)?.is_none() {
+    // `@champion` at a checkpoint a move the export leaves out moved it to
+    // (one resting on a verdict it withholds) is that verdict's outcome.
+    let champion = |alias: &str| alias.trim_start_matches('@') == CHAMPION_ALIAS;
+    if boundary.admit_model(t, &hash)?.is_none() || (champion(alias) && !shown.champion_at(&hash)) {
         return Err(points_at_nothing());
     }
     let root = boundary.admit_hash(&hash)?.ok_or_else(points_at_nothing)?;
@@ -1191,6 +1196,7 @@ pub fn card(
     let pointers = mr::list_pointers(&registry, Some(t), Some(model))?
         .into_iter()
         .filter(|p| p.model_hash == hash)
+        .filter(|p| !champion(&p.alias) || shown.champion_at(&hash))
         .filter_map(|p| boundary.admit_name(&format!("model://{model}@{}", p.alias)))
         .collect();
     let origin = origin.as_ref().map(|o| (o.job_id.as_str(), t));

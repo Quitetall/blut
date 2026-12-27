@@ -728,7 +728,34 @@ release has had.
   judge.** Debian's bash sources `~/.bashrc` when either is set, even for a
   non-interactive shell, so a launch that hands one to a command node now
   leaves its shell's startup reads unjudgeable, as `BASH_ENV` does
-  (docs/EXPORT_BOUNDARY.md §3.3).
+  (docs/EXPORT_BOUNDARY.md §3.3). blut's own `SSH_CLIENT` (started over
+  SSH) never reaches a command, which starts with the base variables only;
+  zsh's `~/.zshenv`, read whatever the environment, may change the
+  directory its relative paths are read from, and is named in §14 "Not
+  judged" (EXP-3).
+- **An export shows no champion move whose verdict it withholds (EXP-1).**
+  A move of `@champion` was left out of the export views only when the
+  checkpoint it moved to was withheld, so a promotion resting on a verdict
+  the export withholds (one computed from a scorecard drawn from marked
+  lines, say) still showed in `champion_changes` with its cause, made its
+  arm read `promoted`, named the champion, its arm and cause on the board,
+  marked older verdicts stale and gave the curves a champion arm: the
+  comparison's outcome left the machine. A move that names a verdict is
+  now shown only when the export of the experiment that wrote it shows
+  that verdict (a verdict id with no record backs nothing), and a move
+  with no verdict back to a checkpoint such a move moved to is left out
+  too; all of the above is drawn from the moves shown. The registry's
+  `@champion` pointer at such a checkpoint is not shown on the board, and
+  `exp card` resolves `@champion` to nothing and lists no `@champion`
+  pointer for it. blut-notify already held such a move; a test now covers
+  a verdict id with no record (docs/EXPORT_BOUNDARY.md §8).
+- **A scorecard from a block carries its eval job's mark (EXP-2).** A
+  scorecard built from a scorecard block was always marked open, though
+  the same job's metric lines marked restricted (the trainer's own word
+  that the evaluation touched restricted data) would have marked the same
+  numbers without a block. It is now marked when any of the job's metric
+  rows is marked, or when its lines cannot be read (docs/EXPORT_BOUNDARY.md
+  §9).
 - **The web side closes five gaps of the export attack round (EMIT-1 to EMIT-5).** With `--allow-remote-gui` on a loopback bind, the TLS-proxy deployment docs/GUI.md §2 recommends, a client on another machine reached the workspace routes as a loopback peer, and they served every answer unjudged, because the bind decided whether clients were remote: now the flag decides (`GuiState::remote`), so `/api/plan/file`, `/files`, `/apply`, `/check`, `/catalog`, `/star` and `/api/comfy/import` are judged on any bind with it (EMIT-1). `/api/queue?all=true` windowed the last 20 finished jobs before admission, so how many fewer were shown counted the withheld ones among the recent; the window now counts admitted jobs only (`blut::queue::snapshot_admitted`, EMIT-2). The `comfy.prompt` cookbook node runs `blut-web comfy run`, which posted its prompt to any server: the engine now sets `BLUT_MAY_LEAVE_BOX` (`1` or `0`, from `StageContext::may_leave_box`) on every command and cookbook node after the node's own environment, and `comfy run` sends to a server on another machine only when it is exactly `1`; otherwise only to a loopback address or `localhost` (connected to at its loopback addresses only), and any other server is refused with exit 77 before a connection opens. The operator's own ComfyUI on this machine works from a shell as before; one on another machine needs `BLUT_MAY_LEAVE_BOX=1` there. The `EGRESS` entry now says what runs it (EMIT-3). A GUI that remote clients may use answers `GET /api/gui/session` with the principal and its role only, without the workspace's absolute path or the principal's tenant (EMIT-4). A queue pool hold leaves as its kind alone, never naming its pool, which beside the pool's `used` over the jobs shown said that withheld jobs hold its slots (EMIT-5). docs/EXPORT_BOUNDARY.md §8, §10; docs/GUI.md §2 item 7, §5.
 - **The launch judge holds to its spec where a review found it Open.**
   (1) A `node` or `node_gpu` stage whose program is a Python function

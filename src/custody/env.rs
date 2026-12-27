@@ -351,7 +351,10 @@ mod tests {
     /// reads itself when it holds one but a base variable with the
     /// launching process's own value: the process's `HOME` is the host's,
     /// a `HOME` an outer node set, `BASH_ENV`, `BASH_FUNC_name%%`,
-    /// `SHELLOPTS` and `BASHOPTS` are the launch's.
+    /// `SHELLOPTS` and `BASHOPTS` are the launch's. EXP-3: the launching
+    /// process's own `SSH_CLIENT` and `SSH2_CLIENT` (blut started from an
+    /// SSH session) are no base variable: a command starts without them,
+    /// so Debian's bash sources no `~/.bashrc` for its `bash -c`.
     #[test]
     fn a_shell_read_name_is_the_launchs_unless_it_is_the_processs_base() {
         let env = StageEnv::new(
@@ -359,6 +362,8 @@ mod tests {
                 ("HOME".to_string(), "/home/u".to_string()),
                 ("PATH".to_string(), "/bin".to_string()),
                 ("BASH_ENV".to_string(), "/srv/f".to_string()),
+                ("SSH_CLIENT".to_string(), "10.0.0.1 5022 22".to_string()),
+                ("SSH2_CLIENT".to_string(), "10.0.0.1 5022 22".to_string()),
             ],
             &[("BLUT_SEED".to_string(), "7".to_string())],
         );
@@ -369,7 +374,12 @@ mod tests {
                 .collect()
         };
         let node = json!({"shell": "x"});
-        assert!(!env.sets_shell_reads(&env.command(node.as_object().unwrap())));
+        let started = env.command(node.as_object().unwrap());
+        assert!(!env.sets_shell_reads(&started));
+        assert!(
+            !started.contains_key("SSH_CLIENT") && !started.contains_key("SSH2_CLIENT"),
+            "{started:?}"
+        );
         assert!(!env.sets_shell_reads(&of(&[("HOME", "/home/u"), ("PATH", "/srv/bin")])));
         assert!(!env.sets_shell_reads(&of(&[("SEED", "1"), ("BLUT_SEED", "7")])));
         for set in [

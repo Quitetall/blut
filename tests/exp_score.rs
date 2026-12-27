@@ -653,6 +653,51 @@ fn a_scorecard_from_marked_final_metrics_carries_the_mark() {
     }
 }
 
+/// EXP-2: a scorecard computed from a block carries the restricted mark
+/// when any metric line of its eval job is marked restricted: the trainer's
+/// own word that the evaluation touched restricted data, which the same
+/// numbers without a block would carry. Lines with no mark leave it open, a
+/// job with no lines too; lines that cannot be read mark it (fail closed).
+#[test]
+fn a_scorecard_from_a_block_carries_the_mark_of_its_jobs_lines() {
+    let sb = Sandbox::new();
+    eval_ledger(&sb);
+    let mark = |card: &blut_types::experiment::Scorecard| {
+        serde_json::to_value(card).unwrap()["provenance"]["restricted"].clone()
+    };
+    sb.copy_job(BLOCK_JOB, BLOCK_JOB);
+    let open = scorecard::from_eval_job(BLOCK_JOB).unwrap();
+    assert_eq!(mark(&open), json!(false), "no lines");
+    let step = |class: Option<&str>| {
+        let mut update = json!({"step": 1, "loss": 0.5});
+        if let Some(class) = class {
+            update["data_class"] = json!(class);
+        }
+        json!({"kind": "stage_step", "node_idx": 0, "stage_name": "eval_digits", "update": update})
+            .to_string()
+    };
+    let cases: [(&str, Option<&str>, bool); 3] = [
+        ("20261201-120000-000000911", None, false),
+        ("20261201-120000-000000912", Some("internal"), false),
+        ("20261201-120000-000000913", Some("restricted"), true),
+    ];
+    for (as_id, class, marked) in cases {
+        let dir = sb.copy_job(BLOCK_JOB, as_id);
+        let lines = [step(None), step(class)].join("\n") + "\n";
+        std::fs::write(dir.join("status.jsonl"), lines).unwrap();
+        let card = scorecard::from_eval_job(as_id).unwrap();
+        assert_eq!(card.metrics, open.metrics, "{as_id}: the block's values");
+        assert_eq!(mark(&card), json!(marked), "{as_id}: {class:?}");
+        assert_eq!(ids::scorecard_id(&card), ids::scorecard_id(&open));
+    }
+    // Lines that cannot be read: their marks are not known.
+    let unread = "20261201-120000-000000914";
+    let dir = sb.copy_job(BLOCK_JOB, unread);
+    std::fs::create_dir(dir.join("status.jsonl")).unwrap();
+    let card = scorecard::from_eval_job(unread).unwrap();
+    assert_eq!(mark(&card), json!(true), "unreadable lines");
+}
+
 // ── the experiment ──────────────────────────────────────────────────
 
 /// What `experiment.toml` declares beyond the ledger: five seeds, and eight

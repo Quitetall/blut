@@ -1529,6 +1529,97 @@ fn a_card_shows_no_scorecard_or_verdict_drawn_from_a_marked_line() {
     }
 }
 
+/// EXP-1: `@champion` moved to a checkpoint by a promotion resting on a
+/// verdict the export withholds (computed from a scorecard drawn from lines
+/// marked restricted, or with no mark) is that verdict's outcome: the card
+/// of `@champion` points at nothing, and the checkpoint's card lists no
+/// `@champion` pointer. Marked open, both show it.
+#[test]
+fn a_card_shows_no_champion_a_withheld_verdict_promoted() {
+    for (mark, shown) in [(Some(false), true), (Some(true), false), (None, false)] {
+        let sb = Sandbox::new();
+        sb.append(declared(PromotionPolicy::Approve, SUITE));
+        let (a, b) = (h('a'), h('b'));
+        let a_card = bootstrap_base(&sb, &a);
+        arm(&sb, "conv", false, None);
+        let _ = trained(&sb, "conv", 7, 0, &b);
+        lineage_artifact(&sb, "job-conv-s7", &b);
+        indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+        let again = content_id("card-conv-s7-again");
+        let subject = ScoredSubject::Trial {
+            arm: "conv".to_string(),
+            trial_id: trial_id(EXP, "conv", 7),
+            seed: 7,
+            seed_index: 0,
+            run_uid: "job-conv-s7".to_string(),
+            model_id: b.clone(),
+            config_fingerprint: fp("conv"),
+        };
+        let card = Scorecard::new(
+            EXP,
+            T,
+            subject,
+            SUITE,
+            metrics(),
+            ScoreProvenance::new("job-eval-again", Vec::new()),
+        );
+        let mut value = serde_json::to_value(&card).unwrap();
+        let provenance = value["provenance"].as_object_mut().unwrap();
+        match mark {
+            Some(m) => provenance.insert("restricted".into(), m.into()),
+            None => provenance.remove("restricted"),
+        };
+        let card: Scorecard = serde_json::from_value(value).unwrap();
+        sb.append(ScorecardRecorded::new(6, &again, card));
+        indexed_runs(&sb, &[("job-eval-again", T)]);
+        let v = ExpVerdict::new(
+            EXP,
+            T,
+            "conv",
+            fp("conv"),
+            StatsLevel::Checkpoint,
+            &a,
+            Decision::Promote,
+        )
+        .with_suite_hash(SUITE.to_string())
+        .with_policy_hash(POLICY.to_string())
+        .with_champion_scorecards(vec![a_card.clone()])
+        .with_challenger_scorecards(vec![again.clone()]);
+        sb.append(VerdictRecorded::new(
+            7,
+            content_id("verdict-conv-again"),
+            v,
+            VerdictAction::None,
+            "driver",
+        ));
+        run(champion::promote_manual(
+            &sb.src(),
+            None,
+            EXP,
+            "conv",
+            "win",
+            "tester",
+            false,
+        ))
+        .unwrap();
+
+        let champion = champion::card(&sb.src(), None, EXP, "champion");
+        let arm_card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        let lists_champion = arm_card
+            .pointers
+            .iter()
+            .any(|p| p.as_str() == "model://digits@champion");
+        if shown {
+            assert!(champion.is_ok(), "{mark:?}");
+            assert!(lists_champion, "{mark:?}: {:?}", arm_card.pointers);
+        } else {
+            let err = format!("{:#}", champion.unwrap_err());
+            assert!(err.contains("points at nothing"), "{mark:?}: {err}");
+            assert!(!lists_champion, "{mark:?}: {:?}", arm_card.pointers);
+        }
+    }
+}
+
 /// A card shows a verdict only when an export of the experiment shows it
 /// (AL-V2): not one computed from the scorecard of a checkpoint the export
 /// boundary withholds (seed 8's, which a clinical job also produced), and
