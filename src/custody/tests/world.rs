@@ -322,6 +322,7 @@ impl World {
 pub(super) fn args(value: Value) -> LaunchInputs {
     LaunchInputs {
         values: vec![(Origin::RecipeArgs, value)],
+        ..Default::default()
     }
 }
 

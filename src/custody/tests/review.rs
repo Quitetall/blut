@@ -18,6 +18,7 @@ fn node(w: &World, value: &Value) -> LaunchInputs {
     let filled: Value = serde_json::from_str(&w.fill(&value.to_string())).expect("json");
     LaunchInputs {
         values: vec![(Origin::Node { id: "n".into() }, filled)],
+        ..Default::default()
     }
 }
 
@@ -304,6 +305,7 @@ fn r8_directories_compose_across_origins() {
             ),
             (Origin::Node { id: "n".into() }, json!({"sub": sub})),
         ],
+        ..Default::default()
     };
     let judgement = w.judge_with(
         &launch,
@@ -330,6 +332,7 @@ fn r8_directories_compose_across_origins() {
                 Origin::RecipeArgs,
                 json!({"config": "cfg/root.json", "sub": "../alias/rec.edf"}),
             )],
+            ..Default::default()
         },
         Bounds::DEFAULT,
     );

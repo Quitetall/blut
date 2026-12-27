@@ -1791,6 +1791,7 @@ fn launch_restricted(w: &World, b: &ExportBoundary<'_>, args: serde_json::Value)
     let tenant = crate::tenant::Tenant::parse(DEV).unwrap();
     let inputs = LaunchInputs {
         values: vec![(Origin::RecipeArgs, args)],
+        ..Default::default()
     };
     let judged = crate::custody::judge::judge_launch(&base, &inputs, &tenant, b);
     !matches!(judged.verdict, Verdict::Open)

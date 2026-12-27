@@ -44,6 +44,7 @@ fn judge_as(w: &World, origin: Origin, value: &Value, run_env: &[(&str, &str)]) 
     };
     let inputs = LaunchInputs {
         values: vec![(origin, fill(w, value))],
+        ..Default::default()
     };
     judge_launch(&base, &inputs, &tenant, &w.fake)
 }

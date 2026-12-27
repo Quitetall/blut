@@ -396,6 +396,7 @@ fn leaves_are_classed_by_pointer() {
     let value = json!({"opt": "adamw", "note": "two words", "data": w.fill("{T}/srv/pub/y.edf")});
     let judgement = w.judge(&LaunchInputs {
         values: vec![(Origin::RecipeArgs, value)],
+        ..Default::default()
     });
     assert!(open(&judgement));
     let classes: Vec<(&str, &str)> = judgement
@@ -408,6 +409,7 @@ fn leaves_are_classed_by_pointer() {
                     crate::custody::LeafClass::Token => "token",
                     crate::custody::LeafClass::Text => "text",
                     crate::custody::LeafClass::Reads { .. } => "reads",
+                    crate::custody::LeafClass::Engine => "engine",
                 },
             )
         })

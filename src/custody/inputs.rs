@@ -50,7 +50,9 @@ impl LaunchInputs {
     /// args (`Node`), and each node of each map template (`Template`), which
     /// runs only when its parent's list arrives.
     pub fn add_plan(&mut self, plan: &CompiledPlan) {
-        self.values.extend(plan.launch_inputs());
+        for (origin, value, stage) in plan.launch_inputs() {
+            self.push_staged(origin, value, stage.as_deref());
+        }
     }
 
     /// What the recipe marker records: its resolved `args`, the
@@ -162,8 +164,8 @@ impl LaunchInputs {
     /// runtime `origin` (a spawn's, a resume's).
     pub fn runtime(plan: &CompiledPlan, origin: &Origin) -> Self {
         let mut inputs = Self::default();
-        for (_, value) in plan.launch_inputs() {
-            inputs.push(origin.clone(), value);
+        for (_, value, stage) in plan.launch_inputs() {
+            inputs.push_staged(origin.clone(), value, stage.as_deref());
         }
         inputs
     }
@@ -208,7 +210,7 @@ pub fn leaf_digests(value: &Value) -> Vec<LeafDigest> {
 /// (`Env`).
 pub fn env_pass_names(plan: &CompiledPlan) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for (_, value) in plan.launch_inputs() {
+    for (_, value, _) in plan.launch_inputs() {
         if let Some(Value::Array(passed)) = value.get("env_pass") {
             names.extend(passed.iter().filter_map(Value::as_str).map(str::to_string));
         }
@@ -224,7 +226,7 @@ pub fn env_pass_names(plan: &CompiledPlan) -> BTreeSet<String> {
 /// does not exist is left out (the stage refuses it).
 pub fn node_cwds(plan: &CompiledPlan, launch_cwd: &Path) -> Vec<PathBuf> {
     let mut cwds = BTreeSet::new();
-    for (_, value) in plan.launch_inputs() {
+    for (_, value, _) in plan.launch_inputs() {
         if let Some(Value::String(cwd)) = value.get("cwd")
             && let Ok(canonical) = launch_cwd.join(cwd).canonicalize()
         {

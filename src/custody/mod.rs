@@ -82,12 +82,45 @@ pub const HANDLE_SCHEMES: [&str; 5] = [
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LaunchInputs {
     pub values: Vec<(Origin, serde_json::Value)>,
+    /// The registered stage whose args a value is, by its index in
+    /// `values`: set only by the engine, from the compiled plan, for a plan
+    /// node's own args. The judge reads a command node's engine-owned
+    /// fields only from a value whose stage is a command stage
+    /// (`engine_fields`, §3.3); a value with none is judged leaf by leaf.
+    pub stages: BTreeMap<usize, String>,
 }
 
 impl LaunchInputs {
     /// Add `value` from `origin`.
     pub fn push(&mut self, origin: Origin, value: serde_json::Value) {
         self.values.push((origin, value));
+    }
+
+    /// Add `value` from `origin`, the args of the registered stage `stage`
+    /// when it is one.
+    pub fn push_staged(&mut self, origin: Origin, value: serde_json::Value, stage: Option<&str>) {
+        if let Some(stage) = stage {
+            self.stages.insert(self.values.len(), stage.to_string());
+        }
+        self.values.push((origin, value));
+    }
+
+    /// The registered stage whose args value `index` is, when the engine
+    /// recorded one.
+    pub fn stage(&self, index: usize) -> Option<&str> {
+        self.stages.get(&index).map(String::as_str)
+    }
+
+    /// Add every value of `other`, with its stage.
+    pub fn append(&mut self, other: LaunchInputs) {
+        let offset = self.values.len();
+        self.stages.extend(
+            other
+                .stages
+                .into_iter()
+                .map(|(index, stage)| (index + offset, stage)),
+        );
+        self.values.extend(other.values);
     }
 }
 
@@ -150,6 +183,10 @@ pub enum LeafClass {
     Text,
     /// The reads it names.
     Reads { reads: Vec<Read> },
+    /// An engine-owned field (§3.3) that names something, or that cannot
+    /// be judged: the engine alone reads it, so it restricts nothing, but
+    /// no export shows it.
+    Engine,
 }
 
 /// What the judge found for one launch: its verdict, the grants and reads
