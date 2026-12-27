@@ -59,6 +59,11 @@ pub struct AdmissionQuery {
     pub timeout_ms: Option<u64>,
     /// The lease a nested launch runs under (0.4).
     pub parent: Option<LeaseParentRef>,
+    /// The node's identity for memory admission (P14): its plan, position,
+    /// stage and arguments (`broker::mem_admit::node_identity`). Its
+    /// footprint is learned and billed under it; `None` learns nothing and
+    /// is billed its declared `ram=`, else the default.
+    pub step: Option<String>,
 }
 
 impl AdmissionQuery {
@@ -78,6 +83,7 @@ impl AdmissionQuery {
             cp_ms: None,
             timeout_ms: None,
             parent: None,
+            step: None,
         }
     }
 
@@ -132,6 +138,12 @@ impl AdmissionQuery {
     /// Set (or clear) the parent lease.
     pub fn with_parent(mut self, parent: Option<LeaseParentRef>) -> Self {
         self.parent = parent;
+        self
+    }
+
+    /// Set (or clear) the node's identity for memory admission.
+    pub fn with_step(mut self, step: Option<String>) -> Self {
+        self.step = step;
         self
     }
 }

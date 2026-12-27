@@ -308,7 +308,15 @@ impl LocalSystemd {
         } else {
             tracing::debug!("{line}");
         }
-        ContainedChild::spawn(backend, run, unit, configure).await
+        // The cap the unit's memory is held to, for its `usage.json` (P14:
+        // an OOM bound is never billed past it).
+        let mem_max = match kind {
+            "systemd" | "cgroup2" | "windows-job-object" => caps.mem_max,
+            _ => None,
+        };
+        Ok(ContainedChild::spawn(backend, run, unit, configure)
+            .await?
+            .with_mem_max(mem_max))
     }
 }
 

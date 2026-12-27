@@ -156,7 +156,9 @@ impl TenantAdmission {
                 {
                     now.mem_avail_gb = info.available as f64 / GIB as f64;
                 }
-                now
+                let used = crate::broker::mem_admit::process_anon_bytes()
+                    .map(|bytes| bytes as f64 / GIB as f64);
+                (now, used)
             },
             footprint,
             self.reserve_gib,
@@ -169,10 +171,22 @@ impl TenantAdmission {
 #[derive(Debug, Default)]
 struct TrackerInner {
     in_flight_gib: Mutex<HashMap<Tenant, f64>>,
-    /// What live [`TenantQuotaTracker::reserve_now`] reservations hold, GiB:
+    /// What live [`TenantQuotaTracker::reserve_now`] reservations hold:
     /// memory a reading of `MemAvailable` may not show in use yet. Its lock
     /// is held from that reading to the reservation.
-    now_gib: Mutex<f64>,
+    now_gib: Mutex<NowReserved>,
+}
+
+/// The live [`TenantQuotaTracker::reserve_now`] reservations (M6).
+#[derive(Debug, Default)]
+struct NowReserved {
+    /// What they reserve, GiB.
+    gib: f64,
+    /// What this process used (anonymous memory, GiB) when the first of
+    /// them was made, before its stage started: what it has grown by since
+    /// is their memory showing up, already out of `MemAvailable`. `None`
+    /// when unread: every reservation is then counted whole.
+    base_gib: Option<f64>,
 }
 
 /// Process-wide-capable tenant RAM accountant. Clones share the same state.
@@ -263,13 +277,17 @@ impl TenantQuotaTracker {
     }
 
     /// [`reserve`](Self::reserve) against free memory: `read` is called
-    /// under this tracker's lock for the box's memory now, and every live
-    /// reservation made here is taken off its `MemAvailable` first (whether
-    /// or not the work has touched it yet), so concurrent calls cannot
-    /// each fit into the same free memory.
+    /// under this tracker's lock for the box's memory now and what this
+    /// process uses now (anonymous memory, GiB, when known). What the live
+    /// reservations made here hold is taken off its `MemAvailable` first,
+    /// so concurrent calls cannot each fit into the same free memory, but
+    /// only until their stages' memory shows up: what this process has
+    /// grown by since the first of them was made (the stages run in it) is
+    /// in `MemAvailable` already, and is not counted twice (M6). A stage
+    /// whose memory is elsewhere (a child process) stays counted whole.
     pub fn reserve_now(
         &self,
-        read: impl FnOnce() -> ResourceSnapshot,
+        read: impl FnOnce() -> (ResourceSnapshot, Option<f64>),
         footprint: &Footprint,
         floor_gib: f64,
         tenant: &Tenant,
@@ -280,13 +298,22 @@ impl TenantQuotaTracker {
             .now_gib
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut snapshot = read();
+        let (mut snapshot, used) = read();
+        let counted = match (now_gib.base_gib, used) {
+            (Some(base), Some(used)) if now_gib.gib > 0.0 => {
+                (now_gib.gib - (used - base).max(0.0)).max(0.0)
+            }
+            _ => now_gib.gib,
+        };
         if snapshot.mem_total_gb > 0.0 {
-            snapshot.mem_avail_gb = (snapshot.mem_avail_gb - *now_gib).max(0.0);
+            snapshot.mem_avail_gb = (snapshot.mem_avail_gb - counted).max(0.0);
         }
         let mut reservation = self.reserve(&snapshot, footprint, floor_gib, tenant, fraction)?;
         reservation.now_gib = reservation.reserved_gib;
-        *now_gib += reservation.reserved_gib;
+        if now_gib.gib <= f64::EPSILON {
+            now_gib.base_gib = used;
+        }
+        now_gib.gib += reservation.reserved_gib;
         Ok(reservation)
     }
 
@@ -321,7 +348,10 @@ impl Drop for TenantQuotaReservation {
                 .now_gib
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *now = (*now - self.now_gib).max(0.0);
+            now.gib = (now.gib - self.now_gib).max(0.0);
+            if now.gib <= f64::EPSILON {
+                *now = NowReserved::default();
+            }
         }
         let mut state = self
             .inner
@@ -531,17 +561,17 @@ mod tests {
         // 12G free less a 2G reserve holds one 8G stage, not two.
         let tracker = TenantQuotaTracker::new();
         let first = tracker
-            .reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+            .reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
             .expect("one fits");
         let err = tracker
-            .reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+            .reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
             .unwrap_err()
             .to_string();
         assert!(err.contains("8.0G"), "{err}");
         drop(first);
         drop(
             tracker
-                .reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+                .reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
                 .expect("free again once the first ends"),
         );
         // On threads, released together: exactly one is admitted.
@@ -552,7 +582,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         gate.wait();
-                        tracker.reserve_now(|| snap(62.5, 12.0), &fp, 2.0, &tenant, 1.0)
+                        tracker.reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
                     })
                 })
                 .collect();
@@ -561,6 +591,46 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(admitted.iter().filter(|r| r.is_ok()).count(), 1);
+    }
+
+    /// M6: a live reservation is counted against free memory only until its
+    /// stage's memory shows up in this process; then `MemAvailable` already
+    /// counts it.
+    #[test]
+    fn a_reservation_is_counted_until_its_memory_shows_up() {
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let tenant = Tenant::default();
+        let tracker = TenantQuotaTracker::new();
+        let first = tracker
+            .reserve_now(|| (snap(62.5, 24.0), Some(1.0)), &fp, 2.0, &tenant, 1.0)
+            .expect("one fits");
+        // 16G free: the first stage has not touched its 8G, so 16 - 8 - 2
+        // leaves 6G, too little.
+        assert!(
+            tracker
+                .reserve_now(|| (snap(62.5, 16.0), Some(1.0)), &fp, 2.0, &tenant, 1.0)
+                .is_err()
+        );
+        // It has: the process grew by 8G, which MemAvailable shows already.
+        let second = tracker
+            .reserve_now(|| (snap(62.5, 16.0), Some(9.0)), &fp, 2.0, &tenant, 1.0)
+            .expect("the first stage's memory is not counted twice");
+        // Unknown use: every live reservation counts whole.
+        assert!(
+            tracker
+                .reserve_now(|| (snap(62.5, 20.0), None), &fp, 2.0, &tenant, 1.0)
+                .is_err()
+        );
+        drop((first, second));
+        // All released: a fresh base.
+        drop(
+            tracker
+                .reserve_now(|| (snap(62.5, 12.0), Some(30.0)), &fp, 2.0, &tenant, 1.0)
+                .expect("nothing live"),
+        );
     }
 
     #[test]

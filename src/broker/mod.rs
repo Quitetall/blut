@@ -75,7 +75,7 @@ pub(crate) mod trace;
 
 pub use admission::{AdmitDecision, decide, gate};
 pub use footprint::{
-    Footprint, FootprintEntry, FootprintKey, FootprintSource, FootprintStore, GIB,
+    Footprint, FootprintEntry, FootprintKey, FootprintSource, FootprintStore, GIB, StoreHealth,
     UNCALIBRATED_WORKER_CAP, footprint_key,
 };
 pub use probe::ResourceSnapshot;

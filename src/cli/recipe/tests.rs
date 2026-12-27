@@ -1216,10 +1216,18 @@ mod launch_ram_tests {
     }
 
     async fn launch(options: LaunchOptions) -> anyhow::Result<String> {
+        launch_declaring(options, None).await
+    }
+
+    /// [`launch`] of a node that declares `ram` bytes, when given.
+    async fn launch_declaring(options: LaunchOptions, ram: Option<u64>) -> anyhow::Result<String> {
         let reg = super::super::toy_plan::registry();
-        let plan = super::super::toy_plan::spec("ram-hold")
-            .compile(&reg)
-            .unwrap();
+        let mut spec = super::super::toy_plan::spec("ram-hold");
+        if let Some(ram) = ram {
+            spec.nodes[0].needs =
+                Some(blut_types::admission::ResourceNeeds::new().with_ram_bytes(ram));
+        }
+        let plan = spec.compile(&reg).unwrap();
         super::launch_compiled_plan(
             &reg,
             "ram-hold",
@@ -1271,9 +1279,10 @@ mod launch_ram_tests {
 
     /// On the host queue a node waits for memory that is in use (P14):
     /// `MemTotal - MemAvailable` counts against what BLUT may commit, and a
-    /// node billed the default footprint that does not fit is held on
+    /// node that declares a footprint that does not fit is held on
     /// `capacity.ram` (exit 75 with `--wait 0`), never failed (exit 1). The
-    /// same box with room runs it.
+    /// same box with room runs it. A node billed the default footprint (an
+    /// estimate) runs alone instead, with no BLUT lease holding RAM (M1).
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_node_waits_for_memory_in_use_on_the_host_queue() {
@@ -1291,7 +1300,10 @@ mod launch_ram_tests {
                 available: 3 * G,
             },
         );
-        let err = launch(ci_launch("0"))
+        launch(ci_launch("0"))
+            .await
+            .expect("an estimate-billed node runs alone rather than never");
+        let err = launch_declaring(ci_launch("0"), Some(2 * G))
             .await
             .expect_err("held, then not admitted");
         let holds = err
@@ -1326,7 +1338,7 @@ mod launch_ram_tests {
                 available: 40 * G,
             },
         );
-        launch(ci_launch("0"))
+        launch_declaring(ci_launch("0"), Some(2 * G))
             .await
             .expect("fits once memory is free");
     }

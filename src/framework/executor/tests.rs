@@ -69,6 +69,7 @@ fn speculative_admission_request() -> AdmissionRequest {
         memory_gib: 3,
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
+        host_step: None,
         preemptible: false,
         drain: false,
     }
@@ -187,6 +188,7 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
         memory_gib: 0,
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
+        host_step: None,
         preemptible: false,
         drain: false,
     };
@@ -200,6 +202,7 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
         memory_gib: 0,
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
+        host_step: None,
         preemptible: false,
         drain: false,
     };
@@ -717,6 +720,7 @@ async fn a_speculative_node_publishes_under_the_key_its_reads_salted() {
             memory_gib: 0,
             host_needs: blut_types::admission::ResourceNeeds::default(),
             host_label: None,
+            host_step: None,
             preemptible: false,
             drain: false,
         },

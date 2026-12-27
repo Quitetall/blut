@@ -626,6 +626,9 @@ struct Usage {
     exit_code: i32,
     /// From the spawn until the command and its containment were done.
     wall_ms: u64,
+    /// The memory cap of its containment (`MemoryMax=`); `null` when none
+    /// or unknown. Memory admission bills no more than this (P14).
+    mem_max_bytes: Option<u64>,
 }
 
 /// Write `usage.json`. A failure is logged: the stage's result is the
@@ -636,6 +639,7 @@ fn write_usage(log_dir: &Path, child: &ContainedChild, exit_code: i32, wall: Dur
         oom_kills: child.oom_kills(),
         exit_code,
         wall_ms: u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+        mem_max_bytes: child.mem_max(),
     };
     let path = log_dir.join("usage.json");
     let written = serde_json::to_string(&usage)

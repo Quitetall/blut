@@ -168,6 +168,9 @@ fn spawn_unit(
         exe: &exe,
         env: &env,
         version,
+        oom: &crate::containment::systemd::oom_backstop_properties(
+            crate::containment::systemd::user_manager_oom_score_adjust,
+        ),
     }
     .argv();
 
@@ -252,6 +255,10 @@ struct DriverUnit<'a> {
     env: &'a [(String, OsString)],
     /// The systemd-run release; `None` when it could not be read.
     version: Option<u32>,
+    /// The OOM backstop's properties
+    /// ([`oom_backstop_properties`](crate::containment::systemd::oom_backstop_properties)):
+    /// the driver runs the engine and its library stages (M4).
+    oom: &'a [String],
 }
 
 #[cfg(target_os = "linux")]
@@ -278,7 +285,10 @@ impl DriverUnit<'_> {
             "StartLimitIntervalSec=1h".to_string(),
             format!("StartLimitBurst={}", self.attempts.saturating_add(1)),
             "TimeoutStopSec=60".to_string(),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.oom.iter().cloned())
+        {
             argv.push("-p".into());
             argv.push(property.into());
         }

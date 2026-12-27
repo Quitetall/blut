@@ -700,16 +700,23 @@ pub(crate) trait Relauncher {
 /// Relaunches through `systemd-run --user` ([`systemd_run_argv`]).
 pub(crate) struct SystemdRun;
 
-/// The `systemd-run` arguments that start `request`. Every `$` of the
-/// command is doubled: systemd expands `$NAME` in a service's command line.
+/// The `systemd-run` arguments that start `request`, its unit given the
+/// `properties` (`-p`; the OOM backstop,
+/// [`oom_backstop_properties`](crate::containment::systemd::oom_backstop_properties)).
+/// Every `$` of the command is doubled: systemd expands `$NAME` in a
+/// service's command line.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn systemd_run_argv(request: &RelaunchRequest) -> Vec<String> {
+pub(crate) fn systemd_run_argv(request: &RelaunchRequest, properties: &[String]) -> Vec<String> {
     let mut argv = vec![
         "--user".to_string(),
         format!("--unit={}", request.unit),
         "--collect".to_string(),
         format!("--description=blut recover {}", request.job_id),
     ];
+    for property in properties {
+        argv.push("-p".to_string());
+        argv.push(property.clone());
+    }
     argv.extend(
         request
             .env
@@ -732,7 +739,10 @@ impl Relauncher for SystemdRun {
                 .map_err(|e| RelaunchError::Failed(format!("{e:#}")));
         }
         let mut cmd = std::process::Command::new("systemd-run");
-        cmd.args(systemd_run_argv(request))
+        let backstop = crate::containment::systemd::oom_backstop_properties(
+            crate::containment::systemd::user_manager_oom_score_adjust,
+        );
+        cmd.args(systemd_run_argv(request, &backstop))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -1351,13 +1361,21 @@ mod tests {
             Path::new("/opt/b$in/blut"),
             &[("LAMU_TRAIN_JOBS_DIR".to_string(), "/j obs".to_string())],
         );
+        // M4: the runner hosts the engine and its library stages; its unit
+        // gets the OOM backstop every unit BLUT starts gets.
+        let backstop = crate::containment::systemd::oom_backstop_properties(|| Ok(100));
+        assert_eq!(backstop, ["OOMScoreAdjust=500", "OOMPolicy=kill"]);
         assert_eq!(
-            systemd_run_argv(&request),
+            systemd_run_argv(&request, &backstop),
             [
                 "--user",
                 "--unit=blut-recover-20261209-000000-000000001",
                 "--collect",
                 "--description=blut recover 20261209-000000-000000001",
+                "-p",
+                "OOMScoreAdjust=500",
+                "-p",
+                "OOMPolicy=kill",
                 "--setenv=LAMU_TRAIN_JOBS_DIR=/j obs",
                 "--",
                 "/opt/b$$in/blut",

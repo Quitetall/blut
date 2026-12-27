@@ -66,6 +66,10 @@ pub(crate) struct Waiting {
     pub(crate) timeout_ms: Option<u64>,
     /// Filed by a nested launch under a parent lease.
     pub(crate) nested: bool,
+    /// Its RAM is billed above what it declares (a measured or default
+    /// estimate, P14): with no BLUT lease holding RAM it runs alone, however
+    /// much is in use outside BLUT, rather than never (M1).
+    pub(crate) ram_estimated: bool,
 }
 
 impl Waiting {
@@ -87,6 +91,7 @@ impl Waiting {
             cp_ms: None,
             timeout_ms: None,
             nested: false,
+            ram_estimated: false,
         }
     }
 
@@ -123,6 +128,12 @@ impl Waiting {
     /// Mark it nested (or not).
     pub(crate) fn with_nested(mut self, nested: bool) -> Self {
         self.nested = nested;
+        self
+    }
+
+    /// Mark its RAM as billed by an estimate (or not).
+    pub(crate) fn with_ram_estimated(mut self, estimated: bool) -> Self {
+        self.ram_estimated = estimated;
         self
     }
 }
@@ -653,6 +664,15 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         .iter()
         .filter(|l| l.outside)
         .fold(0u64, |acc, l| acc.saturating_add(l.needs.ram_bytes));
+    // An estimate-billed node runs alone rather than never (P14, M1): its
+    // RAM is not held back by what is in use outside BLUT while no BLUT
+    // lease holds RAM. What is in use outside BLUT is never part of what
+    // "can ever fit" (above: the capacity alone).
+    let alone = candidate.ram_estimated
+        && !held
+            .iter()
+            .zip(ctx.leases)
+            .any(|(needs, lease)| !lease.outside && needs.ram_bytes > 0);
     let leases: Vec<&ResourceNeeds> = held.iter().map(|n| n.as_ref()).collect();
     let reserved: Vec<Cow<'_, ResourceNeeds>> = blocking
         .iter()
@@ -673,6 +693,9 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         }
         let cap = dim.get(capacity);
         let used = sum(dim, leases.iter().copied());
+        if *dim == Dim::Ram && alone {
+            continue;
+        }
         if used.saturating_add(need) > cap {
             let mut hold = capacity_hold(dim, used, cap, need);
             if *dim == Dim::Ram && outside_ram > 0 {
@@ -1345,6 +1368,81 @@ mod tests {
             Decision::Refuse(why) => assert!(why.contains("[queue.admission] reserve"), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// M1 (P14: "runs alone rather than never"): a node billed by an
+    /// estimate more than fits beside what is in use outside BLUT is
+    /// admitted once no BLUT lease holds RAM, and holds the queue behind it
+    /// only until then. A declared need is not: it waits for room.
+    #[test]
+    fn an_estimate_billed_node_runs_alone_rather_than_never() {
+        const G: u64 = 1 << 30;
+        let policy =
+            Policy::from_config(&crate::config::broker::pools::QueueConfig::new()).unwrap();
+        let cap = ResourceNeeds::new()
+            .with_cpu_millis(4000)
+            .with_ram_bytes(60 * G);
+        let ram = |g: u64| ResourceNeeds::new().with_ram_bytes(g * G);
+        let decide_with = |leases: &[LeaseView], waiting: &[Waiting], me: &Waiting| {
+            let ctx = OrderCtx {
+                capacity: &cap,
+                leases,
+                waiting,
+                fair: &NO_FAIR,
+                now_ms: 1,
+            };
+            decide(&ctx, me, &policy)
+        };
+        // Billed 55G by an OOM bound; the desktop and BLUT itself use 8G.
+        let big = ticket("a-big", QueueClass::Batch, ram(55), 0).with_ram_estimated(true);
+        let outside = LeaseView::outside_ram(8 * G);
+        assert!(matches!(
+            decide_with(
+                std::slice::from_ref(&outside),
+                std::slice::from_ref(&big),
+                &big
+            ),
+            Decision::Admit { .. }
+        ));
+        // A BLUT lease holding RAM: it waits for that lease, not forever.
+        let running = lease_of(QueueClass::Batch, ram(2));
+        let both = [outside.clone(), running.clone()];
+        assert!(matches!(
+            decide_with(&both, std::slice::from_ref(&big), &big),
+            Decision::Hold(_)
+        ));
+        // The same need declared waits for room beside the outside use.
+        let declared = ticket("a-big", QueueClass::Batch, ram(55), 0);
+        assert!(matches!(
+            decide_with(
+                std::slice::from_ref(&outside),
+                std::slice::from_ref(&declared),
+                &declared
+            ),
+            Decision::Hold(_)
+        ));
+        // A small node behind it is held only while the big one waits for
+        // the running lease to end; once that ends the big one runs.
+        let small = ticket("b-small", QueueClass::Batch, ram(1), 5);
+        let queue = [big.clone(), small.clone()];
+        assert!(matches!(
+            decide_with(&both, &queue, &small),
+            Decision::Hold(_)
+        ));
+        assert!(matches!(
+            decide_with(std::slice::from_ref(&outside), &queue, &big),
+            Decision::Admit { .. }
+        ));
+        // Outside use never makes a node "never fit": only the capacity does.
+        let huge_outside = LeaseView::outside_ram(59 * G);
+        assert!(!matches!(
+            decide_with(
+                std::slice::from_ref(&huge_outside),
+                std::slice::from_ref(&declared),
+                &declared
+            ),
+            Decision::Refuse(_)
+        ));
     }
 
     /// The policy of a `[queue]` table written as TOML.

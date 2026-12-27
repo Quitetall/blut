@@ -103,8 +103,9 @@ impl LeaseGuard {
     /// Record the node's peak for its step, so its next run is billed what
     /// it used (P14, `mem_admit::record_step`): a successful run's peak as
     /// measured, an OOM kill or a failed run's higher peak as a bound the
-    /// next run is billed above. Nothing for a node that wrote no
-    /// `usage.json` (a library stage) or measured nothing.
+    /// next run is billed above (never above its unit's cap), a kill under
+    /// host pressure as nothing. Nothing for a node that wrote no
+    /// `usage.json` (a library stage), measured nothing, or has no identity.
     fn learn_footprint(&self) {
         let Some((key, billed, declared)) = &self.step else {
             return;
@@ -136,10 +137,24 @@ impl LeaseGuard {
                  failed, or rode its cap); its next run is billed more than that",
                 bound >> 20
             ),
+            Ok(Learned::Oom(bound)) if usage.mem_max.is_some_and(|cap| bound >= cap) => {
+                tracing::warn!(
+                    "host ledger: {key} was killed at its unit's memory cap ({} MiB); it is \
+                     billed that, and a bill cannot raise the cap: give its class a larger \
+                     mem_max ([queue.class.<class>]) if it needs more",
+                    bound >> 20
+                )
+            }
             Ok(Learned::Oom(bound)) => tracing::warn!(
                 "host ledger: {key} was killed for memory at {} MiB; its next run is \
                  billed more",
                 bound >> 20
+            ),
+            Ok(Learned::Pressure(peak)) => tracing::warn!(
+                "host ledger: {key} was killed for memory at {} MiB, within what it was \
+                 billed and below its unit's cap: the host ran short (the desktop grew), \
+                 so its bill is not raised",
+                peak >> 20
             ),
             Ok(_) => {}
             Err(e) => tracing::warn!("host ledger: record the footprint of {key}: {e}"),

@@ -467,14 +467,12 @@ impl MeshStageWorker {
         let gpu_devices = granted_gpu_devices(host_lease.as_ref(), &needs);
         // Memory admission (P14), as `reserve_stage_memory` says.
         let ram_admitted = host_lease.as_ref().is_some_and(|lease| lease.ram_admitted);
-        let envelope = stage.resource_envelope(&manifest.args);
-        let footprint = crate::broker::Footprint {
-            ram_bytes: envelope.ram_bytes.max(crate::broker::GIB),
-            vram_mib: 0,
-        };
+        let envelope_ram = stage.resource_envelope(&manifest.args).ram_bytes;
         // The resource probe reads the host and may start a GPU tool, so it
         // stays off the task that serves this connection's other streams.
         let admitted = tokio::task::spawn_blocking(move || {
+            let default_ram = crate::config::broker::load()?.queue.admission().default_ram;
+            let footprint = peer_footprint(envelope_ram, default_ram);
             crate::broker::tenant_quota::TenantAdmission::prepare(crate::tenant::Tenant::default())
                 .and_then(|admission| reserve_stage_memory(&admission, &footprint, ram_admitted))
         })
@@ -802,6 +800,17 @@ pub(super) async fn read_stored(
     bincode::deserialize(&bytes).ok()
 }
 
+/// What a peer's stage is billed on this worker (P14, M6): what its
+/// envelope says, else `[queue.admission] default_ram`, as the host ledger
+/// bills a node with nothing declared or learned (a peer's stage writes no
+/// `usage.json`, so nothing is learned for it).
+fn peer_footprint(envelope_ram: u64, default_ram: u64) -> crate::broker::Footprint {
+    crate::broker::Footprint {
+        ram_bytes: crate::broker::mem_admit::billed_ram(envelope_ram, None, default_ram, u64::MAX),
+        vram_mib: 0,
+    }
+}
+
 /// Reserve a peer's stage's memory on this worker (docs/PARTICIPATION.md
 /// P14). When this host's ledger admitted its memory (`ram_admitted`), the
 /// stage waited there until its footprint fit beside what was committed, so
@@ -824,7 +833,7 @@ fn reserve_stage_memory(
 
 #[cfg(test)]
 mod memory_tests {
-    use super::reserve_stage_memory;
+    use super::{peer_footprint, reserve_stage_memory};
     use crate::broker::tenant_quota::TenantAdmission;
     use crate::broker::{Footprint, GIB, ResourceSnapshot};
 
@@ -854,5 +863,14 @@ mod memory_tests {
             vram_mib: 0,
         };
         assert!(reserve_stage_memory(&busy, &huge, true).is_err());
+    }
+
+    /// M6: an undeclared peer stage is billed the default, as the host
+    /// ledger bills one, not a flat 1 GiB; a declared one its envelope.
+    #[test]
+    fn a_peer_stage_is_billed_as_the_ledger_bills_it() {
+        assert_eq!(peer_footprint(0, 2 * GIB).ram_bytes, 2 * GIB);
+        assert_eq!(peer_footprint(6 * GIB, 2 * GIB).ram_bytes, 6 * GIB);
+        assert_eq!(peer_footprint(GIB / 2, 2 * GIB).ram_bytes, GIB / 2);
     }
 }

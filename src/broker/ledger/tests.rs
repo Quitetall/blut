@@ -438,7 +438,8 @@ fn memory_in_use_outside_blut_holds_a_node_until_it_is_free() {
     let sb = Sandbox::new(probed);
     let admission = sb.dir.path().join("admission");
     let ledger = sb.ledger();
-    let q = query("a", "cpu=1", QueueClass::Ci);
+    // Declared: it waits for room beside the outside use.
+    let q = query("a", "cpu=1,ram=2G", QueueClass::Ci);
     {
         // 10G, 7G in use: capacity 8G (the 2G reserve), 7 + 2 > 8.
         let _reading = crate::broker::mem_admit::set_meminfo_for_test(
@@ -461,6 +462,20 @@ fn memory_in_use_outside_blut_holds_a_node_until_it_is_free() {
             "{:?}",
             ram[0].reason
         );
+        // M1: billed the 2G default (an estimate), with no BLUT lease
+        // holding RAM, a node runs alone rather than waiting on the outside
+        // use, which may never drop. (The declared node, ahead of it,
+        // leaves first: until it starts, it is the one the queue waits for.)
+        ledger.withdraw(&q);
+        let undeclared = query("u", "cpu=1", QueueClass::Ci);
+        let HostVerdict::Admit(alone) = ledger.try_admit(&undeclared, &[]) else {
+            panic!("an estimate-billed node runs alone");
+        };
+        // While it runs, it holds RAM: the next one waits.
+        let next = ledger.try_admit(&query("v", "cpu=1", QueueClass::Ci), &[]);
+        assert_eq!(ram_holds(&next).len(), 1, "{next:?}");
+        drop(alone);
+        ledger.withdraw(&query("v", "cpu=1", QueueClass::Ci));
     }
     {
         // 5G in use: 5 + 2 fits 8.
@@ -503,8 +518,11 @@ fn a_released_lease_teaches_its_step_its_footprint() {
                 [queue.capacity]\ncpu = 64\nram = \"16G\"\ngpu = 0\n";
     let sb = Sandbox::new(host);
     let ledger = sb.ledger();
-    let step =
-        |job: &str| query(job, "cpu=1", QueueClass::Batch).with_label(Some("build".to_string()));
+    let step = |job: &str| {
+        query(job, "cpu=1", QueueClass::Batch)
+            .with_label(Some("build".to_string()))
+            .with_step(Some("plan|0-stage|aa".to_string()))
+    };
     let usage = |job: &str, peak: u64, ooms: u64, exit: i32| {
         let dir = crate::paths::job_dir(job)
             .unwrap()
@@ -550,10 +568,37 @@ fn a_released_lease_teaches_its_step_its_footprint() {
     };
     assert_eq!(billed("j4"), Some(after_oom), "a failed run lowers nothing");
     drop(fourth);
-    // Another step learns nothing from this one.
-    let other = query("o", "cpu=1", QueueClass::Batch).with_label(Some("lint".to_string()));
-    let HostVerdict::Admit(_o) = ledger.try_admit(&other, &[]) else {
+    // Another node learns nothing from this one, though its label is the
+    // same (M2: a step is a node's identity, not its display text).
+    let other = query("o", "cpu=1", QueueClass::Batch)
+        .with_label(Some("build".to_string()))
+        .with_step(Some("plan|1-stage|bb".to_string()));
+    let HostVerdict::Admit(o) = ledger.try_admit(&other, &[]) else {
         panic!("admitted");
     };
     assert_eq!(billed("o"), Some(2 * GIB));
+    // Its small clean run does not replace the first node's bound.
+    usage("o", 20 << 20, 0, 0);
+    drop(o);
+    let HostVerdict::Admit(fifth) = ledger.try_admit(&step("j5"), &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(
+        billed("j5"),
+        Some(after_oom),
+        "another node's run replaced nothing"
+    );
+    drop(fifth);
+    // A node with no identity is billed the default and teaches nothing.
+    let anonymous = query("n", "cpu=1", QueueClass::Batch).with_label(Some("build".to_string()));
+    let HostVerdict::Admit(n) = ledger.try_admit(&anonymous, &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(billed("n"), Some(2 * GIB));
+    usage("n", 9 * GIB, 0, 0);
+    drop(n);
+    let HostVerdict::Admit(_again) = ledger.try_admit(&anonymous.clone(), &[]) else {
+        panic!("admitted");
+    };
+    assert_eq!(billed("n"), Some(2 * GIB));
 }
