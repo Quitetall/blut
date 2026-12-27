@@ -930,8 +930,10 @@ the launch is Restricted, so it is refused.
   worker before the upload, a mesh worker before it stores, grants and
   announces the output (its grant is served only while the work is still
   Open here, asked at each read), the Task-frame runner before it publishes,
-  and an SSH host as the node's events go back (at most a second apart) and
-  before its output does. When the epoch moved since, the work is judged
+  and an SSH host as the node's events go back (at most a second apart,
+  and right before each event that carries the stage's own text: a
+  failure, a retry's error, a prune's reason, a checkpoint's detail, a
+  pause's reason, a step's update) and before its output does. When the epoch moved since, the work is judged
   again; one no longer Open is stopped, and its output stays on the worker
   (`EXECUTION_WITHHELD`, not retryable). A stage's failure goes back off
   the host too, and its text can quote what the stage read: an SSH host, a
@@ -1010,11 +1012,13 @@ or withheld.
   deletes the plan (its Job and pods go with it) as soon as the job may not
   leave, tightened, revoked or restricted in the registry; the job ends
   `cancelled`.
-- **Slurm and Ray after submission.** A node of such a launch runs here and
-  submits itself to the cluster. While it runs, the executor asks every two
-  seconds whether its job may still leave (`check_before_leaving`); once it
-  may not, the stage is told to stop (its cancel token), given 30 seconds,
-  and the node fails, not to be retried. A Slurm job of the node (named
+- **Slurm, Ray and cloud after submission.** A node of a Slurm or Ray
+  launch runs here and submits itself to the cluster; a node of a cloud
+  launch is placed on the queue by the cloud adapter. While either runs,
+  the executor asks every two seconds whether its job may still leave
+  (`check_before_leaving`); once it may not, the node is told to stop (its
+  cancel token: the stage stops its cluster job, the adapter cancels the
+  queue job), given 30 seconds, and the node fails, not to be retried. A Slurm job of the node (named
   `StageContext::slurm_job_name`) is then cancelled with `scancel`. A Ray
   job is stopped only by the stage itself (§14).
 - **Where the job goes is not judged.** `RAY_ADDRESS`, the Slurm

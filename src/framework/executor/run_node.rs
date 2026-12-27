@@ -907,100 +907,114 @@ pub(super) async fn run_node_with_admission(
                     profile: p.profile.clone(),
                 });
             };
-            let result = drive_execution_placed(
-                adapter.as_ref(),
-                request,
+            // Placed by an adapter on a launcher that runs the plan off this
+            // machine (a cloud queue): withdrawn as a local node of one is,
+            // once its job may no longer leave. The cancel reaches the
+            // adapter, which cancels its job (§4.2, §4.4).
+            let driven = super::node::withdraw_when_closed(
+                drive_execution_placed(
+                    adapter.as_ref(),
+                    request,
+                    &stage_cancel,
+                    task.stage.clone(),
+                    &tmp_stage_dir,
+                    std::time::Duration::from_millis(100),
+                    &mut on_placed,
+                ),
+                super::node::off_box_check(&env),
                 &stage_cancel,
-                task.stage.clone(),
-                &tmp_stage_dir,
-                std::time::Duration::from_millis(100),
-                &mut on_placed,
+                super::node::WITHDRAW_POLL,
             )
             .await;
-            Some(match result {
-                ExecutionResult::Succeeded {
-                    artifact,
-                    content_id,
-                    ..
-                } => Ok((
-                    StageRunOutput {
-                        erased: artifact,
-                        in_process: None,
-                    },
-                    Some(content_id),
+            Some(match driven {
+                Err(super::node::Withdrawn) => Err(crate::broker::placement::refusal(
+                    super::node::withdrawn_refusal(&env, idx, &stage_name),
                 )),
-                // The adapter did not send it: the job's custody no longer
-                // lets it leave (a restriction committed while it waited for
-                // a peer, asked right before the send). It is placed again,
-                // as the gate above places a node whose job tightened before
-                // it started, and a job no longer Open runs here (§4.2). The
-                // attempt does not count; a second time is a fault (the arm
-                // below fails the node).
-                ExecutionResult::Failed(failure)
-                    if failure.is_custody() && !replaced_for_custody =>
-                {
-                    tracing::info!("node {idx} ({stage_name}): {failure}; placing it again");
-                    replaced_for_custody = true;
-                    attempt = attempt.saturating_sub(1);
-                    if let Some(owned) = owned_admission.as_mut() {
-                        owned.release_non_gpu_resources();
-                    }
-                    let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                    drop(stage_ctx);
-                    continue;
-                }
-                // Placed off this machine again after that: never run here
-                // in silence by the fallback below.
-                ExecutionResult::Failed(failure) if failure.is_custody() => {
-                    Err(failure.into_stage_error())
-                }
-                // No peer could take it. A library caller that installed an
-                // adapter without asking for a remote placement keeps the
-                // local fallback; `--launcher p2p` fails the stage instead
-                // (the arm below), never running it here in silence.
-                ExecutionResult::Failed(failure)
-                    if failure.kind == ExecutionFailureKind::Unavailable
-                        && !wants_p2p
-                        && !matches!(
-                            env.launch_target,
-                            crate::config::launcher::LaunchTarget::P2P
-                                | crate::config::launcher::LaunchTarget::Cloud
-                        ) =>
-                {
-                    tracing::warn!(
-                        "remote execution unavailable for node {idx} ({stage_name}); running locally"
-                    );
-                    remote_enabled = false;
-                    attempt = attempt.saturating_sub(1);
-                    if let Some(owned) = owned_admission.as_mut() {
-                        owned.release_non_gpu_resources();
-                    }
-                    let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                    drop(stage_ctx);
-                    continue;
-                }
-                ExecutionResult::Failed(failure) => Err(failure.into_stage_error()),
-                ExecutionResult::Cancelled => Err(StageError::Cancelled),
-                ExecutionResult::TimedOut {
-                    deadline_unix_ms, ..
-                } => {
-                    if env
-                        .deadline
-                        .is_some_and(|deadline| Instant::now() >= deadline)
+                Ok(result) => match result {
+                    ExecutionResult::Succeeded {
+                        artifact,
+                        content_id,
+                        ..
+                    } => Ok((
+                        StageRunOutput {
+                            erased: artifact,
+                            in_process: None,
+                        },
+                        Some(content_id),
+                    )),
+                    // The adapter did not send it: the job's custody no longer
+                    // lets it leave (a restriction committed while it waited for
+                    // a peer, asked right before the send). It is placed again,
+                    // as the gate above places a node whose job tightened before
+                    // it started, and a job no longer Open runs here (§4.2). The
+                    // attempt does not count; a second time is a fault (the arm
+                    // below fails the node).
+                    ExecutionResult::Failed(failure)
+                        if failure.is_custody() && !replaced_for_custody =>
                     {
+                        tracing::info!("node {idx} ({stage_name}): {failure}; placing it again");
+                        replaced_for_custody = true;
+                        attempt = attempt.saturating_sub(1);
+                        if let Some(owned) = owned_admission.as_mut() {
+                            owned.release_non_gpu_resources();
+                        }
                         let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                        return Err(deadline_failure(&env));
+                        drop(stage_ctx);
+                        continue;
                     }
-                    let limit = if request_deadline.soft_unix_ms == Some(deadline_unix_ms) {
-                        soft_limit.unwrap_or(hard_limit)
-                    } else {
-                        hard_limit
-                    };
-                    Err(StageError::Timeout {
-                        limit,
-                        elapsed: stage_started.elapsed(),
-                    })
-                }
+                    // Placed off this machine again after that: never run here
+                    // in silence by the fallback below.
+                    ExecutionResult::Failed(failure) if failure.is_custody() => {
+                        Err(failure.into_stage_error())
+                    }
+                    // No peer could take it. A library caller that installed an
+                    // adapter without asking for a remote placement keeps the
+                    // local fallback; `--launcher p2p` fails the stage instead
+                    // (the arm below), never running it here in silence.
+                    ExecutionResult::Failed(failure)
+                        if failure.kind == ExecutionFailureKind::Unavailable
+                            && !wants_p2p
+                            && !matches!(
+                                env.launch_target,
+                                crate::config::launcher::LaunchTarget::P2P
+                                    | crate::config::launcher::LaunchTarget::Cloud
+                            ) =>
+                    {
+                        tracing::warn!(
+                            "remote execution unavailable for node {idx} ({stage_name}); running locally"
+                        );
+                        remote_enabled = false;
+                        attempt = attempt.saturating_sub(1);
+                        if let Some(owned) = owned_admission.as_mut() {
+                            owned.release_non_gpu_resources();
+                        }
+                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                        drop(stage_ctx);
+                        continue;
+                    }
+                    ExecutionResult::Failed(failure) => Err(failure.into_stage_error()),
+                    ExecutionResult::Cancelled => Err(StageError::Cancelled),
+                    ExecutionResult::TimedOut {
+                        deadline_unix_ms, ..
+                    } => {
+                        if env
+                            .deadline
+                            .is_some_and(|deadline| Instant::now() >= deadline)
+                        {
+                            let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                            return Err(deadline_failure(&env));
+                        }
+                        let limit = if request_deadline.soft_unix_ms == Some(deadline_unix_ms) {
+                            soft_limit.unwrap_or(hard_limit)
+                        } else {
+                            hard_limit
+                        };
+                        Err(StageError::Timeout {
+                            limit,
+                            elapsed: stage_started.elapsed(),
+                        })
+                    }
+                },
             })
         } else {
             None
@@ -1131,28 +1145,16 @@ pub(super) async fn run_node_with_admission(
                     env.deadline,
                     crate::pause::NodePause::new(&env.job_id, idx, &stage_name, env.status.clone()),
                 );
-                // A launcher that runs the plan off this machine (slurm, ray, cloud)
-                // sends the node to the cluster from here: while it runs
-                // there, a job that may no longer leave withdraws it, as
+                // A launcher that runs the plan off this machine (slurm, ray,
+                // cloud) sends the node to the cluster from here: while it
+                // runs there, a job that may no longer leave withdraws it, as
                 // the k8s follower deletes its plan (§4.2, §4.4).
-                let off_box_check = env
-                    .launch_target
-                    .runs_plan_off_box()
-                    .then(|| env.custody.run().cloned())
-                    .flatten()
-                    .map(|run| run as Arc<dyn crate::custody::gate::LeaveCheck>);
                 let timed_fut = super::node::withdrawn_when_closed(
                     timed_fut,
-                    off_box_check,
+                    super::node::off_box_check(&env),
                     &stage_cancel,
                     super::node::WITHDRAW_POLL,
-                    || {
-                        format!(
-                            "node {idx} ({stage_name}): --launcher {} runs it off this machine and \
-                             its job's custody is no longer Open; it was withdrawn",
-                            env.launch_target.as_str()
-                        )
-                    },
+                    || super::node::withdrawn_refusal(&env, idx, &stage_name),
                 );
                 match std::panic::AssertUnwindSafe(timed_fut).catch_unwind().await {
                     Ok(Ok(output)) => Ok((output, None, Some(local_attempt))),
