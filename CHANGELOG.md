@@ -594,6 +594,13 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
+- **A `blut run` argv no longer exempts the DAG file it names.** Every
+  argv entry after `blut run` was taken for the engine's own DAG operand,
+  so `blut run -- python f.py x.toml` skipped `x.toml`'s ids though
+  python reads them, and any program named `blut` got the exemption. Only
+  the launch's own DAG file (the one its PlanSpec's name reads back) has
+  its ids, edges and scheduling keys dropped; a nested `blut run` of a DAG
+  whose ids name something is over-refused (docs/EXPORT_BOUNDARY.md §3.3).
 - **Engine-owned fields are read by stage and reader, and leave only when
   they name nothing (review of the node-id fix).** An engine-owned field
   that names a path, a run, a hash or a record is still judged, though it
