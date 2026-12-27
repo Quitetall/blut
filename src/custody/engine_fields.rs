@@ -18,8 +18,8 @@
 //!   [`SPEC_NODE`] members, and the args of a node whose `stage` is
 //!   `command` or `command_gpu` as above, in the plan and in each map
 //!   template;
-//! - in a config that is a BLUT DAG file the engine reads ([`engine_reads`]:
-//!   the launch's own, or a `blut run` operand), the [`DAG_NODE`] members of
+//! - in a config that is the launch's own BLUT DAG file ([`engine_reads`]:
+//!   the one its PlanSpec's name reads back), the [`DAG_NODE`] members of
 //!   each `[[node]]` and the [`DAG_DEFAULTS`] members of `[defaults]`, which
 //!   `config_files::dag_view` drops before the judge reads the file.
 //!
@@ -156,56 +156,20 @@ fn plan(value: &Value, at: &str, found: &mut BTreeSet<String>) {
 }
 
 /// The pointer of each leaf of `value`, a value of `origin`, whose config
-/// the engine reads itself as a DAG file: the PlanSpec's `name` (the plan
-/// of `blut run FILE.toml` is named after the file, and the judge reads
-/// the file back by that name), and each operand of an argv that runs
-/// `blut run` (`["blut", "run", "inner.toml"]`, any path to `blut`). A DAG
-/// file any other leaf names (another program's argv, a shell script, an
-/// `env` value, an input, a config) is read by that program, and keeps its
-/// engine-owned members as leaves (`config_files::dag_view`).
+/// the engine reads itself as a DAG file: only the PlanSpec's `name` (the
+/// plan of `blut run FILE.toml` is named after the file, and the judge
+/// reads the file back by that name). A DAG file any other leaf names
+/// (any program's argv, `blut run` included, whose arguments the judge
+/// cannot tell from a program's: `blut run -- python f.py x.toml`; a shell
+/// script, an `env` value, an input, a config) keeps its engine-owned
+/// members as leaves (`config_files::dag_view`): that may over-refuse a
+/// nested `blut run`, never under-refuse.
 pub(super) fn engine_reads(origin: &Origin, value: &Value) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     if matches!(origin, Origin::PlanSpec) && value.get("name").is_some_and(Value::is_string) {
         found.insert("/name".to_string());
     }
-    let mut pending = vec![(value, String::new())];
-    while let Some((value, at)) = pending.pop() {
-        match value {
-            Value::Object(object) => {
-                for (key, member) in object {
-                    let member_at = format!("{at}/{}", super::judge::escape(key));
-                    if super::env::is_argv(object, key)
-                        && let Value::Array(entries) = member
-                        && runs_blut_run(entries)
-                    {
-                        for i in 2..entries.len() {
-                            found.insert(format!("{member_at}/{i}"));
-                        }
-                    }
-                    pending.push((member, member_at));
-                }
-            }
-            Value::Array(values) => {
-                for (i, member) in values.iter().enumerate() {
-                    pending.push((member, format!("{at}/{i}")));
-                }
-            }
-            Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
-        }
-    }
     found
-}
-
-/// Whether the argv `entries` runs `blut run`: its program's file name is
-/// `blut` and its first argument `run`.
-fn runs_blut_run(entries: &[Value]) -> bool {
-    let program = entries.first().and_then(Value::as_str);
-    let is_blut = program.is_some_and(|program| {
-        std::path::Path::new(program)
-            .file_name()
-            .is_some_and(|name| name == "blut")
-    });
-    is_blut && entries.get(1).and_then(Value::as_str) == Some("run")
 }
 
 #[cfg(test)]
@@ -299,29 +263,20 @@ mod tests {
         assert!(pointers(&Origin::PlanSpec, &odd, None).is_empty());
     }
 
-    /// Only the launch's own plan name and a `blut run` operand are read by
-    /// the engine.
+    /// Only the launch's own plan name is read by the engine: no argv
+    /// operand is, `blut run`'s included.
     #[test]
-    fn the_engine_reads_its_own_dag_file_and_blut_run_operands() {
+    fn the_engine_reads_only_its_own_dag_file() {
         assert_eq!(
             engine_reads(&Origin::PlanSpec, &json!({"name": "dag", "nodes": []})),
             BTreeSet::from(["/name".to_string()])
         );
         assert!(engine_reads(&Origin::RecipeArgs, &json!({"name": "dag"})).is_empty());
-        let args = json!({
-            "node_id": "a", "cwd": "/w",
-            "argv": ["/usr/local/bin/blut", "run", "--fail-fast", "inner.toml"],
-            "env": {"F": "x.toml"},
-        });
-        assert_eq!(
-            engine_reads(&node(), &args),
-            BTreeSet::from(["/argv/2".to_string(), "/argv/3".to_string()])
-        );
         for other in [
-            json!({"argv": ["python", "run", "x.toml"]}),
-            json!({"argv": ["blut", "plan", "x.toml"]}),
+            json!({"argv": ["blut", "run", "inner.toml"]}),
+            json!({"argv": ["blut", "run", "--", "python", "f.py", "x.toml"]}),
+            json!({"argv": ["/opt/other/blut", "run", "x.toml"]}),
             json!({"shell": "blut run x.toml"}),
-            json!({"argv": ["sh", "-c", "blut run x.toml"]}),
         ] {
             assert!(engine_reads(&node(), &other).is_empty(), "{other}");
         }
