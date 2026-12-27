@@ -247,10 +247,7 @@ pub(crate) fn read_meminfo(dir: &Path) -> Option<MemInfo> {
     #[cfg(not(test))]
     {
         let _ = dir;
-        let path = std::env::var_os(MEMINFO_ENV)
-            .filter(|p| !p.is_empty())
-            .map_or_else(|| PathBuf::from("/proc/meminfo"), PathBuf::from);
-        parse_meminfo(&std::fs::read_to_string(path).ok()?)
+        parse_meminfo(&super::probe::meminfo_text()?)
     }
 }
 

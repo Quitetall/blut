@@ -29,7 +29,7 @@
 //! **OOM backstop** (docs/PARTICIPATION.md P14). Every unit asks for
 //! `OOMScoreAdjust=500` (raised to the user manager's own, which an
 //! unprivileged manager cannot go below) and `OOMPolicy=kill` unless its
-//! class sets either ([`with_oom_backstop`]): when the host runs out of
+//! class sets either: when the host runs out of
 //! memory the kernel kills a BLUT job before the desktop's processes, which
 //! inherit the manager's 100, and kills every process of the unit at once
 //! (`memory.oom.group`), so its memory comes back in one step rather than

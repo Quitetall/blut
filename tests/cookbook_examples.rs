@@ -408,9 +408,13 @@ fn spikes_gives_the_same_bytes_and_runs_its_pinned_binary() {
         dir.join("target/release/spikes"),
     ] {
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        std::fs::write(&at, fake).unwrap();
+        // Write beside and rename over: a process may still be running the
+        // old binary, and writing into it in place fails with ETXTBSY.
+        let tmp = at.with_extension("new");
+        std::fs::write(&tmp, fake).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &at).unwrap();
     }
     let signal = dir.join("samples/tiny.f32");
     sb.cli(&[

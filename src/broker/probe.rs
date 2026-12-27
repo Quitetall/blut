@@ -82,6 +82,15 @@ impl ResourceSnapshot {
     }
 }
 
+/// The text of `/proc/meminfo`, or of the file `BLUT_MEMINFO` names (tests
+/// and containers point it at their own copy). `None` when it can't be read.
+pub(crate) fn meminfo_text() -> Option<String> {
+    let path = std::env::var_os(super::mem_admit::MEMINFO_ENV)
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| std::path::PathBuf::from("/proc/meminfo"), std::path::PathBuf::from);
+    std::fs::read_to_string(path).ok()
+}
+
 fn probe_meminfo_kib(prefix: &str) -> f64 {
     std::fs::read_to_string("/proc/meminfo")
         .ok()

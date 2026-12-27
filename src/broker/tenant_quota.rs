@@ -37,7 +37,7 @@ pub struct TenantAdmission {
 }
 
 impl TenantAdmission {
-    /// Probe the box once ([`launch_snapshot`]) and prepare against it.
+    /// Probe the box once and prepare against it.
     pub fn prepare(tenant: Tenant) -> Result<Self> {
         Self::prepare_from(tenant, launch_snapshot())
     }

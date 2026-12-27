@@ -244,11 +244,7 @@ impl HostCapacity {
             (_, Some(_)) => 0,
             (Some(s), None) => (s.mem_total_gb * (1u64 << 30) as f64) as u64,
             (None, None) => {
-                let path = std::env::var_os(super::mem_admit::MEMINFO_ENV)
-                    .filter(|p| !p.is_empty())
-                    .map_or_else(|| PathBuf::from("/proc/meminfo"), PathBuf::from);
-                std::fs::read_to_string(path)
-                    .ok()
+                super::probe::meminfo_text()
                     .and_then(|text| super::mem_admit::parse_meminfo(&text))
                     .map_or(0, |m| m.total)
             }

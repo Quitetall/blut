@@ -111,7 +111,7 @@ pub struct CacheRecord {
     pub schema: u32,
     pub writer: Option<CacheWriter>,
     /// The seal of a record that names its writer, by the key of the
-    /// writer's host ([`seal`]).
+    /// writer's host.
     pub seal: Option<seal::Seal>,
 }
 
