@@ -190,13 +190,12 @@ impl MeshNode {
                     let origin = TaskOrigin::new(peer.clone(), conn.clone());
                     match runner.run_from(*task, &origin).await {
                         // Served the scheduler's work → a positive signal for it.
-                        Ok(result) => {
-                            // The dispatcher may fetch the output from us.
-                            if let Some(objects) = self.objects() {
-                                objects.grant(peer, result.content_id);
-                            }
-                            (MeshFrame::Result(Box::new(result)), Some(true))
-                        }
+                        // The node grants nothing here: a runner that stores
+                        // its output grants it to the dispatcher itself, with
+                        // the check that holds it (`SharedCacheRunner` does,
+                        // with `with_mesh_objects`). An unchecked grant here
+                        // outlived that one, and a result only names an id.
+                        Ok(result) => (MeshFrame::Result(Box::new(result)), Some(true)),
                         // A runner error is OUR side (stage crash / resource) — not
                         // the scheduler's fault, so don't score it.
                         Err(e) => (

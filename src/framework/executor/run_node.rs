@@ -1131,6 +1131,29 @@ pub(super) async fn run_node_with_admission(
                     env.deadline,
                     crate::pause::NodePause::new(&env.job_id, idx, &stage_name, env.status.clone()),
                 );
+                // A launcher that runs the plan off this machine (slurm, ray, cloud)
+                // sends the node to the cluster from here: while it runs
+                // there, a job that may no longer leave withdraws it, as
+                // the k8s follower deletes its plan (§4.2, §4.4).
+                let off_box_check = env
+                    .launch_target
+                    .runs_plan_off_box()
+                    .then(|| env.custody.run().cloned())
+                    .flatten()
+                    .map(|run| run as Arc<dyn crate::custody::gate::LeaveCheck>);
+                let timed_fut = super::node::withdrawn_when_closed(
+                    timed_fut,
+                    off_box_check,
+                    &stage_cancel,
+                    super::node::WITHDRAW_POLL,
+                    || {
+                        format!(
+                            "node {idx} ({stage_name}): --launcher {} runs it off this machine and \
+                             its job's custody is no longer Open; it was withdrawn",
+                            env.launch_target.as_str()
+                        )
+                    },
+                );
                 match std::panic::AssertUnwindSafe(timed_fut).catch_unwind().await {
                     Ok(Ok(output)) => Ok((output, None, Some(local_attempt))),
                     Ok(Err(error)) => {

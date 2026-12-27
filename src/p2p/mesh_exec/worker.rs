@@ -561,12 +561,12 @@ impl MeshStageWorker {
         };
         // The output goes back only while the work is still Open by this
         // host's stores, asked right before it is granted and announced, and
-        // again before each read of it (docs/EXPORT_BOUNDARY.md §4.3).
-        let outcome = match outcome {
-            Ok(_) if !crate::custody::gate::may_leave_off_thread(judged.clone()).await => {
-                Err(withheld(&manifest, &judged))
-            }
-            outcome => outcome,
+        // again before each read of it (docs/EXPORT_BOUNDARY.md §4.3). So
+        // does a failure: its text can quote what the stage read.
+        let outcome = if crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+            outcome
+        } else {
+            Err(withheld(&manifest, &judged))
         };
         let (reply, signal) = match outcome {
             Ok(result) => {

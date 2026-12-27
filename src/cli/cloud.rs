@@ -571,6 +571,12 @@ mod cloud_cli_tests {
     // poll → content-verify) over a local-fs object store — the CLI proof.
     #[tokio::test]
     async fn cloud_smoke_handler_round_trips() {
+        // Judged by a test's judge, not this host's own stores (a store an
+        // older binary wrote has no restriction epoch, and judges nothing
+        // Open).
+        let _judged = crate::custody::gate::judge_launches_by(
+            crate::custody::gate::testing::RuleJudge::new(),
+        );
         let dir = tempfile::tempdir().unwrap();
         let reg = crate::framework::Catalog::new();
         run_cloud_cmd(
@@ -589,6 +595,10 @@ mod cloud_cli_tests {
     /// removed when the smoke ends, and the handler round-trips over it.
     #[tokio::test]
     async fn the_default_smoke_store_is_private_and_removed() {
+        // Judged by a test's judge, not this host's own stores.
+        let _judged = crate::custody::gate::judge_launches_by(
+            crate::custody::gate::testing::RuleJudge::new(),
+        );
         let (a, guard_a) = super::smoke_store_location(None).unwrap();
         let (b, guard_b) = super::smoke_store_location(None).unwrap();
         assert_ne!(a, b, "each run gets its own store");

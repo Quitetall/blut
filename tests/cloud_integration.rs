@@ -28,6 +28,8 @@ use blut::p2p::task::ResourceRequest;
 use blut::p2p::trust::{DataClass, DispatchMatrix, TrustLevel};
 use tokio_util::sync::CancellationToken;
 
+mod support;
+
 /// Build a registry with the built-in `p2p-echo` smoke stage registered.
 fn smoke_registry() -> Arc<Catalog> {
     let mut reg = Catalog::new();
@@ -99,6 +101,7 @@ async fn wait_until_queued(queue: &MemQueue, job_id: &str) {
 
 #[tokio::test]
 async fn cloud_dispatch_round_trips_over_local_object_store() {
+    support::no_host_stores();
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-test").unwrap();
     let queue = Arc::new(MemQueue::new());
@@ -185,6 +188,7 @@ async fn cloud_dispatch_round_trips_over_local_object_store() {
 
 #[tokio::test]
 async fn restricted_job_is_refused_before_cloud_enqueue() {
+    support::no_host_stores();
     // Custody fails before bytes reach object storage or queue.
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-test").unwrap();
@@ -279,6 +283,7 @@ fn files_under(dir: &std::path::Path) -> usize {
 /// custody refusal, which the executor places again.
 #[tokio::test]
 async fn a_request_whose_custody_says_no_is_neither_uploaded_nor_queued() {
+    support::no_host_stores();
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-custody").unwrap();
     let queue = Arc::new(MemQueue::new());
@@ -317,6 +322,7 @@ async fn a_request_whose_custody_says_no_is_neither_uploaded_nor_queued() {
 
 #[tokio::test]
 async fn canonical_adapter_round_trips_through_execution_driver() {
+    support::no_host_stores();
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-adapter").unwrap();
     let queue = Arc::new(MemQueue::new());
@@ -371,6 +377,7 @@ async fn canonical_adapter_round_trips_through_execution_driver() {
 
 #[tokio::test]
 async fn completed_job_reconstructs_assignment_on_first_snapshot() {
+    support::no_host_stores();
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-fast").unwrap();
     let queue = Arc::new(MemQueue::new());
@@ -408,6 +415,7 @@ async fn completed_job_reconstructs_assignment_on_first_snapshot() {
 
 #[tokio::test]
 async fn dropping_adapter_handle_cancels_queued_work() {
+    support::no_host_stores();
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-drop").unwrap();
     let queue = Arc::new(MemQueue::new());
@@ -432,6 +440,7 @@ async fn dropping_adapter_handle_cancels_queued_work() {
 
 #[tokio::test]
 async fn committed_success_wins_over_late_cancellation() {
+    support::no_host_stores();
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-late-cancel").unwrap();
     let queue = Arc::new(MemQueue::new());
@@ -505,6 +514,7 @@ fn poll_label(p: &CloudPoll) -> &'static str {
 /// worker — not a higher-trust worker, which would prove nothing.
 #[tokio::test]
 async fn restricted_job_is_refused_by_a_registered_cloud_worker() {
+    support::no_host_stores();
     let store_root = tempfile::tempdir().unwrap();
     let store = ObjectStore::local_provider(store_root.path(), "cloud-test").unwrap();
     let queue = Arc::new(MemQueue::new());

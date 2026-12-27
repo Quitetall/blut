@@ -594,36 +594,42 @@ where
     if still.withheld {
         return Err(withheld());
     }
-    let result = match result {
-        Ok(result) => result,
-        Err(_) if !stdin_open || !writer_ok => {
-            return Err(format!(
-                "node {} of job {} cancelled: the submitter closed the connection",
-                request.node_idx, request.job_id
-            ));
-        }
-        Err(e) => return Err(format!("stage '{}' on {}: {e}", request.stage, cfg.host)),
-    };
-    let output = result
-        .final_output
-        .ok_or_else(|| format!("stage '{}' produced no output", request.stage))?;
-    // Captured from the node's promoted stage directory, the root the
-    // submitter's executor captures the restored output from, so both reach
-    // the same content id. A job-relative path in the output (a command's
-    // `log_dir`) is not a backing there, and the logs stay on this host.
-    let stage_root = job_dir.join("stages").join(format!("0-{}", stage.name()));
-    let stored = crate::framework::artifact_store::capture(
-        &*stage,
-        output,
-        &stage_root,
-        ArtifactRole::Output,
-        None,
-    )
-    .map_err(|e| format!("output of stage '{}': {e}", request.stage))?;
-    // Right before the output goes back (§4.3).
+    let captured = (|| {
+        let result = match result {
+            Ok(result) => result,
+            Err(_) if !stdin_open || !writer_ok => {
+                return Err(format!(
+                    "node {} of job {} cancelled: the submitter closed the connection",
+                    request.node_idx, request.job_id
+                ));
+            }
+            Err(e) => return Err(format!("stage '{}' on {}: {e}", request.stage, cfg.host)),
+        };
+        let output = result
+            .final_output
+            .ok_or_else(|| format!("stage '{}' produced no output", request.stage))?;
+        // Captured from the node's promoted stage directory, the root the
+        // submitter's executor captures the restored output from, so both
+        // reach the same content id. A job-relative path in the output (a
+        // command's `log_dir`) is not a backing there, and the logs stay on
+        // this host.
+        let stage_root = job_dir.join("stages").join(format!("0-{}", stage.name()));
+        crate::framework::artifact_store::capture(
+            &*stage,
+            output,
+            &stage_root,
+            ArtifactRole::Output,
+            None,
+        )
+        .map_err(|e| format!("output of stage '{}': {e}", request.stage))
+    })();
+    // Right before the output, or the stage's failure, goes back (§4.3): an
+    // error's text can quote what the stage read, so it is held to the same
+    // judgement, and one no longer Open goes back as the refusal alone.
     if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
         return Err(withheld());
     }
+    let stored = captured?;
     let content_id = stored.manifest.content_id;
     Ok((stored, content_id))
 }
@@ -788,6 +794,35 @@ mod tests {
         }
     }
 
+    /// The judge [`FailsNaming`] restricts its path in as it runs.
+    static FAILS_JUDGE: std::sync::Mutex<Option<Arc<crate::custody::gate::testing::RuleJudge>>> =
+        std::sync::Mutex::new(None);
+
+    /// Restricts the path it is given in [`FAILS_JUDGE`] while it runs (a
+    /// registry write on this host), then fails with an error that quotes
+    /// it.
+    struct FailsNaming;
+    #[async_trait]
+    impl Stage for FailsNaming {
+        const NAME: &'static str = "ssh-test.fails";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const DETERMINISTIC: bool = false;
+        type Input = ();
+        type Output = Note;
+        type Args = TextArgs;
+        async fn run(&self, _: &StageContext, _: (), args: &TextArgs) -> Result<Note, StageError> {
+            // Its start event goes back first, checked Open; the failure
+            // follows within the second that check holds.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Some(judge) = FAILS_JUDGE.lock().unwrap().clone() {
+                judge.restrict(args.text.clone());
+                judge.bump_epoch();
+            }
+            Err(StageError::BadInput(format!("bad row in '{}'", args.text)))
+        }
+    }
+
     /// Declares restricted data.
     struct Secret;
     #[async_trait]
@@ -821,6 +856,7 @@ mod tests {
                 ("ssh-test.upper", || Arc::new(Upper)),
                 ("ssh-test.wait", || Arc::new(Wait)),
                 ("ssh-test.secret", || Arc::new(Secret)),
+                ("ssh-test.fails", || Arc::new(FailsNaming)),
             ];
             S
         }
@@ -1561,6 +1597,44 @@ mod tests {
         assert!(
             !WAIT_STARTED.load(Ordering::SeqCst) || WAIT_STOPPED.load(Ordering::SeqCst),
             "the remote stage is not left running"
+        );
+    }
+
+    /// L2: the host re-checked a node's events and its output, but a
+    /// stage's error went back with no check: its text (here the row it
+    /// read) reached the submitter after this host's registry restricted
+    /// what the node names, between two event checks. A failure is asked
+    /// about too, and one no longer Open goes back as the withheld refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_nodes_failure_text_stays_here_once_restricted() {
+        let sandbox = Sandbox::new();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        *FAILS_JUDGE.lock().unwrap() = Some(judge.clone());
+        let mut cfg = sandbox.cfg(None);
+        cfg.judge = judge.clone();
+        let transport = LoopbackTransport::new(registry(), cfg);
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let named = sandbox.dir.path().join("fails").join("rec.edf");
+        let request = open_request(
+            "job-fails",
+            0,
+            "ssh-test.fails",
+            serde_json::json!({ "text": named.display().to_string() }),
+        );
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        *FAILS_JUDGE.lock().unwrap() = None;
+        let RemoteExecError::Remote { message, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(!message.contains("bad row"), "{message}");
+        assert!(
+            message.contains("is not Open by loopback-host's own stores"),
+            "{message}"
         );
     }
 

@@ -300,9 +300,11 @@ async fn submit_and_follow(
     )
     .map_err(|e| anyhow!("{e}"))?;
 
-    // A sweep may have revoked the job since its record was written: what is
-    // no longer Open is not sent.
-    if !run.is_open() {
+    // A sweep may have revoked the job since its record was written, or a
+    // registry change no sweep has reached yet restricted it: what is no
+    // longer Open is not sent. Asked as every point off the box asks it,
+    // with the restriction epoch settled (§4.2), not from the log alone.
+    if !crate::custody::gate::may_leave_off_thread(run.clone()).await {
         let _ = finish_cluster_run(&job_id, JobState::Cancelled);
         return Err(anyhow!(
             "job {job_id} is no longer Open (blut export why {job_id}), so BlutPlan \
@@ -324,11 +326,7 @@ async fn submit_and_follow(
     eprintln!("plan   blutplan/{plan} in namespace {namespace} (blut-operator runs it)");
     eprintln!("       Ctrl-C or `blut cancel {job_id}` deletes it");
 
-    let still_open = {
-        let run = run.clone();
-        move || run.is_open()
-    };
-    let outcome = follow(&kubectl, &namespace, &plan, settings.pickup, still_open).await;
+    let outcome = follow(&kubectl, &namespace, &plan, settings.pickup, run.clone()).await;
     match outcome {
         Followed::Finished(status) if status.phase.as_deref() == Some("Succeeded") => {
             finish_cluster_run(&job_id, JobState::Done)
@@ -567,15 +565,16 @@ async fn interrupted() {
 }
 
 /// Follow plan `plan` to a terminal phase, reading its status every
-/// [`POLL`]. Before each read it asks `still_open` (the job's effective
-/// custody, as it is now): a job tightened or revoked meanwhile is
+/// [`POLL`]. Before each read it asks `still_open` whether the job's bytes
+/// may still leave (its custody with the restriction epoch settled, §4.2):
+/// a job tightened, revoked or restricted in the registry meanwhile is
 /// [`Followed::Withdrawn`], for the caller to delete the plan.
 async fn follow(
     kubectl: &Kubectl,
     namespace: &str,
     plan: &str,
     pickup: Duration,
-    still_open: impl Fn() -> bool + Send + Sync,
+    still_open: std::sync::Arc<dyn crate::custody::gate::LeaveCheck>,
 ) -> Followed {
     let started = std::time::Instant::now();
     let stop = interrupted();
@@ -583,7 +582,7 @@ async fn follow(
     let mut last_line = String::new();
     let mut failures = 0u32;
     loop {
-        if !still_open() {
+        if !crate::custody::gate::may_leave_off_thread(still_open.clone()).await {
             return Followed::Withdrawn;
         }
         let read = {
@@ -1129,6 +1128,95 @@ exit 0
         assert_eq!(
             crate::jobs::read_state(&listed[0].id).unwrap(),
             crate::jobs::JobState::Cancelled
+        );
+    }
+
+    /// L1: the follower asked `is_open` (the in-memory flag and the job's
+    /// log) before each status read, so a restriction committed in the
+    /// registry whose sweep had not run (or failed) moved the restriction
+    /// epoch but left the log Open, and the plan ran on. The follower asks
+    /// what every other off-box point asks, `check_before_leaving`: the
+    /// epoch moved, the job is judged again, and the plan is deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_k8s_plan_is_deleted_when_the_registry_restricts_its_job_without_a_sweep() {
+        let sandbox = Sandbox::new();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let kubectl = sandbox.root().join("kubectl");
+        let calls = sandbox.root().join("calls.log");
+        let gets = sandbox.root().join("gets");
+        let go = sandbox.root().join("go");
+        // The first status read waits until the test has restricted the
+        // job's read in the registry (no sweep, so its log stays Open); the
+        // third reports it done, so a follower that never asks ends.
+        install_kubectl(
+            &kubectl,
+            &format!(
+                r#"#!/bin/sh
+[ -n "$FAKE_KUBECTL_PROBE" ] && exit 0
+echo "$*" >> '{calls}'
+case "$*" in
+  *current-context*) echo test ;;
+  *api-resources*) echo blutplans.blut.lamquant.dev ;;
+  *create*) cat > /dev/null; echo blutplan/p ;;
+  *"get blutplan"*)
+    echo x >> '{gets}'
+    n=$(wc -l < '{gets}')
+    if [ "$n" -eq 1 ]; then
+      i=0
+      while [ ! -e '{go}' ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+    fi
+    if [ "$n" -ge 3 ]; then echo '{{"status":{{"phase":"Succeeded"}}}}'
+    else echo '{{"status":{{"phase":"Running"}}}}'; fi ;;
+esac
+exit 0
+"#,
+                calls = calls.display(),
+                gets = gets.display(),
+                go = go.display(),
+            ),
+        );
+        let ward = sandbox.root().join("restricted-later");
+        let read = ward.join("run.edf");
+        let restrict = {
+            let (judge, gets, go, ward) = (judge.clone(), gets.clone(), go.clone(), ward.clone());
+            std::thread::spawn(move || {
+                for _ in 0..600 {
+                    if gets.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                // A registry write: the restriction commits and the epoch
+                // moves; nothing writes the job's log.
+                judge.restrict(ward.display().to_string());
+                judge.bump_epoch();
+                std::fs::write(&go, b"").unwrap();
+            })
+        };
+        let refused = submit_and_follow(
+            settings_with(&kubectl, &[]),
+            "p",
+            file_source(
+                "p.json",
+                serde_json::json!({ "name": "p", "nodes": [] }).to_string(),
+                None,
+            ),
+            compiled(&read),
+            false,
+            None,
+        )
+        .await;
+        restrict.join().unwrap();
+        let refused = refused
+            .expect_err("a job its registry restricted does not run on")
+            .to_string();
+        assert!(refused.contains("no longer Open"), "{refused}");
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            calls.lines().any(|line| line.contains("delete blutplan")),
+            "{calls}"
         );
     }
 

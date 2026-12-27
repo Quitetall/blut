@@ -970,6 +970,83 @@ fn a_slurm_job_starts_in_its_blut_job_directory() {
     );
 }
 
+/// L5: only `--chdir=DIR` and `-D=DIR` (not Slurm syntax) were read from
+/// `extra`. A caller's `-D DIR`, `-DDIR` or `--chdir DIR` got a second
+/// `--chdir` (the job's directory) beside its own, and the batch log was
+/// looked for where the job did not start. Every spelling Slurm takes is
+/// read: the caller's directory wins, no other is added, and the log is
+/// looked for there.
+#[test]
+fn every_slurm_spelling_of_chdir_in_extra_is_read() {
+    let job = vec![
+        ("HOME".to_string(), "/home/u".to_string()),
+        ("BLUT_JOB_DIR".to_string(), "/jobs/j1".to_string()),
+    ];
+    let chdirs = |args: &[String]| -> Vec<String> {
+        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args[..end]
+            .iter()
+            .filter(|a| a.starts_with("--chdir"))
+            .cloned()
+            .collect()
+    };
+    for extra in [
+        vec!["-D".to_string(), "/scratch/x".to_string()],
+        vec!["-D/scratch/x".to_string()],
+        vec!["--chdir".to_string(), "/scratch/x".to_string()],
+        vec!["--chdir=/scratch/x".to_string()],
+        vec![
+            "--chdir=/elsewhere".to_string(),
+            "-D".to_string(),
+            "/scratch/x".to_string(),
+        ],
+    ] {
+        let own = SlurmLauncher {
+            extra: extra.clone(),
+            ..Default::default()
+        };
+        let wrapped = own.wrap_env("u", &["python".into()], &job).unwrap();
+        assert!(
+            !chdirs(&wrapped.args).contains(&"--chdir=/jobs/j1".to_string()),
+            "{extra:?}: {:?}",
+            wrapped.args
+        );
+        assert!(
+            !chdirs(&own.sbatch_args(&job).unwrap()).contains(&"--chdir=/jobs/j1".to_string()),
+            "{extra:?}"
+        );
+        assert_eq!(
+            SlurmJob::resolve_log_path(&own, "u", "5", std::path::Path::new("/w")),
+            Some(PathBuf::from("/scratch/x/slurm-5.out")),
+            "{extra:?}"
+        );
+        // A batch script carries a flag and its value on one line.
+        let script = SlurmJob::build_sbatch_script("u", &own, &["python".into()], &[]);
+        assert!(
+            !script.lines().any(|line| line == "#SBATCH /scratch/x"),
+            "{script}"
+        );
+    }
+    // `-o FILE` and `-oFILE` name the log too.
+    for extra in [
+        vec!["-o".to_string(), "logs/%j.log".to_string()],
+        vec!["-ologs/%j.log".to_string()],
+        vec!["--output".to_string(), "logs/%j.log".to_string()],
+    ] {
+        let own = SlurmLauncher {
+            extra: extra.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            SlurmJob::resolve_log_path(&own, "u", "5", std::path::Path::new("/w")),
+            Some(PathBuf::from("/w/logs/5.log")),
+            "{extra:?}"
+        );
+        let script = SlurmJob::build_sbatch_script("u", &own, &["python".into()], &[]);
+        assert!(!script.contains("--output=slurm-%j.out"), "{script}");
+    }
+}
+
 /// SLURM-2: `BLUT_RAY_RUNTIME_ENV` went to `ray job submit
 /// --runtime-env-json` as it was. Ray uploads what its `working_dir`,
 /// `py_modules` and `java_jars` name, and a relative one names a folder of

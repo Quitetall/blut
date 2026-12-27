@@ -114,6 +114,31 @@ impl Stage for NamesPath {
     }
 }
 
+/// Names its path, like [`NamesPath`], and fails with an error that quotes
+/// it: a stage whose failure text carries what it read (L2).
+struct FailsNaming;
+
+#[async_trait]
+impl Stage for FailsNaming {
+    const NAME: &'static str = "mesh_exec_test.fails_naming";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [crate::framework::Resource] = &[];
+    type Input = SmokeText;
+    type Output = SmokeText;
+    type Args = NamesPathArgs;
+    async fn run(
+        &self,
+        _: &StageContext,
+        _: SmokeText,
+        args: &NamesPathArgs,
+    ) -> Result<SmokeText, StageError> {
+        Err(StageError::BadInput(format!("bad row in '{}'", args.data)))
+    }
+    fn placement(&self, _: &NamesPathArgs) -> StagePlacement {
+        StagePlacement::remote(DataClassification::Public)
+    }
+}
+
 /// Declares nothing: it must stay where its plan runs.
 struct StaysHome;
 
@@ -148,6 +173,7 @@ impl Cookbook for TestCookbook {
         static S: &[(&str, ErasedStageCtor)] = &[
             (Hold::NAME, || Arc::new(Hold)),
             (NamesPath::NAME, || Arc::new(NamesPath)),
+            (FailsNaming::NAME, || Arc::new(FailsNaming)),
             (StaysHome::NAME, || Arc::new(StaysHome)),
         ];
         S
@@ -1509,4 +1535,49 @@ async fn a_worker_keeps_an_output_its_stores_restricted_while_it_ran() {
         "judged as it was taken and again before the output left: {:?}",
         judge.judged()
     );
+}
+
+/// L2: a worker that took the work Open re-checked its output before it
+/// left, but a stage's failure went back with no check: its text (here the
+/// row it read) left this host after the registry restricted what the work
+/// names. A failure is asked about too, and one no longer Open goes back
+/// as the withheld refusal, with none of the stage's text.
+#[tokio::test]
+async fn a_worker_keeps_the_failure_text_of_work_its_stores_restricted() {
+    let code = identity("1");
+    let sub_key = Arc::new(KeyPair::generate());
+    let judge = RuleJudge::new();
+    judge.restrict_while_judging("/r-fails");
+    let w = worker_judged_by(&code, &sub_key, None, judge.clone()).await;
+    let s = submitter(sub_key, &[&w]).await;
+    let adapter = s.adapter(&code, Duration::from_secs(10));
+    let stage: Arc<dyn StageDyn> = Arc::new(FailsNaming);
+    let request = s.request(
+        stage.as_ref(),
+        "fails after a restriction",
+        serde_json::json!({ "data": "/r-fails/rec.edf" }),
+        DataClassification::Public,
+    );
+    let out = tempfile::tempdir().unwrap();
+    let result = tokio::time::timeout(
+        crate::TEST_HANG_GUARD,
+        drive_execution(
+            &adapter,
+            request,
+            &CancellationToken::new(),
+            stage,
+            &out.path().join("attempt"),
+            Duration::from_millis(20),
+        ),
+    )
+    .await
+    .unwrap();
+    let ExecutionResult::Failed(failure) = result else {
+        panic!("the stage failed");
+    };
+    assert!(
+        failure.message.contains("this worker's own stores"),
+        "{failure}"
+    );
+    assert!(!failure.message.contains("bad row"), "{failure}");
 }

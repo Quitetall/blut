@@ -355,7 +355,29 @@ async fn execute_claimed(
     // output bytes now live in the object store, so the local dir is disposable.
     let out = run_in_dir(execution.store, &*stage, &stage_dir, job, cancel, &judged).await;
     let _ = std::fs::remove_dir_all(&stage_dir);
-    out
+    // A failure goes back to the queue, off this machine, and its text can
+    // quote what the stage read: it is held to the judgement the output is
+    // (§4.3), and one no longer Open is recorded as the refusal alone. A
+    // cancel or a timeout carries no text of the stage's.
+    match out {
+        Err(WorkerFailure::Failed(_))
+            if !crate::custody::gate::may_leave_off_thread(judged.clone()).await =>
+        {
+            Err(withheld_output(job, &judged).into())
+        }
+        out => out,
+    }
+}
+
+/// The refusal of `job`'s output, which `judged` (this host's judgement of
+/// it, asked again) no longer holds Open.
+fn withheld_output(job: &CloudJob, judged: &crate::custody::gate::HostJudged) -> ExecutionFailure {
+    ExecutionFailure::withheld(format!(
+        "the output of stage '{}' is not Open by this cloud worker's own stores ({}), and \
+         restricted data never leaves the host that holds it",
+        job.stage_name,
+        judged.verdict().stderr_line(&job.id)
+    ))
 }
 
 /// The fs choreography inside an already-created `stage_dir`: download → unbundle →
@@ -489,13 +511,7 @@ async fn run_in_dir(
     // The object store is off this machine: the job must still be Open by
     // this host's stores, asked right before the upload (§4.3).
     if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
-        return Err(ExecutionFailure::withheld(format!(
-            "the output of stage '{}' is not Open by this cloud worker's own stores ({}), and \
-             restricted data never leaves the host that holds it",
-            job.stage_name,
-            judged.verdict().stderr_line(&job.id)
-        ))
-        .into());
+        return Err(withheld_output(job, judged).into());
     }
     bounded(
         async {
@@ -912,6 +928,140 @@ mod tests {
         async fn reclaim_expired(&self) -> Result<usize, CloudError> {
             unreachable!()
         }
+    }
+
+    /// Fails with an error that quotes the path it names (L2).
+    struct FailsNaming;
+
+    #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct FailsArgs {
+        #[serde(default)]
+        data: String,
+    }
+
+    #[async_trait]
+    impl crate::framework::stage::Stage for FailsNaming {
+        const NAME: &'static str = "cloud_test.fails_naming";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [crate::framework::Resource] = &[];
+        type Input = crate::p2p::smoke::SmokeText;
+        type Output = crate::p2p::smoke::SmokeText;
+        type Args = FailsArgs;
+        async fn run(
+            &self,
+            _: &StageContext,
+            _: crate::p2p::smoke::SmokeText,
+            args: &FailsArgs,
+        ) -> Result<crate::p2p::smoke::SmokeText, crate::framework::error::StageError> {
+            Err(crate::framework::error::StageError::BadInput(format!(
+                "bad row in '{}'",
+                args.data
+            )))
+        }
+    }
+
+    struct FailsCookbook;
+
+    impl crate::framework::cookbook::Cookbook for FailsCookbook {
+        fn name(&self) -> &'static str {
+            "cloud_test"
+        }
+        fn recipes(&self) -> &'static [&'static crate::recipes::recipe::RecipeDef] {
+            &[]
+        }
+        fn stages_erased(
+            &self,
+        ) -> &'static [(&'static str, crate::framework::stage::ErasedStageCtor)] {
+            static S: &[(&str, crate::framework::stage::ErasedStageCtor)] = &[(
+                <FailsNaming as crate::framework::stage::Stage>::NAME,
+                || Arc::new(FailsNaming),
+            )];
+            S
+        }
+    }
+
+    /// L2: a cloud worker re-checked a job's output before the upload, but a
+    /// stage's failure went back to the queue with no check: its text (here
+    /// the row it read) left this host after its registry restricted what
+    /// the job names. A failure is asked about too, and one no longer Open
+    /// is recorded as the withheld refusal, with none of the stage's text.
+    #[tokio::test]
+    async fn a_cloud_worker_keeps_the_failure_text_of_a_restricted_job() {
+        use crate::cloud::queue::MemQueue;
+        use crate::cloud::submitter::{CloudSubmitSpec, CloudSubmitter};
+        use crate::framework::artifact::InvocationKey;
+        use crate::framework::stage::{ErasedArtifact, Stage as _};
+        use crate::p2p::smoke::{self, SmokeText};
+
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let store_root = tempfile::tempdir().unwrap();
+        let store = ObjectStore::local_provider(store_root.path(), "cloud-test").unwrap();
+        let queue = Arc::new(MemQueue::new());
+        let mut registry = Catalog::new();
+        smoke::register(&mut registry);
+        registry.register(Box::new(FailsCookbook));
+        let registry = Arc::new(registry);
+        let submitter = CloudSubmitter::new(store.clone(), queue.clone(), registry.clone());
+        let src = tempfile::tempdir().unwrap();
+        let path = src.path().join("in.txt");
+        std::fs::write(&path, b"text").unwrap();
+        let input = ErasedArtifact::from_typed(&SmokeText {
+            content_hash: ContentHash::hash_file(&path).unwrap(),
+            path,
+        })
+        .unwrap();
+        submitter
+            .submit(CloudSubmitSpec {
+                job_id: "l2-fails".into(),
+                tenant: crate::tenant::Tenant::default(),
+                stage_name: FailsNaming::NAME.into(),
+                invocation_key: InvocationKey::from_digest(ContentHash::of_bytes(b"l2-fails")),
+                input,
+                src_root: src.path().to_path_buf(),
+                args: serde_json::json!({ "data": "/l2-late/rec.edf" }),
+                expected_content_id: None,
+                data_class: crate::p2p::trust::DataClass::Internal,
+                resources: Default::default(),
+                priority: 0,
+                timeout_secs: 30,
+            })
+            .await
+            .expect("submit");
+        let policy = crate::p2p::dispatch::DefaultDispatchPolicy::with_stages(
+            DispatchMatrix::default(),
+            std::collections::HashSet::from([FailsNaming::NAME.to_string()]),
+        );
+        let matrix = DispatchMatrix::default();
+        let work_root = tempfile::tempdir().unwrap();
+        // Committed as the worker's judgement of the job ends: it took the
+        // job Open, and the registry moved before the failure went back.
+        judge.restrict_while_judging("/l2-late");
+        let drained = run_one(
+            &store,
+            queue.as_ref(),
+            registry.as_ref(),
+            &policy,
+            &matrix,
+            "cloud-worker-l2",
+            TrustLevel::Registered,
+            30,
+            work_root.path(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(drained.as_deref(), Some("l2-fails"));
+        let JobStatus::Done(done) = queue.status("l2-fails").await.unwrap() else {
+            panic!("the job ends");
+        };
+        assert_eq!(done.outcome, JobOutcome::Failed, "{done:?}");
+        let message = done.failure.as_ref().map(|f| f.message.clone()).unwrap();
+        assert!(!message.contains("bad row"), "{message}");
+        assert!(
+            message.contains("this cloud worker's own stores"),
+            "{message}"
+        );
     }
 
     /// G10: a cloud worker checked only the tenant and the class the

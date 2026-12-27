@@ -901,3 +901,97 @@ async fn a_node_whose_job_is_restricted_while_it_waits_for_a_peer_runs_here() {
     );
     assert_eq!(out.n, 1000, "the node ran here");
 }
+
+/// The run [`TightensThenWaits`] tightens as it runs.
+static TIGHTENS: std::sync::Mutex<Option<Arc<crate::custody::gate::RunCustody>>> =
+    std::sync::Mutex::new(None);
+/// Whether [`TightensThenWaits`] saw its cancel.
+static STOPPED: AtomicU32 = AtomicU32::new(0);
+
+/// `{ path }` -> Counter: as it runs, another node's gate tightens its job
+/// ([`TIGHTENS`]); then it runs on, as a cluster job would, until cancelled
+/// (or a bound passes, and it finishes).
+struct TightensThenWaits;
+#[async_trait]
+impl Stage for TightensThenWaits {
+    const NAME: &'static str = "custody_tightens_then_waits";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[Resource::Cpu];
+    type Input = ();
+    type Output = Counter;
+    type Args = PathArgs;
+    async fn run(
+        &self,
+        ctx: &StageContext,
+        _input: (),
+        _args: &PathArgs,
+    ) -> Result<Counter, StageError> {
+        let run = TIGHTENS.lock().unwrap().clone();
+        if let Some(run) = run {
+            run.tighten(
+                crate::custody::Cause::Node {
+                    node: "another".into(),
+                },
+                Vec::new(),
+            )
+            .unwrap();
+        }
+        tokio::select! {
+            () = ctx.cancel.cancelled() => {
+                STOPPED.fetch_add(1, Ordering::SeqCst);
+                Err(StageError::Cancelled)
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(20)) => Ok(Counter { n: 1 }),
+        }
+    }
+}
+impl Compatible<LamuTrainerBackend> for TightensThenWaits {}
+
+/// L6: under `--launcher slurm` or `ray` a node's job was refused when it
+/// was not Open as the node started, but a job that tightened (or was
+/// revoked) while its node ran on the cluster was left running there; only
+/// K8s withdrew it. A node of a launcher that runs the plan off this
+/// machine is watched while it runs, and cancelled once its job may no
+/// longer leave: the stage is told to stop (and a Slurm job of the node is
+/// cancelled with it), and the node fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_off_box_node_is_withdrawn_when_its_job_tightens_while_it_runs() {
+    use crate::config::launcher::LaunchTarget;
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let td = tempfile::tempdir().unwrap();
+    for target in [LaunchTarget::Slurm, LaunchTarget::Ray] {
+        let name = target.as_str();
+        let id = format!("{name}-withdrawn");
+        let run = open_run(td.path(), &id);
+        *TIGHTENS.lock().unwrap() = Some(run.clone());
+        let stopped = STOPPED.load(Ordering::SeqCst);
+        let plan = Plan::<(), LamuTrainerBackend>::new("custody_withdrawn", serde_json::json!({}))
+            .start(
+                TightensThenWaits,
+                PathArgs {
+                    path: "/srv/site/rec.edf".into(),
+                },
+            )
+            .finish()
+            .into_compiled();
+        let ctx = ExecCtx::new(td.path().join(&id))
+            .with_run_custody(run.clone())
+            .with_launch_target(target);
+        let started = std::time::Instant::now();
+        let error = execute_plan(plan, ctx).await.unwrap_err().to_string();
+        *TIGHTENS.lock().unwrap() = None;
+        assert!(
+            error.contains("no longer Open") && error.contains("withdrawn"),
+            "{name}: {error}"
+        );
+        assert_eq!(
+            STOPPED.load(Ordering::SeqCst),
+            stopped + 1,
+            "{name}: the stage was told to stop"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "{name}: withdrawn while it ran"
+        );
+    }
+}
