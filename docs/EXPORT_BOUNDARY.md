@@ -567,7 +567,7 @@ the value to and the shape it reads it with, never by a key name alone
 |---|---|
 | A plan node's own args (origins `Node`, `Template`, `Spawn`, `Delta`, `Resume`) whose registered stage the engine recorded with the value is `command` or `command_gpu`, and that parse as a command node's args (`CommandSpec`, which refuses unknown keys) | `node_id` (the node's cache key, its systemd unit's name, the failure report of `blut run`) and `effect` |
 | Each node of a PlanSpec (origin `PlanSpec`, when the value parses as one), and of each map template in it at any depth | `needs`, `launch`, `cache`, `retry` and `timeout` (admission and scheduling metadata), and, when its `stage` is `command` or `command_gpu`, its `args` as above |
-| Each `[[node]]` of a config that is a BLUT DAG file (item 7) the engine reads: the launch's own (the one its PlanSpec's `name` reads back) or an operand of an argv that runs `blut run` (`["blut", "run", "FILE.toml"]`, any path to `blut`) | `id`, `after`, `needs`, `launch`, `cache`, `timeout`, `retry` and `effect`; and `[defaults]`' `needs`, `timeout` and `retry`. `dag_view` drops them before the file is judged |
+| Each `[[node]]` of the launch's own BLUT DAG file (item 7): the config its PlanSpec's `name` reads back, the only DAG file the judge knows the engine reads | `id`, `after`, `needs`, `launch`, `cache`, `timeout`, `retry` and `effect`; and `[defaults]`' `needs`, `timeout` and `retry`. `dag_view` drops them before the file is judged |
 
 The stage comes from the compiled plan, never from the value: each plan
 node's own args carry it in the launch's argument set
@@ -582,10 +582,12 @@ args of any other stage (a node stage's `id` and `args` reach its
 program), in the recipe args and every other origin, in a config a command
 reads (one shaped like a command node's args included), and in an object
 that is not a command node's args (an unknown key). A DAG file that any
-other leaf names (another program's argv, a shell script, even
-`blut run FILE.toml` written as a script, an `env` value, an input, a
-config) keeps its ids, edges and scheduling keys as leaves: that program
-reads them as it likes. A stage name is judged: it reaches the command as
+other leaf names (any program's argv, `blut run FILE.toml` included, a
+shell script, an `env` value, an input, a config) keeps its ids, edges and
+scheduling keys as leaves: that program reads them as it likes. The judge
+cannot tell `blut run`'s own operand from a program's
+(`blut run -- python f.py FILE.toml`), nor blut from any program so named,
+so a nested `blut run` of a DAG whose ids name something is over-refused. A stage name is judged: it reaches the command as
 `BLUT_STAGE_NAME`. So is a `label`, which views and exports show. And the
 same text wherever a command does read it is judged there: a node whose
 id is `ward7` and whose argv is `ls ward7`, `env` holds `D = "ward7"`, or

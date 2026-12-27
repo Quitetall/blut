@@ -326,10 +326,9 @@ fn a_command_shaped_value_of_another_stage_is_judged() {
     );
 }
 
-/// Issue 3 of the review: a DAG file's engine-owned members are dropped
-/// only when the engine reads the file (the launch's own, or a `blut run`
-/// operand). Another program that names it reads its ids as it likes, so
-/// they stay leaves.
+/// A DAG file's engine-owned members are dropped only for the launch's own
+/// DAG file. Any program that names one, `blut run` included, reads its
+/// ids as it likes, so they stay leaves.
 #[test]
 fn a_dag_file_another_program_reads_keeps_its_ids_judged() {
     let w = world();
@@ -341,22 +340,18 @@ fn a_dag_file_another_program_reads_keeps_its_ids_judged() {
     .expect("a DAG file");
     let judge =
         |value: Value| w.judge_with(&launch, &node(&w, &value), crate::custody::Bounds::DEFAULT);
-    // `blut run` reads it: its id names nothing.
-    for argv in [
-        json!(["blut", "run", "{T}/srv/pub/other.toml"]),
-        json!([
-            "{T}/srv/pub/w/bin/blut",
-            "run",
-            "--fail-fast",
-            "{T}/srv/pub/other.toml"
-        ]),
-    ] {
-        let judgement = judge(json!({"node_id": "a", "argv": argv, "cwd": "{T}/srv/pub/w"}));
-        assert!(open(&judgement), "{argv}: {:#?}", reasons(&judgement));
-    }
-    // Any other program: its id is a leaf of the config.
+    // Any program that names it, `blut run` included: its id is a leaf of
+    // the config. The judge cannot tell `blut run`'s own operand from a
+    // program's (`blut run -- python f.py x.toml`), nor blut from any
+    // program so named, so only the launch's own DAG file is the engine's.
     for value in [
         json!({"node_id": "a", "argv": ["python", "f.py", "{T}/srv/pub/other.toml"],
+               "cwd": "{T}/srv/pub/w"}),
+        json!({"node_id": "a", "argv": ["blut", "run", "--", "python", "f.py",
+               "{T}/srv/pub/other.toml"], "cwd": "{T}/srv/pub/w"}),
+        json!({"node_id": "a", "argv": ["{T}/srv/pub/w/bin/blut", "run",
+               "{T}/srv/pub/other.toml"], "cwd": "{T}/srv/pub/w"}),
+        json!({"node_id": "a", "argv": ["blut", "run", "{T}/srv/pub/other.toml"],
                "cwd": "{T}/srv/pub/w"}),
         json!({"node_id": "a", "shell": "blut run {T}/srv/pub/other.toml",
                "cwd": "{T}/srv/pub/w"}),

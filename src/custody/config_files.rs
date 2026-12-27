@@ -77,7 +77,7 @@ pub(super) fn config_format(spelled: &str, canonical: &Path) -> Option<Format> {
 ///
 /// A `.toml` that is a BLUT DAG file is read with the DAG schema
 /// ([`dag_view`]), its engine-owned fields dropped only when
-/// `engine_reads` (the engine is its reader: `blut run`).
+/// `engine_reads` (it is the launch's own DAG file, which the engine reads).
 pub(super) fn read(path: &Path, format: Format, engine_reads: bool) -> Config {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => return Config::Directory,
@@ -144,8 +144,8 @@ fn is_dag_file(text: &str, folder: &Path) -> bool {
 /// command nodes: in each `[[node]]`, `sh` becomes `shell` and `run`
 /// becomes `argv`, and its `env` and `env_pass` are `[defaults]`'s with its
 /// own added (its `env` wins), as `commands::dag_file` lowers them. When
-/// the engine is its reader (`engine_reads`: the launch's own DAG file, or
-/// a `blut run` operand), its engine-owned members (`super::engine_fields`:
+/// the engine is its reader (`engine_reads`: the launch's own DAG file,
+/// the one its PlanSpec's name reads back), its engine-owned members (`super::engine_fields`:
 /// a node's `id`, its `after` edges, its scheduling keys, and
 /// `[defaults]`' scheduling keys) are dropped: `blut run` reads them and
 /// hands none to a command. A DAG file any other program reads keeps them,

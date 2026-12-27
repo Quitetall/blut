@@ -201,7 +201,7 @@ struct PendingConfig {
     /// The environment of the leaf that named it: what its reader has.
     env: usize,
     /// Whether the engine reads it as a DAG file: it is the launch's own
-    /// (the PlanSpec's name reads it) or a `blut run` operand. Only then
+    /// (the PlanSpec's name reads it). Only then
     /// are its engine-owned fields dropped (`config_files::dag_view`).
     engine_reads: bool,
 }
@@ -1459,7 +1459,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// `key` escaped as one JSON pointer token (RFC 6901).
-pub(super) fn escape(key: &str) -> String {
+fn escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
