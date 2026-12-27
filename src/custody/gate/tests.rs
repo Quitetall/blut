@@ -1428,6 +1428,47 @@ fn a_check_before_leaving_settles_a_restriction_the_log_never_saw() {
     assert!(run.is_open());
 }
 
+/// A node another host sends runs its command in its `cwd`, so a relative
+/// path it names is read there: the host resolves it against that folder
+/// too, as a launch's own nodes are, not only against `node-exec`'s own
+/// folder and the node's job directory. A restricted file the node names
+/// relative to its `cwd` makes it Restricted.
+#[test]
+fn a_remote_node_is_judged_in_its_own_cwd() {
+    let td = tempfile::tempdir().unwrap();
+    let cwd = td.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir_all(cwd.join("ward")).unwrap();
+    std::fs::write(cwd.join("ward/rec.edf"), b"x").unwrap();
+    let scope = JobScope {
+        job_id: "remote.n0".into(),
+        job_dir: td.path().join("jobs/remote.n0"),
+    };
+    let judge = RuleJudge::new();
+    judge.restrict(cwd.join("ward").to_string_lossy().into_owned());
+    let args = json!({
+        "node_id": "n",
+        "argv": ["cat", "ward/rec.edf"],
+        "cwd": cwd.to_string_lossy(),
+    });
+    let verdict = judge_remote_node(&*judge, "command", &args, &Tenant::default(), &scope);
+    assert!(
+        verdict
+            .reasons()
+            .iter()
+            .any(|reason| reason.code == ReasonCode::RestrictedRecord),
+        "{verdict:?}"
+    );
+    // The same node naming an open file there is Open.
+    let args = json!({
+        "node_id": "n",
+        "argv": ["cat", "notes.txt"],
+        "cwd": cwd.to_string_lossy(),
+    });
+    std::fs::write(cwd.join("notes.txt"), b"x").unwrap();
+    let verdict = judge_remote_node(&*judge, "command", &args, &Tenant::default(), &scope);
+    assert_eq!(verdict, Verdict::Open);
+}
+
 /// LAUNCH-2, LAUNCH-3: a host judged another host's node (or a file its
 /// command line names) once, then sent its output back with no judgement
 /// again. A `HostJudged` judges again before each send when the epoch

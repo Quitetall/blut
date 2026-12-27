@@ -1628,13 +1628,74 @@ No row above moves to Validated until a rerun after those changes passes.
 Exact test counts belong to CI at a commit SHA and are intentionally omitted;
 counts drift while capability evidence should remain auditable.
 
-## SSH placement across two hosts (P144-route): pending a second host
+## SSH placement across two hosts (P144-route): run; the remote rule is pending
 
 The required run: two real hosts over real `ssh`, a command DAG with one
 `launch = "ssh:<host>"` node and one local node after it, and a `[[rules]]`
 entry in the remote host's own `broker.toml` that first holds the ssh node and
-then admits it. It has not run yet, because no second host was available. Until
-it does, SSH placement is component-tested only, as described below.
+then admits it. The two hosts, the DAG and the local node after it ran on
+2026-12-27 (below). The remote `[[rules]]` hold-then-admit has not run on two
+hosts yet; it is rehearsed through fake ssh below.
+
+**Run on two hosts (2026-12-27, commit `a248b576`, toolchain 1.100.1).**
+The submitter was the CI box (32 threads, load average 44 to 52 from a
+bakeoff during the runs). The host was a Surface laptop (12 threads) running
+CachyOS in WSL behind Windows OpenSSH, reached as `surface` in `broker.toml`
+through `~/.config/blut/ssh-wsl` (`BLUT_SSH_PROGRAM`). It keeps all BLUT state
+in RAM: its `blut_bin` is `~/.local/bin/blut-node`, which sets
+`BLUT_TRAIN_DATA_DIR`, `XDG_*` and `TMPDIR` under `/dev/shm`, starts in
+`/dev/shm/blut-worktrees` and declares that folder an open root after a WSL
+restart. `/mnt/4tb/tmp/blut-worktrees` on the laptop is a symlink to it, so the
+node's `cwd` is the same path on both hosts. Both ran one `blut_cli` release
+build of `a248b576` (`cargo build --locked --release --example blut_cli`; same
+SHA-256 on both, so the code identities matched); the submitter's
+`BLUT_BROKER_CONFIG` pointed `blut_bin` at a wrapper of `blut-node` that runs
+that build.
+
+The DAG (`[defaults]`: `cwd` this worktree, `sync = "git"`,
+`RUSTUP_TOOLCHAIN=1.100.1`, `PYTHONDONTWRITEBYTECODE=1`; every node
+`cache = "never"`):
+
+1. `fmt`, `launch = "ssh:surface"`: `cargo fmt --all --check`;
+2. `pytest`, `launch = "ssh:surface"`, after `fmt`: `python3 -m pytest -q -p
+   no:cacheprovider tools -k "not test_the_real_tree_passes"` (that test fails
+   on yellow too);
+3. `after`, `launch = "local"`, after `pytest`: `git rev-parse HEAD`.
+
+What it showed:
+
+- The first node sent the checkout: `node 0: checkout … at a248b576… on ssh
+  host surface: Received { bytes: 7113735 }` (`git archive`, 2,072 paths,
+  32 MB unpacked in `/dev/shm`). The second node and every later run found it:
+  `Present`. Judging the checkout here took 70 ms.
+- The laptop ran both nodes in transient systemd units in its job directories
+  `<job_id>.n0` and `.n1` under `/dev/shm/blut/train/train-jobs`; pytest
+  printed `277 passed, 8 skipped, 1 deselected, 362 subtests passed`. The
+  local node printed `a248b5769d0b…`. `find / -xdev -newer <stamp> -type f`
+  on the laptop found no file written outside RAM during the runs.
+- Node times from the submitter's `status.jsonl` (`stage_end.elapsed`), in
+  seconds:
+
+  | Node | Laptop, first run (tree sent) | Laptop, later runs | Here (`launch = "local"`, loaded box) |
+  | --- | --- | --- | --- |
+  | `fmt` | 16.2 | 17.1, 9.4 | 4.9 |
+  | `pytest` | 37.7 | 38.7, 22.4 | 82.5 |
+
+  Run directly over `ssh … wsl -d cachyos`, `cargo fmt --all --check` took
+  15.1 s on the laptop and 2.9 s here, and `ssh … wsl -- true` took 1.1 s, so
+  BLUT added about 2 s a node. The laptop's win is the busy box's pytest; its
+  rustfmt is slower than this box's even under load.
+- Cancellation over real ssh: `SIGTERM` to the submitter 10 s into a remote
+  `sleep 41` exited 130 in 0.8 s; 12 s later the laptop had no `node-exec`,
+  no `sleep` and no `blut-*` unit.
+- A refusal there is diagnosed there: before `/dev/shm` was judged like any
+  folder (this branch), every node was refused with `custody: restricted
+  (unresolvable, unknown-path, unresolvable)` and no record; the host now
+  keeps `node-exec-refused.json` in `<job_id>.n0` for `blut export why`.
+
+To repeat: a `[hosts.<name>]` entry with `blut_bin` set, a host whose
+`blut_bin` sets its state directories and has the node's `cwd` inside one of
+its open roots, the same `blut` build on both hosts, then `blut run FILE.toml`.
 
 **Rehearsed on one host through fake ssh (2026-12-09, commit `ec7436f9`).**
 The `blut_cli` example (`cargo build --locked -p blut --example blut_cli`) ran

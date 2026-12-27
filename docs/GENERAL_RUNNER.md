@@ -987,8 +987,9 @@ there is not.
 `{"code_identity":..,"host":..,"verdict":"admit"|"hold"|"refuse",..}` with
 what that host's admission says now. It takes no lease and leaves no ticket.
 
-No files are copied: a node's typed input and output travel in the
-conversation, and nothing else does (see Placement).
+A node's typed input and output travel in the conversation. The only files
+copied are a git checkout a command node asks for with `sync = "git"` (see
+Placement).
 
 Tests stand in for ssh with `tests/fixtures/ssh/fake-ssh.sh`, which drops
 every option up to `--` and runs the rest through `sh` on the same host. A
@@ -1087,6 +1088,46 @@ Everything else stays on the remote host: its job directory
 file a command writes into its working directory. A command node's `cwd`
 names a path on the remote host. A later node that reads such a file needs
 shared storage, a cached output, or to run on that host too.
+
+The code a command runs comes with it when the node says `sync = "git"`
+(a node key, or `[defaults]`). Before an SSH-placed node runs, the
+submitter finds the git checkout that holds its `cwd` and sends the commit
+it is at (`git archive --format=tar.gz HEAD`: tracked files only, no `.git`,
+no untracked or ignored files) to the same path on the host, over the same
+ssh, as `node-exec --receive-tree PATH --commit SHA`. The node then runs
+there in the same `cwd`. Rules:
+
+- What is sent must be what the files here hold, or the node is refused
+  (it stays here under `auto`): no uncommitted or missing tracked file, no
+  index entry git does not compare with its file (skip-worktree,
+  assume-unchanged), no submodule, no symlink whose target leaves the
+  checkout, and no path whose `export-subst` or `export-ignore` attribute
+  is set (which `git archive` would rewrite or leave out).
+- Only a checkout this host's stores judge Open is sent: the checkout, read
+  as a whole directory, which is withheld for any record, job directory or
+  symlink inside it that is not Open, and so covers every path of the
+  commit (each lies inside it). A path is not judged as a read of its own,
+  which would read a JSON, YAML or TOML file as a config and judge what its
+  text names. That judgement is asked again
+  right before each send; a tree no longer Open is not sent. The host
+  judges the path by its own stores too, as a place to write: it must lie
+  in an open root there.
+- The host unpacks the archive with `tar` beside the path and swaps it in,
+  and writes the commit into `.<name>.blut-tree` beside it. It replaces only
+  a tree it received before; a directory it did not put there is refused. A
+  tree already at that commit is kept, so the nodes of one plan send it
+  once. A second plan that sends another commit to the same path replaces
+  the tree under any node still running in it.
+- The host keeps received trees until they are deleted there. Where a host
+  keeps them in RAM (an open root on a tmpfs, such as `/dev/shm`), a restart
+  drops them, and the next node sends its tree again.
+
+When a host refuses a node because its own stores do not judge it Open, the
+submitter's error names the host, the reason codes and a job directory
+(`custody: restricted (unresolvable, ...; blut export why <job_id>.n0)`).
+The reasons, with the leaf each is about, stay on that host:
+`blut export why <job_id>.n<node_idx>` there prints them
+(`node-exec-refused.json` in that directory, which nothing exports).
 
 `blut queue hosts` lists the configured hosts: name, ssh destination, port
 and remote blut. `--probe` adds each host's verdict for a node with `--needs

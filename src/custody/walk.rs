@@ -22,7 +22,7 @@
 //! character other than a letter or a digit (the path cut short at a
 //! delimiter: `tuh` reads `tuh_eeg`). A loop, an error other than not-found (a directory that may
 //! be searched but not listed included), and anything under `/proc` or
-//! `/dev` is unresolvable.
+//! `/dev` (`/dev/shm`, a tmpfs of ordinary files, aside) is unresolvable.
 //!
 //! Directories of up to [`MAX_LISTED`] entries are listed once and cached;
 //! larger ones are probed with `lstat` on each candidate name. A directory
@@ -995,10 +995,20 @@ fn absent(error: &std::io::Error) -> bool {
 }
 
 /// Whether `path` (canonical) is under `/proc` or `/dev`, whose entries are
-/// magic links and devices.
+/// magic links and devices. `/dev/shm` is not: it is the POSIX
+/// shared-memory tmpfs, which holds ordinary files and directories (a host
+/// that keeps its work in RAM keeps it there), and what lies in it is judged
+/// like anything else. Nor is `/dev` itself, the folder a walk to it passes
+/// through: read whole, its links to `/proc` still make it unresolvable. A
+/// symlink in `/dev/shm` is followed to its canonical target, which is
+/// magic when it lies elsewhere under `/dev` or `/proc`.
 pub(super) fn magic(path: &Path) -> bool {
-    path.starts_with("/proc") || path.starts_with("/dev")
+    path.starts_with("/proc")
+        || (path.starts_with("/dev") && path != Path::new("/dev") && !path.starts_with(SHM))
 }
+
+/// The POSIX shared-memory tmpfs ([`magic`]).
+const SHM: &str = "/dev/shm";
 
 /// The stat identity in `meta`.
 pub(super) fn identity(meta: &Metadata) -> StatIdentity {

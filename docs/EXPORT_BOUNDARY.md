@@ -448,7 +448,10 @@ judge cannot know it reads the value the judge expands.
      - a loop;
      - a permission error (a directory that may be searched but not listed
        included), an I/O error or a stale handle;
-     - a target under `/proc`, `/dev/fd` or `/dev`.
+     - a target under `/proc`, `/dev/fd` or `/dev`. `/dev/shm` is not one
+       of these: it is the POSIX shared-memory tmpfs, of ordinary files,
+       and a host that keeps its work in RAM declares its open root there.
+       A symlink there is followed to its target like any other.
    - **Results.** A walk that ends on an entry is an *existing read* of it,
      and so is an entry the text leaves again by `/..`. A walk that stops
      inside a directory `A` with text left over is an *absent span*
@@ -966,11 +969,33 @@ the launch is Restricted, so it is refused.
   the node by its own stores; a path or variable open there may name what is
   restricted on the worker. So an SSH host and a P2P mesh worker also judge
   the node by their own stores before it runs
-  (`custody::gate::judge_remote_node`): its args, with origin `Node{id}`, and
+  (`custody::gate::judge_remote_node`): its args, with origin `Node{id}` and
+  its stage recorded as the args' stage, so a command node's engine-owned
+  fields name nothing there as they name nothing in a launch (§3.3), and
   the values of the worker's own stage environment it is handed (its
   `env_pass` names and the worker's `judged_env` list), resolved against the
-  worker's bases. Anything not Open by the worker's stores is refused there
-  (a mesh worker answers `stays-local`), and nothing of it runs. Cloud workers receive
+  worker's bases: its own folder, the node's job directory there and the
+  node's `cwd`, where a command node runs and reads relative paths (as a
+  launch's own nodes are judged, §3.2). Anything not Open by the worker's
+  stores is refused there (a mesh worker answers `stays-local`), and nothing
+  of it runs. An SSH host keeps why in `node-exec-refused.json` in the
+  node's job directory there (`<job_id>.n<node_idx>`), with the reasons,
+  their leaves and the node's args, and answers the submitter with the
+  reason codes and that directory's name only; `blut export why
+  <job_id>.n<node_idx>` on the host prints the reasons, and such a directory
+  is always withheld. A job the origin did not hold Open leaves nothing
+  there. A checkout a node sends ahead of itself (`sync = "git"`,
+  `node-exec --receive-tree`) is sent only as what its files hold (a clean
+  checkout, no skip-worktree or assume-unchanged entry, no submodule, no
+  symlink out of it, no `export-subst` or `export-ignore` path). Every
+  path of its commit lies inside the checkout, which is judged Open by the
+  submitter's stores as a whole-directory read (§3.4: withheld for a
+  withheld record, a job not Open or a link to what is not Open inside it;
+  each path is not judged as a read of its own, which would read a config
+  file's text as names), asked again right before each send
+  (`HostJudged`), and its path
+  is judged by the host's as a place to write before anything is
+  unpacked. Cloud workers receive
   the effective custody (the job's class at dispatch) and refuse anything
   that is not Open, and a `blut cloud worker` judges the job by its own
   stores the same way before it makes a stage directory: anything not Open

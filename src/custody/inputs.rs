@@ -225,8 +225,18 @@ pub fn env_pass_names(plan: &CompiledPlan) -> BTreeSet<String> {
 /// start in (§3.2). A relative one is taken against `launch_cwd`; one that
 /// does not exist is left out (the stage refuses it).
 pub fn node_cwds(plan: &CompiledPlan, launch_cwd: &Path) -> Vec<PathBuf> {
+    let inputs = plan.launch_inputs();
+    node_cwds_of(inputs.iter().map(|(_, value, _)| value), launch_cwd)
+}
+
+/// The canonical `cwd` of each of `args` that has one (a command node's),
+/// relative ones against `launch_cwd`, each once.
+pub fn node_cwds_of<'a>(
+    args: impl IntoIterator<Item = &'a Value>,
+    launch_cwd: &Path,
+) -> Vec<PathBuf> {
     let mut cwds = BTreeSet::new();
-    for (_, value, _) in plan.launch_inputs() {
+    for value in args {
         if let Some(Value::String(cwd)) = value.get("cwd")
             && let Ok(canonical) = launch_cwd.join(cwd).canonicalize()
         {

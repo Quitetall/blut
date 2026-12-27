@@ -451,6 +451,123 @@ impl RemoteExecutor {
     }
 }
 
+impl RemoteExecutor {
+    /// Send `tree` (a node's checkout, `sync = "git"`) to `target`, which
+    /// unpacks it at the same path unless it holds that commit there
+    /// already (`node-exec --receive-tree`, [`crate::ssh::tree`]). The tree's
+    /// judgement is asked again first: one no longer Open here (or never
+    /// judged) is not sent. A refusal, here or there, is a
+    /// [`RemoteExecError::Remote`].
+    pub(crate) async fn ship_tree(
+        &self,
+        target: &SshTarget,
+        tree: &crate::ssh::tree::TreeShip,
+    ) -> Result<crate::ssh::tree::TreeResult, RemoteExecError> {
+        use crate::ssh::tree::{TreeReply, TreeResult};
+        use tokio::io::AsyncWriteExt;
+        let host = self.name_of(target).to_string();
+        // What leaves is judged again now: the registry may have moved since
+        // the tree was judged. A tree never judged never leaves.
+        let leaves = match &tree.judged {
+            Some(judged) => crate::custody::gate::may_leave_off_thread(judged.clone()).await,
+            None => false,
+        };
+        if !leaves {
+            return Err(RemoteExecError::Remote {
+                host,
+                message: format!(
+                    "the checkout {} is no longer Open by this host's stores, and only Open \
+                     data leaves it; nothing was sent",
+                    tree.path.display()
+                ),
+            });
+        }
+        let path = tree.path.to_str().ok_or_else(|| RemoteExecError::Remote {
+            host: host.clone(),
+            message: format!("{} is not UTF-8", tree.path.display()),
+        })?;
+        let argv = vec![
+            target.blut_bin.clone(),
+            "node-exec".to_string(),
+            "--receive-tree".to_string(),
+            path.to_string(),
+            "--commit".to_string(),
+            tree.commit.clone(),
+        ];
+        let mut session = Session::start(self.transport.as_ref(), target, &host, &argv)?;
+        let stdin = session.stdin.take();
+        // The archive goes while the reply is read: a host that refuses
+        // answers without reading it.
+        let send = async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(&tree.archive).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let stdout = &mut session.stdout;
+        let read = async {
+            let mut buf = Vec::new();
+            loop {
+                match protocol::read_line(stdout, &mut buf).await {
+                    Ok(true) => {
+                        if let Some(reply) = protocol::parse::<TreeReply>(&buf) {
+                            return Ok(reply);
+                        }
+                    }
+                    Ok(false) => {
+                        return Err(RemoteExecError::Transport {
+                            host: host.clone(),
+                            message: "node-exec --receive-tree ended without a reply".into(),
+                        });
+                    }
+                    Err(e) => {
+                        return Err(RemoteExecError::Protocol {
+                            host: host.clone(),
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+        };
+        let replied = tokio::time::timeout(TREE_TIMEOUT, async {
+            let ((), reply) = tokio::join!(send, read);
+            reply
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(RemoteExecError::Transport {
+                host: host.clone(),
+                message: format!("node-exec --receive-tree gave no reply within {TREE_TIMEOUT:?}"),
+            })
+        });
+        let (code, stderr) = session.finish(replied.is_ok(), Duration::ZERO).await;
+        let reply = replied.map_err(|err| match err {
+            RemoteExecError::Transport { host, message } => RemoteExecError::Transport {
+                host,
+                message: with_exit(message, code, &stderr),
+            },
+            other => other,
+        })?;
+        if reply.code_identity != self.code_identity {
+            return Err(RemoteExecError::IdentityMismatch {
+                host,
+                local: self.code_identity.clone(),
+                remote: reply.code_identity,
+            });
+        }
+        match reply.result {
+            TreeResult::Refused { message } => Err(RemoteExecError::Remote {
+                host,
+                message: format!("the checkout {path} was not received: {message}"),
+            }),
+            other => Ok(other),
+        }
+    }
+}
+
+/// How long sending a checkout may take, connection included.
+const TREE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// One remote process and its streams.
 struct Session {
     child: Box<dyn RemoteChild>,
