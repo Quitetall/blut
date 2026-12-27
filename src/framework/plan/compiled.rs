@@ -167,6 +167,10 @@ impl CompiledPlan {
     }
 }
 
+/// One value a launch gives a stage ([`CompiledPlan::launch_inputs`]): its
+/// origin, the value, and the registered stage it is the args of, if any.
+pub(crate) type LaunchInput = (crate::custody::Origin, serde_json::Value, Option<String>);
+
 impl CompiledPlan {
     pub fn name(&self) -> &str {
         &self.name
@@ -187,19 +191,24 @@ impl CompiledPlan {
     /// from (HPO: its admission recipe and scope args), under `Node{id}`;
     /// and each node of each map template, which runs only when its
     /// parent's list arrives, under `Template{expansion, node}` (a template
-    /// does not nest). What a launch's custody judges.
-    pub(crate) fn launch_inputs(&self) -> Vec<(crate::custody::Origin, serde_json::Value)> {
+    /// does not nest). What a launch's custody judges. A node's own args
+    /// carry the name of the stage they are the args of; nothing else does.
+    pub(crate) fn launch_inputs(&self) -> Vec<LaunchInput> {
         use crate::custody::Origin;
-        fn of_node(node: &PlanNode, origin: Origin, all: &mut Vec<(Origin, serde_json::Value)>) {
-            all.push((origin.clone(), node.args.clone()));
+        fn of_node(node: &PlanNode, origin: Origin, all: &mut Vec<LaunchInput>) {
+            all.push((
+                origin.clone(),
+                node.args.clone(),
+                Some(node.stage.name().to_string()),
+            ));
             for merged in [&node.admission_recipe_args, &node.admission_scope_args]
                 .into_iter()
                 .flatten()
             {
-                all.push((origin.clone(), (**merged).clone()));
+                all.push((origin.clone(), (**merged).clone(), None));
             }
         }
-        let mut all = vec![(Origin::RecipeArgs, self.recipe_args.clone())];
+        let mut all = vec![(Origin::RecipeArgs, self.recipe_args.clone(), None)];
         for node in &self.nodes {
             let id = node.id.to_string();
             of_node(node, Origin::Node { id }, &mut all);

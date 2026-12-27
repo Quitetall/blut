@@ -56,6 +56,11 @@ pub struct InputEntry {
     /// What the judge found in it is its leaves' classes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// The registered stage whose args the value is, when the engine knew
+    /// it (`LaunchInputs::stages`): a rejudge reads the value as the
+    /// launch did (§3.3, "Engine-owned fields").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 /// `custody-inputs.json`, or one runtime addition under
@@ -238,12 +243,14 @@ fn stored_inputs(
                 origin: origin.clone(),
                 value: serde_json::Value::Null,
                 digest: Some(env_digest(value)?),
+                stage: None,
             }
         } else {
             InputEntry {
                 origin: origin.clone(),
                 value: value.clone(),
                 digest: None,
+                stage: inputs.stage(index).map(str::to_string),
             }
         });
     }

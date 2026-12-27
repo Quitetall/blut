@@ -15,6 +15,7 @@ fn node(w: &World, value: &Value) -> LaunchInputs {
     let filled: Value = serde_json::from_str(&w.fill(&value.to_string())).expect("json");
     LaunchInputs {
         values: vec![(Origin::Node { id: "n".into() }, filled)],
+        ..Default::default()
     }
 }
 

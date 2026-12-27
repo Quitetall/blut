@@ -1661,16 +1661,20 @@ fn gate_node(task: &NodeTask, env: &NodeEnv) -> Result<Option<[u8; 32]>, NodeFai
     let Some(run) = env.custody.run() else {
         return Ok(None);
     };
-    run.gate_node(&task.node_id.to_string(), &task.args)
-        .map_err(|error| {
-            env.status.emit(StageEvent::StageFailed {
-                node_idx: task.node_idx,
-                stage_name: task.stage.name().to_string(),
-                error: error.to_string(),
-                failure: None,
-            });
-            NodeFailure::Other(error.to_string())
-        })
+    run.gate_staged_node(
+        &task.node_id.to_string(),
+        Some(task.stage.name()),
+        &task.args,
+    )
+    .map_err(|error| {
+        env.status.emit(StageEvent::StageFailed {
+            node_idx: task.node_idx,
+            stage_name: task.stage.name().to_string(),
+            error: error.to_string(),
+            failure: None,
+        });
+        NodeFailure::Other(error.to_string())
+    })
 }
 
 /// `scancel` the Slurm job named `name`, logging what happened.

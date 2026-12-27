@@ -472,7 +472,10 @@ fn launched_classed(
         host_id: "h".into(),
         ..LaunchBase::default()
     };
-    let inputs = LaunchInputs { values };
+    let inputs = LaunchInputs {
+        values,
+        ..Default::default()
+    };
     let judgement = Judgement {
         verdict: Verdict::Open,
         grants: Vec::new(),
@@ -1066,4 +1069,79 @@ fn a_key_leaves_only_as_the_token_the_judge_classed_it() {
             "keep": {"lr": 0.5},
         }}]})
     );
+}
+
+/// An engine-owned field the judge found naming something (`Engine`: a
+/// node id that spells an unregistered withheld path) restricts nothing,
+/// but never leaves: it is `withheld`, and its text is no run token. One
+/// that names nothing leaves as the token it is.
+#[test]
+fn cloud_args_withhold_an_engine_owned_field_that_names_something() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut fake, _) = chain();
+    fake.jobs = Some(dir.path().to_path_buf());
+    let named = serde_json::json!({"node_id": "ward7", "argv": ["uname"]});
+    let plain = serde_json::json!({"node_id": "remote", "argv": ["uname"]});
+    let leaves: BTreeMap<String, LeafClass> = [
+        ("/0/node_id", LeafClass::Engine),
+        ("/0/argv/0", LeafClass::Token),
+        ("/1/node_id", LeafClass::Token),
+        ("/1/argv/0", LeafClass::Token),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    launched(
+        dir.path(),
+        &fake.db,
+        JOB,
+        vec![
+            (Origin::Node { id: "0".into() }, named),
+            (Origin::Node { id: "1".into() }, plain),
+        ],
+        leaves,
+    );
+    let job = mint_unjudged(JOB);
+    let args::RunArgs::Shown(shown) = args::for_run(&fake, &job, TENANT, None).unwrap() else {
+        panic!("the arguments are shown");
+    };
+    let json = to_value(&shown).unwrap();
+    assert_eq!(json["inputs"][0]["value"]["node_id"], "withheld", "{json}");
+    assert_eq!(json["inputs"][0]["value"]["argv"][0], "uname", "{json}");
+    assert_eq!(json["inputs"][1]["value"]["node_id"], "remote", "{json}");
+    assert!(!json.to_string().contains("ward7"), "{json}");
+
+    // The same text as a token elsewhere leaves there, never at the
+    // engine-owned field.
+    let echo = serde_json::json!({"node_id": "b", "argv": ["echo", "ward7"]});
+    let leaves: BTreeMap<String, LeafClass> = [
+        ("/0/node_id", LeafClass::Engine),
+        ("/0/argv/0", LeafClass::Token),
+        ("/1/node_id", LeafClass::Token),
+        ("/1/argv/0", LeafClass::Token),
+        ("/1/argv/1", LeafClass::Token),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    launched(
+        dir.path(),
+        &fake.db,
+        OTHER,
+        vec![
+            (
+                Origin::Node { id: "0".into() },
+                serde_json::json!({"node_id": "ward7", "argv": ["uname"]}),
+            ),
+            (Origin::Node { id: "1".into() }, echo),
+        ],
+        leaves,
+    );
+    let other = mint_unjudged(OTHER);
+    let args::RunArgs::Shown(shown) = args::for_run(&fake, &other, TENANT, None).unwrap() else {
+        panic!("the arguments are shown");
+    };
+    let json = to_value(&shown).unwrap();
+    assert_eq!(json["inputs"][0]["value"]["node_id"], "withheld", "{json}");
+    assert_eq!(json["inputs"][1]["value"]["argv"][1], "ward7", "{json}");
 }

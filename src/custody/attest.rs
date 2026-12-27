@@ -276,7 +276,7 @@ pub fn rejudge(
         .into_iter()
         .chain(runtime.into_iter().flat_map(|(_, _, file)| file.inputs))
     {
-        inputs.push(entry.origin, entry.value);
+        inputs.push_staged(entry.origin, entry.value, entry.stage.as_deref());
     }
     let tenant = Tenant::parse(&record.tenant)
         .ok_or_else(|| TrainError::other(format!("rejudge {job}: its tenant does not parse")))?;

@@ -16,6 +16,12 @@ cycle; a Fixed or Security entry that names one of them hardens code that no
 release has had.
 
 ### Breaking
+- **`custody::LaunchInputs` gains `stages`, `LeafClass` gains `Engine`,
+  `record::InputEntry` gains `stage`.** A `LaunchInputs { values }` literal
+  needs `..Default::default()` (or `push_staged`); a `match` on
+  `LeafClass` needs the `Engine` arm; an `InputEntry` literal names
+  `stage`. Records without `stage` still read, their values judged leaf by
+  leaf (docs/EXPORT_BOUNDARY.md §3.3, §5.2).
 - **`P2pNode::forward_status` is removed.** It sent any stage event to a peer with no leave check, and nothing called it. A worker's status reaches its submitter through the gated paths only.
 - **`LaunchJudge::restriction_epoch` returns `Option<custody::gate::RestrictionEpoch>`**,
   not a `u64` (Security, L3): each store's epoch and generation, compared
@@ -613,6 +619,20 @@ release has had.
   and the error names that directory: `blut export why <job_id>.n0` on the
   host prints each reason with its leaf. Only the reason codes reach the
   submitter.
+- **Engine-owned fields are read by stage and reader, and leave only when
+  they name nothing (review of the node-id fix).** An engine-owned field
+  that names a path, a run, a hash or a record is still judged, though it
+  restricts nothing: the record classes it `engine` (a new `LeafClass`),
+  which exports show as `withheld` and keep out of the run's tokens; only
+  one that names nothing is a token. A command node's `node_id` and
+  `effect` are engine-owned only when the engine recorded the value's
+  stage as `command` or `command_gpu` (`LaunchInputs::stages`, the
+  `stage` of a custody-inputs entry, `RunCustody::gate_staged_node`), not
+  by its shape alone; a PlanSpec node's args only when its `stage` says
+  so. A DAG file's ids, `after` edges and scheduling keys are dropped only
+  when the engine reads the file (the launch's own, or a `blut run` argv
+  operand); a DAG file another program names keeps them judged
+  (docs/EXPORT_BOUNDARY.md §3.3, §5.2, §7.2, §14).
 - **A command DAG's node ids no longer withhold its launch.** The launch
   judge read a node's id as a path, so a multi-node `blut run FILE.toml`
   whose second node was `id = "local"` in a node working in `/usr` was
