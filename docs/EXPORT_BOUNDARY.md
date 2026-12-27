@@ -179,7 +179,8 @@ directory that is not one of these bases.
 ### 3.3 Classifying a leaf
 
 Numbers, booleans and null are inert. Every string value and every object key
-is a leaf, and every form of a leaf must pass. The forms are:
+is a leaf, and every form of a leaf must pass, but for the engine-owned
+fields below. The forms are:
 
 - the leaf as written;
 - the leaf percent-decoded, when it holds `%XX`;
@@ -529,7 +530,8 @@ judge cannot know it reads the value the judge expands.
    DAG schema (`custody::config_files::dag_view`): each `[[node]]`'s `sh` is
    a shell script and its `run` an argv, read with the command environment
    the node runs with (`[defaults]`'s `env` and `env_pass` with the node's
-   own added, its `env` winning), as the plan's command nodes are. A DAG
+   own added, its `env` winning), as the plan's command nodes are, and its
+   engine-owned fields (below) are dropped. A DAG
    file a command node names (`blut run inner.toml` in its `shell`) is run
    by a process with that node's environment, so its nodes' environments
    are built from the outer node's, not the launch's
@@ -541,6 +543,34 @@ judge cannot know it reads the value the judge expands.
    `run:`) is a leaf like any other, which its operators and redirections
    leave unjudgeable: a launch that names such a file is Restricted, an
    over-refusal the allowlist accepts.
+
+**Engine-owned fields.** A field the engine reads itself and hands no
+command, as argv, environment or file, names nothing a stage reads. Its
+leaves (its value's whole subtree, keys included) are classed by their text
+alone (a token when one word, else text, so the record keeps them, §5.2)
+and are not read in any form: they name no path, id, hash or base, and
+spell no variable name. Without this a node id that happens to spell an
+existing name beside a base (`id = "local"` in a node working in `/usr`
+read `/usr/local`) withheld every launch of the DAG. The shape the engine
+reads a value with decides which fields they are, never a key name alone
+(`custody::engine_fields`):
+
+| Where | Engine-owned members |
+|---|---|
+| A plan node's own args (origins `Node`, `Template`, `Spawn`, `Delta`, `Resume`) that parse as a command node's args (`CommandSpec`, which refuses unknown keys) | `node_id` (the node's cache key, its systemd unit's name, the failure report of `blut run`) and `effect` |
+| Each node of a PlanSpec (origin `PlanSpec`, when the value parses as one), and of each map template in it at any depth | `needs`, `launch`, `cache`, `retry` and `timeout` (admission and scheduling metadata), and its `args` as above |
+| Each `[[node]]` of a config that is a BLUT DAG file (item 7) | `id`, `after`, `needs`, `launch`, `cache`, `timeout`, `retry` and `effect`; and `[defaults]`' `needs`, `timeout` and `retry`. `dag_view` drops them before the file is judged |
+
+Everything else stays a leaf. A `node_id` is judged like any other text in
+a node stage's args (its `id` and its `args` reach its program), in the
+recipe args and every other origin, in a config a command reads (one shaped
+like a command node's args included), and in an object that is not a
+command node's args (an unknown key). A stage name is judged: it reaches
+the command as `BLUT_STAGE_NAME`. So is a `label`, which views and exports
+show. And the same text wherever a command does read it is judged there:
+a node whose id is `ward7` and whose argv is `ls ward7`, `env` holds
+`D = "ward7"`, or `inputs` names `../ward7` is withheld by that argv, `env`
+or input, never by its id.
 
 **Coverage.** Every `/` and `\` of the form must lie inside one of:
 
@@ -2375,6 +2405,12 @@ These risks remain:
   base: a startup file that changes directory (`cd`, `pushd`) moves the
   base they are read from. The host's own startup files are the owner's;
   keep them from changing directory for non-interactive shells.
+- **A DAG file read raw.** The engine-owned fields of a DAG file (§3.3)
+  are dropped because `blut run` reads them. A program other than blut that
+  reads the file itself and takes a node's `id` or `after` entry as a path
+  reads what the judge did not see, as a program that hard-codes a path
+  does. A node id also reaches its command's systemd unit name
+  (`blut-cmd-<id>`), which only a program that reads its own cgroup sees.
 - **Timing and resource side channels.**
 
 ## 15. Guards and tests

@@ -20,6 +20,7 @@
 
 pub mod attest;
 mod config_files;
+mod engine_fields;
 pub mod env;
 mod forms;
 pub mod gate;
