@@ -1096,12 +1096,17 @@ no untracked or ignored files) to the same path on the host, over the same
 ssh, as `node-exec --receive-tree PATH --commit SHA`. The node then runs
 there in the same `cwd`. Rules:
 
-- The checkout's tracked files must hold no uncommitted change, or the node
-  is refused (it stays here under `auto`): the host gets the commit, so the
-  node would run other code than the files here hold.
-- Only a checkout this host's stores judge Open is sent. The host judges
-  the path by its own stores too, as a place to write: it must lie in an
-  open root there.
+- What is sent must be what the files here hold, or the node is refused
+  (it stays here under `auto`): no uncommitted or missing tracked file, no
+  index entry git does not compare with its file (skip-worktree,
+  assume-unchanged), no submodule, no symlink whose target leaves the
+  checkout, and no path whose `export-subst` or `export-ignore` attribute
+  is set (which `git archive` would rewrite or leave out).
+- Only a checkout this host's stores judge Open is sent: the checkout and
+  every path of the commit, as it lies here. That judgement is asked again
+  right before each send; a tree no longer Open is not sent. The host
+  judges the path by its own stores too, as a place to write: it must lie
+  in an open root there.
 - The host unpacks the archive with `tar` beside the path and swaps it in,
   and writes the commit into `.<name>.blut-tree` beside it. It replaces only
   a tree it received before; a directory it did not put there is refused. A

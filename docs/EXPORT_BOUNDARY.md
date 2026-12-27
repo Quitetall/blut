@@ -934,9 +934,13 @@ the launch is Restricted, so it is refused.
   <job_id>.n<node_idx>` on the host prints the reasons, and such a directory
   is always withheld. A job the origin did not hold Open leaves nothing
   there. A checkout a node sends ahead of itself (`sync = "git"`,
-  `node-exec --receive-tree`) is judged Open by the submitter's stores
-  before it is sent, and its path is judged by the host's as a place to
-  write before anything is unpacked. Cloud workers receive
+  `node-exec --receive-tree`) is sent only as what its files hold (a clean
+  checkout, no skip-worktree or assume-unchanged entry, no submodule, no
+  symlink out of it, no `export-subst` or `export-ignore` path). The
+  checkout and every path of its commit are judged Open by the submitter's
+  stores, asked again right before each send (`HostJudged`), and its path
+  is judged by the host's as a place to write before anything is
+  unpacked. Cloud workers receive
   the effective custody (the job's class at dispatch) and refuse anything
   that is not Open, and a `blut cloud worker` judges the job by its own
   stores the same way before it makes a stage directory: anything not Open

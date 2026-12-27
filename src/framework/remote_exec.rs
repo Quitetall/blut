@@ -454,8 +454,10 @@ impl RemoteExecutor {
 impl RemoteExecutor {
     /// Send `tree` (a node's checkout, `sync = "git"`) to `target`, which
     /// unpacks it at the same path unless it holds that commit there
-    /// already (`node-exec --receive-tree`, [`crate::ssh::tree`]). A refusal
-    /// there is a [`RemoteExecError::Remote`].
+    /// already (`node-exec --receive-tree`, [`crate::ssh::tree`]). The tree's
+    /// judgement is asked again first: one no longer Open here (or never
+    /// judged) is not sent. A refusal, here or there, is a
+    /// [`RemoteExecError::Remote`].
     pub(crate) async fn ship_tree(
         &self,
         target: &SshTarget,
@@ -464,6 +466,22 @@ impl RemoteExecutor {
         use crate::ssh::tree::{TreeReply, TreeResult};
         use tokio::io::AsyncWriteExt;
         let host = self.name_of(target).to_string();
+        // What leaves is judged again now: the registry may have moved since
+        // the tree was judged. A tree never judged never leaves.
+        let leaves = match &tree.judged {
+            Some(judged) => crate::custody::gate::may_leave_off_thread(judged.clone()).await,
+            None => false,
+        };
+        if !leaves {
+            return Err(RemoteExecError::Remote {
+                host,
+                message: format!(
+                    "the checkout {} is no longer Open by this host's stores, and only Open \
+                     data leaves it; nothing was sent",
+                    tree.path.display()
+                ),
+            });
+        }
         let path = tree.path.to_str().ok_or_else(|| RemoteExecError::Remote {
             host: host.clone(),
             message: format!("{} is not UTF-8", tree.path.display()),

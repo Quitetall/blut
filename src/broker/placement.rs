@@ -754,8 +754,10 @@ pub(crate) async fn place_node(
 
 /// The checkout a command node with `sync = "git"` sends to the host it is
 /// placed on ([`crate::ssh::tree`]), or `None` for any other node. Only a
-/// checkout this host's stores judge Open is sent: the node's `cwd` was
-/// judged with its launch, but the checkout around it may hold more.
+/// checkout this host's stores judge Open, with every path its commit
+/// holds, is sent: the node's `cwd` was judged with its launch, but the
+/// checkout around it may hold more. The judgement goes with the tree and
+/// is asked again right before each send.
 async fn tree_to_send(site: &NodeSite<'_>) -> Result<Option<crate::ssh::tree::TreeShip>, String> {
     use crate::commands::spec::{CommandSpec, TreeSync};
     let Ok(spec) = serde_json::from_value::<CommandSpec>(site.args.clone()) else {
@@ -770,14 +772,13 @@ async fn tree_to_send(site: &NodeSite<'_>) -> Result<Option<crate::ssh::tree::Tr
         job_dir: site.job_dir.to_path_buf(),
     };
     tokio::task::spawn_blocking(move || {
-        let tree = crate::ssh::tree::prepare(&spec.cwd)?;
-        let verdict = crate::custody::gate::HostJudged::launch_option(
+        let mut tree = crate::ssh::tree::prepare(&spec.cwd)?;
+        let verdict = crate::ssh::tree::judge(
+            &mut tree,
             crate::custody::gate::launch_judge(),
-            &serde_json::json!(tree.path.display().to_string()),
             &tenant,
             &scope,
-        )
-        .verdict();
+        );
         if verdict != crate::custody::Verdict::Open {
             return Err(format!(
                 "its checkout {} is not Open by this host's stores ({}), and only Open data \

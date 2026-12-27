@@ -48,6 +48,13 @@ pub(crate) struct TreeShip {
     pub commit: String,
     /// `git archive --format=tar.gz <commit>`.
     pub archive: Vec<u8>,
+    /// Every path of the commit, as it lies in the checkout here: what the
+    /// archive holds, judged before it is sent ([`judge`]).
+    pub files: Vec<PathBuf>,
+    /// The judgement of the checkout and `files` by this host's stores,
+    /// asked again right before each send; `None` until [`judge`]d, and a
+    /// tree never judged is never sent.
+    pub judged: Option<std::sync::Arc<crate::custody::gate::HostJudged>>,
 }
 
 impl std::fmt::Debug for TreeShip {
@@ -56,6 +63,11 @@ impl std::fmt::Debug for TreeShip {
             .field("path", &self.path)
             .field("commit", &self.commit)
             .field("archive_bytes", &self.archive.len())
+            .field("files", &self.files.len())
+            .field(
+                "judged",
+                &self.judged.as_ref().map(|judged| judged.verdict()),
+            )
             .finish()
     }
 }
@@ -117,18 +129,77 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// [`git`] with `input` on its standard input.
+fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("run git: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("git has no input")?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait for git: {e}"))?;
+    let _ = writer.join();
+    if !out.status.success() {
+        return Err(format!(
+            "git {} in {}: {}",
+            args.first().copied().unwrap_or_default(),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
 fn git_line(dir: &Path, args: &[&str]) -> Result<String, String> {
     git(dir, args).map(|out| String::from_utf8_lossy(&out).trim().to_string())
 }
 
-/// The checkout that holds `cwd`, packed at its commit. Refuses a `cwd` in
-/// no git checkout and a checkout whose tracked files hold uncommitted
-/// changes: the host gets the commit, so the node would run other code
-/// than the files here hold. Blocking.
+/// The checkout that holds `cwd`, packed at its commit, with the paths the
+/// archive holds as they lie here (to [`judge`]). What is sent is what the
+/// files here hold, so it refuses, failing closed:
+/// - a `cwd` in no git checkout;
+/// - an index entry git does not compare with the file (skip-worktree,
+///   assume-unchanged) or that is not plainly cached (`git ls-files -v`);
+/// - tracked files that hold uncommitted changes, or are missing;
+/// - a submodule, and a symlink whose target leaves the checkout;
+/// - a path whose `export-subst` or `export-ignore` attribute is set, which
+///   `git archive` would rewrite or leave out.
+///
+/// Blocking.
 pub(crate) fn prepare(cwd: &Path) -> Result<TreeShip, String> {
     let top = git_line(cwd, &["rev-parse", "--show-toplevel"])
         .map_err(|e| format!("sync = \"git\" needs its cwd in a git checkout: {e}"))?;
     let path = PathBuf::from(&top);
+    let refuse = |why: String| {
+        Err(format!(
+            "sync = \"git\" sends the commit {} is at only when it is what the files there \
+             hold: {why}",
+            path.display()
+        ))
+    };
+    let index = git(&path, &["ls-files", "-v", "-z"])?;
+    for entry in index.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if !entry.starts_with(b"H ") {
+            return refuse(format!(
+                "{} is not plainly tracked (skip-worktree, assume-unchanged or unmerged)",
+                String::from_utf8_lossy(entry.get(2..).unwrap_or_default())
+            ));
+        }
+    }
     let changed = git(&path, &["status", "--porcelain", "--untracked-files=no"])?;
     if !changed.trim_ascii().is_empty() {
         return Err(format!(
@@ -138,12 +209,119 @@ pub(crate) fn prepare(cwd: &Path) -> Result<TreeShip, String> {
         ));
     }
     let commit = git_line(&path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let listed = git(&path, &["ls-tree", "-r", "-z", "--full-tree", &commit])?;
+    let mut names = Vec::new();
+    for entry in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let text = String::from_utf8(entry.to_vec())
+            .map_err(|_| "a path in the commit is not UTF-8".to_string())?;
+        let (meta, name) = text
+            .split_once('\t')
+            .ok_or_else(|| format!("git ls-tree: {text}"))?;
+        let mut meta = meta.split(' ');
+        let (mode, object) = (
+            meta.next().unwrap_or_default(),
+            meta.nth(1).unwrap_or_default(),
+        );
+        match mode {
+            "100644" | "100755" => {}
+            "120000" => {
+                let target = git_line(&path, &["cat-file", "blob", object])?;
+                if !inside(Path::new(name), &target) {
+                    return refuse(format!("the symlink {name} points out of it ({target})"));
+                }
+            }
+            "160000" => return refuse(format!("{name} is a submodule")),
+            other => return refuse(format!("{name} has mode {other}")),
+        }
+        names.push(name.to_string());
+    }
+    let mut input = Vec::new();
+    for name in &names {
+        input.extend_from_slice(name.as_bytes());
+        input.push(0);
+    }
+    let attrs = git_with_input(
+        &path,
+        &[
+            "check-attr",
+            "-z",
+            "--stdin",
+            "export-subst",
+            "export-ignore",
+        ],
+        &input,
+    )?;
+    let fields: Vec<&[u8]> = attrs.split(|b| *b == 0).collect();
+    for triple in fields.chunks(3) {
+        if let [name, attr, value] = triple
+            && !matches!(*value, b"unspecified" | b"unset")
+        {
+            return refuse(format!(
+                "{} has {} set, which git archive would apply",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(attr)
+            ));
+        }
+    }
     let archive = git(&path, &["archive", "--format=tar.gz", &commit])?;
+    let files = names.iter().map(|name| path.join(name)).collect();
     Ok(TreeShip {
         path,
         commit,
         archive,
+        files,
+        judged: None,
     })
+}
+
+/// Whether the symlink `link` (a path in the checkout) pointing at `target`
+/// stays in the checkout: a relative target that never climbs above its
+/// root.
+fn inside(link: &Path, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let mut depth = link.components().count().saturating_sub(1);
+    for name in target.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => match depth.checked_sub(1) {
+                Some(up) => depth = up,
+                None => return false,
+            },
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// Judge `tree` by this host's stores (`judge`): the checkout and every path
+/// of its commit as it lies here, which is what the archive holds. Keeps
+/// the judgement in `tree`, which [`RemoteExecutor::ship_tree`] asks again
+/// right before each send; the verdict now.
+///
+/// [`RemoteExecutor::ship_tree`]: crate::framework::remote_exec::RemoteExecutor::ship_tree
+pub(crate) fn judge(
+    tree: &mut TreeShip,
+    judge: std::sync::Arc<dyn crate::custody::gate::LaunchJudge>,
+    tenant: &crate::tenant::Tenant,
+    scope: &crate::custody::JobScope,
+) -> crate::custody::Verdict {
+    let files: Vec<String> = tree
+        .files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect();
+    let value = serde_json::json!({
+        "checkout": tree.path.display().to_string(),
+        "files": files,
+    });
+    let judged = std::sync::Arc::new(crate::custody::gate::HostJudged::launch_option(
+        judge, &value, tenant, scope,
+    ));
+    let verdict = judged.verdict();
+    tree.judged = Some(judged);
+    verdict
 }
 
 /// Serve `node-exec --receive-tree PATH --commit COMMIT`: read the archive
@@ -366,10 +544,16 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// A git checkout at `dir` with `files`, committed.
+    /// Everything in the checkout at `dir`, committed.
     fn commit_all(dir: &Path, message: &str) {
-        for args in [
-            &["add", "-A"][..],
+        git(dir, &["add", "-A"]).unwrap();
+        commit_index(dir, message);
+    }
+
+    /// The index of the checkout at `dir`, committed as it is.
+    fn commit_index(dir: &Path, message: &str) {
+        git(
+            dir,
             &[
                 "-c",
                 "user.name=t",
@@ -383,10 +567,9 @@ mod tests {
                 "-q",
                 "-m",
                 message,
-            ][..],
-        ] {
-            git(dir, args).unwrap();
-        }
+            ],
+        )
+        .unwrap();
     }
 
     fn checkout(dir: &Path) -> PathBuf {
@@ -533,6 +716,130 @@ mod tests {
             "fn b() {}\n"
         );
         assert!(!td.path().join("there/.work.blut-tree.new").exists());
+    }
+
+    /// A fresh checkout set up by `setup`, which [`prepare`] refuses,
+    /// saying `what`.
+    fn refused(setup: impl FnOnce(&Path), what: &str) {
+        let td = tempfile::tempdir().unwrap();
+        let dir = checkout(&td.path().join("c"));
+        setup(&dir);
+        let err = prepare(&dir).unwrap_err();
+        assert!(err.contains(what), "{what}: {err}");
+    }
+
+    /// An index entry git does not compare with its file is refused: the
+    /// file may differ from the commit sent.
+    #[test]
+    fn a_skip_worktree_or_assume_unchanged_entry_is_refused() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            refused(
+                |dir| {
+                    git(dir, &["update-index", flag, "src/lib.rs"]).unwrap();
+                    std::fs::write(dir.join("src/lib.rs"), "fn other() {}\n").unwrap();
+                },
+                "not plainly tracked",
+            );
+        }
+    }
+
+    /// A tracked file missing here is a change: refused.
+    #[test]
+    fn a_missing_tracked_file_is_refused() {
+        refused(
+            |dir| std::fs::remove_file(dir.join("src/lib.rs")).unwrap(),
+            "uncommitted",
+        );
+    }
+
+    /// A submodule is not in the archive's judged paths: refused.
+    #[test]
+    fn a_submodule_is_refused() {
+        refused(
+            |dir| {
+                let head = git_line(dir, &["rev-parse", "HEAD"]).unwrap();
+                let info = format!("160000,{head},sub");
+                git(dir, &["update-index", "--add", "--cacheinfo", &info]).unwrap();
+                commit_index(dir, "sub");
+                // An unpopulated submodule: its folder, empty.
+                std::fs::create_dir(dir.join("sub")).unwrap();
+            },
+            "sub is a submodule",
+        );
+    }
+
+    /// A symlink whose target leaves the checkout is refused.
+    #[test]
+    fn a_symlink_out_of_the_checkout_is_refused() {
+        for target in ["../../outside", "/etc/passwd"] {
+            refused(
+                |dir| {
+                    std::os::unix::fs::symlink(target, dir.join("src/out")).unwrap();
+                    commit_all(dir, "link");
+                },
+                "symlink src/out points out of it",
+            );
+        }
+    }
+
+    /// A path git archive would rewrite or leave out is refused.
+    #[test]
+    fn an_archive_attribute_is_refused() {
+        for (attrs, what) in [
+            ("*.rs export-subst\n", "export-subst"),
+            ("src/** export-ignore\n", "export-ignore"),
+        ] {
+            refused(
+                |dir| {
+                    std::fs::write(dir.join(".gitattributes"), attrs).unwrap();
+                    commit_all(dir, "attrs");
+                },
+                what,
+            );
+        }
+    }
+
+    /// A symlink inside the checkout is sent, and the judgement covers every
+    /// path of the commit: a restricted file in it makes the tree
+    /// Restricted.
+    #[test]
+    fn every_path_of_the_commit_is_judged() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = checkout(&td.path().join("inside"));
+        std::os::unix::fs::symlink("../.gitignore", dir.join("src/ignore")).unwrap();
+        commit_all(&dir, "link");
+        let mut tree = prepare(&dir).unwrap();
+        let mut files: Vec<_> = tree
+            .files
+            .iter()
+            .map(|f| f.strip_prefix(&dir).unwrap().to_path_buf())
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [".gitignore", "src/ignore", "src/lib.rs"].map(PathBuf::from)
+        );
+
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let scope = crate::custody::JobScope {
+            job_id: "j".into(),
+            job_dir: td.path().join("jobs/j"),
+        };
+        let tenant = crate::tenant::Tenant::default();
+        assert_eq!(
+            super::judge(&mut tree, judge.clone(), &tenant, &scope),
+            crate::custody::Verdict::Open
+        );
+        assert!(tree.judged.is_some());
+        judge.restrict(dir.join("src/lib.rs").display().to_string());
+        let verdict = super::judge(&mut tree, judge.clone(), &tenant, &scope);
+        assert!(
+            verdict
+                .reasons()
+                .iter()
+                .any(|reason| reason.code == crate::custody::ReasonCode::RestrictedRecord),
+            "{verdict:?}"
+        );
     }
 
     #[test]

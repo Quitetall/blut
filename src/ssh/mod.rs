@@ -1606,11 +1606,26 @@ mod tests {
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "one"]);
         let mut tree = tree::prepare(&src).unwrap();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let scope = crate::custody::JobScope {
+            job_id: "job-t".into(),
+            job_dir: sandbox.dir.path().join("jobs/job-t"),
+        };
+        let tenant = crate::tenant::Tenant::default();
+        // Never judged: never sent.
+        let unjudged = tree.clone();
+        assert_eq!(
+            tree::judge(&mut tree, judge.clone(), &tenant, &scope),
+            crate::custody::Verdict::Open
+        );
         // Here and there share one filesystem: send it elsewhere.
         tree.path = sandbox.dir.path().join("there/src-repo");
 
         let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
         let remote = executor(&transport, IDENTITY);
+        let err = remote.ship_tree(&target(), &unjudged).await.unwrap_err();
+        assert!(err.to_string().contains("nothing was sent"), "{err}");
+        assert!(transport.spawned().is_empty(), "nothing was spawned");
         let sent = tokio::time::timeout(BOUND, remote.ship_tree(&target(), &tree))
             .await
             .unwrap()
@@ -1662,6 +1677,22 @@ mod tests {
             matches!(err, RemoteExecError::IdentityMismatch { .. }),
             "{err:?}"
         );
+
+        // Restricted here after it was judged: asked again right before the
+        // send, it does not leave, and nothing is spawned for it.
+        let spawned = transport.spawned().len();
+        judge.restrict(src.join("a.txt").display().to_string());
+        judge.bump_epoch();
+        let err = tokio::time::timeout(BOUND, remote.ship_tree(&target(), &tree))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, RemoteExecError::Remote { message, .. }
+                if message.contains("no longer Open")),
+            "{err:?}"
+        );
+        assert_eq!(transport.spawned().len(), spawned, "nothing was sent");
     }
 
     /// R1.2: the host asked to run a node judged nothing of it by its own

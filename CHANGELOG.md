@@ -239,7 +239,11 @@ release has had.
   with it** (docs/GENERAL_RUNNER.md, "Placement"). The submitter sends the
   commit of the git checkout that holds the node's `cwd` (tracked files,
   no uncommitted changes) to the same path on the host
-  (`node-exec --receive-tree`), once per commit; the host unpacks it only
+  (`node-exec --receive-tree`), once per commit. Every path of the commit
+  is judged Open here, and asked again right before each send; a checkout
+  whose archive could differ from its files (skip-worktree or
+  assume-unchanged entries, submodules, symlinks out of it, `export-subst`
+  or `export-ignore`) is refused. The host unpacks it only
   into an open root of its own and replaces only a tree it received.
   `CommandSpec::sync` (`TreeSync::Git`, absent by default, so no other
   node's cache key moves).
