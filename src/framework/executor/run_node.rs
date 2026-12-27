@@ -907,10 +907,11 @@ pub(super) async fn run_node_with_admission(
                     profile: p.profile.clone(),
                 });
             };
-            // Placed by an adapter on a launcher that runs the plan off this
-            // machine (a cloud queue): withdrawn as a local node of one is,
-            // once its job may no longer leave. The cancel reaches the
-            // adapter, which cancels its job (§4.2, §4.4).
+            // Placed off this machine by an adapter (a mesh peer, a cloud
+            // queue), whatever the plan's launcher: withdrawn as a node a
+            // cluster launcher sends off is, once its job may no longer
+            // leave. The cancel reaches the adapter, which cancels its job
+            // (§4.2, §4.3, §4.4).
             let driven = super::node::withdraw_when_closed(
                 drive_execution_placed(
                     adapter.as_ref(),
@@ -921,14 +922,14 @@ pub(super) async fn run_node_with_admission(
                     std::time::Duration::from_millis(100),
                     &mut on_placed,
                 ),
-                super::node::off_box_check(&env),
+                super::node::placed_off_box_check(&env),
                 &stage_cancel,
                 super::node::WITHDRAW_POLL,
             )
             .await;
             Some(match driven {
                 Err(super::node::Withdrawn) => Err(crate::broker::placement::refusal(
-                    super::node::withdrawn_refusal(&env, idx, &stage_name),
+                    super::node::withdrawn_refusal(idx, &stage_name, "its placement"),
                 )),
                 Ok(result) => match result {
                     ExecutionResult::Succeeded {
@@ -1036,7 +1037,9 @@ pub(super) async fn run_node_with_admission(
                     .remote
                     .as_deref()
                     .expect("an SSH placement requires env.remote");
-                let ran =
+                // Withdrawn from the host once its job may no longer leave,
+                // as an adapter-placed node is (§4.3).
+                let ran = super::node::withdraw_when_closed(
                     crate::broker::placement::run_on_host(crate::broker::placement::RemoteRun {
                         remote,
                         run,
@@ -1045,22 +1048,31 @@ pub(super) async fn run_node_with_admission(
                         status: &env.status,
                         cancel: &stage_cancel,
                         deadline: env.deadline,
-                    })
-                    .await;
+                    }),
+                    super::node::placed_off_box_check(&env),
+                    &stage_cancel,
+                    super::node::WITHDRAW_POLL,
+                )
+                .await;
                 Some(match ran {
-                    Ok((erased, content_id)) => Ok((
-                        StageRunOutput {
-                            erased,
-                            in_process: None,
-                        },
-                        Some(content_id),
-                        None,
+                    Err(super::node::Withdrawn) => Err(crate::broker::placement::refusal(
+                        super::node::withdrawn_refusal(idx, &stage_name, "an SSH host"),
                     )),
-                    Err(crate::broker::placement::RunStop::Stage(error)) => Err(error),
-                    Err(crate::broker::placement::RunStop::Deadline) => {
-                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                        return Err(deadline_failure(&env));
-                    }
+                    Ok(ran) => match ran {
+                        Ok((erased, content_id)) => Ok((
+                            StageRunOutput {
+                                erased,
+                                in_process: None,
+                            },
+                            Some(content_id),
+                            None,
+                        )),
+                        Err(crate::broker::placement::RunStop::Stage(error)) => Err(error),
+                        Err(crate::broker::placement::RunStop::Deadline) => {
+                            let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                            return Err(deadline_failure(&env));
+                        }
+                    },
                 })
             }
             None => remote_result,
@@ -1151,10 +1163,16 @@ pub(super) async fn run_node_with_admission(
                 // the k8s follower deletes its plan (§4.2, §4.4).
                 let timed_fut = super::node::withdrawn_when_closed(
                     timed_fut,
-                    super::node::off_box_check(&env),
+                    super::node::launched_off_box_check(&env),
                     &stage_cancel,
                     super::node::WITHDRAW_POLL,
-                    || super::node::withdrawn_refusal(&env, idx, &stage_name),
+                    || {
+                        super::node::withdrawn_refusal(
+                            idx,
+                            &stage_name,
+                            &format!("--launcher {}", env.launch_target.as_str()),
+                        )
+                    },
                 );
                 match std::panic::AssertUnwindSafe(timed_fut).catch_unwind().await {
                     Ok(Ok(output)) => Ok((output, None, Some(local_attempt))),
