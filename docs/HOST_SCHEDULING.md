@@ -292,6 +292,87 @@ presence freezes cost nothing. Both tracks estimate through
 BLUT never installs or edits a CI runner's hooks. Runners reach the queue
 through the shims and blut-gha only.
 
+## Outside jobs
+
+Owner decision 2026-12-27: the jobs the machine's slot wrappers (`heavy`,
+`oneoff`, `priority-build`) run in their own flock slots are shown in
+BLUT's queue views now, read-only, with no change to how they are
+scheduled. BLUT scheduling them waits for the bakeoff (docs/BAKEOFF.md).
+
+**The wrapper notes, BLUT shows.** The wrapper calls a hidden plumbing
+command at three points, each in the background:
+
+| When | Call |
+|---|---|
+| before it first tries for a slot | `blut --quiet queue outside wait --id ID --pool POOL --pid $$ --cwd "$PWD" -- CMD...` |
+| when it holds slot `i` | `blut --quiet queue outside run --id ID --pool POOL --pid $$ --slot POOL-sloti` |
+| after the command, or when no slot came (75) | `blut --quiet queue outside end --id ID --pool POOL --pid $$ --exit CODE` |
+
+`ID` is the wrapper's (`$$-$EPOCHREALTIME`), the same on each phase; `$$` is
+the wrapper's own process, which lives as long as the job.
+
+**Off the job's path.** The patch (`contrib/slot-wrappers/heavy-outside-notes.patch`,
+applied to `~/.local/bin/heavy` by hand; `oneoff` and `priority-build`
+exec `heavy`) runs each note in a detached background process, cut off
+after 2 s (`timeout -k 1 2`), with stdin, stdout and stderr on `/dev/null`
+and the slot lock (fd 9) and build-folder lock (fd 7) closed, so a hung
+`blut` can neither hold a slot nor keep a caller's pipe open. Its result is
+ignored. A missing, stale, slow or failing `blut` leaves the job exactly as
+before: same slots, same waits, same exit code. `HEAVY_NO_BLUT_NOTE=1`
+turns the notes off. The `cargo fmt` fast path notes nothing.
+
+**Records.** `blut::queue::outside`: one JSON file per job and phase,
+`<id>.wait.json`, `<id>.run.json`, `<id>.end.json`, in
+`$BLUT_OUTSIDE_DIR`, else `$XDG_RUNTIME_DIR/blut/outside` (mode 0700; gone
+at logout or reboot, as the slots' own lock files are), else the admission
+state directory's `outside/`. Each file is written once, to a temporary
+name, and renamed into place, so a reader never sees half a record and
+writers never share a file: any number may write at once without a lock,
+and phases that land out of order merge the same. A note costs one process
+start and one small file (`blut` starts in about 6 ms here).
+
+- The `wait` phase holds the command (words joined by spaces, one with a
+  space quoted), the folder, and the session: the `--session` given, else
+  a Claude Code scratchpad named in the folder or the command
+  (`claude <project> <session8>`), else an agent worktree
+  (`<project>-worktrees/<name>`, `<project>/.claude/worktrees/<name>`,
+  `<project>/worktrees/<name>` as `<project>/<name>`), else the folder's
+  last two parts. Text is cut to 240 characters, control characters
+  blanked.
+- **Bounded.** Readers drop a job whose wrapper is gone without an `end`
+  (its pid is not running, or runs with another start time: a reused pid),
+  an ended job after 10 minutes, and any record older than 7 days. Each
+  `wait` also prunes: it deletes those, stale temporary files, the oldest
+  ended jobs past 32 and the oldest jobs past 256. Reading writes nothing.
+
+**Shown.** As one group, `outside (slot wrappers; read-only, not scheduled
+by blut)`, with POOL, STATE (`waiting`, `running`, `ended (CODE)`), WAITED,
+RAN, PID, SESSION and COMMAND; waiting jobs first, then running, then
+ended:
+
+- `blut queue status` (not with `--job`) and `blut queue view`, below the
+  pools. `queue status --json` is unchanged (the `blut.queue/v1` snapshot
+  has no outside jobs); `blut queue outside list [--json]` prints them
+  alone (`blut.outside-jobs/v1`).
+- The TUI's Queue view, below the pools. The rows are not selectable, and
+  no key acts on them.
+- blut-web's Computer page (`/host`), from `GET /api/host/outside`, only to
+  the launch token on a server only this machine reaches
+  (docs/EXPORT_BOUNDARY.md §11).
+
+No cancel, pause or reorder in v1: the wrapper's slots decide.
+
+**Local only.** A command line, a folder and a session name never leave the
+machine. Outside jobs are not part of the queue snapshot, so `/api/queue`,
+notifications, metrics and every typed or remote view cannot carry one.
+`/api/host/outside` answers anyone but the owner (a store token, a proxied
+request, any server other machines reach) with one fixed refusal (404,
+`outside jobs are a local view of this machine's owner`), with nothing
+read. `outside_jobs_are_named_only_by_the_local_views` scans every source
+for the outside types and readers and fails on any file beyond the local
+views it lists (plant-checked), and the readers are in blut-web's
+`disallowed-methods`.
+
 ## Packages
 
 <!-- SCH-FND:begin -->

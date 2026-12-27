@@ -24,6 +24,7 @@
 //!   directory (never into a job directory), unless
 //!   [`SnapshotOptions::without_history_ingest`] says not to.
 
+pub mod outside;
 pub mod render;
 
 use std::collections::BTreeMap;

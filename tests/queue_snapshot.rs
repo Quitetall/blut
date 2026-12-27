@@ -82,6 +82,7 @@ impl Sandbox {
             ("XDG_CONFIG_HOME", root.join("xdg-config").into()),
             ("XDG_STATE_HOME", root.join("xdg-state").into()),
             ("XDG_RUNTIME_DIR", root.join("xdg-runtime").into()),
+            ("BLUT_OUTSIDE_DIR", root.join("outside").into()),
         ];
         let saved = vars
             .iter()
@@ -488,4 +489,101 @@ fn an_unknown_job_is_an_error() {
         "{err:#}"
     );
     assert_eq!(blut::cli::exit_code_of(&err), 1);
+}
+
+#[test]
+fn outside_jobs_show_in_the_text_views_and_never_in_the_snapshot() {
+    let sb = Sandbox::new();
+    let pid = std::process::id().to_string();
+    let secret = "/home/someone/private-project/secret-plan";
+    run_cli(&[
+        "blut",
+        "queue",
+        "outside",
+        "wait",
+        "--id",
+        "w1",
+        "--pool",
+        "oneoff",
+        "--pid",
+        &pid,
+        "--cwd",
+        secret,
+        "--",
+        "cargo",
+        "test",
+        "-p",
+        "secret-crate",
+    ]);
+    run_cli(&[
+        "blut",
+        "queue",
+        "outside",
+        "wait",
+        "--id",
+        "r1",
+        "--pool",
+        "wd",
+        "--pid",
+        &pid,
+        "--cwd",
+        "/mnt/4tb/tmp/blut-worktrees/feat",
+        "--",
+        "cargo",
+        "build",
+    ]);
+    run_cli(&[
+        "blut", "queue", "outside", "run", "--id", "r1", "--pool", "wd", "--pid", &pid, "--slot",
+        "wd-slot2",
+    ]);
+    assert!(sb.dir.path().join("outside").join("w1.wait.json").exists());
+
+    let table = run_cli(&["blut", "queue", "status", "--all"]);
+    let (queue, outside) = table
+        .split_once(render::OUTSIDE_HEADING)
+        .unwrap_or_else(|| panic!("no outside section:\n{table}"));
+    assert!(queue.contains(JOB_A), "{table}");
+    assert!(outside.contains("POOL"), "{table}");
+    let waiting = outside.lines().find(|l| l.starts_with("oneoff")).unwrap();
+    assert!(waiting.contains("waiting"), "{waiting}");
+    assert!(waiting.contains("private-project/secret-plan"), "{waiting}");
+    assert!(waiting.contains("cargo test -p secret-crate"), "{waiting}");
+    let running = outside.lines().find(|l| l.starts_with("wd")).unwrap();
+    assert!(running.contains("running"), "{running}");
+    assert!(running.contains("blut/feat"), "{running}");
+
+    let view = run_cli(&["blut", "queue", "view"]);
+    let at = view.find(render::OUTSIDE_HEADING).expect("view shows them");
+    assert!(at < view.find(render::FOOTER).unwrap(), "{view}");
+
+    // Not in the snapshot: its JSON, one job's table, and the library's
+    // snapshot (what the web sidecar's queue export reads) name none.
+    let json = run_cli(&["blut", "queue", "status", "--json", "--all"]);
+    let one = run_cli(&["blut", "queue", "status", "--job", JOB_C]);
+    let snap = serde_json::to_string(
+        &blut::queue::snapshot_with(SnapshotOptions::new().with_all(true)).unwrap(),
+    )
+    .unwrap();
+    for text in [&json, &one, &snap] {
+        for word in ["secret", "w1", "wd-slot2", "cargo build"] {
+            assert!(!text.contains(word), "{word} in {text}");
+        }
+    }
+
+    let list = run_cli(&["blut", "queue", "outside", "list", "--json"]);
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list["schema"], "blut.outside-jobs/v1");
+    let states: Vec<&str> = list["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["waiting", "running"]);
+
+    run_cli(&[
+        "blut", "queue", "outside", "end", "--id", "r1", "--pid", &pid, "--exit", "-1",
+    ]);
+    let table = run_cli(&["blut", "queue", "status"]);
+    assert!(table.contains("ended (-1)"), "{table}");
 }

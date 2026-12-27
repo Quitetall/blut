@@ -9,6 +9,7 @@ mod gc;
 mod history;
 mod hosts;
 mod install_tick;
+mod outside;
 mod place;
 mod pools;
 mod prune_jobs;
@@ -21,7 +22,7 @@ mod trace;
 mod view;
 
 /// `blut queue` subcommands. `tick`, `install-tick` and `prune-jobs` are the
-/// timer's plumbing and stay hidden.
+/// timer's plumbing and `outside` the slot wrappers'; they stay hidden.
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum QueueCommand {
     /// Show the queue as a table: each job and node, its state and holder.
@@ -65,6 +66,12 @@ pub(crate) enum QueueCommand {
     /// Remove job directories past their `--retain`.
     #[command(hide = true)]
     PruneJobs(prune_jobs::PruneJobsArgs),
+    /// Note or list the jobs the slot wrappers run outside the queue.
+    #[command(hide = true)]
+    Outside {
+        #[command(subcommand)]
+        cmd: outside::OutsideCommand,
+    },
 }
 
 /// Run one `blut queue` subcommand.
@@ -86,5 +93,6 @@ pub(crate) async fn run(reg: &crate::framework::Catalog, cmd: QueueCommand) -> a
         QueueCommand::Simulate(args) => simulate::run(reg, args).await,
         QueueCommand::Trace { cmd } => trace::run(reg, cmd).await,
         QueueCommand::PruneJobs(args) => prune_jobs::run(reg, args).await,
+        QueueCommand::Outside { cmd } => outside::run(cmd),
     }
 }

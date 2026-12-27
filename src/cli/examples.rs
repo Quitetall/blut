@@ -427,6 +427,24 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
         &["blut queue trace export --out trace.jsonl"],
     ),
     ("queue prune-jobs", &["blut queue prune-jobs --dry-run"]),
+    (
+        "queue outside wait",
+        &[
+            "blut queue outside wait --id 4242-1 --pool oneoff --pid 4242 --cwd /src/app -- cargo test",
+        ],
+    ),
+    (
+        "queue outside run",
+        &["blut queue outside run --id 4242-1 --pool oneoff --pid 4242 --slot oneoff-slot1"],
+    ),
+    (
+        "queue outside end",
+        &["blut queue outside end --id 4242-1 --pool oneoff --pid 4242 --exit 0"],
+    ),
+    (
+        "queue outside list",
+        &["blut queue outside list", "blut queue outside list --json"],
+    ),
     ("node show", &["blut node show"]),
     ("node calibrate", &["blut node calibrate"]),
     (

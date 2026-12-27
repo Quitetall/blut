@@ -36,6 +36,8 @@ disallowed-methods = [
     { path = "blut::queue::snapshot_with", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
     { path = "blut::queue::snapshot_admitted", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
     { path = "blut::queue::waiting_order", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
+    { path = "blut::queue::outside::list", reason = "local-only: the slot wrappers' command lines and folders; only the owner's local view (host::local::outside) reads them, and no export ever does" },
+    { path = "blut::queue::outside::list_at", reason = "local-only: the slot wrappers' command lines and folders; only the owner's local view (host::local::outside) reads them, and no export ever does" },
     { path = "blut::experiment_registry::compare_latest", reason = "local-only: an unfiltered run diff (argument deltas, input hashes, metrics); export views go through blut::export::ExportBoundary" },
     { path = "blut::lineage_db::LocalOnly::box_owner", reason = "the capability of the unfiltered lineage walkers is a local view's (docs/EXPORT_BOUNDARY.md §11); export views go through blut::export::ExportBoundary" },
     # This crate's own local views (docs/EXPORT_BOUNDARY.md §11, O18): only

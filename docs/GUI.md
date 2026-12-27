@@ -970,6 +970,7 @@ then the launch token or a store token.
 | `GET /api/host/session` | who the token is and whether it may change presence |
 | `GET /api/host/presence` | `<cli> host presence show --json`, read into typed structs; served whole with `"local": true` on a server only this machine reaches, else as a cloud value on the export boundary's allowlist |
 | `POST /api/host/presence` | one change, as JSON: `{"action":"take","release":"next-checkpoint"\|"now"\|"graceful","for_secs":N}`, `{"action":"give-back","for_secs":N}` or `{"action":"automatic"}`; its answer is local or a cloud value as the view's is |
+| `GET /api/host/outside` | the slot wrappers' outside jobs (`blut queue outside list --json`'s list, docs/HOST_SCHEDULING.md "Outside jobs"), shown in their own section of the page: whole with `"local": true` to the launch token on a server only this machine reaches; to anyone else one fixed refusal (404), as they never leave the machine |
 
 **Security.**
 

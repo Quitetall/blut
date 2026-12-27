@@ -3,8 +3,8 @@
 //! `blut queue view`: a live view of the host queue (general runner, #145).
 //!
 //! It prints the `blut queue status` table under a heading and above a
-//! footer that names `blut pause` and `blut cancel`; the view itself changes
-//! nothing. With `--follow` it clears the terminal with a plain ANSI escape
+//! footer that names `blut pause` and `blut cancel`, with the slot
+//! wrappers' outside jobs between them; the view itself changes nothing. With `--follow` it clears the terminal with a plain ANSI escape
 //! and redraws every `--interval` until interrupted.
 
 use std::time::Duration;
@@ -47,11 +47,12 @@ pub(crate) async fn run(_reg: &crate::framework::Catalog, args: ViewArgs) -> any
     loop {
         let snap = crate::queue::snapshot_with(SnapshotOptions::new())
             .map_err(|e| anyhow!("queue view: {e}"))?;
+        let outside = super::outside::section();
         if !args.follow {
-            print!("{}", render::frame(&snap, None));
+            print!("{}", render::frame_with(&snap, None, &outside));
             return Ok(());
         }
-        let frame = render::frame(&snap, Some(args.interval));
+        let frame = render::frame_with(&snap, Some(args.interval), &outside);
         let mut out = std::io::stdout().lock();
         write!(out, "{CLEAR}{frame}")?;
         out.flush()?;

@@ -12,6 +12,7 @@
 //! | `GET /api/host/session` | who the token is, and whether it may change presence |
 //! | `GET /api/host/presence` | `<cli> host presence show --json`, read into [`view::PresenceView`] and served whole to the launch token on a server only this machine reaches ([`local`]), else as it leaves the box ([`cloud::PresenceCloud`]) |
 //! | `POST /api/host/presence` | one [`view::ChangeRequest`]: `take` (`set present --for DUR --release MODE`), `give-back` (`set away --for DUR`) or `automatic` (`clear`) |
+//! | `GET /api/host/outside` | the slot wrappers' outside jobs (`blut::queue::outside`), to the owner only ([`local::outside`]); anyone else gets [`OUTSIDE_LOCAL_ONLY`], with nothing read |
 //!
 //! **Off unless asked for.** The `/api/host` routes are on with the GUI
 //! (`--workspace`), behind its guard and its launch token, or alone with
@@ -98,6 +99,12 @@ pub mod view;
 /// What every `/api/host` route answers when the controls are off.
 pub const OFF: &str = "the Computer page's controls are off: start blut-web with --computer \
                        (or --workspace), or run `blut-web open`";
+
+/// What `GET /api/host/outside` answers anyone but the owner on a server
+/// only this machine reaches: outside jobs (command lines, folders) never
+/// leave the machine, so there is no typed form of them at all.
+pub const OUTSIDE_LOCAL_ONLY: Template =
+    blut_types::template!("outside jobs are a local view of this machine's owner");
 
 /// The largest request body a change reads.
 pub const BODY_LIMIT: usize = 1024;
@@ -437,6 +444,40 @@ pub(crate) async fn show(
     })
     .await
     .unwrap_or_else(|refused| refused)
+}
+
+/// `GET /api/host/outside`: the slot wrappers' outside jobs, read-only.
+/// The [`local::Owner`] gets them whole ([`local::outside`]); anyone else
+/// (a store token, a request a proxy forwarded, any client of a server
+/// other machines may reach) gets [`OUTSIDE_LOCAL_ONLY`] (404), or the
+/// fixed refusal where the stores refuse, and no outside job is read: the
+/// export boundary has none to admit.
+pub(crate) async fn outside(
+    State(computer): State<Arc<Computer>>,
+    launch: Option<axum::Extension<ByLaunchToken>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(owner) = local::Owner::of(computer.this_machine, launch.map(|l| l.0), &headers) else {
+        // As every export: where the stores refuse, the one fixed refusal
+        // first; else the same answer whatever the stores hold.
+        return crate::on_boundary(&computer.app, |_, _| {
+            Ok(CloudResponse::error(
+                StatusCode::NOT_FOUND,
+                OUTSIDE_LOCAL_ONLY,
+            ))
+        })
+        .await
+        .unwrap_or_else(|refused| refused);
+    };
+    let Ok(_slot) = computer.reads.take() else {
+        return CloudResponse::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            blut_types::template!("busy; try again"),
+        );
+    };
+    tokio::task::spawn_blocking(move || local::outside(owner))
+        .await
+        .unwrap_or_else(|_| CloudResponse::refused())
 }
 
 /// `<cli> host presence show --json`, in a read slot, as a view.

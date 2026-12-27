@@ -369,6 +369,7 @@ const HIDDEN_PLUMBING: &[&str] = &[
     "queue tick",
     "queue install-tick",
     "queue prune-jobs",
+    "queue outside",
 ];
 
 /// Every hidden command and hidden argument under `cmd`, by path.

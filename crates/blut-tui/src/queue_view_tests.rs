@@ -438,3 +438,76 @@ async fn in_the_cockpit_an_action_runs_off_the_ui_thread() {
     assert_eq!(view.in_flight, 0);
     assert_ne!(Some(ran_on), here, "the action ran on a blocking thread");
 }
+
+/// Two outside jobs, as `blut queue status` prints them.
+fn two_outside() -> Vec<String> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let me = std::process::id();
+    let note = |id: &str, cmd: &str| blut::queue::outside::Note {
+        id: id.into(),
+        pool: "oneoff".into(),
+        pid: me,
+        command: cmd.split(' ').map(String::from).collect(),
+        cwd: Some("/mnt/4tb/tmp/blut-worktrees/outside-view".into()),
+        ..Default::default()
+    };
+    let now = 1_798_059_600_000;
+    let wait = blut::queue::outside::Phase::Wait;
+    blut::queue::outside::note_at(dir.path(), wait, &note("o1", "cargo test -p one"), now)
+        .expect("note");
+    blut::queue::outside::note_at(dir.path(), wait, &note("o2", "cargo build -p two"), now)
+        .expect("note");
+    let jobs = blut::queue::outside::list_at(dir.path(), now + 65_000).expect("list");
+    blut::queue::render::outside_table(&jobs, now + 65_000)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn outside_jobs_are_listed_below_the_pools_and_never_selectable() {
+    let mut app = app(false);
+    app.queue.outside = two_outside;
+    handle_key(&mut app, key('Q'));
+    assert_eq!(app.queue.model.rows.len(), 12, "the queue's rows only");
+    assert_eq!(
+        app.queue.model.outside.len(),
+        4,
+        "heading, header, two jobs"
+    );
+    let text = screen(&mut app, 240, 50);
+    let heading = text
+        .find(blut::queue::render::OUTSIDE_HEADING)
+        .unwrap_or_else(|| panic!("the outside heading\n{text}"));
+    assert!(
+        heading > text.find("pool licence").expect("pools"),
+        "{text}"
+    );
+    for needle in [
+        "cargo test -p one",
+        "cargo build -p two",
+        "blut/outside-view",
+        "waiting",
+        "1m05s",
+    ] {
+        assert!(text.contains(needle), "`{needle}` is shown\n{text}");
+    }
+    // The cursor moves over the queue's rows only: no key reaches an outside job.
+    for _ in 0..40 {
+        handle_key(&mut app, code(event::KeyCode::Down));
+    }
+    let last = app.queue.selected().expect("a row").clone();
+    assert!(
+        !last.job.is_empty() && last.job.starts_with("2026"),
+        "{last:?}"
+    );
+    // Without outside jobs there is no section.
+    app.queue.outside = super::queue_view::no_outside;
+    handle_key(&mut app, key('r'));
+    let text = screen(&mut app, 240, 50);
+    assert!(
+        !text.contains(blut::queue::render::OUTSIDE_HEADING),
+        "{text}"
+    );
+}

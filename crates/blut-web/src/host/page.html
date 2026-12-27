@@ -72,6 +72,13 @@ footer { margin-top: 1.6em; color: #90a4ae; }
 <h2>GPU jobs</h2>
 <div id="jobs"><p class="note">none yet</p></div>
 
+<section id="outside-section" hidden>
+<h2>outside jobs (slot wrappers)</h2>
+<p class="note">Builds and tests that <code>heavy</code>, <code>oneoff</code> and
+<code>priority-build</code> run in their own slots. BLUT does not schedule them; this list only shows them.</p>
+<div id="outside"></div>
+</section>
+
 <h2>take the GPU, or give it back</h2>
 <fieldset id="duration">
   <legend>for how long (at most 24 hours)</legend>
@@ -411,6 +418,26 @@ function doneText(body, answer) {
       : "BLUT decides again from idle time, the screen lock and games.";
   }
 }
+
+// The rows of the outside jobs (GET /api/host/outside, the owner's local
+// view): pool, state, how long it waited and ran, session, command.
+function outsideRows(list) {
+  const jobs = list && Array.isArray(list.jobs) ? list.jobs : [];
+  const now = list && typeof list.generated_unix_ms === "number" ? list.generated_unix_ms : 0;
+  const time = (from, to) => typeof from === "number" ? span(((to || now) - from) / 1000) : "-";
+  return jobs.map((j) => {
+    let state = String(j.state || "?");
+    if (typeof j.exit_code === "number") state += " (exit " + j.exit_code + ")";
+    return [
+      String(j.pool || "-"),
+      state,
+      time(j.queued_unix_ms, j.started_unix_ms || j.ended_unix_ms),
+      time(j.started_unix_ms, j.ended_unix_ms),
+      String(j.session || "-"),
+      String(j.command || "-"),
+    ];
+  });
+}
 </script>
 <script>
 "use strict";
@@ -523,6 +550,7 @@ async function refresh() {
     const p = await getJson("/api/host/presence");
     if (p.status !== 200) { setStatus("bad", problem(p)); return false; }
     render(model(p.body));
+    await refreshOutside(!!p.body.local);
     el("updated").textContent = "Updated " + clock(Date.now()) + "; it refreshes itself while this tab is open."
       + (session.may_change ? "" : " Your token may look, not change.");
     if (el("status").className === "tone-bad" || el("status").textContent === "reading...") setStatus("", "");
@@ -533,6 +561,32 @@ async function refresh() {
   } finally {
     inFlight = false;
   }
+}
+
+// The outside jobs, shown only in the owner's local view.
+async function refreshOutside(local) {
+  const section = el("outside-section");
+  if (!local) { section.hidden = true; return; }
+  const o = await getJson("/api/host/outside");
+  if (o.status !== 200 || !o.body || o.body.local !== true) { section.hidden = true; return; }
+  const rows = outsideRows(o.body);
+  const parts = [];
+  if (!rows.length) {
+    parts.push(item("p", "No outside job right now.", "note"));
+  } else {
+    const table = document.createElement("table");
+    const head = document.createElement("tr");
+    for (const h of ["pool", "state", "waited", "ran", "session", "command"]) head.appendChild(item("th", h));
+    table.appendChild(head);
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      for (const c of r) tr.appendChild(item("td", c));
+      table.appendChild(tr);
+    }
+    parts.push(table);
+  }
+  el("outside").replaceChildren(...parts);
+  section.hidden = false;
 }
 
 function schedule(ok) {

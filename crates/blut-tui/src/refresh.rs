@@ -28,7 +28,7 @@ pub(crate) struct Request {
     /// The runs marked for Compare.
     marked: Vec<String>,
     /// The Queue view's reader and its `--all`, when the Queue is shown.
-    queue: Option<(queue_view::Source, bool)>,
+    queue: Option<(queue_view::Source, queue_view::OutsideSource, bool)>,
     /// A copy of the Experiments view to refresh, when it is shown.
     exp: Option<exp_view::ExpView>,
     /// The GPU / memory / disk probe.
@@ -158,10 +158,10 @@ pub(crate) fn gather(req: Request) -> Gathered {
         .selected
         .and_then(|i| listed.get(i.min(listed.len().saturating_sub(1))))
         .map(|j| (j.id.clone(), read_log(&j.id)));
-    let queue_all = req.queue.map(|(_, all)| all);
+    let queue_all = req.queue.map(|(_, _, all)| all);
     let exp_nav = req.exp.as_ref().map(exp_view::ExpView::nav);
-    let data = if let Some((source, all)) = req.queue {
-        ViewData::Queue(queue_view::read(source, all))
+    let data = if let Some((source, outside, all)) = req.queue {
+        ViewData::Queue(queue_view::read(source, outside, all))
     } else if let Some(mut exp) = req.exp {
         exp.reload();
         ViewData::Exp(Box::new(exp))
@@ -192,7 +192,11 @@ impl App {
             view: self.view,
             job: self.current_job_id(),
             marked: self.marked.clone(),
-            queue: (self.view == View::Queue).then_some((self.queue.source, self.queue.all)),
+            queue: (self.view == View::Queue).then_some((
+                self.queue.source,
+                self.queue.outside,
+                self.queue.all,
+            )),
             exp: (self.view == View::Experiments).then(|| self.exp.clone()),
             probe: self.system_probe,
             host: self.host_probe,

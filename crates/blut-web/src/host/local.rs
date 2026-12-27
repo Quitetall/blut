@@ -110,3 +110,25 @@ pub(crate) fn changed(owner: Owner, changed: Changed) -> Response {
         },
     )
 }
+
+/// `GET /api/host/outside` for the [`Owner`]: the slot wrappers' outside
+/// jobs (`blut::queue::outside::list`), whole, marked local. Their command
+/// lines and folders are this machine's; only this answer serves them. A
+/// failed read is the fixed refusal; why stays in the local log.
+#[allow(clippy::disallowed_methods)] // the owner, on a server only this machine reaches (O18)
+pub(crate) fn outside(owner: Owner) -> Response {
+    match blut::queue::outside::list() {
+        Ok(list) => LocalResponse::json(
+            owner.this_machine,
+            owner.launch,
+            &Local {
+                local: true,
+                value: list,
+            },
+        ),
+        Err(e) => {
+            tracing::warn!("outside jobs unreadable: {e}");
+            crate::CloudResponse::refused()
+        }
+    }
+}

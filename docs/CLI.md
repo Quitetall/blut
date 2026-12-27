@@ -142,6 +142,7 @@ when a new command is in none of its tables.
 | `queue pools`, `hosts`, `rules` | `blut.queue-pools/v1`, `blut.queue-hosts/v1`, `blut.queue-rules/v1`; `rules --explain` or `--eval`, `blut.queue-rules-check/v1` |
 | `queue gc`, `recover`, `tick`, `prune-jobs` | `blut.queue-gc-result/v1`, `blut.queue-recover/v1`, `blut.queue-tick/v1`, `blut.queue-prune-jobs/v1` |
 | `queue install-recovery` | `blut.queue-install-recovery-result/v1` |
+| `queue outside list` (hidden) | `blut.outside-jobs/v1` |
 | `queue footprint list`, `forget` | `blut.footprints/v1`, `blut.footprint-forget-result/v1` |
 | `node show`, `node calibrate` | `blut.node/v1` |
 | `cluster status`, `cluster leave` (`p2p` builds) | `blut.cluster-status/v1`, `blut.cluster-leave-result/v1` |
@@ -163,7 +164,8 @@ watch` (views for a terminal; `queue status --json` and `exp board --json`
 print their data), `exp try` (it runs `arm new`, `submit` and `watch`, which
 each take `--json`), `exp trial run` (it drives one trial for the unit that
 runs it), `queue trace export` (it writes a trace file, JSON lines of
-`blut.trace/v1`), `schedule daemon`, `cluster join`, `p2p serve`, `p2p
+`blut.trace/v1`), `queue outside wait`, `queue outside run` and `queue outside
+end` (the slot wrappers' plumbing; they print nothing), `schedule daemon`, `cluster join`, `p2p serve`, `p2p
 connect`, `p2p node` and `cloud worker` (they serve until stopped), `p2p peers
 trust`, `p2p peers remove`, `cloud smoke`, `cloud queue`, `completions` and
 `man`. The box owner's `blut export` commands (`export why`, `export audit`,

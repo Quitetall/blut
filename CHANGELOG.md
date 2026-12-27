@@ -235,6 +235,25 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **Outside jobs: the slot wrappers' work shows in the queue views, read-only
+  (docs/HOST_SCHEDULING.md "Outside jobs", owner decision 2026-12-27).**
+  Jobs that `heavy`, `oneoff` and `priority-build` run in their own flock
+  slots are noted by the wrapper (hidden `blut queue outside wait|run|end`,
+  one atomic file per job and phase under `$XDG_RUNTIME_DIR/blut/outside`)
+  and listed as their own group, "outside (slot wrappers)", with pool,
+  state, time waited and run, pid, session and command, by
+  `blut queue status` and `queue view`, the TUI's Queue view and, to the
+  launch token on a server only this machine reaches, the Computer page
+  (`GET /api/host/outside`). BLUT does not schedule, pause or cancel them;
+  the wrappers' slots decide as before. A job whose wrapper is gone is
+  dropped, ended ones after 10 minutes, and the records are bounded.
+  Outside jobs are local only: they are not in the queue snapshot or its
+  JSON, no export, notifier or typed view names them (a source scan holds
+  this), and `/api/host/outside` answers anyone but the owner with one
+  fixed refusal. The wrapper side is a patch,
+  `contrib/slot-wrappers/heavy-outside-notes.patch`, applied by hand: its
+  notes run in the background, without the slot locks, and never change
+  the job's slot or exit code.
 - **While the owner is there, BLUT keeps off the desktop's cores
   (docs/HOST_SCHEDULING.md PT-PIN, docs/PARTICIPATION.md P13).** A presence
   profile gains `cpuset`: `"auto"`, a CPU list (`"16-31"`) or `"off"`. The

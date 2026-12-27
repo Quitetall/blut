@@ -4,7 +4,9 @@
 //!
 //! One row per job and per node: state, what holds it, elapsed time,
 //! duration estimate and resources, read from the job directories and the
-//! host ledger by [`crate::queue::snapshot_with`]. Read-only.
+//! host ledger by [`crate::queue::snapshot_with`], then the outside jobs of
+//! the slot wrappers ([`crate::queue::outside`]), which are not in the
+//! snapshot or its JSON. Read-only.
 
 use anyhow::anyhow;
 
@@ -42,6 +44,11 @@ pub(crate) async fn run(_reg: &crate::framework::Catalog, args: StatusArgs) -> a
         println!("{}", serde_json::to_string_pretty(&snap)?);
     } else {
         print!("{}", render::table(&snap));
+        // The slot wrappers' jobs, a local view's only: not in the snapshot
+        // (`queue outside list --json` prints them as JSON).
+        if args.job.is_none() {
+            print!("{}", super::outside::section());
+        }
     }
     Ok(())
 }

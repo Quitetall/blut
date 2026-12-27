@@ -1,0 +1,64 @@
+Outside-job notes for ~/.local/bin/heavy (docs/HOST_SCHEDULING.md, "Outside jobs").
+
+BLUT's queue views list the job as waiting, running or ended; the slots decide,
+as before. Each note runs detached, cut off after 2 s, with the slot locks
+(fds 7, 9) and the script's output closed; its result is ignored, so a missing,
+slow or failing blut leaves the job, its slot and its exit code unchanged.
+oneoff and priority-build exec heavy, so they need no change.
+
+Apply:   patch --backup ~/.local/bin/heavy < contrib/slot-wrappers/heavy-outside-notes.patch
+Check:   bash -n ~/.local/bin/heavy
+Revert:  patch -R ~/.local/bin/heavy < contrib/slot-wrappers/heavy-outside-notes.patch
+Turn the notes off without reverting: HEAVY_NO_BLUT_NOTE=1.
+Needs a blut with `queue outside` (this branch); an older one fails the note
+silently.
+
+--- a/heavy
++++ b/heavy
+@@ -18,6 +18,22 @@
+   *) echo "heavy: unknown HEAVY_POOL '$POOL' (use 4tb, wd or oneoff)" >&2; exit 2 ;;
+ esac
+ [ "$POOL" = wd ] && N=${HEAVY_SLOTS:-4}
++# Outside-job notes: BLUT's queue views (`blut queue status|view`, the TUI, the Computer page)
++# list this job as waiting, running or ended (BLUT docs/HOST_SCHEDULING.md, "Outside jobs").
++# BLUT does not schedule it: the slots below decide, as before. Best-effort and off the job's
++# path: each note runs in the background, cut off after 2 s, without this script's output or
++# its slot locks (fds 7 and 9), and its result is ignored, so a missing, slow or failing blut
++# changes nothing here. HEAVY_NO_BLUT_NOTE=1 turns the notes off.
++_bo_blut=$(command -v blut 2>/dev/null)
++_bo_id="$$-${EPOCHREALTIME/[.,]/}"
++_bo() {
++  [ -n "$_bo_blut" ] && [ -z "${HEAVY_NO_BLUT_NOTE:-}" ] || return 0
++  local phase=$1; shift
++  (timeout -k 1 2 "$_bo_blut" --quiet queue outside "$phase" --id "$_bo_id" --pool "$POOL" \
++    --pid "$$" "$@" </dev/null >/dev/null 2>&1 7>&- 9>&- &) 7>&- 9>&-
++  return 0
++}
++_bo wait --cwd "$PWD" -- "$@"
+ # Was 3600 until 2026-12-24, when 44 jobs were queued and the longest wait had reached 55 minutes.
+ W=${HEAVY_WAIT:-10800}
+ DIR=${XDG_RUNTIME_DIR:-/tmp}/heavy
+@@ -81,16 +97,21 @@
+       if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ] && ! renew_after_other_checkout "$CARGO_BUILD_BUILD_DIR"; then
+         echo "heavy: could not renew file times; the build may link another checkout's code" >&2
+       fi
++      _bo run --slot "$POOL-slot$i"
+       # fd 9 stays open in the child, so the slot is held until it exits.
+       if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]; then
+         systemd-run --user --scope --quiet --slice=ci.slice -- "$@"
+       else
+         "$@"
+       fi
+-      exit $?
++      rc=$?
++      _bo end --exit "$rc"
++      exit "$rc"
+     fi
+     exec 9>&-
+   done
+-  if [ "$SECONDS" -ge "$deadline" ]; then echo "heavy: no free $POOL slot after ${W}s" >&2; exit 75; fi
++  if [ "$SECONDS" -ge "$deadline" ]; then
++    echo "heavy: no free $POOL slot after ${W}s" >&2; _bo end --exit 75; exit 75
++  fi
+   sleep 2
+ done
