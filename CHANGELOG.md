@@ -246,7 +246,9 @@ release has had.
   commit of the git checkout that holds the node's `cwd` (tracked files,
   no uncommitted changes) to the same path on the host
   (`node-exec --receive-tree`), once per commit. Every path of the commit
-  is judged Open here, and asked again right before each send; a checkout
+  is judged Open here (in parts of at most 256 paths, so a checkout of
+  thousands of files stays within the judge's bounds), and asked again
+  right before each send; a checkout
   whose archive could differ from its files (skip-worktree or
   assume-unchanged entries, submodules, symlinks out of it, `export-subst`
   or `export-ignore`) is refused. The host unpacks it only
@@ -612,6 +614,13 @@ release has had.
   shared-memory tmpfs a RAM-only host (a WSL laptop) keeps its work in, was
   `unresolvable` and every node sent there was refused. `/dev/shm` is now
   judged like any folder; a symlink there to a device stays unresolvable.
+- **A node sent to another host is judged there with its stage.** An SSH
+  host, a mesh worker and a cloud worker judged a node's args with no
+  stage, so a command node's `node_id` and `effect` were read leaf by leaf
+  there (fail-closed, but a DAG node `id = "local"` working in `/usr` was
+  refused on the host though it ran here). `judge_remote_node` records the
+  node's stage as its args' stage (`remote_node_inputs`), as a launch's own
+  nodes are; another stage's args are judged leaf by leaf as before.
 - **A host's refusal of a node can be diagnosed there.** The submitter's
   error pointed at `blut export why <its own job>`, which knows nothing of
   the host's reasons, and the host kept none (`unknown-job`). The host now

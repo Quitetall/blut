@@ -375,7 +375,8 @@ fn add_env(
 
 /// Judge a node another host asked this one to run (§4.3, §14) by this
 /// host's stores and filesystem: its `args` (origin [`Origin::Node`],
-/// `node` its stage), and the values of this host's stage environment it
+/// `node` its registered stage, recorded as the args' stage:
+/// [`remote_node_inputs`]), and the values of this host's stage environment it
 /// is handed by name (its `env_pass` names and this host's `judged_env`
 /// list), resolved against this host's bases in `scope`: this process's
 /// folder, the node's job directory and, as a launch's own nodes are, the
@@ -393,13 +394,7 @@ pub fn judge_remote_node(
     let env = stage_env(&[]);
     let mut base = launch_base(None, &env);
     base.node_cwds = super::inputs::node_cwds_of([args], &base.cwd);
-    let mut inputs = LaunchInputs::default();
-    inputs.push(
-        Origin::Node {
-            id: node.to_string(),
-        },
-        args.clone(),
-    );
+    let mut inputs = remote_node_inputs(node, args);
     let listed = add_env(&mut inputs, node_env_pass(args), judge, &env);
     let judgement = judge.judge(
         &JudgeBase {
@@ -418,6 +413,24 @@ pub fn judge_remote_node(
             with_reason(&judgement.verdict, ReasonCode::Store)
         }
     }
+}
+
+/// The inputs of a node another host sent: its `args`, origin
+/// [`Origin::Node`], as the args of its registered stage `node`, which this
+/// host runs them with. A command node's engine-owned fields (its
+/// `node_id`, its `effect`) are then read as the engine's, as they are in
+/// a launch here (`engine_fields`, §3.3); any other stage's are judged
+/// leaf by leaf.
+pub(crate) fn remote_node_inputs(node: &str, args: &serde_json::Value) -> LaunchInputs {
+    let mut inputs = LaunchInputs::default();
+    inputs.push_staged(
+        Origin::Node {
+            id: node.to_string(),
+        },
+        args.clone(),
+        Some(node),
+    );
+    inputs
 }
 
 /// The `env_pass` names of a node's `args`: a command node is handed their

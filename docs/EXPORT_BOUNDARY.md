@@ -967,7 +967,9 @@ the launch is Restricted, so it is refused.
   the node by its own stores; a path or variable open there may name what is
   restricted on the worker. So an SSH host and a P2P mesh worker also judge
   the node by their own stores before it runs
-  (`custody::gate::judge_remote_node`): its args, with origin `Node{id}`, and
+  (`custody::gate::judge_remote_node`): its args, with origin `Node{id}` and
+  its stage recorded as the args' stage, so a command node's engine-owned
+  fields name nothing there as they name nothing in a launch (§3.3), and
   the values of the worker's own stage environment it is handed (its
   `env_pass` names and the worker's `judged_env` list), resolved against the
   worker's bases: its own folder, the node's job directory there and the
@@ -985,7 +987,9 @@ the launch is Restricted, so it is refused.
   checkout, no skip-worktree or assume-unchanged entry, no submodule, no
   symlink out of it, no `export-subst` or `export-ignore` path). The
   checkout and every path of its commit are judged Open by the submitter's
-  stores, asked again right before each send (`HostJudged`), and its path
+  stores, in parts of at most 256 paths (one judgement of a few thousand
+  absolute paths runs out of candidate spans, §3.6), each asked again right
+  before each send (`HostJudged`), and its path
   is judged by the host's as a place to write before anything is
   unpacked. Cloud workers receive
   the effective custody (the job's class at dispatch) and refuse anything

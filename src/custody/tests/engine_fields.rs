@@ -369,3 +369,23 @@ fn a_dag_file_another_program_reads_keeps_its_ids_judged() {
         );
     }
 }
+
+/// A node another host sends is judged with its stage, as a launch's own
+/// nodes are: on the host, a command node's `node_id` names nothing (a DAG
+/// node `local` working where `local` reads what is not open), while the
+/// same args of another stage are judged leaf by leaf and restrict it.
+#[test]
+fn a_sent_command_nodes_id_names_nothing_on_its_host() {
+    let w = world();
+    let args = json!({ "node_id": "local", "argv": ["true"], "cwd": "{T}/srv/pub/w" });
+    let filled: Value = serde_json::from_str(&w.fill(&args.to_string())).expect("json");
+    let judge = |stage: &str| {
+        let inputs = crate::custody::gate::remote_node_inputs(stage, &filled);
+        assert_eq!(inputs.stage(0), Some(stage));
+        w.judge_with(&launch(&w), &inputs, crate::custody::Bounds::DEFAULT)
+    };
+    let command = judge(COMMAND);
+    assert!(open(&command), "{:?}", reasons(&command));
+    let other = judge("ssh-e2e.write");
+    assert!(!open(&other), "another stage's node_id is judged");
+}
