@@ -1143,9 +1143,23 @@ there in the same `cwd`. Rules:
   runs in and that the next receive replaces or the next prune removes. A
   receive takes the exclusive `.use` lock on every install, a new path
   included.
+- The host resolves the path before anything else (its deepest existing
+  folder with symlinks followed, the rest appended) and uses that for every
+  check, its index and every file it touches, so two spellings of one
+  folder are one tree; the judge is asked about both. A path through a
+  `.<name>.blut-tree*` name is refused.
 - A tree is never received inside or around another tree the host has in
   its index (refused, naming the other): pruning or replacing the outer one
-  would remove the inner one under its nodes.
+  would remove the inner one under its nodes. The check and a reservation
+  of the path in the index happen under one index-wide lock
+  (`received-trees/.lock`) before anything is unpacked; a receive that
+  fails removes its reservation. Prune keeps a record younger than 5
+  minutes whose tree is not in place (it may be a reservation).
+- The `unsettled` marker names the device and inode of the directories the
+  host put at the path (the old tree and the new one). An unsettled path is
+  replaced or removed only when what is there is one of them; a directory
+  anyone else put there stays, only the `.new`/`.old` leftovers go, and the
+  marker is dropped, so every later receive leaves that folder alone.
 - Each receive prunes the host's received trees by its own `[trees]` in
   `broker.toml` (the receiving host's file, not the submitter's):
 

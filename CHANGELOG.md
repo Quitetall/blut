@@ -626,7 +626,10 @@ release has had.
   tree moved before it started is refused, not run in the other tree. Each
   receive prunes by the host's `[trees]`. The marker names a commit only
   over a whole tree (`unsettled` while one is swapped in or pruned), and a
-  tree is never received inside or around another indexed tree.
+  tree is never received inside or around another indexed tree (checked
+  and reserved under an index-wide lock, on the resolved path); an
+  unsettled path is removed only when it is the directory the host put
+  there (device and inode in the marker).
 - **A remote host's node units get that host's memory caps.** Every command
   node got `MemoryMax=44G`/`MemoryHigh=40G`, the launcher's built-in figures
   for a 62 GB box, whatever the RAM of the host it ran on (11 GB on the
