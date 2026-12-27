@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
+use blut_types::cloud::Template;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// The schemas `blut host presence show --json` prints. `blut.presence/v2`
@@ -50,14 +51,14 @@ pub const MIN_FOR_SECS: u64 = 60;
 /// requires.
 pub const MAX_FOR_SECS: u64 = 24 * 3600;
 
-/// Why an answer of the CLI was not used. The text is fixed: nothing of the
-/// answer is in it.
+/// Why an answer of the CLI was not used. The text is fixed (a
+/// [`Template`]): nothing of the answer is in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unreadable(pub &'static str);
+pub struct Unreadable(pub Template);
 
 impl std::fmt::Display for Unreadable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.0.as_str())
     }
 }
 
@@ -161,6 +162,12 @@ impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Bounded<T, N
 #[serde(transparent)]
 pub struct Key(String);
 
+impl Key {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl<'de> Deserialize<'de> for Key {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -217,6 +224,12 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Map<V> {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct Num(f64);
+
+impl Num {
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
 
 impl<'de> Deserialize<'de> for Num {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -473,6 +486,12 @@ pub struct Trigger {
 #[serde(transparent)]
 pub struct ShowSchema(String);
 
+impl ShowSchema {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl<'de> Deserialize<'de> for ShowSchema {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -537,7 +556,7 @@ pub struct PresenceView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Changed {
     pub ok: bool,
-    pub action: &'static str,
+    pub action: Action,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<Presence>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -566,14 +585,16 @@ struct ClearResult {
 
 /// The one JSON object of `stdout`, or why not.
 fn one_object(stdout: &[u8]) -> Result<&str, Unreadable> {
-    let text =
-        std::str::from_utf8(stdout).map_err(|_| Unreadable("the CLI's answer is not UTF-8"))?;
+    let text = std::str::from_utf8(stdout)
+        .map_err(|_| Unreadable(blut_types::template!("the CLI's answer is not UTF-8")))?;
     let text = text.trim();
     if text.is_empty() {
-        return Err(Unreadable("the CLI printed nothing"));
+        return Err(Unreadable(blut_types::template!("the CLI printed nothing")));
     }
     if !text.starts_with('{') {
-        return Err(Unreadable("the CLI's answer is not a JSON object"));
+        return Err(Unreadable(blut_types::template!(
+            "the CLI's answer is not a JSON object"
+        )));
     }
     Ok(text)
 }
@@ -581,8 +602,11 @@ fn one_object(stdout: &[u8]) -> Result<&str, Unreadable> {
 /// The view `blut host presence show --json` printed on `stdout`.
 pub fn parse_show(stdout: &[u8]) -> Result<PresenceView, Unreadable> {
     let text = one_object(stdout)?;
-    let mut view: PresenceView = serde_json::from_str(text)
-        .map_err(|_| Unreadable("the CLI's presence answer is not one blut-web reads"))?;
+    let mut view: PresenceView = serde_json::from_str(text).map_err(|_| {
+        Unreadable(blut_types::template!(
+            "the CLI's presence answer is not one blut-web reads"
+        ))
+    })?;
     // Set by blut-web, never taken from the CLI.
     view.now_unix_ms = None;
     Ok(view)
@@ -591,7 +615,9 @@ pub fn parse_show(stdout: &[u8]) -> Result<PresenceView, Unreadable> {
 /// What `set` or `clear` printed on `stdout`, for `request`.
 pub fn parse_changed(request: &ChangeRequest, stdout: &[u8]) -> Result<Changed, Unreadable> {
     let text = one_object(stdout)?;
-    let wrong = Unreadable("the CLI's answer to the change is not one blut-web reads");
+    let wrong = Unreadable(blut_types::template!(
+        "the CLI's answer to the change is not one blut-web reads"
+    ));
     match request.action {
         Action::Automatic => {
             let r: ClearResult = serde_json::from_str(text).map_err(|_| wrong.clone())?;
@@ -600,7 +626,7 @@ pub fn parse_changed(request: &ChangeRequest, stdout: &[u8]) -> Result<Changed, 
             }
             Ok(Changed {
                 ok: true,
-                action: request.action.as_str(),
+                action: request.action,
                 state: None,
                 until_unix_ms: None,
                 release: None,
@@ -614,7 +640,7 @@ pub fn parse_changed(request: &ChangeRequest, stdout: &[u8]) -> Result<Changed, 
             }
             Ok(Changed {
                 ok: true,
-                action: request.action.as_str(),
+                action: request.action,
                 state: Some(r.state),
                 until_unix_ms: r.until_unix_ms,
                 release: r.release.or(request.release),
@@ -625,7 +651,7 @@ pub fn parse_changed(request: &ChangeRequest, stdout: &[u8]) -> Result<Changed, 
 }
 
 /// What the page asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Action {
     /// The GPU is mine: `set present --for DUR --release MODE`.
@@ -660,9 +686,10 @@ pub struct ChangeRequest {
     pub for_secs: Option<u64>,
 }
 
-/// Why a [`ChangeRequest`] was refused (400). The text is fixed.
+/// Why a [`ChangeRequest`] was refused (400). The text is fixed (a
+/// [`Template`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BadRequest(pub &'static str);
+pub struct BadRequest(pub Template);
 
 impl ChangeRequest {
     /// The CLI arguments for this request (after the program), or why it
@@ -670,20 +697,24 @@ impl ChangeRequest {
     pub fn argv(&self, reason: &str) -> Result<Vec<OsString>, BadRequest> {
         let duration = |for_secs: Option<u64>| match for_secs {
             Some(s) if (MIN_FOR_SECS..=MAX_FOR_SECS).contains(&s) => Ok(format!("{s}s")),
-            Some(_) => Err(BadRequest(
-                "for_secs must be a whole number of seconds from 60 to 86400 (24 hours)",
-            )),
-            None => Err(BadRequest("say for how long: for_secs")),
+            Some(_) => Err(BadRequest(blut_types::template!(
+                "for_secs must be a whole number of seconds from 60 to 86400 (24 hours)"
+            ))),
+            None => Err(BadRequest(blut_types::template!(
+                "say for how long: for_secs"
+            ))),
         };
         let mut argv: Vec<String> = vec!["host".into(), "presence".into()];
         match self.action {
             Action::Take => {
                 let release = match self.release {
                     Some(Release::Other) => {
-                        return Err(BadRequest("release is next-checkpoint, graceful or now"));
+                        return Err(BadRequest(blut_types::template!(
+                            "release is next-checkpoint, graceful or now"
+                        )));
                     }
                     Some(r) => r,
-                    None => return Err(BadRequest("say how: release")),
+                    None => return Err(BadRequest(blut_types::template!("say how: release"))),
                 };
                 argv.extend([
                     "set".into(),
@@ -696,7 +727,9 @@ impl ChangeRequest {
             }
             Action::GiveBack => {
                 if self.release.is_some() {
-                    return Err(BadRequest("give-back takes no release"));
+                    return Err(BadRequest(blut_types::template!(
+                        "give-back takes no release"
+                    )));
                 }
                 argv.extend([
                     "set".into(),
@@ -707,7 +740,9 @@ impl ChangeRequest {
             }
             Action::Automatic => {
                 if self.release.is_some() || self.for_secs.is_some() {
-                    return Err(BadRequest("automatic takes no release and no for_secs"));
+                    return Err(BadRequest(blut_types::template!(
+                        "automatic takes no release and no for_secs"
+                    )));
                 }
                 argv.extend(["clear".into(), "--json".into()]);
                 return Ok(argv.into_iter().map(OsString::from).collect());

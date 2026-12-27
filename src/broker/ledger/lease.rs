@@ -71,6 +71,12 @@ pub(super) struct LeaseGuard {
     pub(super) parent: Option<LeaseParentRef>,
     /// The capacity the admission was decided against.
     pub(super) capacity: ResourceNeeds,
+    /// The node's stage, whose logs hold its `usage.json`.
+    pub(super) stage: String,
+    /// The node's step, the RAM it was billed and the RAM it declared
+    /// (P14), when it holds its own: its peak is recorded for the step on
+    /// release.
+    pub(super) step: Option<(String, u64, u64)>,
 }
 
 impl LeaseGuard {
@@ -93,6 +99,69 @@ impl LeaseGuard {
     }
 }
 
+impl LeaseGuard {
+    /// Record the node's peak for its step, so its next run is billed what
+    /// it used (P14, `mem_admit::record_step`): a successful run's peak as
+    /// measured, an OOM kill or a failed run's higher peak as a bound the
+    /// next run is billed above (never above its unit's cap), a kill under
+    /// host pressure as nothing. Nothing for a node that wrote no
+    /// `usage.json` (a library stage), measured nothing, or has no identity.
+    fn learn_footprint(&self) {
+        let Some((key, billed, declared)) = &self.step else {
+            return;
+        };
+        let Ok(job_dir) = crate::paths::job_dir(&self.job_id) else {
+            return;
+        };
+        let Some(usage) =
+            crate::broker::mem_admit::last_usage(&job_dir, self.node_idx, &self.stage)
+        else {
+            return;
+        };
+        use crate::broker::mem_admit::Learned;
+        match crate::broker::mem_admit::record_step(
+            crate::config::footprint_store_path(),
+            key,
+            *billed,
+            *declared,
+            usage,
+        ) {
+            Ok(Learned::Peak(peak)) if peak > *billed => tracing::info!(
+                "host ledger: {key} peaked at {} MiB, above the {} MiB it was billed; \
+                 its next run is billed the peak",
+                peak >> 20,
+                billed >> 20
+            ),
+            Ok(Learned::Bound(bound)) => tracing::info!(
+                "host ledger: {key} peaked at {} MiB without a clean measurement (it \
+                 failed, or rode its cap); its next run is billed more than that",
+                bound >> 20
+            ),
+            Ok(Learned::Oom(bound)) if usage.mem_max.is_some_and(|cap| bound >= cap) => {
+                tracing::warn!(
+                    "host ledger: {key} was killed at its unit's memory cap ({} MiB); it is \
+                     billed that, and a bill cannot raise the cap: give its class a larger \
+                     mem_max ([queue.class.<class>]) if it needs more",
+                    bound >> 20
+                )
+            }
+            Ok(Learned::Oom(bound)) => tracing::warn!(
+                "host ledger: {key} was killed for memory at {} MiB; its next run is \
+                 billed more",
+                bound >> 20
+            ),
+            Ok(Learned::Pressure(peak)) => tracing::warn!(
+                "host ledger: {key} was killed for memory at {} MiB, within what it was \
+                 billed and below its unit's cap: the host ran short (the desktop grew), \
+                 so its bill is not raised",
+                peak >> 20
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("host ledger: record the footprint of {key}: {e}"),
+        }
+    }
+}
+
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
         let _ledger = lock_ledger(&self.dir)
@@ -103,6 +172,9 @@ impl Drop for LeaseGuard {
             let rel = self.release(now_ms());
             crate::broker::fair_share::on_release(&self.dir, &rel);
             crate::broker::backfill::on_release(&self.dir, &rel);
+            // Under the ledger lock too, so two releases do not lose each
+            // other's update to the footprint store.
+            self.learn_footprint();
             #[cfg(test)]
             RELEASE_HOOK.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().as_mut() {

@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Brian Lam
 //! Ownership contract A09: cross-host artifact ownership and identity contract.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -181,8 +183,13 @@ async fn shared_cache_rehydrates_file_and_directory_after_producer_deletion() {
     let remote = BlockingObjectStore::filesystem(remote_root);
 
     let host_a = workspace.path().join("host-a-job");
-    let cache_a =
-        Arc::new(CacheHandle::job_local(host_a.join("_cache")).with_remote(remote.clone()));
+    // Each host's job records an Open custody: only that uses the remote
+    // tier (docs/EXPORT_BOUNDARY.md §10).
+    let cache_a = Arc::new(
+        CacheHandle::job_local(host_a.join("_cache"))
+            .with_remote(remote.clone())
+            .with_custody(support::custody::open_custody(&host_a)),
+    );
     let cold = SequentialExecutor::execute(plan(), context(&host_a, cache_a))
         .await
         .unwrap();
@@ -200,16 +207,36 @@ async fn shared_cache_rehydrates_file_and_directory_after_producer_deletion() {
         "portable ArtifactContentId is independent from the artifact logical hash"
     );
 
-    std::fs::remove_dir_all(&host_a).unwrap();
+    // Every producer path is gone: host A's stage directories and its local
+    // cache. Its custody record stays, because a remote entry is taken only
+    // while the job that wrote it is Open on this host (docs/EXPORT_BOUNDARY.md
+    // §10); once the job is gone its entry is a miss (below).
+    for entry in std::fs::read_dir(&host_a).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("custody"))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
     assert!(
-        !host_a.exists(),
-        "host A job and every producer path are gone"
+        !cold_typed.file_path.exists() && !cold_typed.directory_path.exists(),
+        "every producer path of host A's job is gone"
     );
 
     let host_b = workspace.path().join("host-b-job");
     let cache_b_root = host_b.join("_cache");
-    let cache_b =
-        Arc::new(CacheHandle::job_local(cache_b_root.clone()).with_remote(remote.clone()));
+    let cache_b = Arc::new(
+        CacheHandle::job_local(cache_b_root.clone())
+            .with_remote(remote.clone())
+            .with_custody(support::custody::open_custody(&host_b)),
+    );
     let warm = SequentialExecutor::execute(plan(), context(&host_b, cache_b))
         .await
         .unwrap();
@@ -249,6 +276,21 @@ async fn shared_cache_rehydrates_file_and_directory_after_producer_deletion() {
         .next()
         .unwrap();
     assert_ne!(invocation.key.digest().to_hex(), cold_id.to_hex());
+
+    // Once the job that wrote it is gone, nothing can tell whether it is
+    // still Open: its remote entry is a miss, and the stage runs again.
+    std::fs::remove_dir_all(&host_a).unwrap();
+    let host_c = workspace.path().join("host-c-job");
+    let cache_c = Arc::new(
+        CacheHandle::job_local(host_c.join("_cache"))
+            .with_remote(remote.clone())
+            .with_custody(support::custody::open_custody(&host_c)),
+    );
+    let rerun = SequentialExecutor::execute(plan(), context(&host_c, cache_c))
+        .await
+        .unwrap();
+    assert_eq!(rerun.n_cache_hits, 0);
+    assert_eq!(RUNS.load(Ordering::SeqCst), 2, "the stage ran again");
 
     // Build a known invocation entry for direct missing/corruption assertions.
     let fault_root = workspace.path().join("fault-cache");

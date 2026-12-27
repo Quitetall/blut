@@ -10,6 +10,8 @@
 //! job directory or the log. G0's `golden_cache_keys` pins the keys of nodes
 //! without extras.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -443,6 +445,9 @@ fn files_containing(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
 #[tokio::test]
 async fn a_secret_env_value_never_reaches_the_cache_the_job_or_the_log() {
     let sandbox = Sandbox::new();
+    // An Open launch (the remote tier is only an Open one's): it reads
+    // nothing but the checkout it is launched from (its project label).
+    support::custody::declare_open_roots(sandbox.path(), &[support::custody::checkout()]);
     reset_counters();
     set_extras("1.0", "digest-a");
     let secret = format!("gr143-secret-{}", uuid::Uuid::new_v4().simple());
@@ -491,10 +496,9 @@ async fn a_secret_env_value_never_reaches_the_cache_the_job_or_the_log() {
         sandbox
             .path()
             .join("remote")
-            .join("cache")
-            .join("v1")
+            .join("cache/custody-v2/open/v1")
             .is_dir(),
-        "the remote tier was written"
+        "the remote tier was written, at the Open partition"
     );
 
     let leaks = files_containing(sandbox.path(), secret.as_bytes());

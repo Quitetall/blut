@@ -368,8 +368,10 @@ fn options_select_live_jobs_or_one_job() {
         [JOB_D],
         "a finished job by id"
     );
-    let ambiguous = at(SnapshotOptions::new().with_job("20261201")).unwrap_err();
-    assert!(ambiguous.to_string().contains("ambiguous"), "{ambiguous}");
+    // R2.3: a prefix shorter than the minute (13 characters) names no job,
+    // though it begins three, since the judge reads no shorter one.
+    let short = at(SnapshotOptions::new().with_job("20261201")).unwrap_err();
+    assert!(short.to_string().contains("no job matches"), "{short}");
     let missing = at(SnapshotOptions::new().with_job("nope")).unwrap_err();
     assert!(missing.to_string().contains("no job matches"), "{missing}");
     assert!(

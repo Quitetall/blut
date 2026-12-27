@@ -21,9 +21,10 @@
 //! `HOME`, `USER`, `LANG` and `TMPDIR` (plus `SYSTEMROOT`, `COMSPEC` and
 //! `PATHEXT` on Windows) from the launching process, then the `env_pass`
 //! variables, then the literal `env`, then what the engine sets: the checkpoint
-//! directory of a node with `checkpoint`, and the variables that identify the
-//! run. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the devices the node was
-//! granted. Under the `systemd` backend, nothing of the user manager's own
+//! directory of a node with `checkpoint`, the variables that identify the
+//! run, and [`ENV_MAY_LEAVE_BOX`], whether the job's custody lets bytes leave
+//! this machine. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the devices the
+//! node was granted. Under the `systemd` backend, nothing of the user manager's own
 //! environment is added ([`EnvMode::Clean`]).
 //!
 //! Its stdout, stderr and exit code are written under
@@ -70,12 +71,14 @@ use crate::framework::resource::Resource;
 use crate::framework::stage::{ErasedArtifact, Stage, StageContext, StageExecutionBoundary};
 use crate::framework::upstream::Upstream;
 
-/// Variables passed from the launching process to every command.
+/// Variables passed from the launching process to every command (the
+/// launch judge reads a command node's text with them, `custody::env`).
 #[cfg(not(windows))]
-const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "TMPDIR"];
-/// Variables passed from the launching process to every command.
+pub(crate) const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "TMPDIR"];
+/// Variables passed from the launching process to every command (the
+/// launch judge reads a command node's text with them, `custody::env`).
 #[cfg(windows)]
-const BASE_ENV: &[&str] = &[
+pub(crate) const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
@@ -85,6 +88,36 @@ const BASE_ENV: &[&str] = &[
     "COMSPEC",
     "PATHEXT",
 ];
+
+/// The variables the engine sets on a command (and on a trainer) after its
+/// own `env` and `env_pass`, which the launch judge cannot know the value
+/// of: the checkpoint slot's, the drain handoff's, the nested-launch
+/// lease's and the GPU grant. [`command_env`] sets no other but the run
+/// facts, and `custody::env` reads a reference to one of these as
+/// unjudgeable (docs/EXPORT_BOUNDARY.md §3.2).
+pub(crate) const ENGINE_ENV: &[&str] = &[
+    ENV_MAY_LEAVE_BOX,
+    crate::framework::stage_checkpoint::ENV_CHECKPOINT_DIR,
+    crate::framework::stage_checkpoint::ENV_RESUME,
+    crate::framework::stage_checkpoint::ENV_RUN_ID,
+    crate::framework::stage_checkpoint::ENV_ATTEMPT_ID,
+    crate::framework::stage_checkpoint::ENV_DRAIN_FILE,
+    crate::framework::stage_checkpoint::ENV_CHECKPOINT_STATUS,
+    crate::broker::nested::PARENT_LEASE_ENV,
+    crate::broker::nested::PARENT_JOB_ENV,
+    crate::broker::nested::PARENT_NODE_ENV,
+    "CUDA_VISIBLE_DEVICES",
+];
+
+/// Whether a command may send bytes off this machine: `1` when the job's
+/// tenant and effective custody allow it as the command starts
+/// ([`StageContext::may_leave_box`], docs/EXPORT_BOUNDARY.md §10), else `0`.
+/// The engine sets it on every command and cookbook node after the node's
+/// own `env` and `env_pass`, so a node cannot set it for itself. A program
+/// BLUT ships that sends a job's data off the box reads it and sends only
+/// when it is exactly `1`: `blut-web comfy run`, the `comfy.prompt` node,
+/// reaches a ComfyUI server on another machine only then (EMIT-3).
+pub const ENV_MAY_LEAVE_BOX: &str = "BLUT_MAY_LEAVE_BOX";
 
 /// A command exited with a code outside its success codes. A process killed
 /// by a signal on unix reports `128 + signal`, as a shell does.
@@ -293,6 +326,15 @@ fn restore_hit(
     Ok(())
 }
 
+/// Set one of the engine's own variables, which [`ENGINE_ENV`] lists.
+fn set_engine_var(env: &mut Vec<(String, String)>, name: &str, value: String) {
+    debug_assert!(
+        ENGINE_ENV.contains(&name),
+        "{name} is set by the engine but not in ENGINE_ENV"
+    );
+    set_var(env, name, value);
+}
+
 fn set_var(env: &mut Vec<(String, String)>, name: &str, value: String) {
     match env.iter_mut().find(|(n, _)| n == name) {
         Some(slot) => slot.1 = value,
@@ -325,14 +367,14 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
     let mut env = spec_env(spec);
     if let Some(slot) = ctx.checkpoint.as_ref().filter(|_| spec.checkpoint) {
         for (name, value) in slot.env_vars() {
-            set_var(&mut env, name, value);
+            set_engine_var(&mut env, name, value);
         }
     }
     // A node that drains (CONTRACT.md §13): where BLUT asks it to stop at
     // its next checkpoint, and where it reports its checkpoints.
     if let Some(handoff) = ctx.handoff.as_ref().filter(|_| spec.drain) {
         for (name, value) in handoff.env_vars() {
-            set_var(&mut env, name, value);
+            set_engine_var(&mut env, name, value);
         }
     }
     // The engine's own variables replace whatever the spec set: a run must not
@@ -340,6 +382,9 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
     for (name, value) in ctx.track.run_env() {
         set_var(&mut env, name, value.clone());
     }
+    // Nor claim a custody it does not have: set on every command, either way.
+    let may_leave = if ctx.may_leave_box() { "1" } else { "0" };
+    set_engine_var(&mut env, ENV_MAY_LEAVE_BOX, may_leave.to_string());
     // A launch the command starts finds its parent lease (0.4 scheduling
     // track, nested launches).
     if let (Some(job), Some(scope)) = (
@@ -347,7 +392,7 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
         crate::jobs::current_node_scope(),
     ) {
         for (name, value) in crate::broker::nested::child_env(&job, scope.node_idx) {
-            set_var(&mut env, &name, value);
+            set_engine_var(&mut env, &name, value);
         }
     }
     if gpu {
@@ -363,7 +408,7 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        set_var(&mut env, "CUDA_VISIBLE_DEVICES", list);
+        set_engine_var(&mut env, "CUDA_VISIBLE_DEVICES", list);
     }
     env
 }
@@ -581,6 +626,9 @@ struct Usage {
     exit_code: i32,
     /// From the spawn until the command and its containment were done.
     wall_ms: u64,
+    /// The memory cap of its containment (`MemoryMax=`); `null` when none
+    /// or unknown. Memory admission bills no more than this (P14).
+    mem_max_bytes: Option<u64>,
 }
 
 /// Write `usage.json`. A failure is logged: the stage's result is the
@@ -591,6 +639,7 @@ fn write_usage(log_dir: &Path, child: &ContainedChild, exit_code: i32, wall: Dur
         oom_kills: child.oom_kills(),
         exit_code,
         wall_ms: u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+        mem_max_bytes: child.mem_max(),
     };
     let path = log_dir.join("usage.json");
     let written = serde_json::to_string(&usage)
@@ -617,6 +666,20 @@ pub(super) async fn run_command(
         return Err(StageError::BadInput(format!(
             "cwd {} is not a directory",
             spec.cwd.display()
+        )));
+    }
+    // Under Open custody a stage process starts only in one of the record's
+    // bases (docs/EXPORT_BOUNDARY.md §3.2): relative text it reads was judged
+    // against those, and no other.
+    if let Some(run) = ctx.custody.run()
+        && !run.allows_cwd(&spec.cwd)
+    {
+        return Err(StageError::BadInput(format!(
+            "cwd {} is none of the folders job {}'s custody was judged in (the launch's \
+             working directory, a node's declared cwd, the job's directory); under Open \
+             custody a command starts only in one of them",
+            spec.cwd.display(),
+            run.job_id()
         )));
     }
     for input in &spec.inputs {
@@ -755,6 +818,34 @@ mod tests {
     use crate::framework::stage::StageDyn;
     use std::sync::Mutex;
 
+    /// AL-E2: every variable the engine sets on a command after its own
+    /// (the checkpoint slot's, the drain handoff's, the nested lease's, the
+    /// GPU grant) is in [`ENGINE_ENV`], the list the launch judge leaves
+    /// out of a command's environment.
+    #[test]
+    fn engine_env_lists_every_variable_the_engine_sets() {
+        use crate::framework::stage_checkpoint::CheckpointSlot;
+        use crate::framework::stage_release::StageHandoff;
+        let slot = CheckpointSlot::new("d", false, "r", "a");
+        let handoff = StageHandoff::new("d".into(), "s".into());
+        let names: Vec<&str> = slot
+            .env_vars()
+            .into_iter()
+            .map(|(name, _)| name)
+            .chain(handoff.env_vars().into_iter().map(|(name, _)| name))
+            .chain([
+                ENV_MAY_LEAVE_BOX,
+                crate::broker::nested::PARENT_LEASE_ENV,
+                crate::broker::nested::PARENT_JOB_ENV,
+                crate::broker::nested::PARENT_NODE_ENV,
+                "CUDA_VISIBLE_DEVICES",
+            ])
+            .collect();
+        for name in names {
+            assert!(ENGINE_ENV.contains(&name), "{name}");
+        }
+    }
+
     /// Every line a command fed its stage's tracker, with the job directory
     /// and the stream, recorded beside `MetricSink::feed_line`.
     static FED: Mutex<Vec<(PathBuf, Stream, String)>> = Mutex::new(Vec::new());
@@ -828,6 +919,64 @@ mod tests {
         log.write(b"");
         log.write(b"\xffc");
         assert_eq!(std::fs::read(&path).unwrap(), b"a\rb\xffc");
+    }
+
+    /// Under Open custody a command's relative paths were judged against
+    /// the record's bases (the launch's folder, a node's declared `cwd`,
+    /// the job's directory); a process started anywhere else reads bytes
+    /// no one judged, so it is refused before it starts. A Restricted job
+    /// keeps everything here and is not refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stage_process_in_an_unlisted_cwd_is_refused_under_open_custody() {
+        let _env = NoContain::new();
+        let td = tempfile::tempdir().unwrap();
+        let (job, mut ctx) = job_ctx(&td);
+        let declared = td.path().join("declared");
+        let unlisted = td.path().join("unlisted");
+        std::fs::create_dir_all(&declared).unwrap();
+        std::fs::create_dir_all(&unlisted).unwrap();
+        let plan = crate::framework::plan::CompiledPlan::args_only_for_test(
+            serde_json::json!({}),
+            vec![serde_json::json!({ "cwd": declared })],
+            Vec::new(),
+        );
+        let judged = crate::custody::gate::JudgedLaunch::judge_by(
+            crate::custody::gate::testing::RuleJudge::new(),
+            "job",
+            &job,
+            &crate::tenant::Tenant::default(),
+            crate::custody::LaunchInputs::of_plan(&plan),
+            Some(&plan),
+            &[],
+        );
+        judged
+            .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+            .unwrap();
+        let run = judged.run_custody();
+        ctx.custody = crate::framework::stage::LaunchCustody::recorded(run.clone());
+        let ran = |dir: &Path| dir.join("ran");
+        let touch = |dir: &Path| CommandSpec::from_shell("touch", "touch ran", dir);
+        let err = run_command(&ctx, &touch(&unlisted), "command", false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("none of the folders job job's custody was judged in"),
+            "{err}"
+        );
+        assert!(!ran(&unlisted).exists(), "the process never started");
+        run_command(&ctx, &touch(&declared), "command", false)
+            .await
+            .expect("a declared cwd runs");
+        assert!(ran(&declared).exists());
+        run.tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+            .unwrap();
+        run_command(&ctx, &touch(&unlisted), "command", false)
+            .await
+            .expect("a Restricted job is not refused");
+        assert!(ran(&unlisted).exists());
     }
 
     #[cfg(unix)]
@@ -980,6 +1129,38 @@ printf '\r 30%%\n' >&2"#;
             env.contains(&("CUDA_VISIBLE_DEVICES".to_string(), String::new())),
             "no grant hides every device"
         );
+    }
+
+    /// EMIT-3: every command is told whether its job's custody lets bytes
+    /// leave this machine, by the engine and after the node's own `env`
+    /// and `env_pass`, so a node cannot claim a custody it does not have.
+    /// `0` under Restricted custody (a run no launcher recorded one for)
+    /// and in a restricted tenant; `1` only where both allow it.
+    #[test]
+    fn every_command_is_told_whether_it_may_leave_the_box() {
+        use crate::framework::stage::LaunchCustody;
+        let spec = CommandSpec::from_argv("a", vec!["true".into()], std::env::temp_dir())
+            .with_env([(ENV_MAY_LEAVE_BOX.to_string(), "1".to_string())].into())
+            .with_env_pass(vec![ENV_MAY_LEAVE_BOX.into()]);
+        let value = |ctx: &StageContext| {
+            let env = command_env(&spec, ctx, false);
+            let set: Vec<&String> = env
+                .iter()
+                .filter(|(k, _)| k == ENV_MAY_LEAVE_BOX)
+                .map(|(_, v)| v)
+                .collect();
+            assert_eq!(set.len(), 1, "{env:?}");
+            set[0].clone()
+        };
+        let mut ctx = StageContext::for_test(std::env::temp_dir(), std::env::temp_dir());
+        assert!(ctx.may_leave_box(), "the control: an open test context");
+        assert_eq!(value(&ctx), "1");
+        ctx.custody = LaunchCustody::unrecorded();
+        assert_eq!(value(&ctx), "0", "no record: Restricted");
+        let mut ctx = StageContext::for_test(std::env::temp_dir(), std::env::temp_dir());
+        ctx.tenant = crate::tenant::Tenant::parse("clinical/prod").unwrap();
+        assert!(!ctx.may_leave_box(), "the control: a restricted tenant");
+        assert_eq!(value(&ctx), "0", "a restricted tenant");
     }
 
     /// Runs a one-node plan whose command exits 3 and returns the error.

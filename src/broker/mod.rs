@@ -52,6 +52,7 @@ pub mod gpu;
 pub mod history;
 pub mod host_admission;
 pub mod ledger;
+pub(crate) mod mem_admit;
 pub(crate) mod nested;
 pub mod node_identity;
 pub(crate) mod objective;
@@ -74,7 +75,7 @@ pub(crate) mod trace;
 
 pub use admission::{AdmitDecision, decide, gate};
 pub use footprint::{
-    Footprint, FootprintEntry, FootprintKey, FootprintSource, FootprintStore, GIB,
+    Footprint, FootprintEntry, FootprintKey, FootprintSource, FootprintStore, GIB, StoreHealth,
     UNCALIBRATED_WORKER_CAP, footprint_key,
 };
 pub use probe::ResourceSnapshot;

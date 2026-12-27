@@ -82,6 +82,12 @@ pub struct Entry {
     /// The attempt whose end closed the tracker run, once closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_for: Option<String>,
+    /// Whether the sink was off the box when this entry was written: an
+    /// entry written on the other side of the boundary is started again,
+    /// so nothing a local sink was sent reaches it off-box (R1.5). `None`
+    /// on an entry an older sidecar wrote, which is started again too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_box: Option<bool>,
     /// Why the sink never gets this run (custody), when it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,

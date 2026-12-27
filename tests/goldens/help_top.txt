@@ -29,6 +29,7 @@ Results:
   model             Name checkpoints and move their aliases, with an audit trail
   artifact          List and inspect the artifacts a job produced
   dataset           Register, pin, resolve and search datasets
+  export            Explain and manage what the export boundary withholds (local only)
 
 Queue:
   queue             Show and manage this host's job queue
@@ -64,5 +65,6 @@ Exit codes:
   2    usage error or refusal
   3    not comparable, not ready or not certain
   75   temporarily unavailable; try again later
+  77   refused: the launch's custody is not open
   127  a needed program is not installed
   130  interrupted

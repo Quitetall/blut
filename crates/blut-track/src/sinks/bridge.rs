@@ -24,7 +24,12 @@
 //!   sink is local unless it has a `server_url` or a `space_id`. The child's
 //!   environment never carries `TRACKIO_SPACE_ID` or `TRACKIO_SERVER_URL`
 //!   from the sidecar's, and `WANDB_MODE` is always `offline`, so a local sink
-//!   cannot be sent off-box by the environment.
+//!   cannot be sent off-box by the environment. An off-box sink keeps its
+//!   records (and W&B's offline folders, unless `dir` names another place)
+//!   under `<state>/bridge/<sink>/off-box`, apart from what the same sink
+//!   held while it was local, which had no off-box filter: a sink moved off
+//!   the box mirrors each run afresh, and `wandb sync` uploads only the
+//!   folders the off-box bridge wrote (R1.5).
 //!
 //! W&B: the run id is `blut-<root run uid>` (the job id), so a resumed attempt
 //! continues the same run; `wandb.init(project, entity, id, name, group =
@@ -67,9 +72,66 @@ const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// The longest an error text from the bridge is kept, in characters.
 const ERROR_MAX: usize = 300;
 
-/// Environment variables a child never inherits: they would send a local
-/// sink off this machine.
-const SCRUBBED_ENV: &[&str] = &["TRACKIO_SPACE_ID", "TRACKIO_SERVER_URL", "WANDB_MODE"];
+/// The variables a child takes from the sidecar's environment (EMIT-S4):
+/// where the system, the user and the libraries keep things. Every other
+/// variable is left behind, so none the sink's config does not set can say
+/// where a library sends data (`TRACKIO_SERVER_URL`, `TRACKIO_SPACE_ID`,
+/// `TRACKIO_BUCKET_ID`, `WANDB_MODE`), with what credential
+/// (`TRACKIO_WRITE_TOKEN`, `WANDB_API_KEY`, `HF_TOKEN`), or what it gathers
+/// and shows (`GRADIO_SHARE`, `GRADIO_SERVER_NAME`, `WANDB_DISABLE_GIT`,
+/// `TRACKIO_WEBHOOK_URL`). A credential comes only from the sink's config.
+const INHERITED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SYSTEMROOT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    // Where the libraries keep their local files.
+    "HF_HOME",
+    "TRACKIO_DIR",
+    "WANDB_CONFIG_DIR",
+    "WANDB_CACHE_DIR",
+    "WANDB_DATA_DIR",
+];
+
+/// Prefixes of further variables a child takes: the locale.
+const INHERITED_PREFIXES: &[&str] = &["LC_"];
+
+/// What only an off-box child takes as well: how this machine reaches the
+/// network.
+const OFF_BOX_ENV: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+];
+
+/// What only a W&B child takes as well: the W&B server it syncs to, which
+/// the sink's config does not name. Without it wandb reads its settings
+/// file, and a self-hosted server's runs must not go to the public one.
+const WANDB_ENV: &[&str] = &["WANDB_BASE_URL"];
 
 /// Which library a bridge drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +179,14 @@ pub struct BridgeSpec {
 impl BridgeSpec {
     /// The bridge spec of a `wandb` or `trackio` sink.
     pub fn of(spec: &SinkSpec, state_dir: &Path) -> Result<Self, String> {
-        let floor_dir = |name: &str| state_dir.join("bridge").join(name);
+        // What a sink held while local never meets what it sends off-box.
+        let floor_dir = |name: &str, boundary: Boundary| {
+            let dir = state_dir.join("bridge").join(name);
+            match boundary {
+                Boundary::Local => dir,
+                Boundary::OffBox => dir.join("off-box"),
+            }
+        };
         match spec {
             SinkSpec::Wandb {
                 name,
@@ -129,7 +198,12 @@ impl BridgeSpec {
                 api_key,
                 timeout_secs,
             } => {
-                let floor_dir = floor_dir(name);
+                let boundary = if *sync == WandbSync::OnFinish {
+                    Boundary::OffBox
+                } else {
+                    Boundary::Local
+                };
+                let floor_dir = floor_dir(name, boundary);
                 let dir = dir.clone().unwrap_or_else(|| floor_dir.clone());
                 let dir_text = dir.to_string_lossy().into_owned();
                 Ok(Self {
@@ -144,22 +218,22 @@ impl BridgeSpec {
                             WandbSync::OnFinish => "on-finish",
                             _ => "never",
                         },
+                        "off_box": boundary == Boundary::OffBox,
                     }),
                     env: vec![
                         ("WANDB_MODE".into(), "offline".into()),
                         ("WANDB_SILENT".into(), "true".into()),
                         ("WANDB_DIR".into(), dir_text),
+                        // wandb reads these after `init`'s settings (EMIT-S3).
+                        ("WANDB_DISABLE_GIT".into(), "true".into()),
+                        ("WANDB_DISABLE_CODE".into(), "true".into()),
                     ],
                     secrets: api_key
                         .iter()
                         .map(|k| ("WANDB_API_KEY".to_string(), k.clone()))
                         .collect(),
                     floor_dir,
-                    boundary: if *sync == WandbSync::OnFinish {
-                        Boundary::OffBox
-                    } else {
-                        Boundary::Local
-                    },
+                    boundary,
                     timeout: Duration::from_secs(*timeout_secs),
                 })
             }
@@ -174,7 +248,11 @@ impl BridgeSpec {
                 write_token,
                 timeout_secs,
             } => {
-                let mut env = Vec::new();
+                // Gradio serves no dashboard to the network (EMIT-S4).
+                let mut env = vec![
+                    ("GRADIO_SHARE".into(), "False".into()),
+                    ("GRADIO_SERVER_NAME".into(), "127.0.0.1".into()),
+                ];
                 if let Some(dir) = dir {
                     env.push(("TRACKIO_DIR".into(), dir.to_string_lossy().into_owned()));
                 }
@@ -182,6 +260,11 @@ impl BridgeSpec {
                 if let Some(t) = token {
                     secrets.push(("HF_TOKEN".to_string(), t.clone()));
                 }
+                let boundary = if server_url.is_some() || space_id.is_some() {
+                    Boundary::OffBox
+                } else {
+                    Boundary::Local
+                };
                 if let Some(t) = write_token {
                     secrets.push(("BLUT_TRACKIO_WRITE_TOKEN".to_string(), t.clone()));
                 }
@@ -193,15 +276,12 @@ impl BridgeSpec {
                         "project": project,
                         "server_url": server_url,
                         "space_id": space_id,
+                        "off_box": boundary == Boundary::OffBox,
                     }),
                     env,
                     secrets,
-                    floor_dir: floor_dir(name),
-                    boundary: if server_url.is_some() || space_id.is_some() {
-                        Boundary::OffBox
-                    } else {
-                        Boundary::Local
-                    },
+                    floor_dir: floor_dir(name, boundary),
+                    boundary,
                     timeout: Duration::from_secs(*timeout_secs),
                 })
             }
@@ -216,6 +296,27 @@ impl BridgeSpec {
     /// The child's stderr.
     pub fn log_path(&self) -> PathBuf {
         self.floor_dir.join("bridge.log")
+    }
+
+    /// What the child takes of `parent`, the sidecar's environment
+    /// ([`INHERITED_ENV`]); the child's own settings and credentials are
+    /// added to it.
+    pub fn inherited_env(
+        &self,
+        parent: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        parent
+            .into_iter()
+            .filter(|(name, _)| {
+                let Some(name) = name.to_str() else {
+                    return false;
+                };
+                INHERITED_ENV.contains(&name)
+                    || INHERITED_PREFIXES.iter().any(|p| name.starts_with(p))
+                    || (self.boundary == Boundary::OffBox && OFF_BOX_ENV.contains(&name))
+                    || (self.kind == BridgeKind::Wandb && WANDB_ENV.contains(&name))
+            })
+            .collect()
     }
 }
 
@@ -304,9 +405,8 @@ impl BridgeSink {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log));
-        for name in SCRUBBED_ENV {
-            cmd.env_remove(name);
-        }
+        cmd.env_clear()
+            .envs(self.spec.inherited_env(std::env::vars_os()));
         cmd.env("PYTHONUNBUFFERED", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1");
         for (k, v) in &self.spec.env {
@@ -668,5 +768,98 @@ impl Sink for BridgeSink {
             }),
         )
         .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn spec(toml: &str) -> BridgeSpec {
+        let config = crate::config::TrackConfig::parse(toml).unwrap();
+        BridgeSpec::of(&config.track.sink[0], Path::new("/state")).unwrap()
+    }
+
+    /// EMIT-S4: a child takes only the variables the allowlist names; a
+    /// variable that would steer a library (a destination, a credential, a
+    /// dashboard, what it gathers) stays behind, and the network's proxies
+    /// reach only an off-box child.
+    #[test]
+    fn a_child_inherits_only_the_allowlist() {
+        let parent = || {
+            [
+                ("PATH", "/usr/bin"),
+                ("HOME", "/home/u"),
+                ("LC_ALL", "C.UTF-8"),
+                ("HF_HOME", "/home/u/.hf"),
+                ("HTTPS_PROXY", "http://proxy:3128"),
+                ("WANDB_BASE_URL", "https://wandb.example"),
+                ("GRADIO_SHARE", "True"),
+                ("GRADIO_SERVER_NAME", "0.0.0.0"),
+                ("TRACKIO_WRITE_TOKEN", "t"),
+                ("TRACKIO_SERVER_URL", "http://198.51.100.1"),
+                ("TRACKIO_SPACE_ID", "leak/space"),
+                ("TRACKIO_BUCKET_ID", "b"),
+                ("TRACKIO_WEBHOOK_URL", "https://hook.example"),
+                ("SYSTEM", "spaces"),
+                ("WANDB_API_KEY", "k"),
+                ("WANDB_MODE", "online"),
+                ("WANDB_DISABLE_GIT", "false"),
+                ("WANDB__DISABLE_STATS", "false"),
+                ("HF_TOKEN", "h"),
+                ("PYTHONPATH", "/evil"),
+                ("BLUT_TEST_WANDB_KEY", "k"),
+            ]
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        let names = |spec: &BridgeSpec| {
+            let mut names: Vec<String> = spec
+                .inherited_env(parent())
+                .into_iter()
+                .map(|(k, _)| k.into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let local_trackio =
+            spec("[[track.sink]]\nname = \"t\"\nkind = \"trackio\"\npython = \"python3\"\n");
+        assert_eq!(names(&local_trackio), ["HF_HOME", "HOME", "LC_ALL", "PATH"]);
+        let off_box_trackio = spec(
+            "[[track.sink]]\nname = \"t\"\nkind = \"trackio\"\npython = \"python3\"\n\
+             server_url = \"https://trackio.example\"\n",
+        );
+        assert_eq!(
+            names(&off_box_trackio),
+            ["HF_HOME", "HOME", "HTTPS_PROXY", "LC_ALL", "PATH"]
+        );
+        let off_box_wandb = spec(
+            "[[track.sink]]\nname = \"w\"\nkind = \"wandb\"\npython = \"python3\"\n\
+             sync = \"on-finish\"\n",
+        );
+        assert_eq!(
+            names(&off_box_wandb),
+            [
+                "HF_HOME",
+                "HOME",
+                "HTTPS_PROXY",
+                "LC_ALL",
+                "PATH",
+                "WANDB_BASE_URL"
+            ]
+        );
+        // What the sink sets itself: a dashboard on loopback, never shared.
+        assert!(
+            local_trackio
+                .env
+                .contains(&("GRADIO_SHARE".into(), "False".into()))
+        );
+        assert!(
+            local_trackio
+                .env
+                .contains(&("GRADIO_SERVER_NAME".into(), "127.0.0.1".into()))
+        );
+        assert_eq!(off_box_wandb.settings["off_box"], true);
+        assert_eq!(local_trackio.settings["off_box"], false);
     }
 }

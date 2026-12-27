@@ -45,9 +45,11 @@ HERE = Path(__file__).resolve().parent
 SHIMS = HERE / "shims"
 
 # The broker every scenario starts from: a fixed capacity, so admission does
-# not depend on the machine, and no box-wide GPU lock. cpu and ram admission
-# are on (they are off by default since 2026-12-19): the contention and order
-# checks need capacity holds to create waiting tickets.
+# not depend on the machine, and no box-wide GPU lock. cpu admission is on
+# (off by default since 2026-12-19) and ram admission too (on by default
+# since 2026-12-26): the contention and order checks need capacity holds to
+# create waiting tickets. default_ram = 0 bills a node only the ram= it
+# declares, as the scenarios were written for (P14 bills 2G by default).
 BASE_BROKER = """\
 [queue]
 legacy_gpu_lock = false
@@ -60,6 +62,7 @@ gpu = 0
 [queue.admission]
 cpu = true
 ram = true
+default_ram = 0
 
 [pools.lic]
 slots = 2

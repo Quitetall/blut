@@ -58,6 +58,31 @@ pub fn new_job_id() -> String {
     format!("{y:04}{m:02}{d:02}-{h:02}{mi:02}{se:02}-{nanos:09}")
 }
 
+/// The length of a job id ([`new_job_id`]).
+pub const JOB_ID_LEN: usize = 25;
+
+/// The fewest characters of a job id that name it by prefix: its date and
+/// its time through the minutes (`YYYYMMDD-HHMM`). The launch judge reads a
+/// prefix this long or longer as a read of each job it begins
+/// (docs/EXPORT_BOUNDARY.md §3.3 item 3), so nothing shorter may resolve.
+pub const JOB_PREFIX_MIN: usize = 13;
+
+/// Whether byte `b` may stand at position `at` of a job id
+/// (`YYYYMMDD-HHMMSS-NNNNNNNNN`).
+pub fn job_id_byte(at: usize, b: u8) -> bool {
+    match at {
+        8 | 15 => b == b'-',
+        _ => b.is_ascii_digit(),
+    }
+}
+
+/// Whether `query` may name jobs by prefix: it is shaped as the start of a
+/// job id, [`JOB_PREFIX_MIN`] characters or more and shorter than one.
+pub fn is_job_id_prefix(query: &str) -> bool {
+    (JOB_PREFIX_MIN..JOB_ID_LEN).contains(&query.len())
+        && query.bytes().enumerate().all(|(at, b)| job_id_byte(at, b))
+}
+
 /// Lifecycle state for one job. Persisted as a single-word file so
 /// `lamu-train jobs` doesn't need to parse JSON to filter.
 ///
@@ -148,24 +173,13 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
     )
 }
 
-/// The file a job directory records every argument its launch gave its
-/// stages in, as the launch custody judged them
-/// ([`crate::export::LaunchCustody`]): each compiled node's and map
-/// template's, an HPO trial's and search space, a cluster launch's file. The
-/// export boundary reads it as the run's arguments (J2, J4).
+/// The file a job directory launched before the v2 custody record
+/// recorded every argument its launch gave its stages in. No launch writes
+/// it now (`custody-inputs.json` holds what a launch judged,
+/// docs/EXPORT_BOUNDARY.md §5.2), and nothing reads it: a job without a v2
+/// record is withheld (§12). Tests hold every launch to not writing it.
+#[cfg(test)]
 pub(crate) const LAUNCH_ARGS_FILE: &str = "launch-args.json";
-
-/// Persist the job's launch custody (`blut_types::trust::CUSTODY_MARKER`):
-/// what the export boundary judged its launch to read
-/// ([`crate::export::launch_custody`]). The sidecars that relay a job off
-/// the box (notify, track, metrics) obey it as well as the tenant.
-pub fn write_custody(job_id: &str, custody: blut_types::trust::DataClass) -> Result<()> {
-    write_marker(
-        &paths::job_dir(job_id)?,
-        blut_types::trust::CUSTODY_MARKER,
-        custody.marker(),
-    )
-}
 
 /// Write `text` to the marker `name` of the job directory `dir`, atomically.
 fn write_marker(dir: &std::path::Path, name: &str, text: &str) -> Result<()> {
@@ -178,30 +192,11 @@ fn write_marker(dir: &std::path::Path, name: &str, text: &str) -> Result<()> {
     std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
 }
 
-/// Write the markers every launch records before its run starts: the owning
-/// tenant and the launch custody (what [`crate::export::launch_custody`]
-/// judged the launch to read), with every argument the custody judged
-/// ([`LAUNCH_ARGS_FILE`], which an export reads as the run's arguments). The
-/// sidecars that relay a job off the box (notify, track, metrics) read both
-/// markers by one rule ([`blut_types::trust::JobCustody::of_markers`]), and a
-/// job without both stays on the box. Every path that mints a job writes
-/// them through this one function (docs/EXPORT_BOUNDARY.md, launch custody).
-/// The arguments are written first: a job whose write failed has no tenant,
-/// which withholds it.
-pub(crate) fn write_launch_markers(
-    job_id: &str,
-    tenant: &Tenant,
-    custody: &crate::export::LaunchCustody,
-) -> Result<()> {
-    let dir = paths::job_dir(job_id)?;
-    let body = serde_json::to_string(&custody.record())
-        .map_err(|e| TrainError::other(format!("serialize {LAUNCH_ARGS_FILE}: {e}")))?;
-    write_marker(&dir, LAUNCH_ARGS_FILE, &body)?;
-    write_markers_in(&dir, tenant, custody.class())
-}
-
-/// [`write_launch_markers`] in the job directory `dir`, which a host that
-/// runs another host's node names after that node (`blut node-exec`).
+/// Write the owning tenant and a legacy custody word to the job directory
+/// `dir`, as a launch did before the v2 custody record
+/// (docs/EXPORT_BOUNDARY.md §12): the fixture of a pre-v2 job. A launch
+/// records its custody with `custody::gate::JudgedLaunch::record` only.
+#[cfg(test)]
 pub(crate) fn write_markers_in(
     dir: &std::path::Path,
     tenant: &Tenant,
@@ -213,10 +208,9 @@ pub(crate) fn write_markers_in(
 
 /// Record `custody` in the existing job directory `dir` unless its custody
 /// marker already records one at least as strict: a recorded custody is
-/// only ever made stricter, never looser. A resume that judged its job
-/// stricter than its launch did, and the export boundary's judgement of a
-/// job launched before the marker cutover that records none, are what the
-/// sidecars then read. Whether it wrote.
+/// only ever made stricter, never looser. The export boundary's judgement
+/// of a job launched before the marker cutover that records none is what
+/// the sidecars then read. Whether it wrote.
 pub(crate) fn record_custody_at(
     dir: &std::path::Path,
     custody: blut_types::trust::DataClass,
@@ -338,15 +332,21 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
     if path.exists() {
         return Ok(());
     }
-    let base = crate::lineage_db::bridge::PathBase::here();
+    let absolute = |p: std::path::PathBuf| p.is_absolute().then_some(p);
     let record = LaunchProvenance {
         git_sha,
         blut_build: env!("BLUT_GIT_HASH").to_string(),
         code_identity: Some(crate::framework::code_identity::current().clone()),
         started_unix: jiff::Timestamp::now().as_second(),
         repo: crate::broker::history::launch_repo(),
-        cwd: base.cwd.map(|p| p.to_string_lossy().into_owned()),
-        home: base.home.map(|p| p.to_string_lossy().into_owned()),
+        cwd: std::env::current_dir()
+            .ok()
+            .and_then(absolute)
+            .map(|p| p.to_string_lossy().into_owned()),
+        home: std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .and_then(absolute)
+            .map(|p| p.to_string_lossy().into_owned()),
     };
     let body = serde_json::to_vec_pretty(&record)
         .map_err(|e| TrainError::other(format!("serialize {PROVENANCE_FILE}: {e}")))?;
@@ -486,6 +486,9 @@ fn rotate_status_with_cap(path: &std::path::Path, cap: u64) -> bool {
     true
 }
 
+/// Append `update` to the job's `status.jsonl`, stamped
+/// `"data_class":"restricted"` while the job's custody is not Open
+/// (docs/EXPORT_BOUNDARY.md §5.4).
 pub fn append_status(job_id: &str, update: &StatusUpdate) -> Result<()> {
     use std::io::Write;
     let path = paths::job_dir(job_id)?.join("status.jsonl");
@@ -498,8 +501,14 @@ pub fn append_status(job_id: &str, update: &StatusUpdate) -> Result<()> {
             path: path.clone(),
             source: e,
         })?;
-    let line = serde_json::to_string(update)
+    let mut line = serde_json::to_value(update)
         .map_err(|e| TrainError::other(format!("serialize status: {e}")))?;
+    // G16: a line of a job that is not Open says so (§5.4).
+    if let Some(dir) = path.parent()
+        && crate::custody::record::lines_restricted(dir)
+    {
+        crate::framework::status::stamp_restricted(&mut line);
+    }
     writeln!(f, "{line}").map_err(|e| TrainError::Io {
         path: path.clone(),
         source: e,
@@ -691,24 +700,73 @@ fn stateless_state(id: &str, pid: Option<u32>) -> JobState {
     }
 }
 
+/// A job's last step and loss, and its final loss: the numbers of a
+/// [`JobSummary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProgressNumbers {
+    pub last_loss: Option<f32>,
+    pub last_step: Option<u32>,
+    pub final_loss: Option<f32>,
+}
+
+impl ProgressNumbers {
+    /// The numbers `updates`, in order, leave: the last step's, and the
+    /// final loss of the last `done`.
+    fn of<'a>(updates: impl IntoIterator<Item = &'a StatusUpdate>) -> Self {
+        let mut numbers = Self::default();
+        for u in updates {
+            match u {
+                StatusUpdate::Step { step, loss, .. } => {
+                    numbers.last_loss = Some(*loss);
+                    numbers.last_step = Some(*step);
+                }
+                StatusUpdate::Done { final_loss: fl, .. } => numbers.final_loss = Some(*fl),
+                _ => {}
+            }
+        }
+        numbers
+    }
+}
+
+/// [`JobSummary`]'s numbers of `job_id`, drawn only from the status lines an
+/// export may draw from: a line marked restricted, or one forwarding a
+/// trainer update marked so ([`blut_types::trust::line_marked_restricted`]),
+/// counts for nothing, as the line itself leaves in no form (G2,
+/// docs/EXPORT_BOUNDARY.md §8). A log that cannot be read, or an id that is
+/// not one path component, gives no numbers, and no directory is made. The
+/// local summary ([`list_jobs`]) still reads every line.
+pub fn open_progress(job_id: &str) -> ProgressNumbers {
+    let one_component =
+        !job_id.is_empty() && job_id != "." && job_id != ".." && !job_id.contains(['/', '\\']);
+    let lines = paths::jobs_dir()
+        .ok()
+        .filter(|_| one_component)
+        .and_then(|jobs| read_status_lines_at(&jobs.join(job_id)).ok());
+    let Some(lines) = lines else {
+        return ProgressNumbers::default();
+    };
+    let updates: Vec<StatusUpdate> = lines
+        .iter()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|value| !blut_types::trust::line_marked_restricted(&value))
+        })
+        .filter_map(|line| progress_from_line(line))
+        .map(|progress| progress.update)
+        .collect();
+    ProgressNumbers::of(&updates)
+}
+
 fn summarize(id: &str) -> JobSummary {
     let pid = read_pid(id).unwrap_or(None);
     let on_disk_state = read_state(id).unwrap_or_else(|_| stateless_state(id, pid));
     let spec = read_spec(id).ok();
     let updates = read_status(id).unwrap_or_default();
-    let mut last_loss = None;
-    let mut last_step = None;
-    let mut final_loss = None;
-    for u in &updates {
-        match u {
-            StatusUpdate::Step { step, loss, .. } => {
-                last_loss = Some(*loss);
-                last_step = Some(*step);
-            }
-            StatusUpdate::Done { final_loss: fl, .. } => final_loss = Some(*fl),
-            _ => {}
-        }
-    }
+    let ProgressNumbers {
+        last_loss,
+        last_step,
+        final_loss,
+    } = ProgressNumbers::of(&updates);
     // MONITOR-2: the on-disk `state` file only flips to a terminal value
     // when blut runs the cancel / completion path. A job whose process
     // crashed or was SIGKILL'd out-of-band (OOM killer, host reboot,
@@ -872,8 +930,10 @@ pub fn unix_to_ymdhms_pub(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
 }
 
 /// Look up a job by exact id OR by unique prefix. Used so the user
-/// can type `lamu-train cancel 20260510` instead of pasting the
-/// full id. Errors when zero or multiple matches.
+/// can type `blut cancel 20260510-1100` instead of pasting the
+/// full id. A prefix must run through the minutes (`YYYYMMDD-HHMM`,
+/// [`is_job_id_prefix`]): the launch judge reads no shorter one as naming a
+/// job. Errors when zero or multiple matches.
 pub fn resolve_job_id(query: &str) -> Result<String> {
     if query.trim().is_empty() {
         return Err(TrainError::other(
@@ -884,6 +944,12 @@ pub fn resolve_job_id(query: &str) -> Result<String> {
     let exact: Vec<_> = jobs.iter().filter(|j| j.id == query).collect();
     if exact.len() == 1 {
         return Ok(exact[0].id.clone());
+    }
+    if !is_job_id_prefix(query) {
+        return Err(TrainError::other(format!(
+            "no job matches '{query}'; give the whole id, or its first {JOB_PREFIX_MIN} \
+             characters or more (YYYYMMDD-HHMM...). Run `blut jobs` to list."
+        )));
     }
     let prefix: Vec<_> = jobs.iter().filter(|j| j.id.starts_with(query)).collect();
     match prefix.len() {

@@ -75,6 +75,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.3,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j1".into(),
@@ -83,6 +84,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.8,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j1".into(),
@@ -91,6 +93,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.4,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j2".into(),
@@ -99,6 +102,7 @@ fn metric_store_records_ranks_and_finals() {
             metric: "val_r".into(),
             value: 0.6,
             wall_unix: None,
+            restricted: false,
         },
     ])
     .unwrap();
@@ -125,6 +129,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.3,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j".into(),
@@ -133,6 +138,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.5,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j".into(),
@@ -141,6 +147,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.8,
             wall_unix: None,
+            restricted: false,
         },
         MetricRow {
             job_id: "j".into(),
@@ -149,6 +156,7 @@ fn results_queries_best_series_and_terminal_artifact() {
             metric: "val_r".into(),
             value: 0.4,
             wall_unix: None,
+            restricted: false,
         },
     ])
     .unwrap();
@@ -376,10 +384,11 @@ fn an_artifact_is_attributed_to_the_job_that_produced_it() {
         metric: "val_r".into(),
         value: 0.5,
         wall_unix: None,
+        restricted: false,
     }])
     .unwrap();
     let card = db
-        .model_card("modelhash", Visibility::All)
+        .model_card(crate::lineage_db::LocalOnly::box_owner(), "modelhash")
         .unwrap()
         .expect("a card");
     let rendered = card.render();
@@ -438,7 +447,9 @@ fn trace_walks_upstream_chain() {
     })
     .unwrap();
 
-    let chain = db.trace("gatehash", Visibility::All).unwrap();
+    let chain = db
+        .trace(crate::lineage_db::LocalOnly::box_owner(), "gatehash")
+        .unwrap();
     let hashes: Vec<&str> = chain
         .iter()
         .map(|s| s.artifact.content_hash.as_str())
@@ -496,7 +507,9 @@ fn trace_is_cycle_guarded() {
         output_hash: "b".into(),
     })
     .unwrap();
-    let chain = db.trace("a", Visibility::All).unwrap();
+    let chain = db
+        .trace(crate::lineage_db::LocalOnly::box_owner(), "a")
+        .unwrap();
     assert!(chain.len() <= 2, "cycle guard bounds the walk");
 }
 
@@ -708,7 +721,9 @@ fn sla_check_sees_indexed_runs() {
 /// breach with the class of its run's tenant, so notify posted the job id of
 /// a run whose launch custody was Restricted. It then judged every indexed
 /// run on every pass, whatever breached. It now judges each job in breach
-/// once, as an export of its job, and no other.
+/// once, as an export of its job, and no other. The judgement is
+/// `admitted`; every breach is written Restricted, which a notifier from
+/// before `admitted` keeps on the box.
 #[test]
 fn sla_check_judges_each_breaching_job_and_no_other() {
     use blut_types::trust::DataClass;
@@ -716,9 +731,12 @@ fn sla_check_judges_each_breaching_job_and_no_other() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dirs = IsolatedDirs::new();
+    // Legacy jobs, recorded by their markers alone. The allowlist withholds
+    // a legacy job until its owner attests it (docs/EXPORT_BOUNDARY.md §8),
+    // so each open one is attested; its marker still reads Internal.
     let launch = |job: &str, tenant: &str, custody: DataClass, recipe: &str| {
-        let tenant = crate::tenant::Tenant::parse(tenant).unwrap();
-        crate::jobs::write_markers_in(&crate::paths::job_dir(job).unwrap(), &tenant, custody)
+        let parsed = crate::tenant::Tenant::parse(tenant).unwrap();
+        crate::jobs::write_markers_in(&crate::paths::job_dir(job).unwrap(), &parsed, custody)
             .unwrap();
         crate::jobs::write_provenance(job, None).unwrap();
         let path = crate::paths::job_dir(job).unwrap().join("provenance.json");
@@ -727,6 +745,10 @@ fn sla_check_judges_each_breaching_job_and_no_other() {
         std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
         crate::jobs::write_state(job, crate::jobs::JobState::Done).unwrap();
         ingest_job(job, recipe, "done").unwrap();
+        if custody != DataClass::Restricted {
+            let stores = crate::export::Stores::from_env().unwrap();
+            crate::custody::attest::attest(&stores, job, "reads only open data", "test").unwrap();
+        }
     };
     let open = "20261223-010203-000000011";
     let tainted = "20261223-010203-000000012";
@@ -745,19 +767,20 @@ fn sla_check_judges_each_breaching_job_and_no_other() {
     let report = crate::sla::check_paths(&rules, &out).unwrap();
     assert_eq!(report.run_count, 3);
     assert_eq!(crate::sla::JUDGED.with(|count| count.get()), 2);
-    let written: std::collections::BTreeMap<String, DataClass> = std::fs::read_to_string(&out)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let breach = crate::sla::SlaBreach::from_line(line).unwrap();
-            (breach.job_id, breach.data_class)
-        })
-        .collect();
+    let written: std::collections::BTreeMap<String, (DataClass, bool)> =
+        std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let breach = crate::sla::SlaBreach::from_line(line).unwrap();
+                (breach.job_id, (breach.data_class, breach.admitted))
+            })
+            .collect();
     assert_eq!(
         written,
         [
-            (open.to_string(), DataClass::Internal),
-            (tainted.to_string(), DataClass::Restricted),
+            (open.to_string(), (DataClass::Restricted, true)),
+            (tainted.to_string(), (DataClass::Restricted, false)),
         ]
         .into_iter()
         .collect()
@@ -809,6 +832,7 @@ fn final_metrics_for_nodes_reads_only_the_named_nodes() {
         metric: metric.into(),
         value,
         wall_unix: None,
+        restricted: false,
     };
     db.record_metrics(&[
         row(0, "loss", 0.2),
@@ -831,7 +855,7 @@ fn final_metrics_for_nodes_reads_only_the_named_nodes() {
 /// A db written before ingest lowercased hashes may hold a restricted run's
 /// artifact and edge rows in capitals. `producers_of` matches lowercased
 /// hashes with `=`, so it missed them, and the export judged the bytes by the
-/// unrestricted run alone: it showed them and the unrestricted run's input.
+/// unrestricted run alone, and showed them.
 /// Opening the db for writing lowercases those rows; a read-only open refuses
 /// the db until then.
 #[test]
@@ -845,9 +869,10 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
             .unwrap();
         db.record_run(&run_in("job-model", "research/dev")).unwrap();
         db.record_artifact(&art("job-open", 2, "shared")).unwrap();
-        db.record_edge(&edge("job-open", 2, "open-input", "shared"))
-            .unwrap();
         db.record_artifact(&art("job-model", 1, "model")).unwrap();
+        // Each stage's file list is known (D2).
+        db.record_artifact_digests("shared", &[]).unwrap();
+        db.record_artifact_digests("model", &[]).unwrap();
         db.record_edge(&edge("job-model", 1, "shared", "model"))
             .unwrap();
         // As a binary from before ingest lowercased hashes wrote them: the
@@ -873,31 +898,39 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
         "{refused}"
     );
 
-    // The runs that are not restricted were scanned at ingest; nothing they
-    // read is restricted, so only the clinical run's rows withhold.
+    // The runs that are not restricted carry an Open v2 custody record
+    // that read nothing; only the clinical run's rows withhold.
     let stores = crate::export::Stores::under(dir.path());
     let exported = |db: &LineageDb| -> Vec<String> {
         let boundary = crate::export::ExportBoundary::open(db, &stores).unwrap();
-        let graph = db
-            .graph_upstream("model", Visibility::Export(&boundary))
-            .unwrap();
-        let mut seen: Vec<String> = graph.nodes.into_iter().map(|n| n.content_hash).collect();
-        seen.extend(graph.edges.into_iter().flat_map(|(a, b)| [a, b]));
+        let Some(root) = boundary.admit_hash("model").unwrap() else {
+            return Vec::new();
+        };
+        let (graph, _) = crate::export::cloud::graph::upstream(&boundary, &root).unwrap();
+        let mut seen: Vec<String> = graph
+            .nodes
+            .iter()
+            .map(|n| n.content_hash.as_str().to_string())
+            .collect();
+        seen.extend(
+            graph
+                .edges
+                .iter()
+                .flat_map(|e| [e.0.as_str().to_string(), e.1.as_str().to_string()]),
+        );
         seen.sort();
         seen.dedup();
         seen
     };
     let db = LineageDb::open_at(&path).unwrap();
     for job in ["job-open", "job-model"] {
-        db.record_run_scan(job, false, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
     assert_eq!(exported(&db), ["model"]);
     let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();
     assert!(
-        db.trace("shared", Visibility::Export(&boundary))
-            .unwrap()
-            .is_empty(),
-        "the trace of withheld bytes shows nothing"
+        boundary.admit_hash("shared").unwrap().is_none(),
+        "no view of an export names withheld bytes"
     );
     drop(boundary);
     let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
@@ -956,4 +989,93 @@ fn a_legacy_edge_that_lowercases_onto_another_output_is_refused() {
         )
         .unwrap();
     assert_eq!(legacy, 1, "the refused migration changed nothing");
+}
+
+/// Launches that start at once each open the index to record their custody,
+/// and each switches a new file to WAL. Waiting for that switch could
+/// deadlock, so SQLite answers SQLITE_BUSY at once, without the busy
+/// handler. The open must retry it, not fail the launch with "set WAL:
+/// database is locked" (tests/wrappers_shim.rs `parity_default_4tb_runs_two_at_a_time`
+/// failed that way with three launches).
+#[test]
+fn opening_a_new_index_at_once_never_fails_the_wal_switch() {
+    const OPENERS: usize = 8;
+    for round in 0..25 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lineage.db");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
+        let opens: Vec<_> = (0..OPENERS)
+            .map(|_| {
+                let (path, start) = (path.clone(), std::sync::Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    LineageDb::open_at(&path)
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        for open in opens {
+            if let Err(error) = open.join().unwrap() {
+                panic!("round {round}: {error}");
+            }
+        }
+    }
+}
+
+/// EMIT-S1: an export's metric reader reads only rows judged open. A row
+/// drawn from a marked line is not one; nor is one indexed before the
+/// `restricted` column (the migration adds it as 1), nor one an older
+/// binary writes, naming no such column. The local reader reads them all.
+#[test]
+fn an_exports_metrics_are_only_rows_judged_open() {
+    let td = tempfile::tempdir().unwrap();
+    let path = td.path().join("lineage.db");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE metrics (
+                 job_id TEXT NOT NULL, node_idx INTEGER NOT NULL, step INTEGER NOT NULL,
+                 metric TEXT NOT NULL, value REAL NOT NULL, wall_unix INTEGER,
+                 PRIMARY KEY (job_id, node_idx, step, metric)
+             );
+             INSERT INTO metrics VALUES ('j', 0, -1, 'indexed_before', 0.5, NULL);",
+        )
+        .unwrap();
+    drop(legacy);
+    let db = LineageDb::open_at(&path).unwrap();
+    let row = |metric: &str, restricted: bool| MetricRow {
+        job_id: "j".into(),
+        node_idx: 0,
+        step: -1,
+        metric: metric.into(),
+        value: 0.25,
+        wall_unix: None,
+        restricted,
+    };
+    db.record_metrics(&[row("open", false), row("marked", true)])
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO metrics (job_id, node_idx, step, metric, value, wall_unix)
+             VALUES ('j', 0, -1, 'older_binary', 0.75, NULL)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        db.open_final_metrics("j").unwrap(),
+        vec![("open".to_string(), 0.25)]
+    );
+    assert_eq!(
+        db.open_headline_metrics("j").unwrap(),
+        vec![("open".to_string(), 0.25)]
+    );
+    let mut local: Vec<String> = db
+        .final_metrics("j")
+        .unwrap()
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect();
+    local.sort();
+    assert_eq!(local, ["indexed_before", "marked", "older_binary", "open"]);
 }

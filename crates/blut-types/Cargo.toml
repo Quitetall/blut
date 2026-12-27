@@ -33,3 +33,7 @@ sha2 = "0.10"
 # (the `wasm32-keystone` CI job is the guard).
 faster-hex = "0.10.1"
 schemars = "0.8"
+# `#[derive(Classified)]` (docs/EXPORT_BOUNDARY.md §7.1), re-exported as
+# `blut_types::cloud::Classified`. A proc macro: it builds for the host, so
+# the wasm32 check is unaffected.
+blut-export-derive = { path = "../blut-export-derive", version = "=0.4.0-alpha.1" }

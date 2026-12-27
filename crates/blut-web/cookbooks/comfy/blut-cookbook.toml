@@ -3,7 +3,11 @@
 # Its program is `blut-web comfy run`, which submits the prompt to a ComfyUI
 # server, waits for it and fetches the outputs; the GPU work is ComfyUI's.
 # Install it with `blut cookbook add crates/blut-web/cookbooks/comfy`, with
-# `blut-web` on PATH. Without BLUT the same program runs from a shell:
+# `blut-web` on PATH. The prompt is the job's data: it goes to a server on
+# another machine only when the job's custody lets data leave this one (BLUT
+# sets BLUT_MAY_LEAVE_BOX=1 on the node then); otherwise the server must be a
+# loopback address or localhost (docs/GUI.md §5). Without BLUT the same
+# program runs from a shell:
 #   blut-web comfy run --server http://127.0.0.1:8188 \
 #     --prompt "$(cat prompt.json)" --timeout 3600 --out outputs
 schema = "blut.cookbook/v0.1"

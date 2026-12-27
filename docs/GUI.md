@@ -51,7 +51,7 @@ code in the engine.
 
 The 0.4 pages only read. This page writes files and starts runs, so it gets
 its own guard, `gui::security::guard`, on every GUI route. The 0.4 routes keep
-their own rules unchanged.
+their own rules, and on a loopback bind the guard's site checks too (item 9).
 
 1. **Off unless asked for.** The GUI routes exist only when blut-web is
    started with `--workspace DIR`. Without it they answer 404 with how to turn
@@ -197,6 +197,13 @@ their own rules unchanged.
    `--allow-remote-gui` is given with a bind that is not loopback. These
    start-up rules are checked against the requested address before anything
    listens, so a refused bind is never bound, and again against the bound one.
+   With `--allow-remote-gui`, on any bind, the GUI counts as reached from
+   other machines: behind a proxy on the same machine the bind is loopback,
+   and every remote client arrives as a loopback peer. So the flag, not the
+   bind, decides that every answer of a workspace route is judged before it
+   leaves (docs/EXPORT_BOUNDARY.md §8, O9), and that `GET /api/gui/session`
+   answers only the principal and its role, without the workspace's path or
+   the principal's tenant.
 8. **The programs it starts are fixed at start-up, outside the workspace.**
    `--cli` is resolved once, before anything listens
    (`blut_web::program::resolve`): a path with a separator from the
@@ -420,6 +427,25 @@ their own rules unchanged.
    looked up each time, in blut-web's own directory and environment, as
    in 0.4, so an upgrade that points a symlink at a new version is
    followed without a restart. One that does not resolve is a warning.
+9. **On a loopback bind, every route checks where a request comes from.**
+   The 0.4 routes (the read API `/api/*`, the static pages, `/healthz`) get
+   the checks of item 4 too, without the token (`gui::security::Site`,
+   applied by `routes::site_guard` from the address `blut_web::serve`
+   bound): the `Host` must be a name of this server, `Sec-Fetch-Site` must
+   be `same-origin` or `none`, and an `Origin` must be this server's. So a
+   page on another site cannot make the browser post to
+   `/api/jobs/{id}/cancel` (a simple request, no preflight), and a page that
+   rebinds its name to 127.0.0.1 cannot read the exportable answers. Two
+   exceptions: a top-level navigation (`GET`, `Sec-Fetch-Mode: navigate`) to
+   a static page may come from a link on another site, its host checked all
+   the same; and the webhook (`/events/{trigger}`, `/api/events/{trigger}`)
+   is not checked, since its HMAC authenticates the sender, who is not a
+   browser on this machine. On another bind a token store is required, and
+   the token decides. With no token store a request is anonymous, a viewer:
+   a launch or a cancel is refused before the export boundary is built or
+   an audit row is written. The shipped `contrib/systemd/blut-web.service`
+   (`--computer --bind 127.0.0.1:7838`) serves the owner's browser on this
+   machine, `blut-web open` and the Computer page as before.
 
 The threat is a web page or a network peer, not a local account. A local user
 who can already write inside the workspace can race a path check. That is out
@@ -512,12 +538,17 @@ Byte-stability rules:
 2. Read the file through the workspace (a `.json` file only; `.star` is saved
    as JSON first) and refuse with 409 if it is no longer version `sha256`.
    Then judge the launch on the export boundary, as `POST /api/jobs` is
-   judged (docs/EXPORT_BOUNDARY.md, Launch custody): a PlanSpec that
-   carries a restriction marker or names restricted data anywhere, an
-   expansion template included, is refused with 403 ("this launch reads
-   restricted data; run it on this host's CLI"), a file that is not JSON
-   with 422, and stores the boundary cannot read with 503. Nothing is
-   copied or started.
+   judged (docs/EXPORT_BOUNDARY.md, Launch custody), with the workspace as
+   its base: a PlanSpec that carries a restriction marker or names
+   restricted data anywhere, in any form, an expansion template included,
+   or that names what no store knows (a hash, a job, a `run://`,
+   `dataset://` or `model://` handle no store holds, a remote URL: unknown
+   is withheld), is refused with 403 ("this launch reads restricted data;
+   run it on this host's CLI"), a file that is not JSON with 422, and
+   stores the boundary cannot read with 503. Nothing is copied or started.
+   The export matrix drives this route and `POST /api/jobs` with every read
+   kind and form and an unknown reference
+   (`every_launch_surface_refuses_every_form_and_an_unknown_reference`).
 3. Copy the bytes that were compared to
    `<state dir>/runs/<launch_id>.planspec.json` (0600, in a 0700 dir). This is
    what runs, so the user can keep editing. A launch id is the start second
@@ -527,16 +558,19 @@ Byte-stability rules:
    the workspace root, with the environment of §2 item 8, stdin closed,
    stdout and stderr in `<launch_id>.log` (0600). `SNAPSHOT` is an
    absolute path:
-   - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default`,
-     waited for (killed after 120 s, 504), and answered 200 with the
-     launch's `RunStatus` (state `exited`, its exit code and output).
-   - **Real run:** start `<cli> plan run SNAPSHOT --json --tenant default`
-     detached, in its own process group, and answer 202 with
-     `{launch_id, pid}`. A CLI that cannot be started is a 502, recorded as
-     exit 127.
+   - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default
+     --require-open`, waited for (killed after 120 s, 504), and answered 200
+     with the launch's status (state `exited` and its exit code), or 403
+     with the refusal's fixed text when the CLI refused it (exit 77).
+   - **Real run:** start `<cli> plan run SNAPSHOT --json --tenant default
+     --require-open` detached, in its own process group, and answer once
+     the CLI has given its verdict (its `custody: open` or `custody:
+     restricted` line, or its exit; at most 45 s): 403 with the refusal's
+     fixed text when it refused, else 202 with `{launch}`. A CLI that
+     cannot be started is a 502, recorded as exit 127.
 
-`GET /api/plan/runs/{launch_id}` reads that log, a bounded window of its start
-and its end. It reports the job id once the CLI has printed `job    <id>` (or
+`GET /api/plan/runs/{launch}` reads that log, a bounded window of its start
+and its end, and answers `{launch, state, job, exit_code}`. It reports the job id once the CLI has printed `job    <id>` (or
 its `blut.run-result/v1` line names one), and the exit code once a waiter task
 has recorded it in `<launch_id>.exit`. A launch from an earlier server, whose
 waiter is gone, is `exited` with no code once its result line is there. The
@@ -545,9 +579,8 @@ links to `/queue`.
 
 The status, and a dry run's answer, is an export: a launch whose snapshot
 the boundary would refuse now (or cannot read), or whose job it withholds,
-is the 404 of a launch that does not exist; every log line passes the
-boundary's scrub; and a launch that has not named its job shows no line
-until it exits. Where the boundary cannot read its stores the status is a
+is the 404 of a launch that does not exist; no job is shown until the CLI
+names one the boundary admits; and no line of the log is ever shown. Where the boundary cannot read its stores the status is a
 503, and the page asks again, less often each time (up to every 15 s),
 rather than giving up on a run that goes on; any other refusal ends the
 polling.
@@ -649,6 +682,19 @@ refused (503).
 **Delegate** (`blut-web comfy run`) is the program behind the node. It runs
 under BLUT's containment like any command and needs no GPU of its own; the GPU
 is ComfyUI's.
+
+Inside a job the prompt is that job's data, so it goes to a server on
+another machine only when the job's custody lets data leave this one
+(docs/EXPORT_BOUNDARY.md §10). The engine sets `BLUT_MAY_LEAVE_BOX` on every
+command and cookbook node it starts, after the node's own environment: `1`
+when the job's tenant and effective custody allow bytes off the box as the
+node starts, else `0`. Unless it is exactly `1`, `comfy run` takes only a
+server on this machine: a loopback address (`127.0.0.0/8`, `::1`), or
+`localhost`, which it connects to only at the loopback addresses it resolves
+to. Any other server is refused with exit 77 (not Open) before a connection
+opens. From a shell the variable is unset, so the operator's own ComfyUI on
+this machine works as before, and one on another machine needs
+`BLUT_MAY_LEAVE_BOX=1` set by hand.
 1. `POST /prompt {prompt, client_id}`. A 400 prints ComfyUI's `node_errors`
    and exits 2 (a refusal).
 2. Poll `GET /history/{prompt_id}` until `status.completed` is true, or until
@@ -712,7 +758,7 @@ HTTP/1.1 over hyper, which axum already depends on (§7, Q6). The web routes
 never call ComfyUI, so the page opens no server-side request to an address a
 client chose.
 `blut-web comfy object-info --server URL` saves the node definitions a UI-format
-import may need. It prints them as it reads them, never parsed into a value
+import may need. It sends no job's data, and asks a server on any machine. It prints them as it reads them, never parsed into a value
 and never built as one string, after measuring them by writing nowhere:
 pretty-printing multiplies an answer nested deep by its depth, so past
 256 MiB of printed text it prints nothing and exits 1. What a server says is
@@ -848,7 +894,7 @@ packages.
 | Q8 | Is a ComfyUI node mapped per node? | No. One prompt is one `comfy.prompt` node (§5). |
 | Q9 | Who owns `Action::PlanEdit`? | It was added to the engine in this design package (operator, audited `plan_edit`). |
 | Q10 | Should a remote GUI over plain HTTP be allowed on a trusted LAN? | No: https only. |
-| Q11 | With a token store, should the launch token also open the 0.4 read routes (`/api/jobs/{id}/events`, `/queue`'s API)? | No. Those keep their own rule (store tokens only when a store exists; anonymous on loopback without one). A page opened with the launch token follows a run through `GET /api/plan/runs/{launch}` (its state, job id, exit code and log tail); a store token in the box also opens the event stream. |
+| Q11 | With a token store, should the launch token also open the 0.4 read routes (`/api/jobs/{id}/events`, `/queue`'s API)? | No. Those keep their own rule (store tokens only when a store exists; anonymous on loopback without one). A page opened with the launch token follows a run through `GET /api/plan/runs/{launch}` (its state, job id and exit code); a store token in the box also opens the event stream. |
 | Q12 | Should blut-web cap how many connections are open, and how long writing an answer may take? | Not yet. Each answer is bounded (the largest, a plan's, is a few MiB) and the editor's slots bound the work, but an answer is held until its client reads it, so many clients that never read hold many answers. A cap applies to every route, and needs a listener of blut-web's own: axum 0.8 gives a peer address, which the GUI's guard reads, only for its own `TcpListener`. |
 
 Status: design and seams landed; gui-editor, gui-run and gui-comfy
@@ -862,14 +908,45 @@ the GPU handoff (`blut host presence`, docs/HOST_SCHEDULING.md); everything
 it does, a person can type.
 
 **What it shows.** Whether you count as present, away or unknown; the
-profile in force and why (the live readings, a trigger such as a game, or an
-override, who set it and when it ends); the release mode in force and where
-it came from; the caps applied; and each GPU job: its state
+profile in force and where it came from (the live readings, a trigger such
+as a game, or an override and when it ends); the release mode in force and
+where it came from; the caps applied; and each GPU job: its state
 (training, stopping at its next checkpoint, stopping, paused waiting for the
 GPU, resuming), its last checkpoint ("12 min ago"), its next one ("in ~6
 min") and what stopping it now would lose; a job that got another release
-than the one asked says why, and one whose release grows stronger by itself
-says when. A job that cannot be stopped for you says so. The page refreshes itself every 15 s, every 3 s while a job is
+than the one asked says so, and one whose release grows stronger by itself
+says when. A job that cannot be stopped for you says so.
+
+**On this machine, everything; elsewhere, the typed view.** Opened with
+its launch token on a server no client on another machine can reach (a
+loopback bind without `--allow-remote-gui`: `blut-web open`, `--computer`,
+or `--workspace` on loopback), the page shows everything `blut host
+presence show` prints: the free text (why you count as present or away, a
+trigger's why, who set the override and their reason, a profile's summary,
+a job's release fallback in the engine's words) and every GPU job, one that
+read restricted data included; it says so at its foot. Everyone else gets
+the typed view (below): no free text, and a job the export boundary
+withholds left out. That is every client of a server other machines may
+reach (any other bind, `--allow-remote-gui`), a store token on any server
+(a principal you handed out, whatever its id or role), and a request a
+proxy forwarded (one with a `Forwarded`, `X-Forwarded-For`,
+`X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP` or `Via` header). The
+server decides its reach once, at start-up, from its bind and the flag; a
+request can only narrow what it gets, never widen it
+(docs/EXPORT_BOUNDARY.md O18).
+
+**No proxy in front of `--computer`.** The Computer page alone serves this
+machine only: its guard takes loopback names only, which a proxy on this
+machine would get round, and it shows its launch token everything. So
+blut-web refuses `--allow-remote-gui` without `--workspace` (`--computer
+--allow-remote-gui` included), saying why. To use the page from another
+machine, start the editor with `--workspace DIR --allow-remote-gui --tokens
+FILE --public-origin https://HOST` (§2, item 7) and put the TLS proxy in
+front of that; its page is the typed view. A proxy that does not say so in
+its headers cannot be told from this machine, so never put one in front of
+`--computer`.
+
+The page refreshes itself every 15 s, every 3 s while a job is
 stopping or resuming, backs off to 2 min on errors, pauses in a hidden tab,
 and stops after 30 minutes without a click or a key.
 
@@ -891,15 +968,15 @@ then the launch token or a store token.
 |---|---|
 | `GET /host` | the page; static, always served |
 | `GET /api/host/session` | who the token is and whether it may change presence |
-| `GET /api/host/presence` | `<cli> host presence show --json`, read into typed structs and served through the export boundary |
-| `POST /api/host/presence` | one change, as JSON: `{"action":"take","release":"next-checkpoint"\|"now"\|"graceful","for_secs":N}`, `{"action":"give-back","for_secs":N}` or `{"action":"automatic"}` |
+| `GET /api/host/presence` | `<cli> host presence show --json`, read into typed structs; served whole with `"local": true` on a server only this machine reaches, else as a cloud value on the export boundary's allowlist |
+| `POST /api/host/presence` | one change, as JSON: `{"action":"take","release":"next-checkpoint"\|"now"\|"graceful","for_secs":N}`, `{"action":"give-back","for_secs":N}` or `{"action":"automatic"}`; its answer is local or a cloud value as the view's is |
 
 **Security.**
 
 - The `/api/host` routes are off unless asked for: on with the editor
   (`--workspace`, its launch token), or alone with `--computer` (loopback
-  only, a launch token of its own). Off, they answer 404 saying how to turn
-  them on.
+  only, a launch token of its own, no `--allow-remote-gui`, no proxy). Off,
+  they answer 404 saying how to turn them on.
 - A change is `rbac::Action::HostPresence` (operator), audited allowed or
   denied as `host_presence` before its body is read. A viewer's token sees
   the page with its buttons off.
@@ -912,14 +989,34 @@ then the launch token or a store token.
   not queued.
 - The CLI's answer is untrusted: read within 20 s and 1 MiB, parsed into
   typed, bounded structs (unknown fields dropped, strings at most 2 KiB, job
-  ids checked), re-serialized, with `<`, `>` and `&` escaped. A CLI that
-  fails, hangs or prints something else answers a fixed text (502); its
-  stderr stays in blut-web's log.
-- The view is an export: a job the boundary withholds (one that read
-  restricted data, such as TUH) is left out, uncounted, and so is the
-  CLI's host-wide count of frozen nodes, which counts such jobs. The page says, in a
-  fixed sentence, that `blut host presence show` on the machine lists every
-  job. The buttons act on the whole machine either way.
+  ids checked). A CLI that fails, hangs or prints something else answers a
+  fixed text (502); its stderr stays in blut-web's log.
+- To the launch token, on a server only this machine reaches, the view
+  and a change's answer are a local view (docs/EXPORT_BOUNDARY.md §11):
+  served whole, every `<`, `>` and `&` escaped, without asking the stores.
+  Only a server whose bind is loopback and that was started without
+  `--allow-remote-gui` is one; the controls beside a GUI other machines may
+  use are not. The guard marks a request the launch token admitted
+  (`ByLaunchToken`); a store token is never marked, even one whose id is
+  the launch token's `gui-launch`. A request with a proxy's header
+  (`Forwarded`, `X-Forwarded-For`, `-Host`, `-Proto`, `X-Real-IP`, `Via`)
+  gets the typed view even with the launch token. A refusal is fixed text
+  either way.
+- To anyone else the view is an export, on the allowlist
+  (docs/EXPORT_BOUNDARY.md §8): `/api/host/presence` answers only through
+  `CloudResponse`, every refusal included. A GPU job leaves only when the
+  boundary admits its job (one
+  that read restricted data, such as TUH, is left out, uncounted), its
+  numbers drawn from its admitted row; the CLI's host-wide count of frozen
+  nodes, which counts withheld jobs, never leaves. The host's own numbers
+  leave from a row admitted for the `default` tenant the page acts in. A
+  state, a release mode or a source leaves as a word of the code; a
+  profile, trigger, class, node or cap name only as a name of the metric
+  grammar (no space, path or id-shaped part); free text never. Where the
+  stores refuse, the view and a change are refused (503) before anything
+  else. The page says, in a fixed sentence, that `blut host presence show`
+  on the machine lists every job. The buttons act on the whole machine
+  either way.
 - The page builds every element with `textContent`; it never parses data as
   HTML, and it asks for confirmation in the page, never with `confirm()`.
 
@@ -970,4 +1067,5 @@ prints it only when stderr is a terminal, never into the journal.
 before it opens the page. The token is in the URL's fragment, which the
 browser never sends to a server; the page moves it into the nav's token box,
 in memory only. A store token (`web-tokens.toml`) pasted in that box works
-too: an operator's may change presence, a viewer's only look.
+too: an operator's may change presence, a viewer's only look, and either
+sees the typed view (§8), as anyone but the launch token does.

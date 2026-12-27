@@ -15,10 +15,11 @@ configuration the queue keeps 0.3's order and policy: fifo, conservative
 backfill, no `[presence]`, no `[protect]`, supersede off, nothing freezable,
 nothing pruned. Two defaults differ from 0.3 (owner decision 2026-12-19,
 [below](#owner-decision-of-2026-12-19-admission-does-not-limit-by-default)):
-the ledger no longer holds a node on its declared `cpu=` or `ram=`
-(`[queue.admission]` is off), and a declared `cpu=` no longer becomes
+the ledger no longer holds a node on its declared `cpu=`
+(`[queue.admission] cpu` is off), and a declared `cpu=` no longer becomes
 `CPUQuota=` (`cpu_quota_from_needs = false`). GPU devices and pool slots are
-gated as before.
+gated as before. Since 2026-12-26 RAM is gated by default again, against
+what is committed rather than what is declared (docs/PARTICIPATION.md P14).
 
 The first part of this page holds the contracts every package codes against.
 The second has one section per package, between its own markers; a package
@@ -52,13 +53,25 @@ every unit. BLUT lets the OS do that: cgroups and systemd share CPU and
 memory, and BLUT is not a replacement scheduler unless asked to be.
 
 ```toml
-[queue.admission]        # both default to false
-cpu = false              # gate on declared cpu= against [queue.capacity] cpu
-ram = false              # gate on declared ram= against [queue.capacity] ram
+[queue.admission]
+cpu = false              # default false: gate on declared cpu= against [queue.capacity] cpu
+ram = true               # default true since 2026-12-26 (P14): wait until the footprint fits
+reserve = "2G"           # left to the OS when [queue.capacity] ram is not set
+default_ram = "2G"       # the footprint of a node with nothing declared or measured
 
 [queue.class.ci.admission]   # one class's override; a key left out inherits
 cpu = true
 ```
+
+**Memory admission (P14, 2026-12-26).** `ram` is on by default. A node is
+billed its declared `ram=` raised to its step's measured peak, else that
+peak, else `default_ram`; it waits on `capacity.ram` until that fits beside
+what is committed: each lease at the larger of its footprint and its units'
+use now, plus `MemTotal - MemAvailable` less the units' use. The RAM
+capacity is the probed `MemTotal` less `reserve`, or `[queue.capacity] ram`
+as it is (then nothing outside BLUT is read). Only a footprint above the
+capacity is refused. The design and its reasons are in
+docs/PARTICIPATION.md.
 
 - **A resource that is off** is never a hold: no ticket waits on
   `capacity.cpu` or `capacity.ram`, a ticket ahead reserves none of it for
@@ -90,21 +103,22 @@ cpu = true
   and a `cpu=` above the machine's cores is not an error. Memory permits
   are unchanged: they are the job's own reserved budget (`--memory`, the
   tenant reservation), not the host's capacity.
-- **The launch-wide RAM gates follow the ram switch.** A launch whose class
-  does not gate ram is never held or refused for the box's free RAM
-  (`MemAvailable`) at that instant: its executor memory budget is the
-  tenant's share of the box (`MemTotal` less the 6 GiB floor), and only a
-  footprint larger than the box less the floor is refused. A class that
-  gates ram is held on `free_ram` within `--wait` (GENERAL_RUNNER.md section
-  13). Until 2026-12-24 every launch on the queue was gated on its free RAM:
-  the trace13 bake-off of 2026-12-20 had jobs p11 to p13 exit 1 ("effective
-  RAM ceiling 0.000 GiB (tenant 56.554 GiB, live 0.000 GiB)") because the
-  jobs started before them held the box (1.5 GiB free), and #309 then held
-  them instead, a limit the default does not set.
+- **The launch-wide RAM gates never read the free RAM** (since 2026-12-26,
+  P14), with or without the queue: a launch's executor memory budget is the
+  tenant's share of the box (`MemTotal` less `[queue.admission] reserve`),
+  and only a footprint larger than the box less the reserve is refused.
+  Waiting for memory in use is the ledger's, per node. Until 2026-12-24
+  every launch on the queue was gated on its free RAM: the trace13 bake-off
+  of 2026-12-20 had jobs p11 to p13 exit 1 ("effective RAM ceiling 0.000
+  GiB (tenant 56.554 GiB, live 0.000 GiB)") because the jobs started before
+  them held the box (1.5 GiB free), and #309 then held them on `free_ram`
+  instead.
 - **Replaying a trace**: `blut queue simulate` replays a trace whose
-  recorded `[queue]` table has no `admission` key with cpu and ram gated,
-  which is what the host that recorded it did. `--config` replays under
-  that file's table.
+  recorded `[queue]` table has no `admission` key with cpu and ram gated and
+  no default footprint, which is what the host that recorded it did.
+  Otherwise a node that declares no `ram=` is billed `default_ram`, as the
+  ledger bills it; a trace holds no reading of memory in use outside BLUT.
+  `--config` replays under that file's table.
 
 The 0.3 behaviour back, for every class:
 
@@ -259,8 +273,9 @@ presence freezes cost nothing. Both tracks estimate through
   engine ships no branch names.
 - `[queue.class.<class>] oom_score_adjust` is 0..=1000: an unprivileged user
   manager cannot lower it.
-- `[queue.admission]` and `[queue.class.<class>.admission]` take only `cpu`
-  and `ram`, as booleans; any other key (`gpu`, `pools`) is refused at parse.
+- `[queue.admission]` takes `cpu` and `ram` (booleans) and `reserve` and
+  `default_ram` (sizes); `[queue.class.<class>.admission]` takes only `cpu`
+  and `ram`. Any other key (`gpu`, `pools`) is refused at parse.
 
 ## The heavy-shim contract
 
@@ -842,9 +857,14 @@ source was last seen, however late the tick (PT-GAME).
 ticket whose class the profile in force caps: when the live leases of the
 capped classes plus the ticket exceed `gpu`, or the leases of the ticket's
 class plus the ticket exceed its sub-cap, the ticket is held with
-`presence.gpu` (`HoldKind::Presence`). Since PT-CAP, `cpu` and `ram` are no
-admission caps: they are operating-system limits on BLUT's slice (PT-CAP,
-below), and `presence.cpu` and `presence.ram` holds are no longer written. While
+`presence.gpu` (`HoldKind::Presence`). Since PT-CAP, `cpu` is no admission
+cap: it is an operating-system limit on BLUT's slice (PT-CAP, below), and
+`presence.cpu` holds are no longer written. `ram` is both: the slice's
+`MemoryMax=`, and since 2026-12-26 (docs/PARTICIPATION.md P14) an admission
+cap again, so a node of a capped class whose footprint, beside the capped
+classes' leases (each at the larger of its footprint and its units' use),
+would not fit it is held with `presence.ram` instead of being started into
+the slice's limit. While
 the state is present (not unknown) and the last `gpu_hold` reading is above
 its threshold, GPU work of those classes is held with `presence.gpu` too.
 Presence holds are external: the ticket keeps its place and reserves nothing,
@@ -867,7 +887,7 @@ while `[presence]` is off. `clear` removes it.
 
 | HTCondor | Here |
 |---|---|
-| `START` | the profile envelope: `presence.gpu` holds; CPU and RAM are slice caps (PT-CAP) |
+| `START` | the profile envelope: `presence.gpu` and `presence.ram` holds; CPU and RAM are slice caps (PT-CAP) |
 | `KeyboardBusy` (`KeyboardIdle < 60`) | `busy_idle_secs` |
 | `StartIdleTime` | `away_idle_secs`; a lock counts after `lock_away_secs` |
 | Owner state | present (or unknown) uses `profiles.present` |
@@ -1009,8 +1029,8 @@ Decided in docs/PARTICIPATION.md (P1, P2, P4, P5). A presence profile's
 BLUT's work, applied live by the presence tick as BLUT's own runtime
 drop-ins on that slice and one `systemctl --user daemon-reload`, so the
 kernel enforces them and nothing restarts.
-They are never admission resources: only `gpu` stays an admission cap (the
-envelope above). With no caps configured and no drop-in of BLUT's left to
+They are not admission resources, except `ram` since 2026-12-26 (P14):
+`gpu` and `ram` are admission caps too (the envelope above). With no caps configured and no drop-in of BLUT's left to
 lift, nothing is called or written, and BLUT is not limited (P1).
 
 **Syntax.** The profiles stay `[presence.profiles.present|away]`: presence

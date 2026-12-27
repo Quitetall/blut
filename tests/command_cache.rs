@@ -14,6 +14,8 @@
 //! commands are `sh` scripts.
 #![cfg(unix)]
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -227,13 +229,17 @@ fn files_containing(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
 }
 
 /// One `sh` node that concatenates `a.txt` and `b.txt` into `out.txt`,
-/// writes `dist/` and counts its runs in `runs.log` (not an output).
+/// writes `dist/` and counts its runs in `runs.log` (not an output). It
+/// copies `dist/tool` from `tool.sh`: written in the command (`printf
+/// '#!/bin/sh\n'`), a shebang is text the judge cannot read, and it would
+/// make every launch of it Restricted (docs/EXPORT_BOUNDARY.md §3.3), while a
+/// launch whose remote tier is tested must be Open.
 const CONCAT: &str = r#"
 version = 1
 
 [[node]]
 id = "concat"
-sh = "echo run >> runs.log && cat a.txt b.txt > out.txt && mkdir -p dist && printf '#!/bin/sh\n' > dist/tool && chmod 755 dist/tool"
+sh = "echo run >> runs.log && cat a.txt b.txt > out.txt && mkdir -p dist && cp tool.sh dist/tool && chmod 755 dist/tool"
 inputs = ["a.txt", "b.txt"]
 outputs = ["out.txt", "dist"]
 "#;
@@ -241,6 +247,7 @@ outputs = ["out.txt", "dist"]
 fn concat_inputs(sandbox: &Sandbox) {
     sandbox.write("a.txt", "alpha\n");
     sandbox.write("b.txt", "beta\n");
+    sandbox.write("tool.sh", "#!/bin/sh\n");
 }
 
 #[tokio::test]
@@ -392,9 +399,16 @@ async fn a_corrupted_payload_is_quarantined_and_the_node_reruns() {
         std::fs::read_to_string(sandbox.work().join("out.txt")).unwrap(),
         "alpha\nbeta\n"
     );
-    let quarantined = std::fs::read_dir(global.join("quarantine"))
-        .map(|entries| entries.count())
-        .unwrap_or(0);
+    // The launch's custody partition (`custody-v2/{open,restricted}`,
+    // docs/EXPORT_BOUNDARY.md §10) holds its quarantine.
+    let quarantined: usize = ["open", "restricted"]
+        .iter()
+        .map(|side| {
+            std::fs::read_dir(global.join("custody-v2").join(side).join("quarantine"))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        })
+        .sum();
     assert!(quarantined > 0, "the corrupt entry was quarantined");
 
     let third = sandbox.plan_run(&spec).await;
@@ -409,6 +423,13 @@ async fn a_corrupted_payload_is_quarantined_and_the_node_reruns() {
 async fn a_secret_env_value_never_reaches_the_cache_or_the_job() {
     let mut sandbox = Sandbox::new();
     concat_inputs(&sandbox);
+    // An Open launch (the remote tier is only an Open one's): it reads
+    // the work directory and the checkout it is launched from (its
+    // project label), both declared open.
+    support::custody::declare_open_roots(
+        sandbox.path(),
+        &[&sandbox.work(), support::custody::checkout()],
+    );
     let secret = format!("p143-cmd-secret-{}", std::process::id());
     sandbox.set("P143_CMD_SECRET", Some(secret.clone().into()));
     sandbox.set(
@@ -446,6 +467,13 @@ env_pass = ["P143_CMD_SECRET"]
 async fn blut_run_hits_the_remote_tier_from_a_fresh_job() {
     let mut sandbox = Sandbox::new();
     concat_inputs(&sandbox);
+    // An Open launch (the remote tier is only an Open one's): it reads
+    // the work directory and the checkout it is launched from (its
+    // project label), both declared open.
+    support::custody::declare_open_roots(
+        sandbox.path(),
+        &[&sandbox.work(), support::custody::checkout()],
+    );
     sandbox.set(
         "BLUT_REMOTE_CACHE",
         Some(sandbox.path().join("remote").into()),
@@ -552,6 +580,7 @@ fn concat_checkout(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("sub/a.txt"), "alpha\n").unwrap();
     std::fs::write(dir.join("sub/b.txt"), "beta\n").unwrap();
+    std::fs::write(dir.join("sub/tool.sh"), "#!/bin/sh\n").unwrap();
     let file = dir.join("sub/concat.toml");
     std::fs::write(&file, CONCAT).unwrap();
     let spec = blut::commands::dag_file::lower_file(&file).expect("the DAG lowers");

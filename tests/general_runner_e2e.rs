@@ -22,6 +22,8 @@
 //! commands are `sh` scripts.
 #![cfg(unix)]
 
+mod support;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -491,6 +493,13 @@ after = ["first"]
 #[test]
 fn a_second_run_hits_the_cache_and_restores_the_output() {
     let mut sandbox = Sandbox::new();
+    // An Open launch (the remote tier is only an Open one's): it reads
+    // the work directory and the checkout it is launched from (its
+    // project label), both declared open.
+    support::custody::declare_open_roots(
+        sandbox.path(),
+        &[&sandbox.work(), support::custody::checkout()],
+    );
     let remote = sandbox.path().join("remote-cache");
     std::fs::create_dir_all(&remote).unwrap();
     sandbox.set("BLUT_REMOTE_CACHE", Some(remote.into()));

@@ -95,75 +95,89 @@ pub(crate) fn pipeline_channel(
     )
 }
 
-/// The launch custody of one run (docs/EXPORT_BOUNDARY.md, "Launch
-/// custody"): what the export boundary judged its launch to read, which
-/// every way off the machine obeys with the tenant
-/// ([`blut_types::trust::custody_allows_off_box`]). The launcher gives it
-/// (`ExecCtx::with_custody`); a run started without one has the boundary
-/// judge its plan's arguments, every node's included, the first time
-/// anything asks, and keeps that answer for the whole run. Cloning shares
-/// the one judgement.
+/// The custody of one run (docs/EXPORT_BOUNDARY.md §4, §10), which every
+/// way off the machine obeys with the tenant
+/// ([`blut_types::trust::custody_allows_off_box`]): the job's recorded
+/// custody as it is now ([`crate::custody::gate::RunCustody`], which a
+/// launch records and the gates may tighten while it runs). A run whose
+/// launcher recorded none (a library caller of `execute_plan`, a peer
+/// running another host's node) is Restricted for every dispatch (O8).
+/// Cloning shares it.
 #[derive(Clone)]
-pub struct LaunchCustody(Arc<CustodyCell>);
+pub struct LaunchCustody(Custody);
 
-struct CustodyCell {
-    class: std::sync::OnceLock<blut_types::trust::DataClass>,
-    /// What the boundary judges when no custody was given: the tenant, the
-    /// plan's recipe arguments and every node's.
-    unjudged: Option<(crate::tenant::Tenant, serde_json::Value, serde_json::Value)>,
+#[derive(Clone)]
+enum Custody {
+    Given(blut_types::trust::DataClass),
+    Recorded(Arc<crate::custody::gate::RunCustody>),
 }
 
 impl LaunchCustody {
-    /// The custody a launcher judged.
-    pub fn given(class: blut_types::trust::DataClass) -> Self {
-        Self(Arc::new(CustodyCell {
-            class: std::sync::OnceLock::from(class),
-            unjudged: None,
-        }))
+    /// A class given to a stage that runs outside any launch: a test's, or
+    /// a p2p peer's for one stage an Open origin sent it
+    /// (`StageContext::for_peer`).
+    pub(crate) fn given(class: blut_types::trust::DataClass) -> Self {
+        Self(Custody::Given(class))
     }
 
-    /// The custody of a run of `plan` in `tenant` that no launcher judged:
-    /// [`crate::export::launch_custody`] over its recipe arguments and
-    /// [`crate::export::plan_judged_args`], when first asked.
-    pub(crate) fn of_plan(
-        tenant: &crate::tenant::Tenant,
-        plan: &crate::framework::plan::CompiledPlan,
-    ) -> Self {
-        Self(Arc::new(CustodyCell {
-            class: std::sync::OnceLock::new(),
-            unjudged: Some((
-                tenant.clone(),
-                plan.exec_view().recipe_args.clone(),
-                crate::export::plan_judged_args(plan, None),
-            )),
-        }))
+    /// The custody a launch recorded, as it is whenever asked.
+    pub fn recorded(run: Arc<crate::custody::gate::RunCustody>) -> Self {
+        Self(Custody::Recorded(run))
     }
 
-    /// The custody's class, judged now if nothing judged it yet.
+    /// The custody of a run no launcher recorded one for: Restricted.
+    pub(crate) fn unrecorded() -> Self {
+        Self(Custody::Given(blut_types::trust::DataClass::Restricted))
+    }
+
+    /// The class now: a recorded custody's effective class (Internal when
+    /// Open), or the class given.
     pub fn class(&self) -> blut_types::trust::DataClass {
-        *self.0.class.get_or_init(|| match &self.0.unjudged {
-            Some((tenant, args, nodes)) => crate::export::launch_custody(tenant, args, Some(nodes)),
-            None => blut_types::trust::DataClass::Restricted,
-        })
+        match &self.0 {
+            Custody::Given(class) => *class,
+            Custody::Recorded(run) => run.class(),
+        }
     }
 
-    /// The class when it is known, without judging it.
-    pub(crate) fn known(&self) -> Option<blut_types::trust::DataClass> {
-        self.0.class.get().copied()
+    /// The recorded custody, when the launch recorded one.
+    pub fn run(&self) -> Option<&Arc<crate::custody::gate::RunCustody>> {
+        match &self.0 {
+            Custody::Given(_) => None,
+            Custody::Recorded(run) => Some(run),
+        }
     }
 
     /// Whether a run in `tenant` under this custody may send anything off
-    /// the machine. A restricted tenant answers without a judgement.
+    /// the machine now. A restricted tenant answers without reading the
+    /// record.
     pub fn allows_off_box(&self, tenant: &crate::tenant::Tenant) -> bool {
         !tenant.is_restricted() && blut_types::trust::custody_allows_off_box(tenant, self.class())
+    }
+
+    /// [`allows_off_box`](Self::allows_off_box), asked right before
+    /// something leaves: a recorded custody is settled first
+    /// ([`check_before_leaving`](crate::custody::gate::RunCustody::check_before_leaving):
+    /// the restriction epoch is read, and the job judged again when it
+    /// moved), so a registry change since the job was last judged withholds
+    /// it (docs/EXPORT_BOUNDARY.md §4.2).
+    pub fn allows_leaving_now(&self, tenant: &crate::tenant::Tenant) -> bool {
+        if tenant.is_restricted() {
+            return false;
+        }
+        if let Custody::Recorded(run) = &self.0
+            && !run.check_before_leaving()
+        {
+            return false;
+        }
+        self.allows_off_box(tenant)
     }
 }
 
 impl std::fmt::Debug for LaunchCustody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.known() {
-            Some(class) => f.debug_tuple("LaunchCustody").field(&class).finish(),
-            None => f.write_str("LaunchCustody(unjudged)"),
+        match &self.0 {
+            Custody::Given(class) => f.debug_tuple("LaunchCustody").field(class).finish(),
+            Custody::Recorded(run) => f.debug_tuple("LaunchCustody").field(&run.job_id()).finish(),
         }
     }
 }
@@ -202,13 +216,10 @@ pub struct StageContext {
     /// sidecars use this single axis for tenant-scoped persistence and egress
     /// policy. Defaults to the flat `default` namespace in test/legacy paths.
     pub tenant: crate::tenant::Tenant,
-    /// The launch custody of the job (docs/EXPORT_BOUNDARY.md, "Launch
-    /// custody"): what the export boundary judged the launch to read. A
-    /// stage that sends bytes off the box itself asks
-    /// [`may_leave_box`](Self::may_leave_box) first. A run whose launcher
-    /// set none has the boundary judge its plan's arguments the first time
-    /// it is asked. Internal in test contexts; a peer's is the one its
-    /// coordinator sent.
+    /// The custody of the job ([`LaunchCustody`]). A stage that sends
+    /// bytes off the box itself asks [`may_leave_box`](Self::may_leave_box)
+    /// first. A run whose launcher recorded none is Restricted. Internal in
+    /// test contexts and on a peer, which runs only an Open origin's node.
     pub custody: LaunchCustody,
     /// Name of the recipe this plan was compiled from. Transitional cookbook
     /// compatibility code may use it to build a recipe-scoped calibration key;
@@ -322,11 +333,13 @@ impl StageContext {
         crate::jobs::slurm_job_name(&self.job_dir, self.node_idx)
     }
 
-    /// Whether this stage may send its job's bytes off the machine: the one
-    /// custody rule ([`blut_types::trust::custody_allows_off_box`]) over the
-    /// tenant and the launch custody, as the executor's dispatch asks it.
+    /// Whether this stage may send its job's bytes off the machine now: the
+    /// one custody rule ([`blut_types::trust::custody_allows_off_box`]) over
+    /// the tenant and the launch custody, settled at the restriction epoch
+    /// as it reads now ([`LaunchCustody::allows_leaving_now`]), as the
+    /// executor's dispatch asks it. Ask it right before each send.
     pub fn may_leave_box(&self) -> bool {
-        self.custody.allows_off_box(&self.tenant)
+        self.custody.allows_leaving_now(&self.tenant)
     }
 
     /// Test-friendly constructor. `node_idx` defaults to 0 since

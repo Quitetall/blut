@@ -916,59 +916,189 @@ mod trial_launch_tests {
 #[cfg(test)]
 mod launch_custody_input_tests {
     use super::*;
+    use crate::custody::gate::{JudgedLaunch, testing::RuleJudge};
+    use crate::custody::{Origin, Verdict};
 
-    /// E10: the launch custody is put every argument a stage is given (the
-    /// recipe args, each compiled node's, each map template's) and what the
-    /// marker records (resolved and source args, resolved handles). A read
-    /// of a clinical record that only a node, only a map template or only a
-    /// resolved handle names makes the launch Restricted.
-    #[test]
-    fn the_custody_judges_every_node_template_and_marker_argument() {
-        use blut_types::trust::DataClass;
+    /// The origins of the reasons `plan` (with `marker`) is Restricted by,
+    /// judged by a rule that holds `ward` Restricted; empty when Open.
+    fn restricted_by(
+        ward: &std::path::Path,
+        plan: &crate::framework::plan::CompiledPlan,
+        marker: Option<&RecipeMarker>,
+    ) -> Vec<Origin> {
+        let judge = RuleJudge::new();
+        judge.restrict(ward.display().to_string());
+        let inputs = plan_launch_inputs(
+            plan,
+            marker,
+            &crate::cli::launch_options::LaunchOptions::default(),
+            None,
+        )
+        .unwrap();
         let td = tempfile::tempdir().unwrap();
-        let stores = crate::export::Stores::under(td.path());
-        let ward = td.path().join("ward.jsonl");
-        let record = crate::datasets_db::DatasetRecord {
-            id: "id-ward".into(),
-            name: "ward".into(),
-            kind: "jsonl".into(),
-            source_path: ward.clone(),
-            sha256: "5".repeat(64),
-            n_examples: 1,
-            n_tokens: None,
-            created_at: 1,
-            metadata: Some(r#"{"clinical":true}"#.into()),
+        let judged = JudgedLaunch::judge_by(
+            judge,
+            "job",
+            &td.path().join("job"),
+            &crate::tenant::Tenant::default(),
+            inputs,
+            Some(plan),
+            &[],
+        );
+        match judged.verdict() {
+            Verdict::Open => Vec::new(),
+            Verdict::Restricted(reasons) => {
+                reasons.iter().filter_map(|r| r.origin.clone()).collect()
+            }
+        }
+    }
+
+    fn plan(
+        nodes: Vec<serde_json::Value>,
+        template: Vec<serde_json::Value>,
+    ) -> crate::framework::plan::CompiledPlan {
+        crate::framework::plan::CompiledPlan::args_only_for_test(
+            serde_json::json!({ "lr": 1 }),
+            nodes,
+            template,
+        )
+    }
+
+    /// R1.4: the `--experiment` label a launch names, and the experiment of
+    /// its run facts, were never judged, so a label spelling a restricted
+    /// record or a withheld job left with the run's experiment. Both are
+    /// launch options a stage and the ledgers are handed, judged with them.
+    #[test]
+    fn the_experiment_label_is_judged_with_the_launch_options() {
+        let ward = "/srv/ward7-experiment";
+        let open = plan(vec![serde_json::json!({ "lr": 1 })], Vec::new());
+        let judged = |launch: &crate::cli::launch_options::LaunchOptions,
+                      experiment: Option<&str>| {
+            let judge = RuleJudge::new();
+            judge.restrict(ward);
+            let inputs = plan_launch_inputs(&open, None, launch, experiment).unwrap();
+            let td = tempfile::tempdir().unwrap();
+            let judged = JudgedLaunch::judge_by(
+                judge,
+                "job",
+                &td.path().join("job"),
+                &crate::tenant::Tenant::default(),
+                inputs,
+                Some(&open),
+                &[],
+            );
+            match judged.verdict() {
+                Verdict::Open => Vec::new(),
+                Verdict::Restricted(reasons) => reasons
+                    .iter()
+                    .filter_map(|r| r.origin.clone())
+                    .collect::<Vec<_>>(),
+            }
         };
-        let registry = crate::datasets_db::open_at(&stores.datasets).unwrap();
-        crate::datasets_db::add(&registry, &record).unwrap();
-        let db = crate::lineage_db::LineageDb::open_at(&stores.lineage).unwrap();
-        let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();
-        let tenant = crate::tenant::Tenant::parse("research/dev").unwrap();
+        let plain = crate::cli::launch_options::LaunchOptions::default();
+        assert_eq!(judged(&plain, Some(ward)), vec![Origin::LaunchOptions]);
+        let facts = crate::run_facts::RunFacts {
+            experiment: Some(ward.into()),
+            ..Default::default()
+        };
+        let with_facts = crate::cli::launch_options::LaunchOptions::default().with_run_facts(facts);
+        assert_eq!(judged(&with_facts, None), vec![Origin::LaunchOptions]);
+        assert!(judged(&plain, Some("lr-sweep")).is_empty());
+    }
+
+    /// G11: every job of a trial is handed one scratch directory
+    /// (`BLUT_TRIAL_DIR`) that no argument names, so the judge never saw
+    /// it: a Restricted train job's features left there were read by the
+    /// trial's Open champion-eval job. A trial job's launch options name
+    /// the trial's earlier jobs, each judged as a job: one not Open makes
+    /// the launch Restricted, and an Open one is a grant, through which a
+    /// later revocation reaches it.
+    #[test]
+    fn a_trial_job_is_judged_with_the_jobs_its_scratch_was_handed_to() {
+        const EARLIER: &str = "20270101-000000-000000001";
+        let open = plan(vec![serde_json::json!({ "lr": 1 })], Vec::new());
+        let judged = |trial_jobs: Vec<String>| {
+            let judge = RuleJudge::new();
+            judge.restrict(EARLIER);
+            let launch = crate::cli::launch_options::LaunchOptions::default().with_run_facts(
+                crate::run_facts::RunFacts {
+                    experiment: Some("digits".into()),
+                    trial_id: Some("digits.conv.s3".into()),
+                    trial_jobs,
+                    ..Default::default()
+                },
+            );
+            let inputs = plan_launch_inputs(&open, None, &launch, None).unwrap();
+            let td = tempfile::tempdir().unwrap();
+            let judged = JudgedLaunch::judge_by(
+                judge,
+                "job",
+                &td.path().join("job"),
+                &crate::tenant::Tenant::default(),
+                inputs,
+                Some(&open),
+                &[],
+            );
+            match judged.verdict() {
+                Verdict::Open => Vec::new(),
+                Verdict::Restricted(reasons) => reasons
+                    .iter()
+                    .filter_map(|r| r.origin.clone())
+                    .collect::<Vec<_>>(),
+            }
+        };
+        assert_eq!(
+            judged(vec![EARLIER.to_string()]),
+            vec![Origin::LaunchOptions]
+        );
+        assert!(judged(Vec::new()).is_empty());
+    }
+
+    /// E10, X22: a `.star` recipe's args may be `{}` while the nodes its
+    /// code builds read a clinical path; the launch judged the recipe args
+    /// only. Every argument a stage is given is judged, each node's with
+    /// its own origin, so such a launch is Restricted by its node.
+    #[test]
+    fn a_star_recipe_whose_node_args_name_a_clinical_path_is_restricted() {
+        let ward = std::path::Path::new("/srv/ward/rec.edf");
+        let open = serde_json::json!({ "lr": 1 });
+        let star = crate::framework::plan::CompiledPlan::args_only_for_test(
+            serde_json::json!({}),
+            vec![open.clone(), serde_json::json!({ "data": ward })],
+            Vec::new(),
+        );
+        assert_eq!(
+            restricted_by(ward, &star, None),
+            vec![Origin::Node { id: "1".into() }]
+        );
+        assert!(restricted_by(ward, &plan(vec![open], Vec::new()), None).is_empty());
+    }
+
+    /// E14, X24: a restriction marker that only a map template carries (no
+    /// node has expanded it at launch) made nothing Restricted. Each
+    /// template node is judged with its own origin.
+    #[test]
+    fn a_marker_only_in_a_map_template_is_restricted() {
+        let ward = std::path::Path::new("/srv/ward");
+        let open = serde_json::json!({ "lr": 1 });
+        let marked = serde_json::json!({ "cfg": { "data_class": "clinical" } });
+        assert_eq!(
+            restricted_by(ward, &plan(vec![open.clone()], vec![marked]), None),
+            vec![Origin::Template {
+                expansion: "0".into(),
+                node: "0".into(),
+            }]
+        );
+        assert!(restricted_by(ward, &plan(vec![open.clone()], vec![open]), None).is_empty());
+    }
+
+    /// E10: what the marker records is judged too: a clinical path that only
+    /// a resolved handle or the marker's resolved args name makes the launch
+    /// Restricted.
+    #[test]
+    fn the_marker_args_and_resolved_handles_are_judged() {
+        let ward = std::path::Path::new("/srv/ward/copy.jsonl");
         let open = || serde_json::json!({ "lr": 1 });
-        let read = serde_json::json!({ "data": ward });
-        let class = |plan: &crate::framework::plan::CompiledPlan, marker: Option<&RecipeMarker>| {
-            let (args, source) = plan_launch_inputs(plan, marker, None).unwrap();
-            boundary
-                .launch_class(&tenant, &args, Some(&source))
-                .unwrap()
-        };
-        let plan = |nodes: Vec<serde_json::Value>, template: Vec<serde_json::Value>| {
-            crate::framework::plan::CompiledPlan::args_only_for_test(open(), nodes, template)
-        };
-        assert_eq!(
-            class(&plan(vec![open()], vec![open()]), None),
-            DataClass::Internal
-        );
-        assert_eq!(
-            class(&plan(vec![open(), read.clone()], vec![open()]), None),
-            DataClass::Restricted,
-            "only a compiled node reads it"
-        );
-        assert_eq!(
-            class(&plan(vec![open()], vec![read.clone()]), None),
-            DataClass::Restricted,
-            "only a map template reads it"
-        );
         let mut handles = crate::registry_args::ResolvedHandles::default();
         let resolved: crate::dataset_registry::DatasetResolution =
             serde_json::from_value(serde_json::json!({
@@ -978,7 +1108,7 @@ mod launch_custody_input_tests {
                 "dataset_id": "id-ward",
                 "source_name": "ward",
                 "manifest_sha256": "5".repeat(64),
-                "source_path": "/elsewhere/copy.jsonl",
+                "source_path": ward,
                 "kind": "jsonl",
                 "clinical": false,
                 "pinned_at": 1,
@@ -992,28 +1122,29 @@ mod launch_custody_input_tests {
             resolved_handles: handles,
             launcher: None,
         };
-        assert_eq!(
-            class(&plan(vec![open()], vec![]), Some(&marker)),
-            DataClass::Restricted,
-            "only a resolved handle names its bytes"
+        let only_nodes = plan(vec![open()], Vec::new());
+        let by = restricted_by(ward, &only_nodes, Some(&marker));
+        assert!(
+            by.iter().all(|o| matches!(o, Origin::Marker { .. })) && !by.is_empty(),
+            "only a resolved handle names its bytes: {by:?}"
         );
         let marker = RecipeMarker {
-            args: read,
+            args: serde_json::json!({ "data": ward }),
             resolved_handles: Default::default(),
             ..marker
         };
-        assert_eq!(
-            class(&plan(vec![open()], vec![]), Some(&marker)),
-            DataClass::Restricted,
-            "only the marker's resolved args read it"
+        let by = restricted_by(ward, &only_nodes, Some(&marker));
+        assert!(
+            by.iter().all(|o| matches!(o, Origin::Marker { .. })) && !by.is_empty(),
+            "only the marker's resolved args read it: {by:?}"
         );
     }
 }
 
-/// The launch-wide RAM admission on the host queue (the trace13 bakeoff of
-/// 2026-12-20, jobs p11 to p13): a class that does not gate `ram` is not held
-/// or refused for the box's free RAM; one that does is held within `--wait`,
-/// and is then admitted against the reading that ended the hold.
+/// The launch-wide RAM admission (the trace13 bakeoff of 2026-12-20, jobs
+/// p11 to p13; docs/PARTICIPATION.md P14): a launch is never held or
+/// refused for what the box has free at that instant. On the host queue its
+/// nodes wait, from their footprints, until they fit what BLUT may commit.
 #[cfg(test)]
 mod launch_ram_tests {
     use crate::broker::ResourceSnapshot;
@@ -1038,7 +1169,7 @@ mod launch_ram_tests {
     /// Scratch state with `broker` as broker.toml, so the host queue is on.
     fn scratch(td: &std::path::Path, broker: &str) -> EnvRestore {
         std::fs::write(td.join("broker.toml"), broker).unwrap();
-        let vars: [(&'static str, std::path::PathBuf); 11] = [
+        let vars: [(&'static str, std::path::PathBuf); 12] = [
             ("LAMU_TRAIN_JOBS_DIR", td.join("jobs")),
             ("LAMU_TRAIN_DATA_DIR", td.join("data")),
             ("XDG_DATA_HOME", td.join("xdg-data")),
@@ -1050,6 +1181,7 @@ mod launch_ram_tests {
             ("BLUT_BROKER_CONFIG", td.join("broker.toml")),
             ("BLUT_ADMISSION_DIR", td.join("admission")),
             ("BLUT_EXP_STATE_DIR", td.join("exp")),
+            ("BLUT_FOOTPRINT_PATH", td.join("footprints.json")),
         ];
         EnvRestore(
             vars.iter()
@@ -1063,19 +1195,11 @@ mod launch_ram_tests {
         )
     }
 
-    /// The box as p11 found it: 62.5G, 1.5G free (below the 6G floor).
+    /// The box as p11 found it: 62.5G, 1.5G free.
     fn busy() -> ResourceSnapshot {
         ResourceSnapshot {
             mem_total_gb: 62.5,
             mem_avail_gb: 1.5,
-            ..Default::default()
-        }
-    }
-
-    fn free() -> ResourceSnapshot {
-        ResourceSnapshot {
-            mem_total_gb: 62.5,
-            mem_avail_gb: 20.0,
             ..Default::default()
         }
     }
@@ -1092,10 +1216,18 @@ mod launch_ram_tests {
     }
 
     async fn launch(options: LaunchOptions) -> anyhow::Result<String> {
+        launch_declaring(options, None).await
+    }
+
+    /// [`launch`] of a node that declares `ram` bytes, when given.
+    async fn launch_declaring(options: LaunchOptions, ram: Option<u64>) -> anyhow::Result<String> {
         let reg = super::super::toy_plan::registry();
-        let plan = super::super::toy_plan::spec("ram-hold")
-            .compile(&reg)
-            .unwrap();
+        let mut spec = super::super::toy_plan::spec("ram-hold");
+        if let Some(ram) = ram {
+            spec.nodes[0].needs =
+                Some(blut_types::admission::ResourceNeeds::new().with_ram_bytes(ram));
+        }
+        let plan = spec.compile(&reg).unwrap();
         super::launch_compiled_plan(
             &reg,
             "ram-hold",
@@ -1114,47 +1246,66 @@ mod launch_ram_tests {
         .await
     }
 
-    /// No `[queue.admission]`: ram is not gated (the owner's default of
-    /// 2026-12-19), so a launch arriving while other jobs hold the box runs.
+    /// With or without the host queue, and whether `[queue.admission]`
+    /// gates ram or not, a launch arriving while the box has 1.5G free runs.
     /// It used to exit 1 ("effective RAM ceiling 0.000 GiB ... live 0.000
-    /// GiB"), and after #309 waited for free RAM it was never told to wait for.
+    /// GiB"), or wait on free RAM.
     // The env lock must span the awaited launch: the launch reads these vars.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn an_ungated_class_runs_while_the_box_is_short_of_free_ram() {
+    async fn a_launch_runs_while_the_box_is_short_of_free_ram() {
         let _g = crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "[queue.class.ci]\ncpu_weight = 20\n");
-        let options = ci_launch("0");
-        assert_eq!(
-            options.live_ram(),
-            crate::broker::tenant_quota::LiveRam::Shared
-        );
-        let readings = queue_launch_snapshots_for_test([busy()]);
-        let job_id = launch(options).await.expect("not refused or held for RAM");
-        assert_eq!(readings.left(), 0, "the launch read the short box");
-        assert!(crate::paths::job_dir(&job_id).unwrap().is_dir());
+        for broker in [
+            None,
+            Some(""),
+            Some("[queue.admission]\nram = true\n"),
+            Some("[queue.admission]\nram = false\n"),
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let _env = scratch(td.path(), broker.unwrap_or_default());
+            if broker.is_none() {
+                std::fs::remove_file(td.path().join("broker.toml")).unwrap();
+            }
+            let readings = queue_launch_snapshots_for_test([busy()]);
+            let job_id = launch(ci_launch("0"))
+                .await
+                .unwrap_or_else(|e| panic!("{broker:?}: refused or held for RAM: {e:#}"));
+            assert_eq!(readings.left(), 0, "the launch read the short box");
+            assert!(crate::paths::job_dir(&job_id).unwrap().is_dir());
+        }
     }
 
-    /// `[queue.admission] ram = true`: the launch is held on `free_ram`; with
-    /// `--wait 0` it is not admitted (exit 75), never failed (exit 1).
+    /// On the host queue a node waits for memory that is in use (P14):
+    /// `MemTotal - MemAvailable` counts against what BLUT may commit, and a
+    /// node that declares a footprint that does not fit is held on
+    /// `capacity.ram` (exit 75 with `--wait 0`), never failed (exit 1). The
+    /// same box with room runs it. A node billed the default footprint (an
+    /// estimate) runs alone instead, with no BLUT lease holding RAM (M1).
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn a_ram_gated_class_is_held_not_failed() {
+    async fn a_node_waits_for_memory_in_use_on_the_host_queue() {
         let _g = crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        const G: u64 = 1 << 30;
         let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "[queue.admission]\nram = true\n");
-        let options = ci_launch("0");
-        assert_eq!(
-            options.live_ram(),
-            crate::broker::tenant_quota::LiveRam::Gate
+        let _env = scratch(td.path(), "");
+        let admission = td.path().join("admission");
+        let _meminfo = crate::broker::mem_admit::set_meminfo_for_test(
+            &admission,
+            crate::broker::mem_admit::MemInfo {
+                total: 64 * G,
+                available: 3 * G,
+            },
         );
-        let _readings = queue_launch_snapshots_for_test([busy()]);
-        let err = launch(options).await.expect_err("held, then not admitted");
+        launch(ci_launch("0"))
+            .await
+            .expect("an estimate-billed node runs alone rather than never");
+        let err = launch_declaring(ci_launch("0"), Some(2 * G))
+            .await
+            .expect_err("held, then not admitted");
         let holds = err
             .chain()
             .find_map(
@@ -1168,52 +1319,126 @@ mod launch_ram_tests {
             .unwrap_or_else(|| panic!("NotAdmitted, not {err:#}"));
         let err = crate::cli::exit::plan_exit(err);
         assert_eq!(crate::cli::exit_code_of(&err), 75, "{err:#}");
-        assert_eq!(holds[0].rule, "free_ram");
+        let ram = holds
+            .iter()
+            .find(|h| h.rule == "capacity.ram")
+            .unwrap_or_else(|| panic!("held on capacity.ram, not {holds:?}"));
         assert!(
-            crate::jobs::list_jobs().unwrap().is_empty(),
-            "no job was made"
+            ram.reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("outside BLUT"),
+            "{ram:?}"
         );
-    }
-
-    /// The hold ends on a free reading and the gates admit against that same
-    /// reading. They used to probe again, so a box that was short again a
-    /// moment later refused, with exit 1, what the hold had just let through.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn a_ram_gated_launch_is_admitted_on_the_reading_that_ended_its_hold() {
-        let _g = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "[queue.admission]\nram = true\n");
-        let readings = queue_launch_snapshots_for_test([free(), busy()]);
-        let job_id = launch(ci_launch("1m"))
+        drop(_meminfo);
+        let _meminfo = crate::broker::mem_admit::set_meminfo_for_test(
+            &admission,
+            crate::broker::mem_admit::MemInfo {
+                total: 64 * G,
+                available: 40 * G,
+            },
+        );
+        launch_declaring(ci_launch("0"), Some(2 * G))
             .await
-            .expect("admitted on the free reading");
-        assert_eq!(readings.left(), 1, "one reading, not a second probe");
-        assert!(crate::paths::job_dir(&job_id).unwrap().is_dir());
+            .expect("fits once memory is free");
     }
+}
 
-    /// Without broker.toml there is no queue: the slice-1 refusal stands.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn without_the_host_queue_free_ram_still_gates() {
-        let _g = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let td = tempfile::tempdir().unwrap();
-        let _env = scratch(td.path(), "");
-        std::fs::remove_file(td.path().join("broker.toml")).unwrap();
-        let options = ci_launch("0");
-        assert_eq!(
-            options.live_ram(),
-            crate::broker::tenant_quota::LiveRam::Gate
+#[cfg(test)]
+mod cluster_settings_tests {
+    use crate::config::launcher::LaunchTarget;
+
+    /// SLURM-2: `--launcher ray` handed `BLUT_RAY_RUNTIME_ENV` to `ray job
+    /// submit --runtime-env-json` unjudged: Ray uploads the folders its
+    /// `working_dir` and `py_modules` name, and sets its `env_vars` in the
+    /// job. Slurm's partition, memory and time strings went to the
+    /// controller the same way. Each launch to them judges these with it
+    /// (origin `Cluster`, docs/EXPORT_BOUNDARY.md §4.4): one whose settings
+    /// name what is not Open is Restricted, so refused before any job
+    /// exists, as any off-box launch that is not Open is. One that cannot be
+    /// judged (a relative upload) is refused outright.
+    #[test]
+    fn a_cluster_launchers_settings_are_judged_with_the_launch() {
+        let sandbox = crate::run_record::test_support::Sandbox::new();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let _judged = crate::custody::gate::judge_launches_by(judge.clone());
+        let ward = sandbox.root().join("ward");
+        judge.restrict(ward.display().to_string());
+        let tenant = crate::tenant::Tenant::default();
+        let launch = |job: &str, target: LaunchTarget| {
+            super::judge_launch(
+                job,
+                &tenant,
+                crate::custody::LaunchInputs::default(),
+                None,
+                &[],
+                false,
+                target,
+                "'toy'",
+            )
+        };
+        let set = |name: &str, value: Option<String>| {
+            // SAFETY: the sandbox holds TEST_ENV_LOCK for the whole test.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        };
+        let saved: Vec<_> = ["BLUT_RAY_RUNTIME_ENV", "BLUT_SLURM_PARTITION"]
+            .iter()
+            .map(|n| (*n, std::env::var(n).ok()))
+            .collect();
+        let jobs = crate::paths::jobs_dir().unwrap();
+
+        let ray_env = |data: &std::path::Path| {
+            serde_json::json!({ "working_dir": "/srv/code", "env_vars": { "DATA": data } })
+                .to_string()
+        };
+        set("BLUT_RAY_RUNTIME_ENV", Some(ray_env(&ward.join("rec.edf"))));
+        let refused = launch("r-ward", LaunchTarget::Ray).map(|_| ());
+        set(
+            "BLUT_RAY_RUNTIME_ENV",
+            Some(ray_env(&sandbox.root().join("open"))),
         );
-        let _readings = queue_launch_snapshots_for_test([busy()]);
-        let err = launch(options).await.expect_err("refused at once");
+        let open = launch("r-open", LaunchTarget::Ray);
+        set(
+            "BLUT_RAY_RUNTIME_ENV",
+            Some(r#"{"working_dir": "."}"#.into()),
+        );
+        let relative = launch("r-rel", LaunchTarget::Ray).map(|_| ());
+        set("BLUT_RAY_RUNTIME_ENV", None);
+        set("BLUT_SLURM_PARTITION", Some(ward.display().to_string()));
+        let slurm = launch("s-ward", LaunchTarget::Slurm).map(|_| ());
+        let local = launch("l-ward", LaunchTarget::Local);
+        for (name, value) in saved {
+            set(name, value);
+        }
+
+        let refused = refused.expect_err("a restricted runtime env is refused");
+        assert!(refused.to_string().contains("cannot place"), "{refused}");
         assert!(
-            format!("{err:#}").contains("effective RAM ceiling"),
-            "{err:#}"
+            !jobs.join("r-ward").exists(),
+            "refused before any job exists"
+        );
+        let open = open.expect("an Open runtime env is placed");
+        assert_eq!(open.verdict(), &crate::custody::Verdict::Open);
+        assert!(
+            open.inputs().values.iter().any(|(origin, value)| {
+                *origin == crate::custody::Origin::Cluster && value["env_vars"]["DATA"].is_string()
+            }),
+            "the runtime env is judged as Cluster: {:?}",
+            open.inputs().values
+        );
+        let relative = relative.expect_err("a relative upload is refused");
+        assert!(relative.to_string().contains("relative"), "{relative}");
+        let slurm = slurm.expect_err("a restricted partition string is refused");
+        assert!(slurm.to_string().contains("cannot place"), "{slurm}");
+        // A local launch hands the cluster nothing: its verdict ignores them.
+        assert_eq!(
+            local.expect("local").verdict(),
+            &crate::custody::Verdict::Open
         );
     }
 }

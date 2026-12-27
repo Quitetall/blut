@@ -721,6 +721,7 @@ fn generate_store_fixtures() {
         metric: "loss".into(),
         value: 1.25,
         wall_unix: Some(1_700_000_050),
+        restricted: false,
     }])
     .unwrap();
     drop(db);

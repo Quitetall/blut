@@ -10,9 +10,10 @@
 //! neighborhood (producing stage + downstream consumers, straight from
 //! `lineage_db`), free-form tags, and a clinical flag. Because every field is
 //! derived, the index rebuilds from scratch; tags persist across a rebuild.
-//! A cloud-surfaced view is an export (ADR 0061): it holds only the entries
-//! [`crate::export::ExportBoundary`] allows, and of each only the producer and
-//! consumers the boundary allows ([`build_index`]).
+//! A cloud-surfaced view is an export (ADR 0061) with its own builder: it
+//! holds only the entries [`crate::export::ExportBoundary`] allows, and of
+//! each only the producer and consumers the boundary admits
+//! ([`crate::export::cloud::catalog`]).
 //!
 //! The lineage neighbourhood of a record is that of the artifacts holding its
 //! bytes: the content ids one of whose files has the record's SHA-256, or
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::datasets_db::DatasetRecord;
 use crate::error::{Result, TrainError};
-use crate::lineage_db::{LineageDb, Visibility};
+use crate::lineage_db::LineageDb;
 
 /// A dataset's schema, read from its ABIR manifest (the dataset `metadata` JSON).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -67,7 +68,7 @@ pub struct CatalogEntry {
     pub schema: Schema,
     /// Clinical/PHI (ADR 0061): the record's own metadata marks it
     /// restricted, or cannot be classified. A cloud-surfaced view
-    /// ([`Visibility::Export`]) never holds such an entry.
+    /// ([`crate::export::cloud::catalog`]) never holds such an entry.
     pub clinical: bool,
     /// The stage that produced this artifact (lineage neighborhood).
     pub produced_by: Option<String>,
@@ -78,27 +79,13 @@ pub struct CatalogEntry {
 
 /// Project a catalog entry from a dataset record + the lineage DB. Schema comes
 /// from the ABIR manifest (`metadata`); the lineage neighbourhood from the
-/// artifacts holding the record's bytes (module docs), through `visibility`.
-///
-/// Under [`Visibility::Export`] (a cloud-surfaced view) a record the boundary
-/// withholds is refused, not projected: no caller can show its name, hash or
-/// schema. Of an entry that is shown, the producing stage and each consumer
-/// are those the boundary allows.
-pub fn project(
-    record: &DatasetRecord,
-    lineage: &LineageDb,
-    visibility: Visibility<'_>,
-) -> Result<CatalogEntry> {
+/// artifacts holding the record's bytes (module docs). A local view.
+pub fn project(record: &DatasetRecord, lineage: &LineageDb) -> Result<CatalogEntry> {
     let meta: serde_json::Value = record
         .metadata
         .as_deref()
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or(serde_json::Value::Null);
-    if let Visibility::Export(boundary) = visibility
-        && !boundary.allows(crate::export::Subject::Dataset(record))?
-    {
-        return Err(crate::export::refused("a withheld record was projected"));
-    }
     // Restricted: a restricted tenant tag, or `restricted`/`clinical: true`.
     // Fail closed: metadata that cannot be classified (not JSON, a tenant tag
     // that does not parse, a non-boolean marker) counts as restricted.
@@ -112,7 +99,7 @@ pub fn project(
                 .map(String::from),
         ),
     };
-    let (produced_by, consumers) = neighbourhood(record, lineage, visibility)?;
+    let (produced_by, consumers) = neighbourhood(record, lineage)?;
     Ok(CatalogEntry {
         name,
         version,
@@ -127,48 +114,28 @@ pub fn project(
 }
 
 /// The stage that produced the newest artifact holding `record`'s bytes, and
-/// the consumers of every such artifact, as `visibility` shows them.
+/// the consumers of every such artifact.
 fn neighbourhood(
     record: &DatasetRecord,
     lineage: &LineageDb,
-    visibility: Visibility<'_>,
 ) -> Result<(Option<String>, Vec<String>)> {
-    let holders = match visibility {
-        Visibility::Export(boundary) => boundary.neighbours(record)?,
-        Visibility::All => {
-            let mut out = if lineage.bridge_present()? {
-                lineage.content_ids_holding(&record.sha256)?
-            } else {
-                Vec::new()
-            };
-            out.sort();
-            out.dedup();
-            out
-        }
+    let mut holders = if lineage.bridge_present()? {
+        lineage.content_ids_holding(&record.sha256)?
+    } else {
+        Vec::new()
     };
-    let shown = |hash: &str| -> Result<bool> {
-        match visibility {
-            Visibility::All => Ok(true),
-            Visibility::Export(boundary) => boundary.allows(crate::export::Subject::Hash(hash)),
-        }
-    };
+    holders.sort();
+    holders.dedup();
     let mut produced_by: Option<(i64, String)> = None;
     let mut consumers = std::collections::BTreeSet::new();
     for holder in holders {
-        if !shown(&holder)? {
-            continue;
-        }
         for row in lineage.artifact_rows(&holder)? {
             let at = row.produced_unix.unwrap_or(0);
             if produced_by.as_ref().is_none_or(|(t, _)| at > *t) {
                 produced_by = Some((at, row.stage_name));
             }
         }
-        for consumer in lineage.consumers_of(&holder)? {
-            if shown(&consumer)? {
-                consumers.insert(consumer);
-            }
-        }
+        consumers.extend(lineage.consumers_of(&holder)?);
     }
     Ok((produced_by.map(|(_, s)| s), consumers.into_iter().collect()))
 }
@@ -323,26 +290,13 @@ pub fn catalog_db_path() -> Result<std::path::PathBuf> {
 }
 
 /// Project the whole catalog index from the datasets registry + lineage DB (the
-/// `rebuild` projection). Entries are derived; only tags persist. Under
-/// [`Visibility::Export`] (a view that may leave the box, ADR 0061) the index
-/// holds only the entries the boundary allows, read from the boundary's
-/// registry snapshot rather than `datasets` ([`crate::export::ExportBoundary::catalog`]),
-/// so no caller has a withheld entry to leave out.
-pub fn build_index(
-    datasets: &Connection,
-    lineage: &LineageDb,
-    visibility: Visibility<'_>,
-) -> Result<Vec<CatalogEntry>> {
-    match visibility {
-        Visibility::Export(boundary) => {
-            visibility.check(lineage)?;
-            boundary.catalog()
-        }
-        Visibility::All => crate::datasets_db::list(datasets)?
-            .iter()
-            .map(|r| project(r, lineage, visibility))
-            .collect(),
-    }
+/// `rebuild` projection). Entries are derived; only tags persist. A local
+/// view: the cloud index has its own builder ([`crate::export::cloud::catalog`]).
+pub fn build_index(datasets: &Connection, lineage: &LineageDb) -> Result<Vec<CatalogEntry>> {
+    crate::datasets_db::list(datasets)?
+        .iter()
+        .map(|r| project(r, lineage))
+        .collect()
 }
 
 /// Open (create-if-absent) the catalog tags store.
@@ -460,12 +414,7 @@ mod tests {
     fn search_returns_only_matching_entries() {
         let (db, _td) = lineage();
         let entries = vec![
-            project(
-                &rec("tuh@v3", "abir", "aa", eeg_meta(256.0)),
-                &db,
-                Visibility::All,
-            )
-            .unwrap(),
+            project(&rec("tuh@v3", "abir", "aa", eeg_meta(256.0)), &db).unwrap(),
             project(
                 &rec(
                     "emg@v1",
@@ -474,15 +423,9 @@ mod tests {
                     serde_json::json!({"modality":"emg","fs":256.0}),
                 ),
                 &db,
-                Visibility::All,
             )
             .unwrap(),
-            project(
-                &rec("sleep@v1", "abir", "cc", eeg_meta(128.0)),
-                &db,
-                Visibility::All,
-            )
-            .unwrap(),
+            project(&rec("sleep@v1", "abir", "cc", eeg_meta(128.0)), &db).unwrap(),
         ];
         let q = CatalogQuery::parse("modality:eeg fs:256").unwrap();
         let hits = search(&entries, |_| vec![], &q, false);
@@ -497,18 +440,8 @@ mod tests {
         let mut clin_meta = eeg_meta(256.0);
         clin_meta["tenant"] = serde_json::json!("clinical/prod");
         let entries = vec![
-            project(
-                &rec("tuh@v3", "abir", "aa", eeg_meta(256.0)),
-                &db,
-                Visibility::All,
-            )
-            .unwrap(),
-            project(
-                &rec("phi@v1", "abir", "dd", clin_meta),
-                &db,
-                Visibility::All,
-            )
-            .unwrap(),
+            project(&rec("tuh@v3", "abir", "aa", eeg_meta(256.0)), &db).unwrap(),
+            project(&rec("phi@v1", "abir", "dd", clin_meta), &db).unwrap(),
         ];
         assert!(entries[1].clinical);
         let q = CatalogQuery::parse("modality:eeg").unwrap();
@@ -531,20 +464,10 @@ mod tests {
         let mut explicit_false = eeg_meta(256.0);
         explicit_false["restricted"] = serde_json::json!(false);
         let entries = vec![
-            project(
-                &rec("ok@v1", "abir", "aa", explicit_false),
-                &db,
-                Visibility::All,
-            )
-            .unwrap(),
-            project(&rec("r@v1", "abir", "bb", restricted), &db, Visibility::All).unwrap(),
-            project(&rec("m@v1", "abir", "cc", malformed), &db, Visibility::All).unwrap(),
-            project(
-                &rec("c@v1", "abir", "dd", clinical_num),
-                &db,
-                Visibility::All,
-            )
-            .unwrap(),
+            project(&rec("ok@v1", "abir", "aa", explicit_false), &db).unwrap(),
+            project(&rec("r@v1", "abir", "bb", restricted), &db).unwrap(),
+            project(&rec("m@v1", "abir", "cc", malformed), &db).unwrap(),
+            project(&rec("c@v1", "abir", "dd", clinical_num), &db).unwrap(),
         ];
         assert!(!entries[0].clinical);
         assert!(entries[1].clinical && entries[2].clinical && entries[3].clinical);
@@ -569,10 +492,10 @@ mod tests {
         let mut research = eeg_meta(256.0);
         research["tenant"] = serde_json::json!("research/dev");
         let entries = [
-            project(&not_json, &db, Visibility::All).unwrap(),
-            project(&rec("t@v1", "abir", "bb", bad_tag), &db, Visibility::All).unwrap(),
-            project(&rec("n@v1", "abir", "cc", number_tag), &db, Visibility::All).unwrap(),
-            project(&rec("ok@v1", "abir", "dd", research), &db, Visibility::All).unwrap(),
+            project(&not_json, &db).unwrap(),
+            project(&rec("t@v1", "abir", "bb", bad_tag), &db).unwrap(),
+            project(&rec("n@v1", "abir", "cc", number_tag), &db).unwrap(),
+            project(&rec("ok@v1", "abir", "dd", research), &db).unwrap(),
         ];
         assert!(entries[0].clinical && entries[1].clinical && entries[2].clinical);
         assert!(!entries[3].clinical);
@@ -587,14 +510,7 @@ mod tests {
         assert_eq!(tags_for(&conn, "tuh").unwrap(), vec!["sleep"]);
 
         let (db, _l) = lineage();
-        let entries = vec![
-            project(
-                &rec("tuh@v3", "abir", "aa", eeg_meta(256.0)),
-                &db,
-                Visibility::All,
-            )
-            .unwrap(),
-        ];
+        let entries = vec![project(&rec("tuh@v3", "abir", "aa", eeg_meta(256.0)), &db).unwrap()];
         let q = CatalogQuery::parse("tag:sleep").unwrap();
         let tags_of = |n: &str| tags_for(&conn, n).unwrap();
         assert_eq!(search(&entries, tags_of, &q, false).len(), 1);
@@ -608,12 +524,7 @@ mod tests {
     #[test]
     fn schema_drift_fails_consistency() {
         let (db, _td) = lineage();
-        let entry = project(
-            &rec("tuh@v3", "abir", "aa", eeg_meta(256.0)),
-            &db,
-            Visibility::All,
-        )
-        .unwrap();
+        let entry = project(&rec("tuh@v3", "abir", "aa", eeg_meta(256.0)), &db).unwrap();
         // Same record ⇒ consistent.
         assert!(verify_consistency(&entry, &rec("tuh@v3", "abir", "aa", eeg_meta(256.0))).is_ok());
         // The source manifest changed (fs 256 → 512) under the stale entry ⇒ fail.
@@ -638,21 +549,11 @@ mod tests {
         produced(&db, "j", "ingest", "cid-a", 0);
         holds(&db, "cid-a", "aa");
         consumed(&db, "j", "cid-a", "bb");
-        let e = project(
-            &rec("tuh@v3", "abir", "aa", eeg_meta(256.0)),
-            &db,
-            Visibility::All,
-        )
-        .unwrap();
+        let e = project(&rec("tuh@v3", "abir", "aa", eeg_meta(256.0)), &db).unwrap();
         assert_eq!(e.produced_by.as_deref(), Some("ingest"));
         assert_eq!(e.consumers, vec!["bb".to_string()]);
         // By the record's hash alone, nothing.
-        let e = project(
-            &rec("x@v1", "abir", "cid-a", eeg_meta(256.0)),
-            &db,
-            Visibility::All,
-        )
-        .unwrap();
+        let e = project(&rec("x@v1", "abir", "cid-a", eeg_meta(256.0)), &db).unwrap();
         assert_eq!((e.produced_by, e.consumers.len()), (None, 0));
     }
 
@@ -664,7 +565,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        db.record_run_scan(job, false, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
 
     /// `job` produced `hash` at `at`, which is also the stage's index (a
@@ -705,6 +606,19 @@ mod tests {
         stores
     }
 
+    /// The entries the cloud builder shows, read back as local entries.
+    fn shown(boundary: &crate::export::ExportBoundary<'_>) -> Vec<CatalogEntry> {
+        boundary
+            .catalog()
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                let json = blut_types::cloud::gatekeeper::to_value(&p.entry).unwrap();
+                serde_json::from_value(json).unwrap()
+            })
+            .collect()
+    }
+
     /// A cloud view kept the whole lineage neighborhood of an unrestricted
     /// dataset, so it named what restricted runs made of it: the hashes of
     /// their outputs. Each consumer now passes the export boundary.
@@ -729,7 +643,7 @@ mod tests {
         let datasets = crate::datasets_db::open_at(&path).unwrap();
         crate::datasets_db::add(&datasets, &rec("tuh@v3", "abir", "aa", eeg_meta(256.0))).unwrap();
 
-        let local = build_index(&datasets, &db, Visibility::All).unwrap();
+        let local = build_index(&datasets, &db).unwrap();
         assert_eq!(local[0].produced_by.as_deref(), Some("ingest"));
         assert_eq!(
             local[0].consumers,
@@ -738,7 +652,7 @@ mod tests {
 
         let stores = stores(&td, &path);
         let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();
-        let cloud = build_index(&datasets, &db, Visibility::Export(&boundary)).unwrap();
+        let cloud = shown(&boundary);
         assert_eq!(cloud.len(), 1);
         assert!(!cloud[0].clinical, "the dataset itself is exportable");
         assert_eq!(cloud[0].produced_by.as_deref(), Some("ingest"));
@@ -797,7 +711,7 @@ mod tests {
                 .unwrap();
         assert!(binding.clinical);
 
-        let local = build_index(&datasets, &db, Visibility::All).unwrap();
+        let local = build_index(&datasets, &db).unwrap();
         let mut names: Vec<&str> = local.iter().map(|e| e.name.as_str()).collect();
         names.sort();
         assert_eq!(
@@ -808,7 +722,7 @@ mod tests {
 
         let stores = stores(&td, &path);
         let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();
-        let cloud = build_index(&datasets, &db, Visibility::Export(&boundary)).unwrap();
+        let cloud = shown(&boundary);
         let names: Vec<&str> = cloud.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["open"]);
         assert_eq!(cloud[0].produced_by.as_deref(), Some("ingest"));

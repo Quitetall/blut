@@ -117,6 +117,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (_, config) = load_config(cli.config.as_deref())?;
             let every = std::time::Duration::from_secs(config.track.poll_secs);
             let mut poller = Poller::new(config, paths()?, state_root()?).map_err(Usage)?;
+            if let Err(warning) = poller.check_sweeper() {
+                eprintln!("blut-track: {warning}");
+            }
             loop {
                 let report = poller
                     .poll_once(&PollOptions::new())

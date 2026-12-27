@@ -201,7 +201,7 @@ fn scorecard(subject: ScoredSubject, accuracy: f64, latency: f64, job: &str) -> 
         subject,
         suite(),
         metrics,
-        ScoreProvenance::new(job, vec![]),
+        ScoreProvenance::new(job, vec![]).with_restricted(false),
     )
 }
 
@@ -1224,6 +1224,7 @@ fn curves_from_the_index_and_from_the_log_are_equal_and_never_mix_nodes() {
         metric: "loss".to_string(),
         value: f64::INFINITY,
         wall_unix: None,
+        restricted: false,
     };
     db.record_metrics(&[row]).unwrap();
     drop(db);

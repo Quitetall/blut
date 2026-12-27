@@ -275,6 +275,49 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
         &["blut lineage resolve run://mnist/run-41c2"],
     ),
     ("lineage reindex", &["blut lineage reindex"]),
+    (
+        "export why",
+        &[
+            "blut export why 20261224-101500-000000001",
+            "blut export why id-tuh_eeg",
+        ],
+    ),
+    ("export audit", &["blut export audit"]),
+    (
+        "export names",
+        &["blut export names", "blut export names --json"],
+    ),
+    (
+        "export rejudge",
+        &[
+            "blut export rejudge 20261224-101500-000000001",
+            "blut export rejudge --all",
+        ],
+    ),
+    (
+        "export attest",
+        &[
+            "blut export attest 20261101-090000-000000001 --open --note \"read only public data\"",
+            "blut export attest --open --before 2026-12-01 --tenant research/dev --note \"reviewed\"",
+        ],
+    ),
+    (
+        "export sweep",
+        &["blut export sweep", "blut export sweep --quick"],
+    ),
+    ("export migrate", &["blut export migrate"]),
+    (
+        "export open-root add",
+        &[
+            "blut export open-root add /srv/public --note \"public corpora\"",
+            "blut export open-root add --url https://huggingface.co/datasets/",
+        ],
+    ),
+    (
+        "export open-root rm",
+        &["blut export open-root rm /srv/public"],
+    ),
+    ("export open-root list", &["blut export open-root list"]),
     ("lineage freshness", &["blut lineage freshness job-7f3a"]),
     ("model register", &["blut model register 4e9a mnist"]),
     (

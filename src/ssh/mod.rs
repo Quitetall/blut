@@ -46,8 +46,8 @@ use protocol::{ClientMsg, ProbeReply, ServerMsg, read_line, write_line};
 const PROBE_JOB_ID: &str = "node-exec-probe";
 
 /// What `blut node-exec` serves with: the host's admission, its broker config
-/// (for the class's slice), where job directories go, the host's name and its
-/// code identity.
+/// (for the class's slice), where job directories go, the host's name, its
+/// code identity and the judge of its own stores.
 #[derive(Clone)]
 pub(crate) struct ServeConfig {
     /// The host's composed admission layers; `None` admits every node.
@@ -60,6 +60,9 @@ pub(crate) struct ServeConfig {
     pub host: String,
     /// Hex digest of this binary's code identity.
     pub code_identity: String,
+    /// The judge of this host's own stores and filesystem: what a node names
+    /// here is judged here (docs/EXPORT_BOUNDARY.md §4.3).
+    pub judge: Arc<dyn crate::custody::gate::LaunchJudge>,
 }
 
 impl std::fmt::Debug for ServeConfig {
@@ -75,7 +78,8 @@ impl std::fmt::Debug for ServeConfig {
 
 impl ServeConfig {
     /// This host's configuration: admission from `broker.toml`, the jobs
-    /// directory, the host name and the installed code identity.
+    /// directory, the host name, the installed code identity and the judge
+    /// of this host's stores.
     pub(crate) fn from_host() -> Result<Self> {
         let configured = crate::broker::host_admission::configured()
             .map_err(|e| anyhow!("host admission: {e}"))?;
@@ -87,6 +91,7 @@ impl ServeConfig {
             jobs_root,
             host: crate::host_identity::hostname(),
             code_identity: protocol::identity_hex(crate::framework::code_identity::current_digest()),
+            judge: crate::custody::gate::launch_judge(),
         })
     }
 }
@@ -381,13 +386,62 @@ where
             request.stage
         ));
     }
-    // Nor does a node of a job whose tenant or launch custody is restricted,
-    // whatever the submitter decided: the same second check.
+    // Nor does a node of a job whose tenant or effective custody is not
+    // Open, or that names no custody record, whatever the submitter decided:
+    // the same second check (docs/EXPORT_BOUNDARY.md §4.3).
     if !blut_types::trust::custody_allows_off_box(&request.tenant, request.custody) {
         return Err(format!(
-            "job {}'s tenant or launch custody is restricted, and restricted data never runs \
-             on another host",
+            "job {}'s tenant or custody is restricted, and restricted data never runs on \
+             another host",
             request.job_id
+        ));
+    }
+    let Some(origin_record) = request.origin_record.as_deref() else {
+        return Err(format!(
+            "job {} names no custody record, and only an Open job's node runs on another host",
+            request.job_id
+        ));
+    };
+    // The origin judged the node by its own stores. What it names, and the
+    // environment values its stage is handed here, are judged by this
+    // host's: a path or a variable that is open there may name what is
+    // restricted here, and restricted data never leaves the host that
+    // holds it. The judgement is asked again while the node's events go
+    // back and right before its output does.
+    let judged = {
+        let judge = cfg.judge.clone();
+        let stage_name = request.stage.clone();
+        let args = request.args.clone();
+        let tenant = request.tenant.clone();
+        // The node's job here is its own directory, `<job_id>.n<node_idx>`:
+        // judged under the origin's id, that directory (a base) was the
+        // directory of another job, which no store here holds Open.
+        let node_job = format!("{}.n{}", request.job_id, request.node_idx);
+        let scope = crate::custody::JobScope {
+            job_dir: cfg.jobs_root.join(&node_job),
+            job_id: node_job,
+        };
+        tokio::task::spawn_blocking(move || {
+            Arc::new(crate::custody::gate::HostJudged::remote_node(
+                judge,
+                &stage_name,
+                &args,
+                &tenant,
+                &scope,
+            ))
+        })
+        .await
+        .map_err(|e| format!("judge the node on {}: {e}", cfg.host))?
+    };
+    let verdict = judged.verdict();
+    if verdict != crate::custody::Verdict::Open {
+        return Err(format!(
+            "stage '{}' of job {} is not Open by {}'s own stores ({}), and restricted data \
+             never leaves the host that holds it",
+            request.stage,
+            request.job_id,
+            cfg.host,
+            verdict.stderr_line(&request.job_id)
         ));
     }
     let input = match &request.input {
@@ -404,10 +458,12 @@ where
         }
     };
     let job_dir = create_job_dir(&cfg.jobs_root, &request.job_id, request.node_idx)?;
-    // The node's directory records the submitting job's tenant and custody,
-    // as every job directory does: this host's sidecars relay its lines by
-    // them, and keep a directory without them on the box.
-    crate::jobs::write_markers_in(&job_dir, &request.tenant, request.custody)
+    // The node's directory points at the origin's custody record
+    // (`custody.remote.json`). It has no record of its own, so this host's
+    // exports and sidecars withhold it: this host cannot judge the origin's
+    // registry.
+    crate::custody::gate::RemoteCustody::new(&request.job_id, origin_record, &request.tenant)
+        .write_in(&job_dir)
         .map_err(|e| format!("record the custody of {}: {e}", job_dir.display()))?;
     let input = match (input, &request.input) {
         (Some(unit), _) => unit,
@@ -438,7 +494,6 @@ where
 
     let mut ctx = crate::framework::ExecCtx::new(job_dir.clone())
         .with_tenant(request.tenant.clone())
-        .with_custody(request.custody)
         .with_class(request.class)
         .with_host_admission(cfg.admission.clone());
     if let Some(broker) = &cfg.broker {
@@ -465,6 +520,10 @@ where
     let mut events_open = true;
     let mut writer_ok = true;
     let mut line = Vec::new();
+    // The node's events go back only while it is still Open by this host's
+    // stores, asked again at most every [`EVENT_RECHECK`]: one that is no
+    // longer Open is stopped, and nothing more of it goes back.
+    let mut still = Still::new(judged.clone());
     let result = loop {
         tokio::select! {
             result = &mut exec => break result,
@@ -478,6 +537,13 @@ where
                         continue;
                     }
                 };
+                if !still.open_for(&event).await {
+                    if !cancel.is_cancelled() {
+                        tracing::info!("node-exec: the node is no longer Open here; cancelling it");
+                        cancel.cancel();
+                    }
+                    continue;
+                }
                 if writer_ok && write_line(writer, &ServerMsg::Event { event }).await.is_err() {
                     // The client is gone: nobody wants the result.
                     writer_ok = false;
@@ -504,6 +570,9 @@ where
             Err(TryRecvError::Lagged(dropped)) => StageEvent::StepGap { dropped },
             Err(_) => break,
         };
+        if !still.open_for(&event).await {
+            break;
+        }
         if writer_ok
             && write_line(writer, &ServerMsg::Event { event })
                 .await
@@ -512,34 +581,116 @@ where
             writer_ok = false;
         }
     }
-    let result = match result {
-        Ok(result) => result,
-        Err(_) if !stdin_open || !writer_ok => {
-            return Err(format!(
-                "node {} of job {} cancelled: the submitter closed the connection",
-                request.node_idx, request.job_id
-            ));
-        }
-        Err(e) => return Err(format!("stage '{}' on {}: {e}", request.stage, cfg.host)),
+    let withheld = || {
+        format!(
+            "the output of stage '{}' of job {} is not Open by {}'s own stores ({}), and \
+             restricted data never leaves the host that holds it",
+            request.stage,
+            request.job_id,
+            cfg.host,
+            judged.verdict().stderr_line(&request.job_id)
+        )
     };
-    let output = result
-        .final_output
-        .ok_or_else(|| format!("stage '{}' produced no output", request.stage))?;
-    // Captured from the node's promoted stage directory, the root the
-    // submitter's executor captures the restored output from, so both reach
-    // the same content id. A job-relative path in the output (a command's
-    // `log_dir`) is not a backing there, and the logs stay on this host.
-    let stage_root = job_dir.join("stages").join(format!("0-{}", stage.name()));
-    let stored = crate::framework::artifact_store::capture(
-        &*stage,
-        output,
-        &stage_root,
-        ArtifactRole::Output,
-        None,
-    )
-    .map_err(|e| format!("output of stage '{}': {e}", request.stage))?;
+    if still.withheld {
+        return Err(withheld());
+    }
+    let captured = (|| {
+        let result = match result {
+            Ok(result) => result,
+            Err(_) if !stdin_open || !writer_ok => {
+                return Err(format!(
+                    "node {} of job {} cancelled: the submitter closed the connection",
+                    request.node_idx, request.job_id
+                ));
+            }
+            Err(e) => return Err(format!("stage '{}' on {}: {e}", request.stage, cfg.host)),
+        };
+        let output = result
+            .final_output
+            .ok_or_else(|| format!("stage '{}' produced no output", request.stage))?;
+        // Captured from the node's promoted stage directory, the root the
+        // submitter's executor captures the restored output from, so both
+        // reach the same content id. A job-relative path in the output (a
+        // command's `log_dir`) is not a backing there, and the logs stay on
+        // this host.
+        let stage_root = job_dir.join("stages").join(format!("0-{}", stage.name()));
+        crate::framework::artifact_store::capture(
+            &*stage,
+            output,
+            &stage_root,
+            ArtifactRole::Output,
+            None,
+        )
+        .map_err(|e| format!("output of stage '{}': {e}", request.stage))
+    })();
+    // Right before the output, or the stage's failure, goes back (§4.3): an
+    // error's text can quote what the stage read, so it is held to the same
+    // judgement, and one no longer Open goes back as the refusal alone.
+    if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+        return Err(withheld());
+    }
+    let stored = captured?;
     let content_id = stored.manifest.content_id;
     Ok((stored, content_id))
+}
+
+/// The longest a node's events go back on a judgement before it is asked
+/// again (§4.3): an event is sent only after a check this recent.
+const EVENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a remote node's events may still go back: its judgement by this
+/// host's stores, asked again at most every [`EVENT_RECHECK`]. Once not
+/// Open it stays withheld.
+struct Still {
+    judged: Arc<crate::custody::gate::HostJudged>,
+    checked: Option<std::time::Instant>,
+    withheld: bool,
+}
+
+impl Still {
+    fn new(judged: Arc<crate::custody::gate::HostJudged>) -> Self {
+        Self {
+            judged,
+            checked: None,
+            withheld: false,
+        }
+    }
+
+    /// Whether `event` may go back now. An event that carries the stage's
+    /// own text (an error, a reason, a detail: [`carries_stage_text`]) is
+    /// asked about right before it goes, never on a cached answer: its text
+    /// can quote what the stage read, as a failure's does.
+    async fn open_for(&mut self, event: &StageEvent) -> bool {
+        if self.withheld {
+            return false;
+        }
+        if !carries_stage_text(event)
+            && self
+                .checked
+                .is_some_and(|checked| checked.elapsed() < EVENT_RECHECK)
+        {
+            return true;
+        }
+        let open = crate::custody::gate::may_leave_off_thread(self.judged.clone()).await;
+        self.checked = Some(std::time::Instant::now());
+        self.withheld = !open;
+        open
+    }
+}
+
+/// Whether `event` carries text the stage wrote (an error, a reason, a
+/// checkpoint's detail, a step's `update`, which is whatever JSON the stage
+/// reports), not only names, numbers and states (§4.3).
+fn carries_stage_text(event: &StageEvent) -> bool {
+    match event {
+        StageEvent::StageFailed { .. }
+        | StageEvent::StageRetrying { .. }
+        | StageEvent::StagePruned { .. }
+        | StageEvent::StageStep { .. } => true,
+        StageEvent::StageCheckpoint { detail, .. } => detail.is_some(),
+        StageEvent::StagePaused { reason, .. } => reason.is_some(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -663,6 +814,35 @@ mod tests {
         }
     }
 
+    /// The judge [`FailsNaming`] restricts its path in as it runs.
+    static FAILS_JUDGE: std::sync::Mutex<Option<Arc<crate::custody::gate::testing::RuleJudge>>> =
+        std::sync::Mutex::new(None);
+
+    /// Restricts the path it is given in [`FAILS_JUDGE`] while it runs (a
+    /// registry write on this host), then fails with an error that quotes
+    /// it.
+    struct FailsNaming;
+    #[async_trait]
+    impl Stage for FailsNaming {
+        const NAME: &'static str = "ssh-test.fails";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const DETERMINISTIC: bool = false;
+        type Input = ();
+        type Output = Note;
+        type Args = TextArgs;
+        async fn run(&self, _: &StageContext, _: (), args: &TextArgs) -> Result<Note, StageError> {
+            // Its start event goes back first, checked Open; the failure
+            // follows within the second that check holds.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Some(judge) = FAILS_JUDGE.lock().unwrap().clone() {
+                judge.restrict(args.text.clone());
+                judge.bump_epoch();
+            }
+            Err(StageError::BadInput(format!("bad row in '{}'", args.text)))
+        }
+    }
+
     /// Declares restricted data.
     struct Secret;
     #[async_trait]
@@ -696,6 +876,7 @@ mod tests {
                 ("ssh-test.upper", || Arc::new(Upper)),
                 ("ssh-test.wait", || Arc::new(Wait)),
                 ("ssh-test.secret", || Arc::new(Secret)),
+                ("ssh-test.fails", || Arc::new(FailsNaming)),
             ];
             S
         }
@@ -815,22 +996,30 @@ mod tests {
                 jobs_root: self.dir.path().join("remote-jobs"),
                 host: "loopback-host".into(),
                 code_identity: IDENTITY.into(),
+                judge: crate::custody::gate::testing::RuleJudge::new(),
             }
         }
     }
 
-    /// [`NodeExecRequest::new`] of a job in the default tenant whose launch
-    /// custody lets it leave, as the executor sends only such a node.
+    /// The custody record digest the open requests point at.
+    static ORIGIN_RECORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "5e".repeat(32));
+
+    /// [`NodeExecRequest::new`] of a job in the default tenant whose
+    /// custody is Open, pointing at its record, as the executor sends only
+    /// such a node.
     fn open_request(
         job_id: &str,
         node_idx: u32,
         stage: &str,
         args: serde_json::Value,
     ) -> NodeExecRequest {
-        NodeExecRequest::new(job_id, node_idx, stage, args).with_custody(
-            crate::tenant::Tenant::default(),
-            blut_types::trust::DataClass::Internal,
-        )
+        NodeExecRequest::new(job_id, node_idx, stage, args)
+            .with_custody(
+                crate::tenant::Tenant::default(),
+                blut_types::trust::DataClass::Internal,
+            )
+            .with_origin_record(Some(ORIGIN_RECORD.clone()))
     }
 
     impl Drop for Sandbox {
@@ -948,25 +1137,29 @@ mod tests {
         let jobs = sandbox.dir.path().join("remote-jobs");
         assert!(jobs.join("job-1.n2").join("status.jsonl").is_file());
         assert!(jobs.join("job-1.n3").is_dir());
-        // Each records the submitting job's tenant and custody, which the
-        // host's sidecars read: a directory without them stays on the box,
-        // and these had none.
+        // Each points at the origin's custody record (custody.remote.json)
+        // and has no record of its own, so this host's exports and sidecars
+        // withhold it (docs/EXPORT_BOUNDARY.md §4.3).
         for node in ["job-1.n2", "job-1.n3"] {
             let dir = jobs.join(node);
-            let read = |name: &str| std::fs::read_to_string(dir.join(name));
-            let (tenant, custody) = (
-                read(blut_types::trust::TENANT_MARKER),
-                read(blut_types::trust::CUSTODY_MARKER),
+            let remote = crate::custody::gate::RemoteCustody::read_in(&dir)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                remote,
+                crate::custody::gate::RemoteCustody::new(
+                    "job-1",
+                    &ORIGIN_RECORD,
+                    &crate::tenant::Tenant::default()
+                ),
+                "{node}"
             );
-            assert_eq!(tenant.as_deref().ok(), Some("default"), "{node}");
-            assert_eq!(custody.as_deref().ok(), Some("internal"), "{node}");
             assert!(
-                blut_types::trust::JobCustody::of_markers(
-                    node,
-                    blut_types::trust::MarkerRead::of(&tenant),
-                    blut_types::trust::MarkerRead::of(&custody),
-                )
-                .allows_off_box(),
+                !dir.join(blut_types::trust::CUSTODY_RECORD).exists(),
+                "{node}"
+            );
+            assert!(
+                !dir.join(blut_types::trust::TENANT_MARKER).exists(),
                 "{node}"
             );
         }
@@ -1240,6 +1433,240 @@ mod tests {
         );
     }
 
+    /// X41, §4.3: a remote host runs a node only for an origin whose
+    /// custody is Open and that names its record. Any other is refused
+    /// before anything is written; one it runs gets the origin it ran for
+    /// in `custody.remote.json`, never a custody record of its own, so this
+    /// host's exports withhold it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_node_refuses_a_not_open_origin_and_records_custody_remote_json() {
+        let sandbox = Sandbox::new();
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let dir = sandbox.dir.path().join("remote-jobs").join("job-r.n0");
+        let say = || {
+            open_request(
+                "job-r",
+                0,
+                "ssh-test.say",
+                serde_json::json!({"text": "hi"}),
+            )
+        };
+        for request in [
+            say().with_custody(
+                crate::tenant::Tenant::default(),
+                blut_types::trust::DataClass::Restricted,
+            ),
+            say().with_origin_record(None),
+        ] {
+            let err =
+                tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
+            assert!(!dir.exists(), "a refused node leaves nothing");
+        }
+        tokio::time::timeout(BOUND, remote.run(&target(), &say(), &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::custody::gate::RemoteCustody::read_in(&dir)
+                .unwrap()
+                .unwrap(),
+            crate::custody::gate::RemoteCustody::new(
+                "job-r",
+                &ORIGIN_RECORD,
+                &crate::tenant::Tenant::default()
+            )
+        );
+        assert!(!dir.join(blut_types::trust::CUSTODY_RECORD).exists());
+    }
+
+    /// R1.2: the host asked to run a node judged nothing of it by its own
+    /// stores: an arg that names what it holds restricted, or a variable of
+    /// its own environment its stage is handed (`judged_env`, `env_pass`)
+    /// that does, ran, and its outputs went back to the origin's Open job.
+    /// The node is judged here, before its directory exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_node_is_judged_against_this_hosts_stores() {
+        const VAR: &str = "BLUT_R12_EEG_DATA";
+        let sandbox = Sandbox::new();
+        let ward = sandbox.dir.path().join("ward7");
+        std::fs::create_dir_all(&ward).unwrap();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        judge.restrict(ward.display().to_string());
+        judge.judge_env(VAR);
+        let mut cfg = sandbox.cfg(None);
+        cfg.judge = judge.clone();
+        let transport = LoopbackTransport::new(registry(), cfg);
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let say = |job: &str, text: String| {
+            open_request(job, 0, "ssh-test.say", serde_json::json!({ "text": text }))
+        };
+        let dir = |job: &str| {
+            sandbox
+                .dir
+                .path()
+                .join("remote-jobs")
+                .join(format!("{job}.n0"))
+        };
+
+        // An arg naming this host's restricted folder.
+        let request = say("job-arg", ward.join("rec.edf").display().to_string());
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
+        assert!(!dir("job-arg").exists(), "a refused node leaves nothing");
+
+        // This host's environment names it, by a variable its stages are
+        // handed.
+        // SAFETY: TEST_ENV_LOCK is held by the sandbox.
+        unsafe { std::env::set_var(VAR, &ward) };
+        let request = say("job-env", "hi".into());
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        assert!(matches!(err, RemoteExecError::Remote { .. }), "{err:?}");
+        assert!(!dir("job-env").exists(), "a refused node leaves nothing");
+
+        // A node naming nothing restricted here runs.
+        let request = say("job-ok", "hi".into());
+        tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dir("job-ok").exists());
+        assert!(
+            judge.judged().iter().any(|(origin, value)| *origin
+                == crate::custody::Origin::Node {
+                    id: "ssh-test.say".into()
+                }
+                && value["text"] == "hi"),
+            "the node's args were judged here"
+        );
+    }
+
+    /// LAUNCH-2: the host judged the node by its own stores once, before
+    /// it ran, then streamed its events and returned its output with no
+    /// judgement again: a restriction that committed while it ran sent its
+    /// output all the same. The node is judged again as its events go back
+    /// and right before its output does; one no longer Open is stopped and
+    /// its output stays here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_node_restricted_while_it_runs_keeps_its_output_here() {
+        let sandbox = Sandbox::new();
+        let late = sandbox.dir.path().join("late");
+        std::fs::create_dir_all(&late).unwrap();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let mut cfg = sandbox.cfg(None);
+        cfg.judge = judge.clone();
+        let transport = LoopbackTransport::new(registry(), cfg);
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let named = |job: &str, stage: &str, under: &Path| {
+            open_request(
+                job,
+                0,
+                stage,
+                serde_json::json!({ "text": under.join("rec.edf").display().to_string() }),
+            )
+        };
+
+        // Restricted as the host's judgement of it ends: it ran, and its
+        // output did not go back.
+        judge.restrict_while_judging(late.display().to_string());
+        let request = named("job-late", "ssh-test.say", &late);
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, RemoteExecError::Remote { message, .. }
+                if message.contains("is not Open by loopback-host's own stores")),
+            "{err:?}"
+        );
+
+        // A node that would run on is stopped once it is no longer Open.
+        let later = sandbox.dir.path().join("later");
+        std::fs::create_dir_all(&later).unwrap();
+        judge.restrict_while_judging(later.display().to_string());
+        let request = named("job-later", "ssh-test.wait", &later);
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .expect("the node is stopped, not left to run")
+            .unwrap_err();
+        assert!(
+            matches!(&err, RemoteExecError::Remote { message, .. }
+                if message.contains("is not Open by loopback-host's own stores")),
+            "{err:?}"
+        );
+        // Stopped as its first event went back: before the stage started,
+        // or as it waited.
+        assert!(
+            !WAIT_STARTED.load(Ordering::SeqCst) || WAIT_STOPPED.load(Ordering::SeqCst),
+            "the remote stage is not left running"
+        );
+    }
+
+    /// L2: the host re-checked a node's events and its output, but a
+    /// stage's error went back with no check: its text (here the row it
+    /// read) reached the submitter after this host's registry restricted
+    /// what the node names, between two event checks. A failure is asked
+    /// about too, and one no longer Open goes back as the withheld refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_nodes_failure_text_stays_here_once_restricted() {
+        let sandbox = Sandbox::new();
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        *FAILS_JUDGE.lock().unwrap() = Some(judge.clone());
+        let mut cfg = sandbox.cfg(None);
+        cfg.judge = judge.clone();
+        let transport = LoopbackTransport::new(registry(), cfg);
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let named = sandbox.dir.path().join("fails").join("rec.edf");
+        let request = open_request(
+            "job-fails",
+            0,
+            "ssh-test.fails",
+            serde_json::json!({ "text": named.display().to_string() }),
+        );
+        let err = tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+            .await
+            .unwrap()
+            .unwrap_err();
+        *FAILS_JUDGE.lock().unwrap() = None;
+        let RemoteExecError::Remote { message, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(!message.contains("bad row"), "{message}");
+        assert!(
+            message.contains("is not Open by loopback-host's own stores"),
+            "{message}"
+        );
+        // Nor did an event carry it off the host (the node's `StageFailed`,
+        // sent on the event check of the second before), whatever the
+        // client keeps of the events it reads.
+        let wire = transport.wire();
+        assert!(
+            wire.contains("\"event\""),
+            "the node's events went back: {wire}"
+        );
+        assert!(!wire.contains("bad row"), "{wire}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bad_requests_are_answered_with_errors() {
         let sandbox = Sandbox::new();
@@ -1264,25 +1691,31 @@ mod tests {
                 open_request("job-6", 0, "ssh-test.secret", serde_json::json!({})),
                 "restricted data",
             ),
-            // A node of a job whose custody is restricted, or that names
-            // none, is refused here too, whatever the submitter decided.
+            // A node of a job whose custody is not Open, that names none,
+            // or that names no custody record, is refused here too, whatever
+            // the submitter decided.
             (
                 open_request("job-6", 0, "ssh-test.say", serde_json::json!({})).with_custody(
                     crate::tenant::Tenant::default(),
                     blut_types::trust::DataClass::Restricted,
                 ),
-                "launch custody is restricted",
+                "custody is restricted",
             ),
             (
                 NodeExecRequest::new("job-6", 0, "ssh-test.say", serde_json::json!({})),
-                "launch custody is restricted",
+                "custody is restricted",
             ),
             (
                 open_request("job-6", 0, "ssh-test.say", serde_json::json!({})).with_custody(
                     crate::tenant::Tenant::parse("clinical/prod").unwrap(),
                     blut_types::trust::DataClass::Internal,
                 ),
-                "launch custody is restricted",
+                "custody is restricted",
+            ),
+            (
+                open_request("job-6", 0, "ssh-test.say", serde_json::json!({}))
+                    .with_origin_record(None),
+                "names no custody record",
             ),
         ] {
             let err =

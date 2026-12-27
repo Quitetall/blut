@@ -104,6 +104,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blut-export-derive"
+version = "0.4.0-alpha.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "blut-track"
 version = "0.4.0-alpha.1"
 dependencies = [
@@ -111,9 +120,11 @@ dependencies = [
  "blut-types",
  "clap",
  "dirs",
+ "faster-hex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
 ]
@@ -122,6 +133,7 @@ dependencies = [
 name = "blut-types"
 version = "0.4.0-alpha.1"
 dependencies = [
+ "blut-export-derive",
  "faster-hex",
  "schemars",
  "serde",

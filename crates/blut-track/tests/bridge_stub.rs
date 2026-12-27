@@ -107,7 +107,7 @@ fn point(fx: &Fixture, job: &str, seq: u64, step: i64, epoch: i64, loss: f64) {
         &json!({
             "kind": "metric", "v": 1, "seq": seq, "at_ms": 1_000 + seq, "node_idx": 0,
             "stage": "train", "step": step, "epoch": epoch, "source": "metric",
-            "values": {"loss": loss},
+            "values": {"loss": loss}, "restricted": false,
         }),
     );
 }
@@ -345,9 +345,10 @@ fn a_resumed_attempt_continues_the_same_wandb_run() {
     let sink = wandb_sink("wb", &py, "sync = \"on-finish\"\n");
     let mut poller = fx.poller(config(&fx, &sink, &["wb"]));
     // Another run's folder, whose id starts with this one's: never synced.
+    // An off-box sink keeps its folders apart from what it held while local.
     std::fs::create_dir_all(
         fx.state
-            .join("bridge/wb/wandb/offline-run-20260101_000000-blut-J10"),
+            .join("bridge/wb/off-box/wandb/offline-run-20260101_000000-blut-J10"),
     )
     .unwrap();
     fx.ledger(&fx.started("J1", "research", json!({})));
@@ -393,6 +394,77 @@ fn a_resumed_attempt_continues_the_same_wandb_run() {
     );
 }
 
+/// EMIT-S3: every W&B run is opened with settings that keep what wandb
+/// gathers of this machine out of the folder a sync uploads (wandb 0.31.3's
+/// names). A wandb that will not take them opens no off-box run; a local
+/// one opens with its defaults.
+#[test]
+fn wandb_runs_carry_nothing_of_the_machine() {
+    let expected = json!({
+        "x_disable_meta": true,
+        "x_disable_stats": true,
+        "x_disable_machine_info": true,
+        "console": "off",
+        "disable_git": true,
+        "disable_code": true,
+        "save_code": false,
+        "x_save_requirements": false,
+        "disable_job_creation": true,
+        "host": "blut-track",
+    });
+    for (more, off_box) in [("", false), ("sync = \"on-finish\"\n", true)] {
+        let fx = Fixture::new();
+        let py = python(&fx, "wb", &[]);
+        let mut poller = fx.poller(config(&fx, &wandb_sink("wb", &py, more), &["wb"]));
+        fx.ledger(&fx.started("J1", "research", json!({})));
+        point(&fx, "J1", 1, 1, 0, 1.0);
+        fx.ledger(&fx.ended("J1", "completed"));
+        let report = fx.poll(&mut poller);
+        assert!(report.errors.is_empty(), "{off_box}: {:?}", report.errors);
+        drop(poller);
+        let ev = events(&fx, "wb");
+        let init = calls(&ev, "init");
+        assert_eq!(init.len(), 1, "{off_box}: {ev:?}");
+        assert_eq!(init[0]["kwargs"]["settings"], expected, "{off_box}");
+        let env: Vec<&str> = init[0]["env_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for name in ["WANDB_DISABLE_GIT", "WANDB_DISABLE_CODE"] {
+            assert!(env.contains(&name), "{off_box}: {name} in {env:?}");
+        }
+    }
+    for (more, off_box) in [("", false), ("sync = \"on-finish\"\n", true)] {
+        let fx = Fixture::new();
+        let py = python(&fx, "wb", &[("FAKE_WANDB_SETTINGS", "refuse".into())]);
+        let mut poller = fx.poller(config(&fx, &wandb_sink("wb", &py, more), &["wb"]));
+        fx.ledger(&fx.started("J1", "research", json!({})));
+        point(&fx, "J1", 1, 1, 0, 1.0);
+        let report = fx.poll(&mut poller);
+        drop(poller);
+        let ev = events(&fx, "wb");
+        let init = calls(&ev, "init");
+        if off_box {
+            assert!(init.is_empty(), "{ev:?}");
+            assert!(calls(&ev, "log").is_empty(), "{ev:?}");
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("does not take the settings")),
+                "{:?}",
+                report.errors
+            );
+        } else {
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(init.len(), 1, "{ev:?}");
+            assert_eq!(init[0]["kwargs"].get("settings"), None);
+        }
+    }
+}
+
 // ── Trackio ──────────────────────────────────────────────────────────
 
 #[test]
@@ -425,6 +497,15 @@ fn trackio_opens_by_name_and_logs_at_seq() {
     assert_eq!(init[0]["config"]["lr"], "0.01");
     assert_eq!(init[0]["env_dir"], dir.display().to_string());
     assert_eq!(init[0]["space_id"], Value::Null);
+    // EMIT-S4: Trackio gathers nothing of the machine and serves nothing.
+    for (arg, value) in [
+        ("auto_log_gpu", false),
+        ("auto_log_cpu", false),
+        ("capture_console", false),
+        ("embed", false),
+    ] {
+        assert_eq!(init[0][arg], value, "{arg}");
+    }
     assert_eq!(steps(&ev), [1, 2, 3]);
     assert_eq!(calls(&ev, "log")[2]["data"]["blut/step"], 300);
     assert_eq!(calls(&ev, "finish").len(), 1);
@@ -500,6 +581,80 @@ fn clinical_runs_never_reach_wandb_sync_or_trackio_spaces_or_servers() {
     }
 }
 
+/// R1.5: a sink that was local and is now off-box (`sync = "on-finish"`
+/// added, a Trackio `server_url` set) kept what its bridge held while
+/// local: `wandb sync` uploaded every offline folder of the run, the
+/// local-era one with its unfiltered config among them, and Trackio's
+/// held config went into the off-box `init`. An off-box sink mirrors the
+/// run afresh, through the off-box filters, and uploads only what it wrote.
+#[test]
+fn a_sink_that_moves_off_the_box_sends_nothing_it_held_while_local() {
+    const RAW: &str = "/srv/ward7/rec.edf";
+    let fx = Fixture::new();
+    let names = ["wb-local", "wb-off", "tio-local", "tio-off"];
+    let py: Vec<_> = names.iter().map(|n| python(&fx, n, &[])).collect();
+    let wandb_dir = fx.dir.path().join("wandb-dir");
+    let dir = format!("dir = {:?}\n", wandb_dir.display().to_string());
+    let era = |wb: &Path, wb_more: &str, tio: &Path, tio_more: &str| {
+        [
+            wandb_sink("wb", wb, &format!("{dir}{wb_more}")),
+            trackio_sink("tio", tio, tio_more),
+        ]
+        .concat()
+    };
+
+    // While local: params unfiltered; Trackio holds them until a value.
+    let mut poller = fx.poller(config(&fx, &era(&py[0], "", &py[2], ""), &["wb", "tio"]));
+    fx.ledger(&fx.started("J1", "research", json!({})));
+    fx.params("J1", json!({"data": RAW, "lr": 0.1}));
+    point(&fx, "J1", 1, 1, 0, 1.0);
+    fx.ledger(&fx.ended("J1", "failed"));
+    let report = fx.poll(&mut poller);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(
+        std::fs::read_to_string(log_of(&fx, "wb-local"))
+            .unwrap()
+            .contains(RAW),
+        "a local sink is sent the params as they are"
+    );
+
+    // Off-box now, under the same names; the run resumes.
+    let mut poller = fx.poller(config(
+        &fx,
+        &era(
+            &py[1],
+            "sync = \"on-finish\"\n",
+            &py[3],
+            "server_url = \"http://127.0.0.1:7860\"\n",
+        ),
+        &["wb", "tio"],
+    ));
+    fx.ledger(&fx.resumed("J1", 2));
+    point(&fx, "J1", 2, 2, 0, 0.5);
+    fx.ledger(&fx.ended("J1~a2", "completed"));
+    let report = fx.poll(&mut poller);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    for name in ["wb-off", "tio-off"] {
+        let text = std::fs::read_to_string(log_of(&fx, name)).unwrap();
+        assert!(!text.contains(RAW), "{name}: {text}");
+        assert!(
+            !calls(&events(&fx, name), "init").is_empty(),
+            "{name} opened the run"
+        );
+    }
+    let off = events(&fx, "wb-off");
+    let synced: Vec<String> = calls(&off, "cli")
+        .iter()
+        .flat_map(|e| e["argv"].as_array().unwrap()[1..].to_vec())
+        .map(|p| p.as_str().unwrap().rsplit('/').next().unwrap().to_string())
+        .collect();
+    // The local era wrote the first folder; only the off-box one leaves.
+    assert_eq!(synced, ["offline-run-20261214_000001-blut-J1"]);
+    let off_init = calls(&events(&fx, "tio-off"), "init")[0].clone();
+    assert_eq!(off_init["config"]["lr"], "0.1", "{off_init}");
+}
+
 // ── credentials ──────────────────────────────────────────────────────
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -552,6 +707,15 @@ fn credentials_reach_the_child_only_through_its_environment() {
         .env("TRACKIO_SPACE_ID", "leak/space")
         .env("TRACKIO_SERVER_URL", "http://198.51.100.1")
         .env("WANDB_MODE", "online")
+        // Would steer a library; the child never gets them either (EMIT-S4).
+        .env("GRADIO_SHARE", "True")
+        .env("GRADIO_SERVER_NAME", "0.0.0.0")
+        .env("TRACKIO_WRITE_TOKEN", "inherited-token")
+        .env("TRACKIO_WEBHOOK_URL", "https://hook.example")
+        .env("TRACKIO_BUCKET_ID", "leak/bucket")
+        .env("SYSTEM", "spaces")
+        .env("HF_TOKEN", "inherited-hf")
+        .env("WANDB__DISABLE_STATS", "false")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -571,6 +735,33 @@ fn credentials_reach_the_child_only_through_its_environment() {
     assert_eq!(tio_init["server_url"], "http://192.0.2.1:9");
     assert_eq!(tio_init["env_space_id"], Value::Null);
     assert_eq!(tio_init["env_server_url"], Value::Null);
+    // EMIT-S4: nothing else of the sidecar's environment reaches a child
+    // (a destination, a credential, a dashboard, what a library gathers),
+    // and Gradio may serve only on loopback, never shared.
+    for init in [&wb_init, &tio_init] {
+        let env: Vec<&str> = init["env_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for leak in [
+            "TRACKIO_WRITE_TOKEN",
+            "TRACKIO_WEBHOOK_URL",
+            "TRACKIO_BUCKET_ID",
+            "SYSTEM",
+            "HF_TOKEN",
+            "WANDB__DISABLE_STATS",
+            "BLUT_TEST_WANDB_KEY",
+            "BLUT_TEST_WRITE_TOKEN",
+            "LAMU_TRAIN_DATA_DIR",
+        ] {
+            assert!(!env.contains(&leak), "{leak} in {env:?}");
+        }
+        assert!(env.contains(&"PATH") && env.contains(&"HOME"), "{env:?}");
+    }
+    assert_eq!(tio_init["env_gradio_share"], "False");
+    assert_eq!(tio_init["env_gradio_server_name"], "127.0.0.1");
 
     // Nowhere on disk, and not in what the sidecar printed.
     let mut files = Vec::new();

@@ -9,6 +9,8 @@
 //! in-memory backend that stores raw bytes with no integrity checks of its
 //! own. It fails for backends that break the contract, so it can fail.
 
+mod support;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -400,6 +402,9 @@ mod dispatch {
     #[tokio::test]
     async fn a_registered_backend_serves_its_scheme() {
         let sandbox = Sandbox::new("mem://shared");
+        // An Open launch (the remote tier is only an Open one's): it reads
+        // nothing but the checkout it is launched from (its project label).
+        support::custody::declare_open_roots(sandbox.path(), &[support::custody::checkout()]);
         let backend = MemoryBackend::default();
         RUNS.store(0, Ordering::SeqCst);
         plan_run(&sandbox, registry(Some(&backend))).await;
@@ -413,16 +418,21 @@ mod dispatch {
             tiers.contains(&Vec::new()) && tiers.contains(&vec!["remote".to_string()]),
             "{tiers:?}"
         );
+        // An Open launch opens the tier at its Open partition
+        // (docs/EXPORT_BOUNDARY.md §10).
         let opened = backend.opened.lock().unwrap().clone();
+        let partition = "cache/custody-v2/open".to_string();
         assert_eq!(
             opened,
             vec![
-                ("mem://shared".to_string(), "cache".to_string()),
-                ("mem://shared".to_string(), "cache".to_string())
+                ("mem://shared".to_string(), partition.clone()),
+                ("mem://shared".to_string(), partition)
             ]
         );
         let tiers = backend.tiers.lock().unwrap();
-        let tier = tiers.get("mem://shared/cache").expect("the tier");
+        let tier = tiers
+            .get("mem://shared/cache/custody-v2/open")
+            .expect("the tier");
         assert!(
             !tier.list_prefix("v1/artifacts/").unwrap().is_empty(),
             "outputs were written through to it"
@@ -435,6 +445,8 @@ mod dispatch {
     async fn an_unregistered_scheme_is_refused_and_a_directory_still_works() {
         {
             let sandbox = Sandbox::new("mem://shared");
+            // The tier is opened only for an Open launch.
+            support::custody::declare_open_roots(sandbox.path(), &[support::custody::checkout()]);
             RUNS.store(0, Ordering::SeqCst);
             let plan = PlanSpec {
                 name: "refused".into(),
@@ -469,10 +481,13 @@ mod dispatch {
 
         let remote = tempfile::tempdir().unwrap();
         let sandbox = Sandbox::new(remote.path().to_str().unwrap());
+        // An Open launch (the remote tier is only an Open one's): it reads
+        // nothing but the checkout it is launched from (its project label).
+        support::custody::declare_open_roots(sandbox.path(), &[support::custody::checkout()]);
         RUNS.store(0, Ordering::SeqCst);
         plan_run(&sandbox, registry(None)).await;
         plan_run(&sandbox, registry(None)).await;
         assert_eq!(RUNS.load(Ordering::SeqCst), 1, "the second job hit");
-        assert!(remote.path().join("cache").join("v1").is_dir());
+        assert!(remote.path().join("cache/custody-v2/open/v1").is_dir());
     }
 }

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use blut_types::admission::{HoldKind, HoldReason, NodeResources, ResourceNeeds};
+use blut_types::admission::{HoldKind, HoldNumbers, HoldReason, NodeResources, ResourceNeeds};
 use blut_types::queue::{PoolUsage, QueueEntry, QueueEntryState};
 
 use crate::config::broker::BrokerConfig;
@@ -222,22 +222,33 @@ struct Ticket {
 struct HostCapacity {
     needs: ResourceNeeds,
     devices: Vec<(u32, u64)>,
+    /// The RAM capacity is the probed total less the reserve, so what is in
+    /// use outside BLUT counts against it (P14). With `[queue.capacity]
+    /// ram` it is the owner's number, and nothing outside BLUT is read.
+    ram_probed: bool,
 }
 
 impl HostCapacity {
     fn probe(queue: &QueueConfig, pools: &PoolsConfig) -> Self {
         let over = queue.capacity();
-        let snapshot = (over.ram_bytes.is_none() || over.gpu.is_none())
+        // The GPUs need the full probe; RAM only `/proc/meminfo`.
+        let snapshot = over
+            .gpu
+            .is_none()
             .then(super::probe::ResourceSnapshot::probe);
         let cpu_millis = over.cpu_millis.unwrap_or_else(|| {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
             u32::try_from(cores.saturating_mul(1000)).unwrap_or(u32::MAX)
         });
-        let ram_bytes = over.ram_bytes.unwrap_or_else(|| {
-            snapshot
-                .as_ref()
-                .map_or(0, |s| (s.mem_total_gb * (1u64 << 30) as f64) as u64)
-        });
+        let probed_total = match (&snapshot, over.ram_bytes) {
+            (_, Some(_)) => 0,
+            (Some(s), None) => (s.mem_total_gb * (1u64 << 30) as f64) as u64,
+            (None, None) => super::probe::meminfo_text()
+                .and_then(|text| super::mem_admit::parse_meminfo(&text))
+                .map_or(0, |m| m.total),
+        };
+        let ram_bytes =
+            super::mem_admit::ram_capacity(over.ram_bytes, probed_total, queue.admission().reserve);
         let devices: Vec<(u32, u64)> = match over.gpu {
             Some(n) => (0..n).map(|i| (i, u64::MAX)).collect(),
             None => snapshot
@@ -267,7 +278,11 @@ impl HostCapacity {
         for (name, pool) in pools.iter() {
             needs = needs.with_pool(name, pool.slots);
         }
-        Self { needs, devices }
+        Self {
+            needs,
+            devices,
+            ram_probed: over.ram_bytes.is_none(),
+        }
     }
 }
 
@@ -336,6 +351,77 @@ impl Ledger {
         self.tickets.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The RAM memory admission bills node `q` (P14), and the step it is
+    /// learned under: its declared `ram=` raised to its step's measured peak,
+    /// else that peak, else `[queue.admission] default_ram`, an estimate at
+    /// most the host's RAM capacity. The step is the node's own identity
+    /// (`AdmissionQuery::step`); a node without one is billed its
+    /// declaration or the default and learns nothing. With the footprint
+    /// store lost (unreadable, no good copy) every bound is unknown, and a
+    /// node is billed the whole capacity: it runs alone (fail closed, M5).
+    /// `None` for a nested node: its parent's lease holds its RAM.
+    fn ram_bill(&self, q: &AdmissionQuery) -> Option<(Option<String>, u64)> {
+        if q.parent.is_some() {
+            return None;
+        }
+        let capacity = self.capacity().needs.ram_bytes;
+        let key = q
+            .step
+            .as_deref()
+            .map(|node| super::mem_admit::step_key(q.meta.project.as_deref(), node));
+        let store = super::footprint::FootprintStore::load();
+        let measured = if store.health() == super::footprint::StoreHealth::Lost {
+            Some(capacity)
+        } else {
+            key.as_deref()
+                .and_then(|key| super::mem_admit::measured(&store, key))
+        };
+        Some((
+            key,
+            super::mem_admit::billed_ram(
+                q.needs.ram_bytes,
+                measured,
+                self.queue.admission().default_ram,
+                capacity,
+            ),
+        ))
+    }
+
+    /// What is in use now, for memory admission (P14): each lease of
+    /// `views` (in `scan.leases` order) gets what its systemd units use; the
+    /// RAM capacity of this reading (its `MemTotal` less the reserve) and a
+    /// view of what is in use outside the units (`MemTotal - MemAvailable`
+    /// less their use) come back. `None` when the RAM capacity is the
+    /// owner's number (`[queue.capacity] ram`) or `/proc/meminfo` cannot be
+    /// read: then footprints alone are counted.
+    fn live_memory(&self, views: &mut [LeaseView], scan: &Scan) -> Option<(u64, LeaseView)> {
+        if !self.capacity().ram_probed {
+            return None;
+        }
+        let info = super::mem_admit::read_meminfo(&scan.dir)?;
+        let capacity =
+            super::mem_admit::ram_capacity(None, info.total, self.queue.admission().reserve);
+        let mut units_use = 0u64;
+        if let Some(roots) = super::mem_admit::UnitRoots::host() {
+            for (view, (_, entry)) in views.iter_mut().zip(&scan.leases) {
+                if entry.parent.is_some() {
+                    continue;
+                }
+                let units = crate::jobs::systemd_units_for_node(&entry.job_id, entry.node_idx)
+                    .unwrap_or_default();
+                let slice = crate::config::broker::pools::slice_for(&self.cfg, entry.class);
+                if let Some(used) = super::mem_admit::unit_ram(&roots, slice.as_deref(), &units) {
+                    view.ram_actual = Some(used);
+                    units_use = units_use.saturating_add(used);
+                }
+            }
+        }
+        Some((
+            capacity,
+            LeaseView::outside_ram(info.used().saturating_sub(units_use)),
+        ))
+    }
+
     /// File a ticket for `q`, adopting one an earlier boot left for the same
     /// node so it keeps its place.
     fn file(&self, q: &AdmissionQuery) -> Result<()> {
@@ -356,7 +442,7 @@ impl Ledger {
                 continue;
             }
             if let Some(guard) = try_lock_file(&lock_file_of(&json))? {
-                let entry = Entry::ticket(q, old.enqueued_ms);
+                let entry = Entry::ticket(q, old.enqueued_ms).with_ram_bill(self.ram_bill(q));
                 write_json_atomic(&json, &entry)?;
                 record_file_event(&dir, &json, &entry, true);
                 self.tickets().insert(
@@ -386,7 +472,7 @@ impl Ledger {
                 at += 1;
                 continue;
             };
-            let entry = Entry::ticket(q, at);
+            let entry = Entry::ticket(q, at).with_ram_bill(self.ram_bill(q));
             write_json_atomic(&json, &entry)?;
             record_file_event(&dir, &json, &entry, false);
             self.tickets().insert(
@@ -447,7 +533,12 @@ impl Ledger {
                 superseded.why
             )));
         }
-        let leases: Vec<LeaseView> = scan.leases.iter().map(|(_, e)| e.lease_view()).collect();
+        let mut leases: Vec<LeaseView> = scan.leases.iter().map(|(_, e)| e.lease_view()).collect();
+        let live = if filed.nested {
+            None
+        } else {
+            self.live_memory(&mut leases, &scan)
+        };
         // Only holds of earlier layers (and presence and dependencies) keep a
         // ticket in place without reserving; the ledger's own holds from the
         // last poll do not.
@@ -493,6 +584,7 @@ impl Ledger {
         waiting.push(me.clone());
 
         let host = self.capacity();
+        let mut capacity = host.needs.clone();
         let mut legacy = Vec::new();
         for (name, slots) in &q.needs.pools {
             let Some(pool) = self.pools.get(name) else {
@@ -510,6 +602,10 @@ impl Ledger {
         }
         let fair = super::fair_share::usage(&dir, self.queue.fair_share(), &leases, now);
         let mut used = leases;
+        if let Some((ram, outside)) = live {
+            capacity.ram_bytes = ram;
+            used.push(outside);
+        }
         for (name, pool) in self.pools.iter() {
             if let Ok(Some(l)) = LegacyPool::of(name, pool) {
                 let outside = l.held_outside(&scan.leases);
@@ -521,18 +617,25 @@ impl Ledger {
             }
         }
         let ctx = OrderCtx {
-            capacity: &host.needs,
+            capacity: &capacity,
             leases: &used,
             waiting: &waiting,
             fair: &fair,
             now_ms: now,
         };
+        // This ledger admits the node's memory (P14) when its class gates
+        // ram, it holds its own and the host's RAM is known.
+        let ram_admitted =
+            !me.nested && policy.gates.of(Some(me.class)).ram && capacity.ram_bytes != u64::MAX;
         let holds = match queue_policy::decide(&ctx, &me, &policy) {
             Decision::Refuse(message) => {
                 return Ok(HostVerdict::Refuse(format!("host ledger: {message}")));
             }
             Decision::Hold(holds) => holds,
-            Decision::Admit { backfilled } => match self.grant(
+            Decision::Admit {
+                backfilled,
+                ram_unchecked,
+            } => match self.grant(
                 &dir,
                 ticket,
                 q,
@@ -545,7 +648,12 @@ impl Ledger {
                     if let Some(ticket) = tickets.remove(&key) {
                         remove_entry_files(&ticket.json);
                     }
-                    let mut lease = HostLease::new(LAYER).with_grant(grant).with_guard(guard);
+                    let mut lease = HostLease::new(LAYER)
+                        .with_grant(grant)
+                        // Run alone (M1): its memory was let through,
+                        // not admitted.
+                        .with_ram_admitted(ram_admitted && !ram_unchecked)
+                        .with_guard(guard);
                     // The run history keys the node's run by the profile it
                     // was admitted under (PT-EST).
                     if let Some(profile) =
@@ -623,6 +731,12 @@ impl Ledger {
             backfilled,
             parent: ticket.entry.parent.clone(),
             capacity: host.needs.clone(),
+            stage: q.stage_name.clone(),
+            step: ticket
+                .entry
+                .ram_billed
+                .zip(ticket.entry.ram_step.clone())
+                .map(|(billed, key)| (key, billed, ticket.entry.needs.ram_bytes)),
         };
         let mut legacy_slots: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for (pool, n) in legacy {
@@ -683,6 +797,8 @@ impl Ledger {
                         .with_resource("gpu")
                         .with_current(busy)
                         .with_limit("<=", host.devices.len() as f64)
+                        // The devices are the host's; the reading sums leases.
+                        .with_numbers(HoldNumbers::Cap)
                         .with_reason(format!(
                             "needs {gpu}; a free device's lock is held outside the ledger"
                         )),

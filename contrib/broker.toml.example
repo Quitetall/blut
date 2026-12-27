@@ -111,19 +111,25 @@ pools = ["gha-lamquant"]
 ci = "ci.slice"
 
 # ── Admission ──────────────────────────────────────────────────────────────
-# Which declared needs the queue holds a node on (docs/HOST_SCHEDULING.md,
-# owner decision 2026-12-19). By default neither: the kernel shares CPU and
-# memory through the per-class cgroup settings below, and a declared cpu= or
-# ram= is recorded but never a reason to wait. GPU devices and the pools
-# above are always gated. Set either to true to reserve it against
-# [queue.capacity] (else the probed cores and MemTotal), as 0.3 did.
+# What the queue holds a node on (docs/HOST_SCHEDULING.md). CPU: not by
+# default (owner decision 2026-12-19): the kernel shares it through the
+# per-class cgroup settings below, and a declared cpu= is recorded but never
+# a reason to wait; true reserves it against [queue.capacity] (else the
+# probed cores), as 0.3 did. Memory: on by default (owner decision
+# 2026-12-26, docs/PARTICIPATION.md P14): a node waits until its footprint
+# (declared ram=, raised to its step's measured peak; else that peak; else
+# default_ram) fits beside BLUT's running nodes and the memory in use outside
+# BLUT, within MemTotal less reserve (or [queue.capacity] ram as it is).
+# GPU devices and the pools above are always gated.
 [queue.admission]
 cpu = false
-ram = false
+ram = true
+reserve = "2G"
+default_ram = "2G"
 
-# A class may override either key:
+# A class may override cpu or ram:
 # [queue.class.batch.admission]
-# ram = true
+# ram = false
 
 # ── Per-class cgroup settings ──────────────────────────────────────────────
 # What protects the desktop when admission does not: weights are

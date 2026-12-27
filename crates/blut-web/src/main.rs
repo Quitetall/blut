@@ -79,9 +79,11 @@ struct Serve {
     /// a terminal).
     #[arg(long)]
     workspace: Option<std::path::PathBuf>,
-    /// Let the editor be used from another machine. Needs --tokens and an
-    /// https --public-origin; without it the editor serves loopback only.
-    #[arg(long, requires = "workspace")]
+    /// Let the editor be used from another machine. Needs --workspace,
+    /// --tokens and an https --public-origin; without it the editor serves
+    /// loopback only. Refused with --computer alone: the Computer page
+    /// without the editor serves this machine only, never through a proxy.
+    #[arg(long)]
     allow_remote_gui: bool,
     /// The https://HOST[:PORT] browsers reach the editor by, through a TLS
     /// proxy. Needs --allow-remote-gui.
@@ -92,9 +94,10 @@ struct Serve {
     #[arg(long, default_value = "blut-dsl")]
     dsl: std::path::PathBuf,
     /// Turn on the Computer page's controls (`/host`: take the GPU from
-    /// training, or give it back) without the editor. Loopback only; the
-    /// page is opened with the launch URL this writes, as the editor's is.
-    /// With --workspace they are on already.
+    /// training, or give it back) without the editor. Loopback only, and for
+    /// this machine only: never put a proxy in front of it, and it takes no
+    /// --allow-remote-gui. The page is opened with the launch URL this
+    /// writes, as the editor's is. With --workspace they are on already.
     #[arg(long)]
     computer: bool,
 }
@@ -126,6 +129,18 @@ async fn main() -> Result<ExitCode> {
 }
 
 async fn run_server(args: Serve) -> Result<()> {
+    // Before anything else: other machines may use the editor's server,
+    // never the Computer page alone, whose guard takes loopback names only
+    // (a proxy on this machine would get round it) and whose page shows its
+    // owner everything (docs/GUI.md §8).
+    if args.allow_remote_gui && args.workspace.is_none() {
+        bail!(
+            "refusing --allow-remote-gui without --workspace: the Computer page alone \
+             (--computer) serves this machine only, and must not be put behind a proxy. To \
+             use it from another machine, start the editor: --workspace DIR \
+             --allow-remote-gui --tokens FILE --public-origin https://HOST"
+        );
+    }
     // With the GUI, `--cli` is resolved once, before anything listens
     // (docs/GUI.md §2, item 8): the exec bridge and the editor's runs then
     // start the same file, whatever directory they start it in. Without

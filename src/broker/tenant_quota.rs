@@ -16,55 +16,41 @@ use crate::broker::{Footprint, GIB, ResourceSnapshot};
 use crate::error::{Result, TrainError};
 use crate::tenant::Tenant;
 
-/// Whether the box's free RAM right now (`MemAvailable`) gates a launch.
-///
-/// The owner's decision of 2026-12-19 (docs/HOST_SCHEDULING.md, "admission
-/// does not limit by default"): on the host queue, a class whose
-/// `[queue.admission] ram` is off (the default) is not held or refused for
-/// RAM; the kernel and the class's cgroup limits share memory, as they do
-/// for the wrappers. The launch-wide gates then compare a footprint with the
-/// box itself, never with what other jobs happen to use at that instant.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LiveRam {
-    /// The free RAM gates: [`TenantAdmission::executor_budget_gib`] is at
-    /// most `MemAvailable` less the floor, and [`TenantAdmission::reserve`]
-    /// refuses a footprint that would leave less than the floor free. The
-    /// slice-1 contract (ADR 0046), kept without `broker.toml`, and on the
-    /// host queue for a class that gates `ram`.
-    #[default]
-    Gate,
-    /// The free RAM does not gate: the executor's budget is the tenant's
-    /// share of the box (`MemTotal` less the floor), and only a footprint the
-    /// box could never hold is refused. The host queue, for a class whose
-    /// `ram` is not gated.
-    Shared,
-}
-
 /// Prepared tenant admission for one launch path: validated configured share +
 /// one coherent resource snapshot. Recipe, HPO, and resume all use this seam so
 /// policy resolution, semaphore sizing, and reservation cannot drift apart.
+///
+/// Neither launch-wide gate reads the box's free RAM (docs/PARTICIPATION.md
+/// P14, 2026-12-26): what other jobs use at the instant a launch arrives is
+/// the host queue's to wait on, node by node, from their footprints. Here
+/// the executor's budget is the tenant's share of the box less the
+/// `[queue.admission] reserve`, and a launch is refused only when its
+/// footprint could never fit that. The trace13 bakeoff (2026-12-20) had p11
+/// to p13 exit 1 with "effective RAM ceiling 0.000 GiB (tenant 56.554 GiB,
+/// live 0.000 GiB)": they arrived while the jobs before them held the box.
 #[derive(Debug)]
 pub struct TenantAdmission {
     tenant: Tenant,
     fraction: f64,
     snapshot: ResourceSnapshot,
-    live: LiveRam,
+    reserve_gib: f64,
 }
 
 impl TenantAdmission {
-    /// Probe the box and gate on its free RAM ([`LiveRam::Gate`]).
+    /// Probe the box once and prepare against it.
     pub fn prepare(tenant: Tenant) -> Result<Self> {
-        Self::prepare_from(tenant, LiveRam::Gate, launch_snapshot())
+        Self::prepare_from(tenant, launch_snapshot())
     }
 
     /// Admission against `snapshot`, the one reading the launch has already
-    /// taken (a hold on free RAM ends on one), with `live` deciding whether
-    /// its free RAM gates. A second probe here could refuse what the hold
-    /// just admitted.
-    pub fn prepare_from(tenant: Tenant, live: LiveRam, snapshot: ResourceSnapshot) -> Result<Self> {
+    /// taken, with the tenant's configured share and the host's
+    /// `[queue.admission] reserve` (`broker.toml`, 2 GiB by default).
+    pub fn prepare_from(tenant: Tenant, snapshot: ResourceSnapshot) -> Result<Self> {
         let policy = crate::config::tenants::TenantQuotaPolicy::load()?;
         let fraction = policy.fraction_for(&tenant)?;
-        Ok(Self::from_snapshot(tenant, fraction, snapshot).with_live(live))
+        let reserve = crate::config::broker::load()?.queue.admission().reserve;
+        Ok(Self::from_snapshot(tenant, fraction, snapshot)
+            .with_reserve_gib(reserve as f64 / GIB as f64))
     }
 
     fn from_snapshot(tenant: Tenant, fraction: f64, snapshot: ResourceSnapshot) -> Self {
@@ -72,18 +58,19 @@ impl TenantAdmission {
             tenant,
             fraction,
             snapshot,
-            live: LiveRam::Gate,
+            reserve_gib: crate::config::broker::policy::DEFAULT_RAM_RESERVE as f64 / GIB as f64,
         }
     }
 
-    fn with_live(mut self, live: LiveRam) -> Self {
-        self.live = live;
+    /// The same admission leaving `gib` of the box to the OS.
+    pub fn with_reserve_gib(mut self, gib: f64) -> Self {
+        self.reserve_gib = gib.max(0.0);
         self
     }
 
-    /// Whether this launch's free-RAM reading gates it.
-    pub fn live_ram(&self) -> LiveRam {
-        self.live
+    /// What the gates leave the OS: `[queue.admission] reserve`, GiB.
+    pub fn reserve_gib(&self) -> f64 {
+        self.reserve_gib
     }
 
     #[cfg(test)]
@@ -102,18 +89,13 @@ impl TenantAdmission {
         &self.snapshot
     }
 
-    /// Executor semaphore capacity for this tenant from the one launch
-    /// snapshot. Under [`LiveRam::Gate`] the bound is the smaller of the
-    /// tenant's total-RAM slice and currently available RAM after the OS
-    /// floor; this prevents concurrent stages/cells selected from the same
-    /// snapshot from each independently consuming the full live-free
-    /// envelope. Under [`LiveRam::Shared`] it is the tenant's slice alone:
-    /// the job's own budget, not what the box has free at this instant.
+    /// Executor semaphore capacity for this tenant: its share of the box's
+    /// RAM less the reserve, whatever the box has free at this instant.
     ///
     /// `None` preserves historical single-tenant behavior when the platform
     /// cannot probe MemTotal. A fractional policy cannot be enforced without
     /// capacity data and is refused.
-    pub fn executor_budget_gib(&self, floor_gib: f64) -> Result<Option<u32>> {
+    pub fn executor_budget_gib(&self) -> Result<Option<u32>> {
         if self.snapshot.mem_total_gb <= 0.0 {
             if self.fraction == 1.0 {
                 return Ok(None);
@@ -123,138 +105,103 @@ impl TenantAdmission {
                 self.tenant, self.fraction
             )));
         }
-        let tenant_ceiling =
-            TenantQuotaTracker::ceiling_gib(&self.snapshot, floor_gib, self.fraction)?;
-        let live_ceiling = match self.live {
-            LiveRam::Shared => tenant_ceiling,
-            LiveRam::Gate
-                if self.snapshot.mem_avail_gb.is_finite() && self.snapshot.mem_avail_gb > 0.0 =>
-            {
-                (self.snapshot.mem_avail_gb - floor_gib).max(0.0)
-            }
-            LiveRam::Gate => 0.0,
-        };
-        let ceiling = tenant_ceiling.min(live_ceiling);
+        let ceiling =
+            TenantQuotaTracker::ceiling_gib(&self.snapshot, self.reserve_gib, self.fraction)?;
         if ceiling < 1.0 {
             return Err(TrainError::other(format!(
-                "tenant '{}' effective RAM ceiling {ceiling:.3} GiB (tenant {tenant_ceiling:.3} GiB, live {live_ceiling:.3} GiB) is below the executor's 1 GiB accounting quantum",
-                self.tenant,
+                "tenant '{}' RAM share {ceiling:.3} GiB ({:.1}G total less the {:.1}G \
+                 [queue.admission] reserve, times {:.3}) is below the executor's 1 GiB \
+                 accounting quantum",
+                self.tenant, self.snapshot.mem_total_gb, self.reserve_gib, self.fraction,
             )));
         }
         Ok(Some(ceiling.floor() as u32))
     }
 
-    /// Reserve `footprint` for the whole job: the box check, then the
-    /// tenant's in-flight ceiling. Under [`LiveRam::Shared`] the box check is
-    /// against the box as if idle (`MemAvailable` read as `MemTotal`), so it
-    /// refuses only a footprint larger than the box less the floor.
-    pub fn reserve(&self, footprint: &Footprint, floor_gib: f64) -> Result<TenantQuotaReservation> {
-        let idle;
-        let snapshot = match self.live {
-            LiveRam::Gate => &self.snapshot,
-            LiveRam::Shared => {
-                idle = ResourceSnapshot {
-                    mem_avail_gb: self.snapshot.mem_total_gb,
-                    ..self.snapshot.clone()
-                };
-                &idle
-            }
+    /// Reserve `footprint` for the whole job against the box as if idle
+    /// (`MemAvailable` read as `MemTotal`): refused only when it could never
+    /// fit the box less the reserve, or the tenant's in-flight ceiling.
+    pub fn reserve(&self, footprint: &Footprint) -> Result<TenantQuotaReservation> {
+        let idle = ResourceSnapshot {
+            mem_avail_gb: self.snapshot.mem_total_gb,
+            ..self.snapshot.clone()
         };
-        process_tracker().reserve(snapshot, footprint, floor_gib, &self.tenant, self.fraction)
-    }
-}
-
-/// The hold a launch waits on while the box's free RAM, right now, is too
-/// low for the launch-wide gates: [`TenantAdmission::executor_budget_gib`]
-/// (at least the executor's 1 GiB quantum above `floor_gib`) and the box
-/// check in [`TenantAdmission::reserve`] (`need_gib` above `floor_gib`).
-///
-/// Only the momentary shortage is a hold. `None` when the probe missed, or
-/// when the footprint can never fit this box: those keep their immediate
-/// refusal in the gates themselves, because no amount of waiting admits them.
-pub fn live_headroom_hold(
-    snapshot: &ResourceSnapshot,
-    need_gib: f64,
-    floor_gib: f64,
-) -> Option<blut_types::admission::HoldReason> {
-    if snapshot.mem_total_gb <= 0.0 || !snapshot.mem_avail_gb.is_finite() {
-        return None;
-    }
-    if need_gib > snapshot.mem_total_gb - floor_gib {
-        return None;
-    }
-    let want = need_gib.max(1.0) + floor_gib;
-    if snapshot.mem_avail_gb >= want {
-        return None;
-    }
-    Some(
-        blut_types::admission::HoldReason::new(
-            "free_ram",
-            blut_types::admission::HoldKind::Ambient,
+        process_tracker().reserve(
+            &idle,
+            footprint,
+            self.reserve_gib,
+            &self.tenant,
+            self.fraction,
         )
-        .with_resource("ram")
-        .with_current(snapshot.mem_avail_gb)
-        .with_limit(">=", want)
-        .with_unit("G")
-        .with_reason(format!(
-            "{:.1}G free; the launch needs {:.1}G above the {floor_gib:.0}G floor",
-            snapshot.mem_avail_gb,
-            need_gib.max(1.0)
-        )),
-    )
-}
+    }
 
-/// Wait, re-probing every `poll`, until [`live_headroom_hold`] clears.
-/// `wait` bounds it (`None` waits without limit, zero probes once); on expiry
-/// the time waited and the last hold come back, for the caller to report as
-/// not admitted. A launch that only ever refused here used to fail outright
-/// with exit 1, though it had asked to wait (`blut run --wait`).
-///
-/// [`wait_for_live_headroom_reading`] also returns the reading that cleared
-/// the hold, which a launch admits against.
-pub async fn wait_for_live_headroom(
-    need_gib: f64,
-    floor_gib: f64,
-    wait: Option<std::time::Duration>,
-    poll: std::time::Duration,
-    probe: impl FnMut() -> ResourceSnapshot,
-) -> std::result::Result<(), Box<(std::time::Duration, blut_types::admission::HoldReason)>> {
-    wait_for_live_headroom_reading(need_gib, floor_gib, wait, poll, probe)
-        .await
-        .map(|_reading| ())
-}
-
-/// [`wait_for_live_headroom`], returning the reading that cleared the hold,
-/// for the gates to admit against ([`TenantAdmission::prepare_from`]): a
-/// second probe could refuse what the hold just let through.
-pub async fn wait_for_live_headroom_reading(
-    need_gib: f64,
-    floor_gib: f64,
-    wait: Option<std::time::Duration>,
-    poll: std::time::Duration,
-    mut probe: impl FnMut() -> ResourceSnapshot,
-) -> std::result::Result<
-    ResourceSnapshot,
-    Box<(std::time::Duration, blut_types::admission::HoldReason)>,
-> {
-    let started = std::time::Instant::now();
-    loop {
-        let snapshot = probe();
-        let Some(hold) = live_headroom_hold(&snapshot, need_gib, floor_gib) else {
-            return Ok(snapshot);
-        };
-        let waited = started.elapsed();
-        let left = wait.map(|w| w.saturating_sub(waited));
-        if left == Some(std::time::Duration::ZERO) {
-            return Err(Box::new((waited, hold)));
-        }
-        tokio::time::sleep(left.map_or(poll, |l| l.min(poll))).await;
+    /// Reserve `footprint` against what the box has free now (this
+    /// admission's `MemAvailable` less the reserve) as well as the tenant's
+    /// ceiling. Only for work that cannot wait on the host queue and whose
+    /// memory no ledger admitted (`HostLease::ram_admitted`): a remote
+    /// peer's stage on a mesh worker is refused, so its submitter places it
+    /// elsewhere, rather than started on a box that cannot hold it. A local
+    /// launch never uses this: the host queue waits for its memory (P14).
+    ///
+    /// The free memory is read again when the reservation is decided
+    /// (`/proc/meminfo`, else this admission's snapshot), less every live
+    /// reservation made this way: two stages that arrive together do not
+    /// both fit into the same free memory.
+    pub fn reserve_now(&self, footprint: &Footprint) -> Result<TenantQuotaReservation> {
+        let snapshot = self.snapshot.clone();
+        process_tracker().reserve_now(
+            move || {
+                let mut now = snapshot;
+                if let Some(info) = crate::broker::mem_admit::read_meminfo(std::path::Path::new(""))
+                {
+                    now.mem_avail_gb = info.available as f64 / GIB as f64;
+                }
+                let used = crate::broker::mem_admit::process_anon_bytes()
+                    .map(|bytes| bytes as f64 / GIB as f64);
+                (now, used)
+            },
+            footprint,
+            self.reserve_gib,
+            &self.tenant,
+            self.fraction,
+        )
     }
 }
 
 #[derive(Debug, Default)]
 struct TrackerInner {
     in_flight_gib: Mutex<HashMap<Tenant, f64>>,
+    /// What live [`TenantQuotaTracker::reserve_now`] reservations hold:
+    /// memory a reading of `MemAvailable` may not show in use yet. Its lock
+    /// is held from that reading to the reservation.
+    now_gib: Mutex<NowReserved>,
+}
+
+/// The live [`TenantQuotaTracker::reserve_now`] reservations (M6).
+#[derive(Debug, Default)]
+struct NowReserved {
+    /// Each by its id: what it reserves, GiB, and what this process used
+    /// (anonymous memory, GiB) when it was made, before its stage started.
+    live: HashMap<u64, (f64, Option<f64>)>,
+    next: u64,
+}
+
+impl NowReserved {
+    /// What the live reservations hold that `MemAvailable` may not show
+    /// yet, with this process using `used` GiB now. Only while exactly one
+    /// is live can what this process has grown by since be its stage's
+    /// memory showing up (at most its own size): with several, growth
+    /// cannot be told apart, and every one counts whole (fail closed), as
+    /// with `used` or its base unknown.
+    fn counted(&self, used: Option<f64>) -> f64 {
+        let whole: f64 = self.live.values().map(|(gib, _)| gib).sum();
+        match (self.live.values().next(), used) {
+            (Some(&(gib, Some(base))), Some(used)) if self.live.len() == 1 => {
+                gib - (used - base).clamp(0.0, gib)
+            }
+            _ => whole,
+        }
+    }
 }
 
 /// Process-wide-capable tenant RAM accountant. Clones share the same state.
@@ -316,6 +263,7 @@ impl TenantQuotaTracker {
                 inner: self.inner.clone(),
                 tenant: tenant.clone(),
                 reserved_gib,
+                now_id: None,
             });
         }
 
@@ -339,7 +287,46 @@ impl TenantQuotaTracker {
             inner: self.inner.clone(),
             tenant: tenant.clone(),
             reserved_gib,
+            now_id: None,
         })
+    }
+
+    /// [`reserve`](Self::reserve) against free memory: `read` is called
+    /// under this tracker's lock for the box's memory now and what this
+    /// process uses now (anonymous memory, GiB, when known). What the live
+    /// reservations made here hold is taken off its `MemAvailable` first,
+    /// so concurrent calls cannot each fit into the same free memory, but
+    /// only until a stage's memory shows up (M6): while one reservation is
+    /// live, what this process (its `RssAnon`, not the box's: the desktop's
+    /// memory never counts) has grown by since it was made, at most its own
+    /// size, is in `MemAvailable` already and is not counted twice. With
+    /// several live, growth cannot be told apart and every one counts
+    /// whole; so does one left after others ended (what they grew by may be
+    /// kept) and a stage whose memory is elsewhere (a child process).
+    pub fn reserve_now(
+        &self,
+        read: impl FnOnce() -> (ResourceSnapshot, Option<f64>),
+        footprint: &Footprint,
+        floor_gib: f64,
+        tenant: &Tenant,
+        fraction: f64,
+    ) -> Result<TenantQuotaReservation> {
+        let mut now_gib = self
+            .inner
+            .now_gib
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut snapshot, used) = read();
+        let counted = now_gib.counted(used);
+        if snapshot.mem_total_gb > 0.0 {
+            snapshot.mem_avail_gb = (snapshot.mem_avail_gb - counted).max(0.0);
+        }
+        let mut reservation = self.reserve(&snapshot, footprint, floor_gib, tenant, fraction)?;
+        let id = now_gib.next;
+        now_gib.next += 1;
+        now_gib.live.insert(id, (reservation.reserved_gib, used));
+        reservation.now_id = Some(id);
+        Ok(reservation)
     }
 
     /// Current in-flight reservation for diagnostics/tests.
@@ -360,10 +347,30 @@ pub struct TenantQuotaReservation {
     inner: Arc<TrackerInner>,
     tenant: Tenant,
     reserved_gib: f64,
+    /// Its id among the live [`TenantQuotaTracker::reserve_now`]
+    /// reservations, when it is one.
+    now_id: Option<u64>,
 }
 
 impl Drop for TenantQuotaReservation {
     fn drop(&mut self) {
+        if let Some(id) = self.now_id {
+            let mut now = self
+                .inner
+                .now_gib
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            now.live.remove(&id);
+            // What this process grew by while others were live may be
+            // theirs, kept by the allocator after they ended: a reservation
+            // left alone is never credited with it. Its base is unknown, so
+            // it counts whole.
+            if now.live.len() == 1 {
+                for (_, base) in now.live.values_mut() {
+                    *base = None;
+                }
+            }
+        }
         let mut state = self
             .inner
             .in_flight_gib
@@ -400,10 +407,9 @@ pub fn process_tracker() -> &'static TenantQuotaTracker {
 /// right, the runner genuinely had ~100 MiB free mid-suite, and the tests were
 /// asserting on partition orchestration rather than on admission at all.
 ///
-/// This removes NO coverage. The refusal path is tested deliberately and
-/// explicitly, with hand-built snapshots, in this module's own tests
-/// (`live_sub_gib.executor_budget_gib(..).is_err()`), which is where a
-/// low-memory assertion belongs. A sibling partition test already injects a
+/// Since P14 (2026-12-26) neither launch-wide gate reads the free RAM of
+/// this snapshot; worker and batch tuning still do. The refusal path is
+/// tested with hand-built snapshots in this module's own tests. A sibling partition test already injects a
 /// fixed snapshot via `from_snapshot_for_test` for the same reason; this
 /// extends that idiom to the tests that go through the CLI entry point and
 /// therefore cannot pass one in.
@@ -482,143 +488,221 @@ mod tests {
     }
 
     #[test]
-    fn executor_budget_is_exactly_bounded_or_refused_when_unrepresentable() {
+    fn executor_budget_is_the_tenant_share_of_the_box_less_the_reserve() {
         let tenant = Tenant::parse("research/dev").unwrap();
-        let half = TenantAdmission::from_snapshot(tenant.clone(), 0.5, snap(32.0, 32.0));
-        assert_eq!(half.executor_budget_gib(6.0).unwrap(), Some(13));
+        let half = TenantAdmission::from_snapshot(tenant.clone(), 0.5, snap(32.0, 32.0))
+            .with_reserve_gib(6.0);
+        assert_eq!(half.executor_budget_gib().unwrap(), Some(13));
+        // The default reserve is 2 GiB.
+        let whole = TenantAdmission::from_snapshot(tenant.clone(), 1.0, snap(64.0, 64.0));
+        assert_eq!(whole.reserve_gib(), 2.0);
+        assert_eq!(whole.executor_budget_gib().unwrap(), Some(62));
 
-        let sub_gib = TenantAdmission::from_snapshot(tenant.clone(), 0.25, snap(8.0, 8.0));
-        assert!(sub_gib.executor_budget_gib(6.0).is_err());
-
-        let live_limited = TenantAdmission::from_snapshot(tenant.clone(), 1.0, snap(64.0, 10.0));
-        assert_eq!(live_limited.executor_budget_gib(6.0).unwrap(), Some(4));
-        let live_sub_gib = TenantAdmission::from_snapshot(tenant.clone(), 1.0, snap(64.0, 6.5));
-        assert!(live_sub_gib.executor_budget_gib(6.0).is_err());
+        let sub_gib = TenantAdmission::from_snapshot(tenant.clone(), 0.25, snap(8.0, 8.0))
+            .with_reserve_gib(6.0);
+        assert!(sub_gib.executor_budget_gib().is_err());
 
         let probe_miss_full =
             TenantAdmission::from_snapshot(tenant.clone(), 1.0, ResourceSnapshot::default());
-        assert_eq!(probe_miss_full.executor_budget_gib(6.0).unwrap(), None);
+        assert_eq!(probe_miss_full.executor_budget_gib().unwrap(), None);
         let probe_miss_fractional =
             TenantAdmission::from_snapshot(tenant, 0.5, ResourceSnapshot::default());
-        assert!(probe_miss_fractional.executor_budget_gib(6.0).is_err());
+        assert!(probe_miss_fractional.executor_budget_gib().is_err());
     }
 
     /// The trace13 bakeoff (2026-12-20): `blut run --wait 2h` of a plan whose
     /// largest node declares ram=8G, launched while the box had 1.4G free,
-    /// failed with exit 1 on "effective RAM ceiling 0.000 GiB". A momentary
-    /// shortage is a hold; a footprint the box can never fit is not.
+    /// failed with exit 1 on "effective RAM ceiling 0.000 GiB"; p11 to p13
+    /// failed the same way with MemAvailable 1.5G. P14 (2026-12-26): the
+    /// launch-wide gates never read the free RAM, so a busy box neither
+    /// refuses nor shrinks a launch; only a footprint the box less the
+    /// reserve can never hold is refused, with a message that says so.
     #[test]
-    fn only_a_momentary_ram_shortage_is_a_hold() {
-        let busy = snap(62.5, 1.4);
-        let hold = live_headroom_hold(&busy, 8.0, 6.0).expect("held while 1.4G free");
-        assert_eq!(hold.rule, "free_ram");
-        assert_eq!(hold.limit, Some(14.0));
-        // The gates themselves refuse the same snapshot.
-        let admission = TenantAdmission::from_snapshot(Tenant::default(), 1.0, busy);
-        assert!(admission.executor_budget_gib(6.0).is_err());
+    fn the_launch_wide_gates_do_not_read_free_ram() {
+        for available in [0.0, 1.4, 1.5, 62.5] {
+            let busy =
+                TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(62.5, available));
+            assert_eq!(
+                busy.executor_budget_gib().unwrap(),
+                Some(60),
+                "{available}G free"
+            );
+            let fp = Footprint {
+                ram_bytes: 8 * GIB,
+                vram_mib: 0,
+            };
+            let reservation = busy.reserve(&fp).expect("8G fits the box less the reserve");
+            drop(reservation);
+        }
+        // The tenant's share still bounds the budget.
+        let half = TenantAdmission::from_snapshot(Tenant::default(), 0.5, snap(62.5, 1.5))
+            .with_reserve_gib(6.5);
+        assert_eq!(half.executor_budget_gib().unwrap(), Some(28));
+        // Never fits: refused at once, naming the reserve.
+        let admission = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(62.5, 62.5));
+        let too_big = Footprint {
+            ram_bytes: 61 * GIB,
+            vram_mib: 0,
+        };
+        let err = admission.reserve(&too_big).unwrap_err().to_string();
+        assert!(err.contains("exceeds box capacity"), "{err}");
+        assert!(err.contains("reserve"), "{err}");
+        // A box too small for the 1 GiB quantum is refused.
+        let tiny = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(2.5, 2.5));
+        assert!(tiny.executor_budget_gib().is_err());
+    }
 
-        // Room for the footprint above the floor: no hold, and both gates admit.
-        let free = snap(62.5, 14.0);
-        assert!(live_headroom_hold(&free, 8.0, 6.0).is_none());
-        let admission = TenantAdmission::from_snapshot(Tenant::default(), 1.0, free.clone());
-        assert_eq!(admission.executor_budget_gib(6.0).unwrap(), Some(8));
+    /// Work that cannot wait and whose memory no ledger admitted (a remote
+    /// peer's stage on a mesh worker) is checked against what is free now.
+    #[test]
+    fn reserving_now_reads_free_ram() {
         let fp = Footprint {
             ram_bytes: 8 * GIB,
             vram_mib: 0,
         };
+        let busy = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(62.5, 6.0));
+        let err = busy.reserve_now(&fp).unwrap_err().to_string();
+        assert!(err.contains("8.0G"), "{err}");
+        let idle = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(62.5, 40.0));
+        drop(idle.reserve_now(&fp).expect("8G of 40G free fits"));
+    }
+
+    /// Two stages arriving together, each fitting the free memory alone but
+    /// not both: the second is refused, from one reading or from two.
+    #[test]
+    fn concurrent_reservations_now_do_not_share_the_same_free_memory() {
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let tenant = Tenant::default();
+        // 12G free less a 2G reserve holds one 8G stage, not two.
         let tracker = TenantQuotaTracker::new();
+        let first = tracker
+            .reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
+            .expect("one fits");
+        let err = tracker
+            .reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("8.0G"), "{err}");
+        drop(first);
+        drop(
+            tracker
+                .reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
+                .expect("free again once the first ends"),
+        );
+        // On threads, released together: exactly one is admitted.
+        let tracker = TenantQuotaTracker::new();
+        let gate = std::sync::Barrier::new(2);
+        let admitted = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        tracker.reserve_now(|| (snap(62.5, 12.0), None), &fp, 2.0, &tenant, 1.0)
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|r| r.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(admitted.iter().filter(|r| r.is_ok()).count(), 1);
+    }
+
+    /// M6: a live reservation is counted against free memory only until its
+    /// stage's memory shows up in this process; then `MemAvailable` already
+    /// counts it.
+    #[test]
+    fn a_reservation_is_counted_until_its_memory_shows_up() {
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let tenant = Tenant::default();
+        let tracker = TenantQuotaTracker::new();
+        let first = tracker
+            .reserve_now(|| (snap(62.5, 24.0), Some(1.0)), &fp, 2.0, &tenant, 1.0)
+            .expect("one fits");
+        // 16G free: the first stage has not touched its 8G, so 16 - 8 - 2
+        // leaves 6G, too little.
         assert!(
             tracker
-                .reserve(&free, &fp, 6.0, &Tenant::default(), 1.0)
-                .is_ok()
+                .reserve_now(|| (snap(62.5, 16.0), Some(1.0)), &fp, 2.0, &tenant, 1.0)
+                .is_err()
         );
-
-        // A tiny footprint still needs the executor's 1 GiB quantum.
-        assert!(live_headroom_hold(&snap(62.5, 6.5), 0.0, 6.0).is_some());
-        // Never fits, or nothing measured: the gates refuse or admit at once.
-        assert!(live_headroom_hold(&snap(16.0, 1.0), 12.0, 6.0).is_none());
-        assert!(live_headroom_hold(&ResourceSnapshot::default(), 8.0, 6.0).is_none());
+        // It has: the process grew by 8G, which MemAvailable shows already.
+        let second = tracker
+            .reserve_now(|| (snap(62.5, 16.0), Some(9.0)), &fp, 2.0, &tenant, 1.0)
+            .expect("the first stage's memory is not counted twice");
+        // Unknown use: every live reservation counts whole.
+        assert!(
+            tracker
+                .reserve_now(|| (snap(62.5, 20.0), None), &fp, 2.0, &tenant, 1.0)
+                .is_err()
+        );
+        drop((first, second));
+        // All released: a fresh base.
+        drop(
+            tracker
+                .reserve_now(|| (snap(62.5, 12.0), Some(30.0)), &fp, 2.0, &tenant, 1.0)
+                .expect("nothing live"),
+        );
     }
 
-    #[tokio::test]
-    async fn a_launch_waits_for_free_ram_and_gives_up_at_its_wait() {
-        let poll = std::time::Duration::from_millis(1);
-        let mut readings = vec![snap(62.5, 1.4), snap(62.5, 3.0), snap(62.5, 20.0)].into_iter();
-        let mut probes = 0;
-        let admitted = wait_for_live_headroom_reading(8.0, 6.0, None, poll, || {
-            probes += 1;
-            readings.next().expect("probed past the free reading")
-        })
-        .await
-        .expect("admitted once RAM is free");
-        assert_eq!(probes, 3);
-        assert_eq!(
-            admitted,
-            snap(62.5, 20.0),
-            "the reading that cleared the hold"
-        );
-
-        let (_, hold) =
-            *wait_for_live_headroom(8.0, 6.0, Some(std::time::Duration::ZERO), poll, || {
-                snap(62.5, 1.4)
-            })
-            .await
-            .expect_err("--wait 0 asks once");
-        assert_eq!(hold.current, Some(1.4));
-
-        let (waited, _) = *wait_for_live_headroom(
-            8.0,
-            6.0,
-            Some(std::time::Duration::from_millis(20)),
-            poll,
-            || snap(62.5, 1.4),
-        )
-        .await
-        .expect_err("still short when the wait ends");
-        assert!(waited >= std::time::Duration::from_millis(20));
-    }
-
-    /// The trace13 bakeoff (2026-12-20), p11 to p13: on the host queue with no
-    /// `[queue.admission]` (ram not gated, the owner's default of 2026-12-19),
-    /// a launch arriving while earlier jobs held the box (MemAvailable 1.5G,
-    /// so "live 0.000 GiB" after the 6G floor) was refused for RAM. Under
-    /// [`LiveRam::Shared`] neither launch-wide gate reads the free RAM: the
-    /// budget is the tenant's share and only a footprint the box can never
-    /// hold is refused.
+    /// M6: growth of this process is credited only to the one reservation
+    /// it can belong to. With two live it cannot be told apart (a stage's,
+    /// or something else's in this process), so both count whole; one left
+    /// after the other ended is not credited with what grew meanwhile,
+    /// which the allocator may keep.
     #[test]
-    fn a_shared_launch_is_not_gated_on_free_ram() {
-        let busy = snap(62.5, 1.5);
-        let gated = TenantAdmission::from_snapshot(Tenant::default(), 1.0, busy.clone());
-        let err = gated.executor_budget_gib(6.0).unwrap_err().to_string();
-        assert!(err.contains("live 0.000 GiB"), "{err}");
-
-        let shared = TenantAdmission::from_snapshot(Tenant::default(), 1.0, busy.clone())
-            .with_live(LiveRam::Shared);
-        assert_eq!(shared.live_ram(), LiveRam::Shared);
-        assert_eq!(shared.executor_budget_gib(6.0).unwrap(), Some(56));
+    fn growth_is_credited_only_to_a_reservation_it_can_belong_to() {
         let fp = Footprint {
             ram_bytes: 8 * GIB,
             vram_mib: 0,
         };
-        let reservation = shared.reserve(&fp, 6.0).expect("8G fits the box");
-        assert!(gated.reserve(&fp, 6.0).is_err(), "the gate still refuses");
-        drop(reservation);
-
-        // The tenant's share still bounds the budget, and a footprint beyond
-        // the box less the floor is still refused at once.
-        let half = TenantAdmission::from_snapshot(Tenant::default(), 0.5, busy.clone())
-            .with_live(LiveRam::Shared);
-        assert_eq!(half.executor_budget_gib(6.0).unwrap(), Some(28));
-        let too_big = Footprint {
-            ram_bytes: 60 * GIB,
-            vram_mib: 0,
-        };
-        let err = shared.reserve(&too_big, 6.0).unwrap_err().to_string();
-        assert!(err.contains("exceeds box capacity"), "{err}");
-        // A box too small for the 1 GiB quantum is refused either way.
-        let tiny = TenantAdmission::from_snapshot(Tenant::default(), 1.0, snap(6.5, 6.5))
-            .with_live(LiveRam::Shared);
-        assert!(tiny.executor_budget_gib(6.0).is_err());
+        let tenant = Tenant::default();
+        let tracker = TenantQuotaTracker::new();
+        let at = |avail: f64, used: f64| move || (snap(62.5, avail), Some(used));
+        let a = tracker
+            .reserve_now(at(40.0, 1.0), &fp, 2.0, &tenant, 1.0)
+            .expect("fits");
+        let b = tracker
+            .reserve_now(at(40.0, 1.0), &fp, 2.0, &tenant, 1.0)
+            .expect("40 - 8 - 2 fits");
+        // Grown 10G with two live: 22 - 16 - 2 leaves 4G, too little.
+        assert!(
+            tracker
+                .reserve_now(at(22.0, 11.0), &fp, 2.0, &tenant, 1.0)
+                .is_err(),
+            "growth with several live is credited to none"
+        );
+        drop(b);
+        // `a` alone, the growth seen while `b` was live not its: 17 - 8 - 2.
+        assert!(
+            tracker
+                .reserve_now(at(17.0, 11.0), &fp, 2.0, &tenant, 1.0)
+                .is_err(),
+            "a reservation left alone is not credited with others' growth"
+        );
+        drop(a);
+        // One live from the start: its own growth, at most its size.
+        let c = tracker
+            .reserve_now(at(40.0, 1.0), &fp, 2.0, &tenant, 1.0)
+            .expect("fits");
+        drop(
+            tracker
+                .reserve_now(at(11.0, 21.0), &fp, 2.0, &tenant, 1.0)
+                .expect("its memory shows up: 11 - 0 - 2 fits"),
+        );
+        assert!(
+            tracker
+                .reserve_now(at(17.0, 1.0), &fp, 2.0, &tenant, 1.0)
+                .is_err(),
+            "not yet grown: counted whole"
+        );
+        drop(c);
     }
 
     #[test]

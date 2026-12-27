@@ -362,46 +362,6 @@ pub struct RunRequest {
     pub dry_run: bool,
 }
 
-/// The 202 answer to a [`RunRequest`] that started a run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunAccepted {
-    /// This launch, for `GET /api/plan/runs/{launch_id}`.
-    pub launch_id: String,
-    /// The CLI process, while it runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-}
-
-/// Where a launch is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunState {
-    /// The CLI runs, and has not named its job yet.
-    Starting,
-    /// The CLI named its job, which the queue and `/api/jobs` show.
-    Running,
-    /// The CLI exited.
-    Exited,
-}
-
-/// `GET /api/plan/runs/{launch_id}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunStatus {
-    pub launch_id: String,
-    pub state: RunState,
-    /// The job id, once the CLI printed it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<String>,
-    /// The CLI's exit code, once it exited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// The last lines of the CLI's output.
-    #[serde(default)]
-    pub log_tail: Vec<String>,
-}
-
 // ── ComfyUI (package gui-comfy; the editor page calls it) ───────────────
 
 /// The two ComfyUI workflow formats.

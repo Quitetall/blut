@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Brian Lam
 
 use anyhow::{Result, anyhow};
-use blut_notify::{NotificationEnvelope, NotifySink, SinkBoundary, deliver};
+use blut_notify::custody::{Custodian, Sweeper};
+use blut_notify::{Notification, NotificationEnvelope, NotifySink, Payload, SinkBoundary, deliver};
 use clap::{Parser, ValueEnum};
 
 #[derive(Parser)]
@@ -30,13 +31,24 @@ struct Cli {
     ledger: Option<std::path::PathBuf>,
     #[arg(long)]
     cursor: Option<std::path::PathBuf>,
+    /// The engine's data directory, which holds `custody-validated.json`.
+    /// Default: where the engine keeps it, `$BLUT_TRAIN_DATA_DIR` (or
+    /// `$LAMU_TRAIN_DATA_DIR`), else `<data_local_dir>/blut/train-data`.
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
+    /// The `blut` program a held job runs `export sweep --quick` with, at
+    /// most once per poll interval.
+    #[arg(long, default_value = "blut")]
+    cli: std::path::PathBuf,
     /// Put events' error text in status summaries, and a verdict's reason
     /// text (why it rejected or could not decide, its cautions) in ledger
     /// summaries (daemon/config mode). Both are free-form and can hold paths,
-    /// names or credentials; restricted data never carries them.
+    /// names or credentials: they reach local sinks only, and restricted
+    /// data never carries them.
     #[arg(long, default_value_t = false)]
     include_error_text: bool,
-    /// Custody declaration for one-envelope stdin mode.
+    /// Custody declaration for one-envelope stdin mode. An off-box
+    /// declaration refuses every envelope: its summary is free text.
     #[arg(long, value_enum, default_value_t = BoundaryArg::OffBox)]
     boundary: BoundaryArg,
 }
@@ -63,8 +75,13 @@ impl NotifySink for StdoutSink {
         self.0
     }
 
-    fn send(&mut self, envelope: &NotificationEnvelope) -> Result<(), String> {
-        let body = serde_json::to_string(envelope).map_err(|error| error.to_string())?;
+    fn send(&mut self, payload: Payload<'_>) -> Result<(), String> {
+        let body = match payload {
+            Payload::Local(envelope) => {
+                serde_json::to_string(envelope).map_err(|error| error.to_string())?
+            }
+            Payload::OffBox(body) => body.as_str().to_string(),
+        };
         println!("{body}");
         Ok(())
     }
@@ -77,14 +94,23 @@ fn main() -> Result<()> {
             .map_err(|error| anyhow!("load {}: {error}", config_path.display()))?;
         let jobs_dir = cli.jobs_dir.unwrap_or_else(default_jobs_dir);
         let sla = cli.sla.unwrap_or_else(default_sla_path);
-        let ledger = cli.ledger.unwrap_or_else(default_ledger_path);
+        let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+        let ledger = cli
+            .ledger
+            .unwrap_or_else(|| data_dir.join("exp-ledger.jsonl"));
+        let interval = std::time::Duration::from_secs(cli.interval.max(1));
         let cursor = cli
             .cursor
             .unwrap_or_else(|| state_file("notify-cursors.json"));
+        let sweeper = Sweeper::new(cli.cli, interval);
+        if let Err(warning) = sweeper.check() {
+            eprintln!("blut-notify: {warning}");
+        }
         let mut notifier = blut_notify::tailer::Notifier::open(config, cursor)
             .map_err(|error| anyhow!(error))?
             .include_error_text(cli.include_error_text)
-            .ledger(Some(ledger));
+            .ledger(Some(ledger))
+            .custodian(Custodian::new(Some(data_dir)).sweeper(sweeper));
         loop {
             let report = notifier
                 .run_once(&jobs_dir, &sla)
@@ -102,7 +128,7 @@ fn main() -> Result<()> {
             if cli.once {
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_secs(cli.interval.max(1)));
+            std::thread::sleep(interval);
         }
     }
 
@@ -111,7 +137,7 @@ fn main() -> Result<()> {
     let envelope: NotificationEnvelope = serde_json::from_reader(std::io::stdin().lock())
         .map_err(|_| anyhow!("invalid notification envelope"))?;
     let mut sink = StdoutSink(cli.boundary.into());
-    deliver(&mut sink, &envelope).map_err(|error| anyhow!(error))
+    deliver(&mut sink, &Notification::local(envelope)).map_err(|error| anyhow!(error))
 }
 
 /// `$BLUT_TRAIN_DATA_DIR` (or `$LAMU_TRAIN_DATA_DIR`) when set: the root of a
@@ -183,24 +209,24 @@ fn default_sla_path() -> std::path::PathBuf {
         .unwrap_or_else(|| state_file("sla.jsonl"))
 }
 
-fn default_ledger_path() -> std::path::PathBuf {
-    ledger_path_from(&|name| std::env::var_os(name), dirs::data_local_dir())
+fn default_data_dir() -> std::path::PathBuf {
+    data_dir_from(&|name| std::env::var_os(name), dirs::data_local_dir())
 }
 
-/// The engine's `blut::paths::exp_ledger_path` rule: `exp-ledger.jsonl` in
-/// the data dir, which is `$BLUT_TRAIN_DATA_DIR` (or `$LAMU_TRAIN_DATA_DIR`)
-/// when it is set, else `<data_local>/blut/train-data` (or the pre-0.4
-/// `<data_local>/lamu/train-data` while only that exists). Unlike the jobs dir,
-/// the engine's data dir takes a set-but-empty variable as given (a relative
-/// `exp-ledger.jsonl`), and so does this.
-fn ledger_path_from(env: &Env<'_>, data_local: Option<std::path::PathBuf>) -> std::path::PathBuf {
+/// The engine's `blut::paths::data_dir` rule, which holds the experiment
+/// ledger and `custody-validated.json`: `$BLUT_TRAIN_DATA_DIR` (or
+/// `$LAMU_TRAIN_DATA_DIR`) when it is set, else
+/// `<data_local>/blut/train-data` (or the pre-0.4
+/// `<data_local>/lamu/train-data` while only that exists). Unlike the jobs
+/// dir, the engine's data dir takes a set-but-empty variable as given (the
+/// working directory), and so does this.
+fn data_dir_from(env: &Env<'_>, data_local: Option<std::path::PathBuf>) -> std::path::PathBuf {
     renamed(env, "BLUT_TRAIN_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             let base = data_local.unwrap_or_else(|| std::path::PathBuf::from(".local/share"));
             new_or_legacy(base.join("blut/train-data"), base.join("lamu/train-data"))
         })
-        .join("exp-ledger.jsonl")
 }
 
 fn default_jobs_dir() -> std::path::PathBuf {
@@ -316,30 +342,30 @@ mod tests {
             PathBuf::from("/root/train-jobs")
         );
         assert_eq!(
-            ledger_path_from(&env(&[("BLUT_TRAIN_DATA_DIR", "/root")]), xdg),
-            PathBuf::from("/root/exp-ledger.jsonl")
+            data_dir_from(&env(&[("BLUT_TRAIN_DATA_DIR", "/root")]), xdg),
+            PathBuf::from("/root")
         );
     }
 
     #[test]
-    fn ledger_path_follows_the_engine_rule() {
+    fn data_dir_follows_the_engine_rule() {
         let xdg = Some(PathBuf::from("/xdg/data"));
         assert_eq!(
-            ledger_path_from(&env(&[]), xdg.clone()),
-            PathBuf::from("/xdg/data/blut/train-data/exp-ledger.jsonl")
+            data_dir_from(&env(&[]), xdg.clone()),
+            PathBuf::from("/xdg/data/blut/train-data")
         );
         assert_eq!(
-            ledger_path_from(&env(&[("LAMU_TRAIN_DATA_DIR", "/root")]), xdg.clone()),
-            PathBuf::from("/root/exp-ledger.jsonl")
+            data_dir_from(&env(&[("LAMU_TRAIN_DATA_DIR", "/root")]), xdg.clone()),
+            PathBuf::from("/root")
         );
         assert_eq!(
-            ledger_path_from(&env(&[("LAMU_TRAIN_JOBS_DIR", "/jobs")]), xdg),
-            PathBuf::from("/xdg/data/blut/train-data/exp-ledger.jsonl"),
-            "the jobs dir does not move the ledger"
+            data_dir_from(&env(&[("LAMU_TRAIN_JOBS_DIR", "/jobs")]), xdg),
+            PathBuf::from("/xdg/data/blut/train-data"),
+            "the jobs dir does not move the data dir"
         );
         assert_eq!(
-            ledger_path_from(&env(&[("LAMU_TRAIN_DATA_DIR", "")]), None),
-            PathBuf::from("exp-ledger.jsonl"),
+            data_dir_from(&env(&[("LAMU_TRAIN_DATA_DIR", "")]), None),
+            PathBuf::from(""),
             "the engine takes an empty data dir as given"
         );
     }

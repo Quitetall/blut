@@ -325,6 +325,7 @@ async fn run_parsed(
         Some(Command::Status(args)) => status::run(&reg, args).await,
         Some(Command::Init(args)) => init::run(&reg, args, &shared).await,
         Some(Command::Lineage { cmd }) => run_lineage_cmd(cmd),
+        Some(Command::Export { cmd }) => run_export_cmd(cmd, shared.yes),
         Some(Command::Hpo { cmd }) => {
             // `hpo run --json` reports its job as the other run commands do.
             let json = matches!(cmd, hpo::HpoCommand::Run { json: true, .. });
@@ -656,14 +657,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             ensure_resume_registry_snapshot(&marker, &args)?;
             let r = recipe::lookup_recipe(reg, &marker.name)?;
             let plan = (r.compile_fn)(args.clone()).map_err(|e| anyhow!("recipe compile: {e}"))?;
-            let tenant_admission = recipe::launch_tenant_admission(
-                &marker.name,
-                &plan,
-                launch_target,
-                &launch,
-                tenant.clone(),
-            )
-            .await?;
+            let tenant_admission = recipe::launch_tenant_admission(tenant.clone())?;
             let snapshot = tenant_admission.snapshot();
             let declared = plan.max_declared_envelope();
             let admitted_workers =
@@ -678,26 +672,13 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 &marker.name,
             )?;
 
-            // What its launch recorded and what its plan reads now, the
-            // stricter, recorded in its job directory: every dispatch off
-            // the box and every sidecar obeys it.
-            let custody =
-                crate::export::resume_custody(&job_id, &tenant, &plan, marker.source_args.as_ref());
-            crate::export::require_placeable(
-                &tenant,
-                custody,
-                launch_target,
-                &format!("`plan resume` of {job_id}"),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
             let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
             ctx = ctx
                 .with_tenant(tenant.clone())
-                .with_custody(custody)
                 .with_sync_io(sync_io)
                 .with_launch_target(launch_target);
             if let Some(budget) = tenant_admission
-                .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
+                .executor_budget_gib()
                 .map_err(|e| anyhow!("tenant admission: {e}"))?
             {
                 ctx = ctx.with_memory_budget(budget);
@@ -720,6 +701,20 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 launch_target,
             )?;
             footprint = prepared_footprint;
+            // The resume, judged over what its plan gives its stages now
+            // and recorded in its job directory: its custody is the
+            // stricter of that and its record, and every dispatch off the
+            // box, every sidecar and the shared cache tiers obey it.
+            let run = recipe::judge_resume(
+                &job_id,
+                &job_dir,
+                &tenant,
+                &plan,
+                launch_target,
+                &format!("`plan resume` of {job_id}"),
+            )?;
+            ctx = ctx.with_run_custody(run.clone());
+            ctx.cache = std::sync::Arc::new((*ctx.cache).clone().with_custody(run.clone()));
             #[cfg(feature = "cloud")]
             let cloud = if launch_target == crate::config::launcher::LaunchTarget::Cloud {
                 let (with_cloud, cloud) = cloud::install_cloud_launch(
@@ -727,7 +722,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                     ctx,
                     &job_dir,
                     &tenant,
-                    custody,
+                    run.class(),
                     &format!("`plan resume` of {job_id}"),
                 )?;
                 ctx = with_cloud;
@@ -1189,6 +1184,8 @@ mod cache_cmd;
 use cache_cmd::*;
 mod dataset_cmd;
 use dataset_cmd::*;
+mod export_cmd;
+use export_cmd::*;
 mod external;
 use external::*;
 mod footprint_cmd;
@@ -1269,7 +1266,7 @@ pub use exit::{CliExit, exit_code_of};
 // the sidecar binaries, which exit by it too.
 pub use exit::{
     EXIT_FAILED, EXIT_INTERRUPTED, EXIT_NOT_ADMITTED, EXIT_NOT_COMPARABLE, EXIT_NOT_INSTALLED,
-    EXIT_OK, EXIT_TABLE, EXIT_USAGE,
+    EXIT_NOT_OPEN, EXIT_OK, EXIT_TABLE, EXIT_USAGE,
 };
 #[allow(unused_imports)] // read by EX-driver, SA-preflight
 pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_trial_plan};

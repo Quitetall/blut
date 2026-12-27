@@ -574,7 +574,7 @@ n-th attempt of a `plan resume`. A trial's attempt is a new job, so its number i
 | `BLUT_RUN_UID` | the run in the run ledger |
 | `BLUT_JOB_ID`, `BLUT_JOB_DIR` | the job; unchanged by a resume |
 | `BLUT_EXPERIMENT`, `BLUT_ARM`, `BLUT_SEED`, `BLUT_TRIAL` | when the run belongs to one |
-| `BLUT_TRIAL_DIR` | scratch that the trial's jobs share |
+| `BLUT_TRIAL_DIR` | scratch that the trial's jobs share; each job is judged with the trial's jobs before it, so one that is not Open makes the later ones Restricted (docs/EXPORT_BOUNDARY.md §3.1) |
 | `BLUT_SMOKE` | `1` in a preflight's smoke run, which belongs to no trial |
 
 The launch sets them from EX-launch on.
@@ -1148,7 +1148,11 @@ error that names them.
 
 Each function has an export form (`list_export`, `board_export`,
 `curves_export`, `scorecard_diff_export`, `verdicts_export`) that also takes
-the export boundary (docs/EXPORT_BOUNDARY.md), as the web pages do. Within an
+the export boundary (docs/EXPORT_BOUNDARY.md §7.4) and returns the view's
+typed cloud form (`blut_types::cloud::experiment`: `ExpList`, `ExpBoard`,
+`CurveSet`, `ScorecardDiff`, `VerdictHistory`), built from admitted ids,
+words and measures only and emitted through the Gatekeeper. An experiment
+the boundary leaves out is not counted: the list has no withheld count. Within an
 open experiment it leaves out, before anything is drawn, a trial any of whose
 jobs the boundary withholds (no row, and no part of an arm's state, the
 budget or the live count; another revision's trial of the same id is judged
@@ -1924,12 +1928,17 @@ snapshot's tree, the interpreter and one shell line that loads the model with
 its recorded loader and no BLUT. Until SA-snapshot lands, the tree and the
 interpreter are reported as unavailable and the line holds `<code>`.
 
-`exp card` is `LineageDb::model_card` of the checkpoint, through the job of its
-origin (`model_origins.job_id`), with `CardExperiment`: arm, seed, its
-scorecard on the declared suite and the verdicts on its arm. The section
-changes `card_hash`; `pointers` (every alias on the checkpoint) does not. A
-checkpoint with no arm and seed gets no section, and a restricted tenant's
-card is never exported. `blut lineage card` is unchanged.
+`exp card` is an export (`export::surfaces::CLI_COMMANDS`): the lineage
+card's typed form of the checkpoint (`export::cloud::Card`, built of what the
+export boundary admits by the lineage card's builder and hashed once, as it
+is printed), through the job of its origin (`model_origins.job_id`) when the
+boundary admits it, with `CardExperiment`: arm, seed, its scorecard on the
+declared suite and the verdicts on its arm, less any the experiment's export
+leaves out. The section changes `card_hash`; `pointers` (every alias on the
+checkpoint) does not. A checkpoint with no arm and seed gets no section, an
+experiment the boundary withholds reads as no experiment, and a checkpoint
+it withholds as an alias that points at nothing. `blut lineage card` is
+unchanged.
 
 ### EX-trial: trial plans
 
@@ -2070,11 +2079,14 @@ Leptos page would not ship; the 0.5 GUI can read the same JSON.
 Every route takes `format=json` (the default) or `format=html`, and `tenant=T`
 to keep one tenant; the curves route also takes `metric=M`.
 
-**Custody.** Each route reads with `ViewOptions::export()` on a blocking thread.
-An experiment whose tenant is restricted or does not parse reads as absent: it
-gets the same 404 body as an experiment that does not exist, and the list leaves
-it out (counting it in `withheld_restricted`). A `tenant=` that is restricted or
-does not parse gets that 404 too. Experiment and arm names must pass
+**Custody.** Each route serves only its view's typed export form (above,
+docs/EXPORT_BOUNDARY.md §7.4). Until the routes are wired to those forms,
+every `/api/exp` route answers `503 export refused`, the one fixed text, in
+JSON and HTML alike: nothing of an experiment leaves. Once wired, an
+experiment whose tenant is restricted or does not parse, or that the
+boundary leaves out, reads as absent, with the same 404 body as one that
+does not exist, and the list does not count it. A `tenant=` that is
+restricted or does not parse gets that 404 too. Experiment and arm names must pass
 `is_valid_exp_name`, else 400; an unknown `format` or an empty, control-character
 or over-long `metric` is a 400 as well. There is no write route: any other
 method gets 405, and promote, reject and cancel stay `blut exp` verbs (a later
@@ -2396,7 +2408,8 @@ time (`track.lock`).
 
 1. route: `RunStarted.track.mirror` when it names sinks, else every matching
    `[[track.route]]`;
-2. open idempotently: the state's id, else the `tracker_linked` record, else
+2. open idempotently: the state's id, else the `tracker_linked` record (a
+   loopback sink only: an off-box sink is not sent a recorded id), else
    `runs/search` on the tag `blut.run_uid`, else `runs/create` with the run's
    tags. The first time a process touches an entry it reads the run back
    (`runs/get`): the latest step per key, the params set and the `blut.seq` tag;
@@ -2415,11 +2428,13 @@ time (`track.lock`).
    set the final status (`completed` is `FINISHED`, `killed` is `KILLED`,
    anything else `FAILED`).
 
-**Custody.** `sinks::deliver` is the one chokepoint: every `Sink` method takes a
-`Cleared` token that only `deliver` makes, after `custody_allows_off_box` for an
-off-box sink. A sink is local only for a loopback address. A tenant that does
-not parse, or is not in canonical form, is restricted. A refused (run, sink) is
-neither opened nor linked, and is not tried again.
+**Custody.** The `sinks` module is the one chokepoint: every `Sink` method
+takes a `Cleared` token that only its `deliver*` functions make. An off-box
+sink is reached only for a run whose job `JobCustody::of_record` admits, and
+gets only what docs/EXPORT_BOUNDARY.md §8 lets a tracker hold. A sink is
+local only for a loopback address. A refused (run, sink) is neither opened
+nor linked, and is judged again at the next poll (docs/TRACKING.md,
+"Custody").
 
 **`blut exp link`** (engine; the sidecar calls it): appends `TrackerLinked` under the ledger
 lock (`ExpLedger::update`). The same (tenant, root run, sink, external id) is a
@@ -2528,7 +2543,10 @@ pipe or does not answer within `timeout_secs` is killed and started again, and
 the request is tried once more. An error reply names the operation and an
 exception's class, never a request value or an exception message.
 
-**Records.** The bridge keeps one record per run in `<state>/bridge/<sink>/`:
+**Records.** The bridge keeps one record per run in `<state>/bridge/<sink>/`
+(`<state>/bridge/<sink>/off-box/` while the sink is off-box, so nothing the
+sink held while local, which had no off-box filter, reaches it once it moves
+off the box; the sidecar then mirrors each run afresh, through the filter):
 how it was opened, the `blut.seq` of the last whole line sent, the latest step
 per key, the last `seq` logged per key and the param keys. It is rewritten
 after each library `log` call and before each reply. `floor` answers from it,
@@ -2539,9 +2557,13 @@ every (key, `seq`) it already logged.
 **Credentials** reach the child only in its environment, resolved from the
 sink's `SecretRef`s when it starts: `api_key` as `WANDB_API_KEY`, `token` as
 `HF_TOKEN`, `write_token` as `BLUT_TRACKIO_WRITE_TOKEN` (the bridge appends it
-to `server_url` itself). The child never inherits `TRACKIO_SPACE_ID`,
-`TRACKIO_SERVER_URL` or `WANDB_MODE`, which would send a local sink off-box;
-`WANDB_MODE` is always `offline`.
+to `server_url` itself). The child starts with an empty environment plus the
+allowlist `BridgeSpec::inherited_env` applies (docs/TRACKING.md), so no
+inherited variable (`TRACKIO_SPACE_ID`, `TRACKIO_SERVER_URL`, `WANDB_MODE`,
+a token, `GRADIO_SHARE`) sends a sink anywhere or gathers anything;
+`WANDB_MODE` is always `offline`. W&B runs are opened with
+`WANDB_SETTINGS` and Trackio runs with `TRACKIO_QUIET`
+(docs/EXPORT_BOUNDARY.md §9).
 
 **W&B.** The run id is `blut-<root run uid>` (the job id), so a resumed attempt
 continues the same run. `wandb.init(project, entity, id, name = root run uid,
@@ -2554,8 +2576,9 @@ values go to `run.summary`. Closing sets `summary["blut/outcome"]` and calls
 `finish(exit_code = 0 or 1)`. The sink is local; with `sync = "on-finish"` the
 bridge runs `python -m wandb sync <run folders>` after each `finish`, and the
 sink is off-box. Each process that opens a run writes its own
-`offline-run-<time>-<id>` folder, so `on-finish` syncs every folder of that
-run (and only those).
+`offline-run-<time>-<id>` folder, and the bridge records it in the run's
+record, so `on-finish` syncs every folder the off-box bridge wrote for that
+run (and only those: not a folder the same sink wrote while it was local).
 
 **Trackio.** `trackio.init(project, name = root run uid, group, config,
 resume = "allow")`, deferred to the first metric value so that params are in
@@ -2564,9 +2587,9 @@ Trackio's `log` takes `step` (the bridge checks the signature), else without
 it; `finish` on close. `dir` is `TRACKIO_DIR`. A `server_url` or a `space_id`
 makes the sink off-box.
 
-**Custody** is the same `deliver` check as every sink: a clinical, restricted
-or unparseable tenant never opens a run in an off-box W&B or Trackio sink, and
-is not linked to one.
+**Custody** is the same check as every sink: a run whose job `of_record` does
+not admit never opens a run in an off-box W&B or Trackio sink, and is not
+linked to one.
 
 ### EX-sdk-exp: SDK experiments
 

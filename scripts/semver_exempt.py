@@ -29,7 +29,9 @@ def findings(log_text):
         # "  method X, previously in file path:1"
         item = re.match(r"^  (\S.*?)(?:,\s+previously)? in (?:file )?\S+:\d+\s*$", line)
         if lint and item:
-            found.append((lint, item.group(1)))
+            # "X takes 2 parameters in path:1, but now takes 3 parameters in
+            # path:2" names the baseline's file mid-item; a row names neither.
+            found.append((lint, re.sub(r" in (?:file )?\S+:\d+, but now ", ", but now ", item.group(1))))
             per_lint[lint] += 1
         elif line.startswith("--- ") or line.startswith("     Summary"):
             lint = None

@@ -209,6 +209,64 @@ fn needs_beyond_the_capacity_are_refused() {
     );
 }
 
+/// Memory admission (docs/PARTICIPATION.md P14) through the public API:
+/// with the RAM capacity probed, what is in use outside BLUT
+/// (`MemTotal - MemAvailable`, read from the `$BLUT_MEMINFO` fixture here)
+/// holds a node that declares 2 GiB on `capacity.ram` until it fits; it is
+/// never refused for it. A node billed the default (an estimate) runs alone
+/// instead, once no BLUT lease holds RAM (M1).
+#[test]
+fn a_node_waits_for_memory_in_use_and_starts_once_it_is_free() {
+    let mut sb = Sandbox::new(Some("[queue]\ncapacity = { cpu = 4, gpu = 0 }\n"));
+    let meminfo = sb.path().join("meminfo");
+    let reading = |total_kib: u64, available_kib: u64| {
+        std::fs::write(
+            &meminfo,
+            format!(
+                "MemTotal:       {total_kib} kB\nMemFree:        1024 kB\n\
+                 MemAvailable:   {available_kib} kB\n"
+            ),
+        )
+        .unwrap();
+    };
+    sb.set("BLUT_MEMINFO", &meminfo);
+    const GIB_KIB: u64 = 1 << 20;
+    // 10G total, 7G in use: 8G may be committed, 7 + 2 does not fit.
+    reading(10 * GIB_KIB, 3 * GIB_KIB);
+    let ledger = sb.ledger();
+    let q = query("a", 0, "cpu=1,ram=2G", QueueClass::Ci);
+    let held = holds(&ledger, &q, &[]);
+    assert_eq!(rules(&held), ["capacity.ram"]);
+    assert_eq!((held[0].current, held[0].limit), (Some(7.0), Some(8.0)));
+    assert!(
+        held[0]
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("in use outside BLUT"),
+        "{:?}",
+        held[0].reason
+    );
+    // Memory freed: the same ticket starts.
+    reading(10 * GIB_KIB, 6 * GIB_KIB);
+    let lease = admit(&ledger, &q);
+    drop(lease);
+    // Billed the default 2G, an estimate: with 7G in use outside and no
+    // BLUT lease holding RAM it runs alone rather than waiting for the
+    // outside use to drop, which it may never do.
+    reading(10 * GIB_KIB, 3 * GIB_KIB);
+    let lease = admit(&ledger, &query("u", 0, "cpu=1", QueueClass::Ci));
+    drop(lease);
+    // A footprint above what may ever be committed is refused at once.
+    let big = query("big", 0, "ram=9G", QueueClass::Ci);
+    ledger.enqueue(&big);
+    match ledger.try_admit(&big, &[]) {
+        HostVerdict::Refuse(message) => assert!(message.contains("ram"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    ledger.withdraw(&big);
+}
+
 #[test]
 fn a_ci_ticket_overtakes_a_batch_ticket() {
     let sb = Sandbox::new(Some(CPU4));

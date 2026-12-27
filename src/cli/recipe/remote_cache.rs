@@ -55,10 +55,14 @@ fn remote_cache_from(
     if raw.is_empty() {
         return Ok(None);
     }
+    // Only an Open launch attaches the tier, at the Open partition
+    // (docs/EXPORT_BOUNDARY.md §10): an entry written before it existed is
+    // never read.
+    let partition = crate::framework::cache::OPEN_REMOTE_PARTITION;
     let prefix = if tenant.is_default() {
-        "cache".to_string()
+        format!("cache/{partition}")
     } else {
-        format!("cache/{}", tenant.as_path().display())
+        format!("cache/{}/{partition}", tenant.as_path().display())
     };
     let tier = open_remote_tier(reg, raw, &prefix)?;
     let probe =
@@ -128,23 +132,4 @@ pub(super) fn redact_store_location(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod custody_tests {
-    use blut_types::trust::DataClass;
-
-    /// A Restricted launch attaches no remote tier, though one is named; an
-    /// Internal launch attaches it.
-    #[test]
-    fn a_restricted_launch_attaches_no_remote_tier() {
-        let dir = tempfile::tempdir().unwrap();
-        let reg = crate::framework::Catalog::new();
-        let tenant = crate::tenant::Tenant::parse("research/dev").unwrap();
-        let raw = Some(dir.path().as_os_str().to_os_string());
-        let restricted =
-            super::remote_cache_for_launch(&reg, &tenant, DataClass::Restricted, raw.clone())
-                .unwrap();
-        assert!(restricted.is_none());
-        let internal =
-            super::remote_cache_for_launch(&reg, &tenant, DataClass::Internal, raw).unwrap();
-        assert!(internal.is_some());
-    }
-}
+mod custody_tests;

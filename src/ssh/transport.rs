@@ -370,6 +370,7 @@ pub(crate) mod loopback {
         reg: Arc<Catalog>,
         cfg: ServeConfig,
         spawned: Spawned,
+        wire: Arc<Mutex<Vec<u8>>>,
     }
 
     impl std::fmt::Debug for LoopbackTransport {
@@ -387,7 +388,14 @@ pub(crate) mod loopback {
                 reg: Arc::new(reg),
                 cfg,
                 spawned: Arc::new(Mutex::new(Vec::new())),
+                wire: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        /// Every byte the served commands wrote back so far: what left the
+        /// host, whatever the client then kept of it.
+        pub(crate) fn wire(&self) -> String {
+            String::from_utf8_lossy(&self.wire.lock().unwrap()).into_owned()
         }
 
         /// Every `(host, argv)` spawned so far.
@@ -415,6 +423,10 @@ pub(crate) mod loopback {
             let reg = self.reg.clone();
             let cfg = self.cfg.clone();
             let stop = kill.clone();
+            let server_out = Tapped {
+                inner: server_out,
+                tap: self.wire.clone(),
+            };
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -443,6 +455,40 @@ pub(crate) mod loopback {
                 exit: Some(exit_rx),
                 code: None,
             }))
+        }
+    }
+
+    /// A server's stdout, every byte of it also kept in `tap`.
+    struct Tapped {
+        inner: tokio::io::DuplexStream,
+        tap: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl tokio::io::AsyncWrite for Tapped {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let std::task::Poll::Ready(Ok(n)) = &polled {
+                self.tap.lock().unwrap().extend_from_slice(&buf[..*n]);
+            }
+            polled
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     }
 

@@ -31,10 +31,9 @@ pub(in crate::cli) struct PreparedRecipeLaunch {
     cloud: Option<super::cloud::CloudRun>,
     /// General-runner launch options, recorded in `launch.json`.
     launch: super::launch_options::LaunchOptions,
-    /// What the export boundary judged the launch to read, and every
-    /// argument it judged ([`crate::export::LaunchCustody`]), recorded in
-    /// the job directory.
-    custody: crate::export::LaunchCustody,
+    /// The launch, judged (docs/EXPORT_BOUNDARY.md §4.1): recorded in the
+    /// job directory before anything else of it.
+    custody: crate::custody::gate::JudgedLaunch,
 }
 
 impl PreparedRecipeLaunch {
@@ -412,49 +411,163 @@ pub(super) fn check_preset_job_id(job_id: &str) -> Result<()> {
     }
 }
 
-/// The launch custody of `plan` in `tenant` (docs/EXPORT_BOUNDARY.md):
-/// [`crate::export::LaunchCustody`] over every argument the launch gives a
-/// stage ([`CompiledPlan::launch_args`](crate::framework::plan::CompiledPlan):
-/// the recipe args, each compiled node's and each map template's), what its
-/// marker records (the resolved and the source args, and what each registry
-/// handle resolved to) and `extra` (an HPO search space). Restricted when one
-/// of them cannot be put to the boundary.
-pub(in crate::cli) fn plan_launch_custody(
-    tenant: &crate::tenant::Tenant,
-    plan: &crate::framework::plan::CompiledPlan,
-    marker: Option<&RecipeMarker>,
-    extra: Option<serde_json::Value>,
-) -> crate::export::LaunchCustody {
-    match plan_launch_inputs(plan, marker, extra) {
-        Some((args, source)) => crate::export::LaunchCustody::judge(tenant, args, source),
-        None => crate::export::LaunchCustody::unjudged(),
-    }
-}
-
-/// What [`plan_launch_custody`] puts to the boundary: the args a stage is
-/// given (with the marker's resolved args and `extra`), and what the launch
-/// was given (the marker's source args and resolved handles). `None` when
-/// the resolved handles cannot be written as JSON.
+/// What a launch of `plan` gives its stages (docs/EXPORT_BOUNDARY.md §3.1):
+/// the recipe args, each compiled node's and each map template's
+/// ([`crate::custody::LaunchInputs::add_plan`]); what its `marker` records
+/// (the resolved and the source args, and what each registry handle
+/// resolved to); the PlanSpec it was lowered from; the default needs
+/// overlay; and the launch options a stage or the queue is handed, with
+/// the `experiment` label the launch names.
 pub(in crate::cli) fn plan_launch_inputs(
     plan: &crate::framework::plan::CompiledPlan,
     marker: Option<&RecipeMarker>,
-    extra: Option<serde_json::Value>,
-) -> Option<(serde_json::Value, serde_json::Value)> {
-    let mut args = vec![plan.launch_args()];
-    args.extend(extra);
-    let mut source = serde_json::Map::new();
+    launch: &super::launch_options::LaunchOptions,
+    experiment: Option<&str>,
+) -> Result<crate::custody::LaunchInputs> {
+    let mut inputs = crate::custody::LaunchInputs::of_plan(plan);
     if let Some(marker) = marker {
-        args.push(marker.args.clone());
-        if let Some(given) = &marker.source_args {
-            source.insert("source_args".into(), given.clone());
-        }
-        let handles = serde_json::to_value(&marker.resolved_handles).ok()?;
-        source.insert("resolved_handles".into(), handles);
+        inputs.add_marker(
+            &marker.args,
+            marker.source_args.as_ref(),
+            &marker.resolved_handles,
+        )?;
     }
-    Some((
-        serde_json::Value::Array(args),
-        serde_json::Value::Object(source),
-    ))
+    if let Some(spec) = &launch.resume_spec {
+        inputs.add_plan_spec(spec)?;
+    }
+    if let Some(needs) = &launch.default_needs {
+        inputs.add_overlay("default_needs", serde_json::to_value(needs)?);
+    }
+    let mut options = launch.judged();
+    if let Some(experiment) = experiment {
+        if !options.is_object() {
+            options = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(options) = options.as_object_mut() {
+            options.insert("experiment".into(), serde_json::json!(experiment));
+        }
+    }
+    inputs.add_launch_options(options);
+    Ok(inputs)
+}
+
+/// Judge the resume of job `job_id` in `tenant` (docs/EXPORT_BOUNDARY.md
+/// §4.3) by what its recompiled `plan` gives its stages now, recorded as
+/// `resume-N` and logged: its custody is the stricter of its record, its
+/// log and this, and a job with no v2 record stays Restricted (withheld).
+/// `$NAME` expands from this process's environment and the run-facts
+/// variables the resumed run is given (`run_record::resume_env`). Prints
+/// the verdict line and refuses a `launch_target` that runs the whole plan
+/// elsewhere unless the job is still Open, and a resume the job's log
+/// cannot record. `what` names the resume.
+pub(in crate::cli) fn judge_resume(
+    job_id: &str,
+    job_dir: &std::path::Path,
+    tenant: &crate::tenant::Tenant,
+    plan: &crate::framework::plan::CompiledPlan,
+    launch_target: crate::config::launcher::LaunchTarget,
+    what: &str,
+) -> Result<std::sync::Arc<crate::custody::gate::RunCustody>> {
+    let run_env = crate::run_record::resume_env(job_id, job_dir)
+        .with_context(|| format!("the run facts of {what}"))?;
+    // A trial's job is handed the trial's scratch again: the jobs it was
+    // handed to are judged with the resume, as at the launch (G11).
+    let trial_jobs = crate::run_record::resume_trial_jobs(job_id, job_dir)
+        .with_context(|| format!("the trial jobs of {what}"))?;
+    let mut options = crate::custody::LaunchInputs::default();
+    if !trial_jobs.is_empty() {
+        options.add_launch_options(serde_json::json!({
+            "run_facts": { "trial_jobs": trial_jobs }
+        }));
+    }
+    add_cluster_settings(&mut options, launch_target)?;
+    let (verdict, run) =
+        crate::custody::gate::RunCustody::resume(job_id, job_dir, tenant, plan, &run_env, options)
+            .map_err(|e| anyhow!("{what}: {e}"))?;
+    crate::custody::gate::print_verdict(job_id, &verdict);
+    crate::custody::gate::require_placeable(tenant, run.class(), launch_target, what)
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(run)
+}
+
+/// Judge a launch (docs/EXPORT_BOUNDARY.md §4.1) of job `job_id` in
+/// `tenant` with `inputs`, `plan` naming its nodes' working directories and
+/// environment, and `run_env` the run-facts variables every process of the
+/// run is given (`$NAME` expands from them and this process's
+/// environment): print its verdict line (G20), refuse it when
+/// `require_open` and it is not Open (exit 77), and refuse a
+/// `launch_target` that runs the whole plan off the box unless it is Open.
+/// Nothing of the job exists yet, so a refusal leaves nothing behind.
+/// `what` names the launch.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cli) fn judge_launch(
+    job_id: &str,
+    tenant: &crate::tenant::Tenant,
+    inputs: crate::custody::LaunchInputs,
+    plan: Option<&crate::framework::plan::CompiledPlan>,
+    run_env: &[(String, String)],
+    require_open: bool,
+    launch_target: crate::config::launcher::LaunchTarget,
+    what: &str,
+) -> Result<crate::custody::gate::JudgedLaunch> {
+    let mut inputs = inputs;
+    add_cluster_settings(&mut inputs, launch_target)?;
+    let job_dir = crate::paths::jobs_dir()?.join(job_id);
+    let mut custody =
+        crate::custody::gate::JudgedLaunch::judge(job_id, &job_dir, tenant, inputs, plan, run_env);
+    custody.print_verdict();
+    custody
+        .require_open(require_open, what)
+        .map_err(|refused| {
+            crate::cli::exit::CliExit::coded(
+                crate::cli::exit::ErrorCode::NotOpen,
+                refused,
+                None,
+                None,
+            )
+        })?;
+    custody
+        .require_placeable(launch_target, what)
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(custody)
+}
+
+/// Add what a Slurm or Ray `launch_target` hands the cluster from this
+/// process's settings to `inputs` (`Cluster`,
+/// [`crate::config::launcher::cluster_launch_inputs`]), so the judge judges
+/// it with the launch (docs/EXPORT_BOUNDARY.md §4.4). Nothing for another
+/// target. `Err` for a Ray runtime environment that cannot be judged:
+/// nothing of the launch is written.
+fn add_cluster_settings(
+    inputs: &mut crate::custody::LaunchInputs,
+    launch_target: crate::config::launcher::LaunchTarget,
+) -> Result<()> {
+    if let Some(settings) = crate::config::launcher::cluster_launch_inputs(launch_target)
+        .map_err(|e| anyhow!("--launcher {}: {e}", launch_target.as_str()))?
+    {
+        inputs.add_cluster(settings);
+    }
+    Ok(())
+}
+
+/// Record the custody of the judged launch `custody` of job `job_id`
+/// ([`JudgedLaunch::record`](crate::custody::gate::JudgedLaunch::record)):
+/// a launch [`judge_launch`] let through only because it was Open is
+/// refused when it is no longer Open once recorded, a `--require-open` one
+/// with exit 77.
+pub(in crate::cli) fn record_custody(
+    custody: &crate::custody::gate::JudgedLaunch,
+    job_id: &str,
+) -> Result<crate::custody::CustodyReceipt> {
+    custody.record().map_err(|error| match error {
+        crate::error::TrainError::NotOpen(refused) => crate::cli::exit::CliExit::coded(
+            crate::cli::exit::ErrorCode::NotOpen,
+            refused,
+            None,
+            None,
+        ),
+        other => anyhow::Error::new(other).context(format!("record the custody of {job_id}")),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,7 +651,7 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
     let run_facts = launch.run_facts.clone().unwrap_or_default();
     ctx = ctx.with_run_env(run_facts.env(&job_id, &job_dir, run_facts.resume_attempt.unwrap_or(1)));
     if let Some(budget) = tenant_admission
-        .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
+        .executor_budget_gib()
         .map_err(|error| anyhow!("tenant admission: {error}"))?
     {
         ctx = ctx.with_memory_budget(budget);
@@ -588,22 +701,27 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
         }
         ctx.cache = std::sync::Arc::new(cache_handle);
     }
-    // The launch custody: what the export boundary judges the launch to
-    // read, over every argument it gives a stage. A Restricted launch keeps
-    // its stage outputs on this host: no remote stage-cache tier, which would
-    // write them through off the box.
-    let custody = plan_launch_custody(&tenant, &plan, marker.as_ref(), None);
-    // Every dispatch off the box (p2p, cloud, SSH hosts) obeys it too, and
-    // a target that runs the whole plan elsewhere (slurm, ray, cloud) is
-    // refused here, before a job exists.
-    crate::export::require_placeable(
+    // The launch, judged after its plan's last launch-time change (default
+    // needs above, training-I/O admission) and before anything of it is
+    // written: its verdict line is printed, and a `--require-open` launch
+    // or a target that runs the whole plan elsewhere (slurm, ray, cloud)
+    // that is not Open is refused here, before a job exists.
+    let custody = judge_launch(
+        &job_id,
         &tenant,
-        custody.class(),
+        plan_launch_inputs(&plan, marker.as_ref(), &launch, experiment.as_deref())?,
+        Some(&plan),
+        ctx.run_env(),
+        launch.require_open,
         launch_target,
         &format!("'{name}'"),
-    )
-    .map_err(|e| anyhow!("{e}"))?;
-    ctx = ctx.with_custody(custody.class());
+    )?;
+    // Every dispatch off the box (p2p, cloud, SSH hosts, a stage's own
+    // put) obeys the job's custody as it is when asked, and the shared
+    // cache tiers are partitioned by it (docs/EXPORT_BOUNDARY.md §10).
+    let run = custody.run_custody();
+    ctx = ctx.with_run_custody(run.clone());
+    ctx.cache = std::sync::Arc::new((*ctx.cache).clone().with_custody(run));
     if let Some(remote) = remote_cache_for_launch(
         reg,
         &tenant,
@@ -667,10 +785,8 @@ pub(in crate::cli) async fn launch_compiled_plan(
     experiment: Option<String>,
     launch: super::launch_options::LaunchOptions,
 ) -> Result<String> {
-    let tenant_admission = std::sync::Arc::new(
-        launch_tenant_admission(name, &plan, launch_target, &launch, tenant.clone()).await?,
-    );
-    prepare_compiled_plan_launch(
+    let tenant_admission = std::sync::Arc::new(launch_tenant_admission(tenant.clone())?);
+    let prepared = prepare_compiled_plan_launch(
         reg,
         name,
         plan,
@@ -685,82 +801,25 @@ pub(in crate::cli) async fn launch_compiled_plan(
         experiment,
         tenant_admission,
         launch,
-    )?
-    .execute()
-    .await
+    )?;
+    // Boxed: the run's future holds the judged launch, and inline it
+    // overflows a test thread's stack under the exp driver's nesting.
+    Box::pin(prepared.execute()).await
 }
 
-/// The launch-wide tenant admission of a local launch, against one reading
-/// of the box.
+/// The launch-wide tenant admission of a launch, against one reading of the
+/// box.
 ///
-/// On the host queue, a class that does not gate `ram` (the default,
-/// [`LaunchOptions::live_ram`](super::launch_options::LaunchOptions::live_ram))
-/// is never held or refused because other jobs use RAM right now: the
-/// launch-wide gates read the box as a whole. The recorded trace13 bakeoff
-/// (2026-12-20) had p11 to p13 exit 1 with "effective RAM ceiling 0.000 GiB
-/// (tenant 56.554 GiB, live 0.000 GiB)": they arrived while the jobs started
-/// before them held the box (MemAvailable 1.5G, less the 6G floor).
-///
-/// A class that gates `ram` is held, within the launch's `--wait`, while the
-/// box's free RAM is below the floor plus the plan's footprint (at least the
-/// executor's 1 GiB quantum), and fails as not admitted (exit 75) when the
-/// wait ends; the gates then admit against the reading that ended the hold,
-/// not a second probe that could refuse what the hold just let through.
-///
-/// Without the host queue the launch keeps the old contract (no `--wait`; a
-/// refusal is final), and a launch that does not run here is not this box's
-/// to hold.
-pub(in crate::cli) async fn launch_tenant_admission(
-    name: &str,
-    plan: &crate::framework::plan::CompiledPlan,
-    launch_target: crate::config::launcher::LaunchTarget,
-    launch: &super::launch_options::LaunchOptions,
+/// It never reads what the box has free (docs/PARTICIPATION.md P14,
+/// 2026-12-26): the executor's budget is the tenant's share of the box less
+/// `[queue.admission] reserve`, and only a footprint that could never fit
+/// that is refused. Waiting for memory other jobs use is the host queue's,
+/// node by node. The recorded trace13 bakeoff (2026-12-20) had p11 to p13
+/// exit 1 with "effective RAM ceiling 0.000 GiB (tenant 56.554 GiB, live
+/// 0.000 GiB)": they arrived while the jobs started before them held the box.
+pub(in crate::cli) fn launch_tenant_admission(
     tenant: crate::tenant::Tenant,
 ) -> Result<crate::broker::tenant_quota::TenantAdmission> {
-    use crate::broker::tenant_quota::{LiveRam, TenantAdmission, launch_snapshot};
-    let live = launch.live_ram();
-    let snapshot = if launch.gpu_via_ledger
-        && live == LiveRam::Gate
-        && launch_target == crate::config::launcher::LaunchTarget::Local
-    {
-        wait_for_launch_ram(name, plan, launch).await?
-    } else {
-        launch_snapshot()
-    };
-    TenantAdmission::prepare_from(tenant, live, snapshot)
+    crate::broker::tenant_quota::TenantAdmission::prepare(tenant)
         .map_err(|error| anyhow!("tenant admission: {error}"))
-}
-
-/// Hold until the box's free RAM covers the floor plus the plan's footprint,
-/// within the launch's `--wait`, and return the reading that ended the hold.
-async fn wait_for_launch_ram(
-    name: &str,
-    plan: &crate::framework::plan::CompiledPlan,
-    launch: &super::launch_options::LaunchOptions,
-) -> Result<crate::broker::ResourceSnapshot> {
-    let declared = plan.max_declared_envelope();
-    let warm = warm_context(plan.exec_view().recipe_args);
-    let need_gib = footprint_or_floor(
-        plan_footprint_declared(declared.as_ref(), name, None, warm),
-        name,
-    )?
-    .ram_bytes as f64
-        / crate::broker::GIB as f64;
-    crate::broker::tenant_quota::wait_for_live_headroom_reading(
-        need_gib,
-        crate::broker::admission::DEFAULT_FLOOR_GIB,
-        launch.admission_wait(),
-        std::time::Duration::from_secs(5),
-        crate::broker::tenant_quota::launch_snapshot,
-    )
-    .await
-    .map_err(|held| {
-        let (waited, hold) = *held;
-        anyhow::Error::new(crate::framework::PlanError::NotAdmitted {
-            node_idx: 0,
-            stage: "launch.ram".to_string(),
-            waited,
-            holds: vec![hold],
-        })
-    })
 }

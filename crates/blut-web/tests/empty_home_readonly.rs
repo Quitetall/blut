@@ -64,25 +64,42 @@ async fn get_routes_create_no_database_in_an_empty_home() {
     let hash = "a".repeat(64);
     let routes: Vec<(String, StatusCode)> = vec![
         ("/api/jobs".into(), StatusCode::OK),
-        (format!("/api/lineage/graph/{hash}"), StatusCode::NOT_FOUND),
-        (format!("/api/lineage/card/{hash}"), StatusCode::NOT_FOUND),
+        // The lineage and experiment views refuse until their typed forms
+        // land (docs/EXPORT_BOUNDARY.md §7.4); they read nothing.
+        (
+            format!("/api/lineage/graph/{hash}"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("/api/lineage/card/{hash}"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
         (
             "/api/lineage/diff/job-a/job-b".into(),
-            StatusCode::NOT_FOUND,
+            StatusCode::SERVICE_UNAVAILABLE,
         ),
         ("/api/models/demo/prod".into(), StatusCode::NOT_FOUND),
         (
             "/api/models/demo/prod?tenant=shared".into(),
             StatusCode::NOT_FOUND,
         ),
-        ("/api/exp".into(), StatusCode::OK),
-        ("/api/exp?format=html".into(), StatusCode::OK),
-        ("/api/exp/demo".into(), StatusCode::NOT_FOUND),
-        ("/api/exp/demo/verdicts".into(), StatusCode::NOT_FOUND),
-        ("/api/exp/demo/arms/a/curves".into(), StatusCode::NOT_FOUND),
+        ("/api/exp".into(), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            "/api/exp?format=html".into(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("/api/exp/demo".into(), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            "/api/exp/demo/verdicts".into(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "/api/exp/demo/arms/a/curves".into(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
         (
             "/api/exp/demo/arms/a/scorecard".into(),
-            StatusCode::NOT_FOUND,
+            StatusCode::SERVICE_UNAVAILABLE,
         ),
         ("/api/cost".into(), StatusCode::OK),
     ];
@@ -99,11 +116,7 @@ async fn get_routes_create_no_database_in_an_empty_home() {
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, *want, "{uri}: {body}");
         if uri == "/api/jobs" {
-            assert_eq!(body, "[]", "no jobs in an empty home");
-        }
-        if uri == "/api/exp" {
-            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(v["experiments"], serde_json::json!([]), "{body}");
+            assert_eq!(body, r#"{"jobs":[]}"#, "no jobs in an empty home");
         }
     }
 

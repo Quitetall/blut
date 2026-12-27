@@ -69,6 +69,7 @@ fn speculative_admission_request() -> AdmissionRequest {
         memory_gib: 3,
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
+        host_step: None,
         preemptible: false,
         drain: false,
     }
@@ -187,6 +188,7 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
         memory_gib: 0,
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
+        host_step: None,
         preemptible: false,
         drain: false,
     };
@@ -200,6 +202,7 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
         memory_gib: 0,
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
+        host_step: None,
         preemptible: false,
         drain: false,
     };
@@ -359,7 +362,12 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
     let remote_root = temp.path().join("remote");
     let cache = Arc::new(
         CacheHandle::job_local(job_dir.join("_cache"))
-            .with_remote(BlockingObjectStore::filesystem(remote_root.clone())),
+            .with_remote(BlockingObjectStore::filesystem(remote_root.clone()))
+            .with_custody(crate::custody::gate::testing::open_run(
+                crate::custody::gate::testing::RuleJudge::new(),
+                temp.path(),
+                "job",
+            )),
     );
     let mut ctx = ExecCtx::new(job_dir.clone());
     ctx.cache = cache.clone();
@@ -373,8 +381,7 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         cache: ctx.cache,
         tenant: ctx.tenant,
         custody: crate::framework::stage::LaunchCustody::given(
-            ctx.custody
-                .unwrap_or(blut_types::trust::DataClass::Internal),
+            blut_types::trust::DataClass::Internal,
         ),
         status: ctx.status,
         cancel: ctx.cancel,
@@ -495,7 +502,12 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
     let remote_root = temp.path().join("remote");
     let cache = Arc::new(
         CacheHandle::job_local(job_dir.join("_cache"))
-            .with_remote(BlockingObjectStore::filesystem(remote_root.clone())),
+            .with_remote(BlockingObjectStore::filesystem(remote_root.clone()))
+            .with_custody(crate::custody::gate::testing::open_run(
+                crate::custody::gate::testing::RuleJudge::new(),
+                temp.path(),
+                "job",
+            )),
     );
     let mut ctx = ExecCtx::new(job_dir.clone());
     ctx.cache = cache.clone();
@@ -509,8 +521,7 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         cache: ctx.cache,
         tenant: ctx.tenant,
         custody: crate::framework::stage::LaunchCustody::given(
-            ctx.custody
-                .unwrap_or(blut_types::trust::DataClass::Internal),
+            blut_types::trust::DataClass::Internal,
         ),
         status: ctx.status,
         cancel: ctx.cancel,
@@ -618,6 +629,127 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
     ));
 }
 
+/// CACHE-2: a speculative node took the key it was planned with before
+/// its node-start gate salted it with its reads, and published (and rolled
+/// back) its output under that unsalted key, an entry the node's own run
+/// never writes. It publishes under the key its private run ran with.
+#[tokio::test(flavor = "current_thread")]
+async fn a_speculative_node_publishes_under_the_key_its_reads_salted() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let job_dir = temp.path().join("job");
+    let run = crate::custody::gate::testing::open_run(
+        crate::custody::gate::testing::RuleJudge::new(),
+        temp.path(),
+        "job",
+    );
+    let mut ctx = ExecCtx::new(job_dir.clone());
+    ctx.cache = Arc::new(CacheHandle::job_local(job_dir.join("_cache")).with_custody(run.clone()));
+    let training_io_resolver = TrainingIoResolver::from_ctx(&ctx).unwrap();
+    let env = NodeEnv {
+        checkpoint_root: None,
+        invocation: String::new(),
+        started_at: Instant::now(),
+        job_dir: ctx.job_dir,
+        cache: ctx.cache,
+        tenant: ctx.tenant,
+        custody: crate::framework::stage::LaunchCustody::recorded(run.clone()),
+        status: ctx.status,
+        cancel: ctx.cancel,
+        resources: ctx.resources,
+        gpu: ctx.gpu,
+        memory: ctx.memory,
+        memory_budget_gib: ctx.memory_budget_gib,
+        launch_target: ctx.launch_target,
+        device_index: ctx.device_index,
+        fb_warm: ctx.fb_warm,
+        admitted_workers: ctx.admitted_workers,
+        admitted_batch_size: ctx.admitted_batch_size,
+        training_io_profiles: std::sync::RwLock::new(HashMap::new()),
+        training_io_resolver,
+        bypass_cache: false,
+        recipe_name: "salted-speculation-test".into(),
+        on_retry: None,
+        deadline: ctx.deadline,
+        diverged: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        #[cfg(feature = "p2p")]
+        dispatch_policy: None,
+        #[cfg(feature = "p2p")]
+        execution_adapter: None,
+        job_id: "job".into(),
+        host_admission: None,
+        class: blut_types::admission::QueueClass::Interactive,
+        admission_wait: None,
+        node_slice: None,
+        remote: None,
+        admission_notify: Arc::new(tokio::sync::Notify::new()),
+        run_env: Arc::new(Vec::new()),
+        ticket_meta: blut_types::sched::TicketMeta::default(),
+        node_class_settings: None,
+        node_cpu_admission: false,
+        plan_facts: Arc::new(Vec::new()),
+    };
+    let stage: Arc<dyn StageDyn> = Arc::new(MakeOne);
+    let args = serde_json::json!({});
+    let planned = InvocationKey::from_digest(ContentHash::of_bytes(b"planned-speculative-key"));
+    let cancel = CancellationToken::new();
+    let task = NodeTask {
+        node_id: 1,
+        node_idx: 1,
+        stage: stage.clone(),
+        args: args.clone(),
+        canon_args: b"{}".to_vec(),
+        input: ErasedArtifact::from_typed(&()).unwrap(),
+        input_content_ids: Vec::new(),
+        input_hash: ContentHash::of_bytes(b"salted-speculation-input"),
+        key: planned,
+        prepared_cache_hit: None,
+        retry: crate::framework::retry::RetryPolicy::NONE,
+        timeout: stage.timeout(),
+        node_cancel: KillSlot::new(cancel.clone()),
+        pipeline_emitter: None,
+        control: crate::framework::plan::NodeControl::default(),
+        partition: None,
+        seed: None,
+    };
+    let (resources, gpu, memory) = speculative_admission_fixture();
+    let lease = try_acquire_admission_from(
+        &AdmissionRequest {
+            resources: Vec::new(),
+            gpu: None,
+            memory_gib: 0,
+            host_needs: blut_types::admission::ResourceNeeds::default(),
+            host_label: None,
+            host_step: None,
+            preemptible: false,
+            drain: false,
+        },
+        &resources,
+        &gpu,
+        &memory,
+    )
+    .expect("an empty envelope is admitted");
+    let prepared = prepare_speculative(
+        task,
+        Arc::new(env),
+        cancel,
+        lease,
+        job_dir.join(".speculative/private"),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the private run succeeds"));
+    let salt = run
+        .gate_node("1", &args)
+        .unwrap()
+        .expect("an Open job's node is salted by its reads");
+    assert_ne!(prepared.key, planned, "not the key it was planned with");
+    assert_eq!(
+        prepared.key,
+        crate::framework::cache::salted_with_reads(planned, &salt),
+        "the key its node-start gate salted"
+    );
+}
+
 #[test]
 fn speculative_external_reference_succeeds_without_portable_cache() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -639,8 +771,7 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         cache: ctx.cache,
         tenant: ctx.tenant,
         custody: crate::framework::stage::LaunchCustody::given(
-            ctx.custody
-                .unwrap_or(blut_types::trust::DataClass::Internal),
+            blut_types::trust::DataClass::Internal,
         ),
         status: ctx.status,
         cancel: ctx.cancel,
@@ -972,13 +1103,26 @@ impl Stage for AdvisoryGate {
 }
 impl Compatible<LamuTrainerBackend> for AdvisoryGate {}
 
-/// A context in a new directory, launched with an Internal custody (the
-/// launcher's verdict, which these tests do not judge).
+/// A context in a new directory, with no custody record: Restricted for
+/// every dispatch, which these tests do not make.
 fn fresh_ctx() -> (tempfile::TempDir, ExecCtx) {
     let td = tempfile::tempdir().unwrap();
-    let ctx =
-        ExecCtx::new(td.path().to_path_buf()).with_custody(blut_types::trust::DataClass::Internal);
+    let ctx = ExecCtx::new(td.path().to_path_buf());
     (td, ctx)
+}
+
+/// A context in a new directory whose launch was judged and recorded Open:
+/// what a dispatch to a peer or the cloud needs (docs/EXPORT_BOUNDARY.md
+/// §4.2).
+#[cfg(feature = "p2p")]
+fn open_ctx() -> (tempfile::TempDir, ExecCtx) {
+    let (td, ctx) = fresh_ctx();
+    let run = crate::custody::gate::testing::open_run(
+        crate::custody::gate::testing::RuleJudge::new(),
+        td.path(),
+        "job",
+    );
+    (td, ctx.with_run_custody(run))
 }
 
 #[tokio::test]

@@ -15,6 +15,15 @@ numbers are a toy model's, not a digit classifier's. Paths are shown as if the
 project were `/home/you/digits` and the machine `myhost`; BLUT's log lines, and
 the five lines it prints for each job it starts, are left out.
 
+**Custody.** Each job BLUT starts prints its custody first
+([EXPORT_BOUNDARY.md](EXPORT_BOUNDARY.md)): `open` when everything it reads is
+known to be open data, else `restricted` and the first reasons. The jobs below
+are restricted: the hashes they are given of the project's code, its data and
+its environment are known to no registry (`unknown-hash`), the project folder
+is not a declared open root (`unknown-path`), and an eval reads a restricted
+training job (`withheld-job`). A restricted job runs the same; its results
+stay on this machine. `blut export why JOB` lists every reason.
+
 ## 1. The project
 
 What BLUT needs from a script, all in one place:
@@ -61,31 +70,47 @@ the scripts, and runs 50 steps, saving and scoring included.
 
 ```text
 $ blut exp champion set digits --train --reason "first baseline" --foreground
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085009-357012594)
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085009-890821063)
 arm `champion-0`: 5 seed(s) [0, 1, 2, 3, 4] (every listed seed: one trains in about 1 s by its preflight); one seed trains in about 1 s; hard timeout 60 min
 trial digits.champion-0.s0: driving it in this process
-trial digits.champion-0.s0: train job 20261218-063429-474533654, attempt 1
-trial digits.champion-0.s0: eval job 20261218-063429-598592769, attempt 1
-the champion of digits is now 2e76971f7d12d01f3ec68cd847a95a9af62f57562836a10f75d039ed94cc6ed5
+trial digits.champion-0.s0: train job 20261224-085010-455597521, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085010-455597521)
+trial digits.champion-0.s0: eval job 20261224-085011-080899858, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085011-080899858)
+the champion of digits is now 0e59701a3996e985cc9346b7c6c96072c9221b670a0ca474fb2febb0063981ea
 trial digits.champion-0.s0: Completed
 trial digits.champion-0.s1: driving it in this process
-trial digits.champion-0.s1: train job 20261218-063429-771947960, attempt 1
-trial digits.champion-0.s1: eval job 20261218-063429-897676893, attempt 1
-trial digits.champion-0.s1: champion-eval job 20261218-063430-049384773, attempt 1
+trial digits.champion-0.s1: train job 20261224-085012-028541646, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085012-028541646)
+trial digits.champion-0.s1: eval job 20261224-085012-536595028, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085012-536595028)
+trial digits.champion-0.s1: champion-eval job 20261224-085013-241044127, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085013-241044127)
 trial digits.champion-0.s1: Completed
 trial digits.champion-0.s2: driving it in this process
-trial digits.champion-0.s2: train job 20261218-063430-120306295, attempt 1
-trial digits.champion-0.s2: eval job 20261218-063430-248460089, attempt 1
-trial digits.champion-0.s2: champion-eval job 20261218-063430-409442094, attempt 1
+trial digits.champion-0.s2: train job 20261224-085013-609682222, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085013-609682222)
+trial digits.champion-0.s2: eval job 20261224-085014-093056331, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085014-093056331)
+trial digits.champion-0.s2: champion-eval job 20261224-085014-858958114, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085014-858958114)
 trial digits.champion-0.s2: Completed
 trial digits.champion-0.s3: driving it in this process
-trial digits.champion-0.s3: train job 20261218-063430-480438652, attempt 1
-trial digits.champion-0.s3: eval job 20261218-063430-610554201, attempt 1
-trial digits.champion-0.s3: champion-eval job 20261218-063430-771576868, attempt 1
+trial digits.champion-0.s3: train job 20261224-085015-249183160, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085015-249183160)
+trial digits.champion-0.s3: eval job 20261224-085016-029923455, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085016-029923455)
+trial digits.champion-0.s3: champion-eval job 20261224-085016-739833891, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085016-739833891)
 trial digits.champion-0.s3: Completed
 trial digits.champion-0.s4: driving it in this process
-trial digits.champion-0.s4: train job 20261218-063430-844542224, attempt 1
-trial digits.champion-0.s4: eval job 20261218-063430-969630398, attempt 1
-trial digits.champion-0.s4: champion-eval job 20261218-063431-131452450, attempt 1
+trial digits.champion-0.s4: train job 20261224-085016-997208900, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085016-997208900)
+trial digits.champion-0.s4: eval job 20261224-085017-254419968, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085017-254419968)
+trial digits.champion-0.s4: champion-eval job 20261224-085017-544626347, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085017-544626347)
 trial digits.champion-0.s4: Completed
 queued: digits.champion-0.s0 digits.champion-0.s1 digits.champion-0.s2 digits.champion-0.s3 digits.champion-0.s4
 ```
@@ -109,38 +134,55 @@ and scores them:
 ```text
 $ blut exp try train_v2.py --foreground
 wrote /home/you/digits/experiments/digits/arms/train-v2.toml (aebccc676067)
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085018-102565578)
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085018-259792068)
 preflight of train-v2: passed
   Note: suite files: score.py
   Note: 300 steps take about 0 s (50 smoke steps × 6: steps is 300, not 50)
 arm `train-v2`: 5 seed(s) [0, 1, 2, 3, 4] (every listed seed: one trains in about 1 s by its preflight); one seed trains in about 1 s; hard timeout 60 min
 trial digits.train-v2.s0: driving it in this process
-trial digits.train-v2.s0: train job 20261218-063431-855107875, attempt 1
-trial digits.train-v2.s0: eval job 20261218-063431-987683556, attempt 1
-trial digits.train-v2.s0: champion-eval job 20261218-063432-152267832, attempt 1
+trial digits.train-v2.s0: train job 20261224-085018-702780764, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085018-702780764)
+trial digits.train-v2.s0: eval job 20261224-085018-925397508, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085018-925397508)
+trial digits.train-v2.s0: champion-eval job 20261224-085019-212333213, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085019-212333213)
 no verdict on train-v2 yet: trial digits.train-v2.s1 has not finished
 trial digits.train-v2.s0: Completed
 trial digits.train-v2.s1: driving it in this process
-trial digits.train-v2.s1: train job 20261218-063432-484996989, attempt 1
-trial digits.train-v2.s1: eval job 20261218-063432-620470816, attempt 1
-trial digits.train-v2.s1: champion-eval job 20261218-063432-783452201, attempt 1
+trial digits.train-v2.s1: train job 20261224-085019-675133363, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085019-675133363)
+trial digits.train-v2.s1: eval job 20261224-085019-951767552, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085019-951767552)
+trial digits.train-v2.s1: champion-eval job 20261224-085020-345089692, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085020-345089692)
 no verdict on train-v2 yet: trial digits.train-v2.s2 has not finished
 trial digits.train-v2.s1: Completed
 trial digits.train-v2.s2: driving it in this process
-trial digits.train-v2.s2: train job 20261218-063433-114274475, attempt 1
-trial digits.train-v2.s2: eval job 20261218-063433-247087884, attempt 1
-trial digits.train-v2.s2: champion-eval job 20261218-063433-415041818, attempt 1
+trial digits.train-v2.s2: train job 20261224-085020-953236768, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085020-953236768)
+trial digits.train-v2.s2: eval job 20261224-085021-143670261, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085021-143670261)
+trial digits.train-v2.s2: champion-eval job 20261224-085021-468596323, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085021-468596323)
 no verdict on train-v2 yet: trial digits.train-v2.s3 has not finished
 trial digits.train-v2.s2: Completed
 trial digits.train-v2.s3: driving it in this process
-trial digits.train-v2.s3: train job 20261218-063433-505943395, attempt 1
-trial digits.train-v2.s3: eval job 20261218-063433-651359522, attempt 1
-trial digits.train-v2.s3: champion-eval job 20261218-063433-818925089, attempt 1
+trial digits.train-v2.s3: train job 20261224-085021-665546702, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085021-665546702)
+trial digits.train-v2.s3: eval job 20261224-085021-901840602, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085021-901840602)
+trial digits.train-v2.s3: champion-eval job 20261224-085022-258007590, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085022-258007590)
 no verdict on train-v2 yet: trial digits.train-v2.s4 has not finished
 trial digits.train-v2.s3: Completed
 trial digits.train-v2.s4: driving it in this process
-trial digits.train-v2.s4: train job 20261218-063433-913420745, attempt 1
-trial digits.train-v2.s4: eval job 20261218-063434-056827095, attempt 1
-trial digits.train-v2.s4: champion-eval job 20261218-063434-238451402, attempt 1
+trial digits.train-v2.s4: train job 20261224-085022-410717920, attempt 1
+custody: restricted (unknown-hash, unknown-path, unknown-hash; blut export why 20261224-085022-410717920)
+trial digits.train-v2.s4: eval job 20261224-085022-647030057, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085022-647030057)
+trial digits.train-v2.s4: champion-eval job 20261224-085022-967201364, attempt 1
+custody: restricted (withheld-job, unknown-hash, withheld-job; blut export why 20261224-085022-967201364)
 trial digits.train-v2.s4: Completed
 queued: digits.train-v2.s0 digits.train-v2.s1 digits.train-v2.s2 digits.train-v2.s3 digits.train-v2.s4
 ```
@@ -162,13 +204,13 @@ METRIC    ROLE    CHAMPION  ARM     DELTA   INTERVAL  P      OUTCOME
 accuracy  target  0.7201    0.7284  0.0083  -         0.004  win
 
 SEED    OUTCOME    SCORECARD
-0 (#0)  completed  69842ecbe494
-1 (#1)  completed  8243f3acb6d6
-2 (#2)  completed  4e27aa8b2438
-3 (#3)  completed  5ce96c873049
-4 (#4)  completed  dd9a6b71a3e9
+0 (#0)  completed  e1e6d9667328
+1 (#1)  completed  4bea2365b9e7
+2 (#2)  completed  da6c69b47a41
+3 (#3)  completed  9cd8a3cc5ea0
+4 (#4)  completed  bc6251c536d4
 
-config level, look 1 (used), 1 left; family 1, alpha' 0.025; blut.exp.stats/v1 against champion 2e76971f7d12; evidence 9a11f0b5a9bc
+config level, look 1 (used), 1 left; family 1, alpha' 0.025; blut.exp.stats/v1 against champion 0e59701a3996; evidence 12fed835e2c7
 ```
 
 The first line is the answer: WIN, LOSS, NO GAIN or CAN'T TELL YET, with the
@@ -187,14 +229,14 @@ digits@champion: champion-0.s0 -> train-v2.s0     undo: blut exp rollback digits
 $ blut exp use digits
 model    model://digits@champion
 path     model-path://digits@champion
-hash     a29f84f252a4d6c22d239e41a4a5c44f925c95e0044bd09d14b356c6fd8dbba0
+hash     09a1dfdf9823f8afc4b4c2bd62e1de0fa59bd49a9670bedbda7a96f314d21565
 status   champion
-location /home/you/.local/share/blut/train-jobs/20261218-063431-855107875/stages/0-node/out
+location /home/you/.local/share/blut/train-jobs/20261224-085018-702780764/stages/0-node/out
 host     myhost
-file     /home/you/.local/share/blut/train-jobs/20261218-063431-855107875/stages/0-node/out
+file     /home/you/.local/share/blut/train-jobs/20261224-085018-702780764/stages/0-node/out
 code     /home/you/.local/share/blut/train-data/code/aa8aa34328124cc38743971990e17fd1c8475e8cbed29a81ff7cc9ccd46b392a/tree
 python   /home/you/digits/.venv/bin/python
-load     cd '/home/you/.local/share/blut/train-data/code/aa8aa34328124cc38743971990e17fd1c8475e8cbed29a81ff7cc9ccd46b392a/tree' && PYTHONPATH='.' '/home/you/digits/.venv/bin/python' -c 'from train_v2 import load_model; model = load_model("/home/you/.local/share/blut/train-jobs/20261218-063431-855107875/stages/0-node/out")'
+load     cd '/home/you/.local/share/blut/train-data/code/aa8aa34328124cc38743971990e17fd1c8475e8cbed29a81ff7cc9ccd46b392a/tree' && PYTHONPATH='.' '/home/you/digits/.venv/bin/python' -c 'from train_v2 import load_model; model = load_model("/home/you/.local/share/blut/train-jobs/20261224-085018-702780764/stages/0-node/out")'
 ```
 
 `load` is a line for a plain shell: it needs no BLUT. The next arm without

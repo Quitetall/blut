@@ -690,6 +690,7 @@ fn sbatch_script_has_all_flags() {
         "train-run1",
         &launcher,
         &["python".into(), "train.py".into()],
+        &base_export(),
     );
     assert!(script.contains("#!/bin/bash"));
     assert!(script.contains("#SBATCH --job-name=train-run1"));
@@ -715,8 +716,12 @@ fn sbatch_script_multinode_has_master_addr_preamble() {
         gpus: Some(2),
         ..Default::default()
     };
-    let script =
-        SlurmJob::build_sbatch_script("ddp-job", &launcher, &["python".into(), "train.py".into()]);
+    let script = SlurmJob::build_sbatch_script(
+        "ddp-job",
+        &launcher,
+        &["python".into(), "train.py".into()],
+        &base_export(),
+    );
     assert!(script.contains("#SBATCH --nodes=4"));
     assert!(script.contains("#SBATCH --ntasks-per-node=2"));
     assert!(script.contains("#SBATCH --gpus=2"));
@@ -726,7 +731,7 @@ fn sbatch_script_multinode_has_master_addr_preamble() {
     // The batch script runs once; the work must be a step on every node,
     // and NODE_RANK must be read inside the task, not in the batch shell.
     assert!(script.contains(
-            "srun --kill-on-bad-exit=1 bash -c 'export NODE_RANK=\"$SLURM_NODEID\"; exec \"$@\"' blut-task python train.py"
+            "srun --kill-on-bad-exit=1 --export=PATH,HOME,MASTER_ADDR,MASTER_PORT bash -c 'export NODE_RANK=\"$SLURM_NODEID\"; exec \"$@\"' blut-task python train.py"
         ));
     assert!(!script.contains("export NODE_RANK=${SLURM_NODEID"));
 }
@@ -738,7 +743,8 @@ fn sbatch_script_single_node_omits_master_addr() {
         gpus: Some(2),
         ..Default::default()
     };
-    let script = SlurmJob::build_sbatch_script("single", &launcher, &["echo".into()]);
+    let script =
+        SlurmJob::build_sbatch_script("single", &launcher, &["echo".into()], &base_export());
     assert!(!script.contains("MASTER_ADDR"));
     assert!(!script.contains("scontrol"));
     assert!(!script.contains("srun"), "one task needs no job step");
@@ -750,6 +756,7 @@ fn sbatch_script_minimal() {
         "unit",
         &SlurmLauncher::default(),
         &["echo".into(), "hello".into()],
+        &base_export(),
     );
     assert!(script.contains("#!/bin/bash"));
     assert!(script.contains("#SBATCH --job-name=unit"));
@@ -757,6 +764,11 @@ fn sbatch_script_minimal() {
     assert!(!script.contains("--partition"));
     assert!(!script.contains("--mem"));
     assert!(script.contains("echo hello"));
+}
+
+/// What a job handed no variables is exported.
+fn base_export() -> Vec<String> {
+    SlurmLauncher::export_names(&[]).unwrap()
 }
 
 // --- submit_async argument shape (non-exec tests) ---
@@ -816,4 +828,293 @@ fn launcher_counts_are_parsed_and_empty_settings_are_unset() {
 fn ray_submit_async_rejects_empty_inner() {
     let l = RayLauncher::default();
     assert!(l.submit_async("unit", &[]).is_err());
+}
+
+// --- what a cluster job is handed (docs/EXPORT_BOUNDARY.md §4.4) ---
+
+/// SLURM-1: `srun` and `sbatch` forward the submitting process's whole
+/// environment by default (`--export=ALL`) to the controller, the node
+/// daemons and the tasks, so a `TUH_ROOT=…`, or an `OLDPWD` inside a
+/// restricted folder, reached the cluster though nothing judged it. A job
+/// is handed `PATH`, `HOME` and the variables its caller hands, named on the
+/// command line (where an inherited `SLURM_EXPORT_ENV` cannot override
+/// them), and no other; a job step of a multi-task batch job the same, with
+/// its rendezvous. An `--export` of `extra`, and a name `--export` cannot
+/// carry, are refused.
+#[test]
+fn a_slurm_job_is_handed_only_path_home_and_the_variables_named() {
+    let env = vec![
+        ("PYTHONPATH".to_string(), "/code".to_string()),
+        ("BLUT_JOB_DIR".to_string(), "/jobs/j1".to_string()),
+    ];
+    let exports = |args: &[String]| -> Vec<String> {
+        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args[..end]
+            .iter()
+            .filter(|a| a.starts_with("--export"))
+            .cloned()
+            .collect()
+    };
+    let wrapped = SlurmLauncher::default()
+        .wrap_env("u", &["python".into(), "t.py".into()], &env)
+        .unwrap();
+    assert_eq!(
+        exports(&wrapped.args),
+        vec!["--export=PATH,HOME,PYTHONPATH,BLUT_JOB_DIR"]
+    );
+    assert_eq!(wrapped.env, env, "the caller sets what it hands on srun");
+    let plain = SlurmLauncher::default()
+        .wrap("u", &["python".into()])
+        .unwrap();
+    assert_eq!(exports(&plain.args), vec!["--export=PATH,HOME"]);
+    let cmd = SlurmLauncher::default()
+        .build_command_env("u", &["python".into()], &env)
+        .unwrap();
+    assert!(
+        argv(&cmd).contains(&"--export=PATH,HOME,PYTHONPATH,BLUT_JOB_DIR".to_string()),
+        "{:?}",
+        argv(&cmd)
+    );
+    // sbatch: on its command line, not in the script.
+    let sbatch = SlurmLauncher::default().sbatch_args(&env).unwrap();
+    assert_eq!(
+        exports(&sbatch),
+        vec!["--export=PATH,HOME,PYTHONPATH,BLUT_JOB_DIR"]
+    );
+    let ddp = SlurmLauncher {
+        nodes: Some(2),
+        ..Default::default()
+    };
+    let script = SlurmJob::build_sbatch_script(
+        "ddp",
+        &ddp,
+        &["python".into()],
+        &SlurmLauncher::export_names(&env).unwrap(),
+    );
+    assert!(
+        script.contains(
+            "srun --kill-on-bad-exit=1 --export=PATH,HOME,PYTHONPATH,BLUT_JOB_DIR,MASTER_ADDR,MASTER_PORT bash"
+        ),
+        "{script}"
+    );
+    assert!(!script.contains("#SBATCH --export"), "{script}");
+    // What would hand the job more is refused.
+    let widened = SlurmLauncher {
+        extra: vec!["--export=ALL".into()],
+        ..Default::default()
+    };
+    assert!(widened.wrap("u", &["x".into()]).is_err());
+    assert!(widened.sbatch_args(&[]).is_err());
+    for name in ["A,B", "A=B", "BASH_FUNC_f%%", "", "1X"] {
+        assert!(
+            SlurmLauncher::default()
+                .wrap_env("u", &["x".into()], &[(name.to_string(), "v".to_string())])
+                .is_err(),
+            "{name:?}"
+        );
+    }
+}
+
+/// SLURM-3: a Slurm job started in the working directory of the process
+/// that submitted it, which is no folder the launch was judged with (the
+/// LamQuant trainer submits from its Python folder), and its path went to
+/// the controller. It starts in the BLUT job's directory it is handed
+/// (`BLUT_JOB_DIR`), else in its `HOME`, named on the command line; a
+/// `--chdir` of `extra` is honoured. A batch job's log is written there.
+#[test]
+fn a_slurm_job_starts_in_its_blut_job_directory() {
+    let chdirs = |args: &[String]| -> Vec<String> {
+        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args[..end]
+            .iter()
+            .filter(|a| a.starts_with("--chdir"))
+            .cloned()
+            .collect()
+    };
+    let job = vec![
+        ("HOME".to_string(), "/home/u".to_string()),
+        ("BLUT_JOB_DIR".to_string(), "/jobs/j1".to_string()),
+    ];
+    let wrapped = SlurmLauncher::default()
+        .wrap_env("u", &["python".into()], &job)
+        .unwrap();
+    assert_eq!(chdirs(&wrapped.args), vec!["--chdir=/jobs/j1"]);
+    let sbatch = SlurmLauncher::default().sbatch_args(&job).unwrap();
+    assert_eq!(chdirs(&sbatch), vec!["--chdir=/jobs/j1"]);
+    // No job directory (or a relative one): the HOME it is handed.
+    let home = vec![
+        ("HOME".to_string(), "/home/u".to_string()),
+        ("BLUT_JOB_DIR".to_string(), "rel/j1".to_string()),
+    ];
+    let wrapped = SlurmLauncher::default()
+        .wrap_env("u", &["python".into()], &home)
+        .unwrap();
+    assert_eq!(chdirs(&wrapped.args), vec!["--chdir=/home/u"]);
+    // The caller's own --chdir, verbatim, and no other.
+    let own = SlurmLauncher {
+        extra: vec!["--chdir=/scratch/x".into()],
+        ..Default::default()
+    };
+    let wrapped = own.wrap_env("u", &["python".into()], &job).unwrap();
+    assert_eq!(chdirs(&wrapped.args), vec!["--chdir=/scratch/x"]);
+    assert!(chdirs(&own.sbatch_args(&job).unwrap()).is_empty());
+    // The log of a batch job is where it starts.
+    assert_eq!(
+        SlurmJob::resolve_log_path(
+            &SlurmLauncher::default(),
+            "u",
+            "5",
+            &SlurmLauncher::start_dir(&job).unwrap()
+        ),
+        Some(PathBuf::from("/jobs/j1/slurm-5.out"))
+    );
+}
+
+/// L5: only `--chdir=DIR` and `-D=DIR` (not Slurm syntax) were read from
+/// `extra`. A caller's `-D DIR`, `-DDIR` or `--chdir DIR` got a second
+/// `--chdir` (the job's directory) beside its own, and the batch log was
+/// looked for where the job did not start. Every spelling Slurm takes is
+/// read: the caller's directory wins, no other is added, and the log is
+/// looked for there.
+#[test]
+fn every_slurm_spelling_of_chdir_in_extra_is_read() {
+    let job = vec![
+        ("HOME".to_string(), "/home/u".to_string()),
+        ("BLUT_JOB_DIR".to_string(), "/jobs/j1".to_string()),
+    ];
+    let chdirs = |args: &[String]| -> Vec<String> {
+        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args[..end]
+            .iter()
+            .filter(|a| a.starts_with("--chdir"))
+            .cloned()
+            .collect()
+    };
+    for extra in [
+        vec!["-D".to_string(), "/scratch/x".to_string()],
+        vec!["-D/scratch/x".to_string()],
+        vec!["--chdir".to_string(), "/scratch/x".to_string()],
+        vec!["--chdir=/scratch/x".to_string()],
+        vec![
+            "--chdir=/elsewhere".to_string(),
+            "-D".to_string(),
+            "/scratch/x".to_string(),
+        ],
+    ] {
+        let own = SlurmLauncher {
+            extra: extra.clone(),
+            ..Default::default()
+        };
+        let wrapped = own.wrap_env("u", &["python".into()], &job).unwrap();
+        assert!(
+            !chdirs(&wrapped.args).contains(&"--chdir=/jobs/j1".to_string()),
+            "{extra:?}: {:?}",
+            wrapped.args
+        );
+        assert!(
+            !chdirs(&own.sbatch_args(&job).unwrap()).contains(&"--chdir=/jobs/j1".to_string()),
+            "{extra:?}"
+        );
+        assert_eq!(
+            SlurmJob::resolve_log_path(&own, "u", "5", std::path::Path::new("/w")),
+            Some(PathBuf::from("/scratch/x/slurm-5.out")),
+            "{extra:?}"
+        );
+        // A batch script carries a flag and its value on one line.
+        let script = SlurmJob::build_sbatch_script("u", &own, &["python".into()], &[]);
+        assert!(
+            !script.lines().any(|line| line == "#SBATCH /scratch/x"),
+            "{script}"
+        );
+    }
+    // `-o FILE` and `-oFILE` name the log too.
+    for extra in [
+        vec!["-o".to_string(), "logs/%j.log".to_string()],
+        vec!["-ologs/%j.log".to_string()],
+        vec!["--output".to_string(), "logs/%j.log".to_string()],
+    ] {
+        let own = SlurmLauncher {
+            extra: extra.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            SlurmJob::resolve_log_path(&own, "u", "5", std::path::Path::new("/w")),
+            Some(PathBuf::from("/w/logs/5.log")),
+            "{extra:?}"
+        );
+        let script = SlurmJob::build_sbatch_script("u", &own, &["python".into()], &[]);
+        assert!(!script.contains("--output=slurm-%j.out"), "{script}");
+    }
+}
+
+/// SLURM-2: `BLUT_RAY_RUNTIME_ENV` went to `ray job submit
+/// --runtime-env-json` as it was. Ray uploads what its `working_dir`,
+/// `py_modules` and `java_jars` name, and a relative one names a folder of
+/// whatever directory the stage submits from, which the launch was not
+/// judged with. A runtime environment must be a JSON object whose uploads
+/// are absolute or remote; anything else is refused before submission, by
+/// the launcher and by the launch's env check. What passes is judged with
+/// the launch (`cluster_launch_inputs`).
+#[test]
+fn a_ray_runtime_environment_must_be_judgeable() {
+    for bad in [
+        r#"{"working_dir": "."}"#,
+        r#"{"working_dir": "src"}"#,
+        r#"{"py_modules": ["/abs/m", "rel/m"]}"#,
+        r#"{"java_jars": "lib/x.jar"}"#,
+        r#"{"working_dir": 3}"#,
+        "[1]",
+        "not json",
+    ] {
+        assert!(check_ray_runtime_env(bad).is_err(), "{bad}");
+        let launcher = RayLauncher {
+            runtime_env: Some(bad.into()),
+            ..Default::default()
+        };
+        assert!(launcher.wrap("u", &["x".into()]).is_err(), "{bad}");
+        assert!(launcher.submit_async("u", &["x".into()]).is_err(), "{bad}");
+    }
+    let good =
+        r#"{"working_dir": "/srv/code", "py_modules": ["s3://b/m.zip"], "env_vars": {"A": "1"}}"#;
+    assert_eq!(
+        check_ray_runtime_env(good).unwrap(),
+        serde_json::from_str::<serde_json::Value>(good).unwrap()
+    );
+    let _g = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let names = [
+        "BLUT_RAY_RUNTIME_ENV",
+        "BLUT_SLURM_PARTITION",
+        "BLUT_SLURM_MEM",
+        "BLUT_SLURM_TIME",
+    ];
+    let saved: Vec<_> = names.iter().map(|n| (*n, std::env::var_os(n))).collect();
+    // SAFETY: serialized by TEST_ENV_LOCK; restored below.
+    unsafe {
+        std::env::set_var("BLUT_RAY_RUNTIME_ENV", r#"{"working_dir": "."}"#);
+        std::env::set_var("BLUT_SLURM_PARTITION", "gpu");
+        std::env::set_var("BLUT_SLURM_MEM", "");
+        std::env::set_var("BLUT_SLURM_TIME", "08:00:00");
+    }
+    let refused = check_launcher_env(LaunchTarget::Ray).is_err();
+    let ray_refused = cluster_launch_inputs(LaunchTarget::Ray).is_err();
+    let slurm = cluster_launch_inputs(LaunchTarget::Slurm).unwrap();
+    unsafe { std::env::set_var("BLUT_RAY_RUNTIME_ENV", good) };
+    let ray = cluster_launch_inputs(LaunchTarget::Ray).unwrap();
+    let local = cluster_launch_inputs(LaunchTarget::Local).unwrap();
+    for (name, value) in saved {
+        // SAFETY: as above.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+    assert!(refused, "the launch's env check refuses it");
+    assert!(ray_refused);
+    assert_eq!(slurm, Some(serde_json::json!(["gpu", "08:00:00"])));
+    assert_eq!(ray, Some(serde_json::from_str(good).unwrap()));
+    assert_eq!(local, None);
 }

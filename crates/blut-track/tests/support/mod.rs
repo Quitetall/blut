@@ -399,6 +399,59 @@ pub struct Fixture {
     pub started: i64,
 }
 
+/// Write the sweep's validation of `<data>/datasets.db` as it is now,
+/// covering the jobs the last one covered.
+pub fn validate(data: &Path) {
+    use blut_track::sinks::custody::stat;
+    use blut_types::trust::{
+        CUSTODY_VALIDATED, CUSTODY_VALIDATED_SCHEMA, CustodyValidated, FileFingerprint, StatRead,
+        StoreEpoch,
+    };
+    let registry = data.join("datasets.db");
+    let StatRead::Found(identity) = stat(&registry) else {
+        panic!("the registry stats");
+    };
+    let jobs = std::fs::read_to_string(data.join(CUSTODY_VALIDATED))
+        .ok()
+        .and_then(|text| serde_json::from_str::<CustodyValidated>(&text).ok())
+        .map(|validated| validated.jobs)
+        .unwrap_or_default();
+    let validated = CustodyValidated {
+        schema: CUSTODY_VALIDATED_SCHEMA.into(),
+        epochs: vec![StoreEpoch {
+            path: registry.clone(),
+            epoch: 1,
+            generation: None,
+            history: None,
+        }],
+        files: vec![FileFingerprint {
+            path: registry,
+            stat: Some(identity),
+        }],
+        jobs,
+        validated_unix: 1,
+    };
+    std::fs::write(
+        data.join(CUSTODY_VALIDATED),
+        serde_json::to_vec(&validated).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Cover `job` in `<data>`'s validation, as a sweep that judged it would.
+pub fn cover(data: &Path, job: &str) {
+    use blut_types::trust::{CUSTODY_VALIDATED, CustodyValidated};
+    let path = data.join(CUSTODY_VALIDATED);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut validated: CustodyValidated = serde_json::from_str(&text).unwrap();
+    validated.jobs.push(job.to_string());
+    validated.jobs.sort();
+    validated.jobs.dedup();
+    std::fs::write(&path, serde_json::to_vec(&validated).unwrap()).unwrap();
+}
+
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -414,11 +467,26 @@ impl Fixture {
         let state = dir.path().join("state");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&jobs).unwrap();
+        // A store the sweep validated, so a held run does not run the sweep.
+        std::fs::write(data.join("datasets.db"), b"registry").unwrap();
+        validate(&data);
         let link_log = dir.path().join("links.log");
         let blut = dir.path().join("blut");
-        // A stub `blut`: records its arguments; refuses when `refuse` exists.
+        // A stub `blut`: `export names` answers every name open, as the
+        // engine does for a name that spells nothing withheld; anything
+        // else records its arguments, and is refused when `refuse` exists.
         let script = format!(
-            "#!/bin/sh\nif [ -e '{refuse}' ]; then echo 'refused' >&2; exit 1; fi\nprintf '%s\\n' \"$*\" >> '{log}'\necho '{{\"appended\":true}}'\n",
+            "#!/bin/sh\n\
+             if [ \"$1\" = export ] && [ \"$2\" = names ]; then\n\
+             printf '{{\"schema\":\"blut.export-names/v1\",\"open\":['\n\
+             sep=''\n\
+             while IFS= read -r name; do printf '%s\"%s\"' \"$sep\" \"$name\"; sep=','; done\n\
+             printf ']}}\\n'\n\
+             exit 0\n\
+             fi\n\
+             if [ -e '{refuse}' ]; then echo 'refused' >&2; exit 1; fi\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             echo '{{\"appended\":true}}'\n",
             refuse = dir.path().join("refuse").display(),
             log = link_log.display(),
         );
@@ -487,13 +555,10 @@ impl Fixture {
     }
 
     /// A `RunStarted` line of `run_uid` in `tenant`. Its job directory gets
-    /// the markers every engine launch writes before its run starts: the
-    /// tenant, and an `internal` custody.
+    /// what every engine launch writes before its run starts: the tenant
+    /// marker and an Open v2 custody record.
     pub fn started(&self, run_uid: &str, tenant: &str, track: Value) -> Value {
-        let dir = self.jobs.join(run_uid);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(blut_types::trust::TENANT_MARKER), tenant).unwrap();
-        std::fs::write(dir.join(blut_types::trust::CUSTODY_MARKER), "internal").unwrap();
+        self.custody(run_uid, tenant, blut_types::trust::VerdictWord::Open);
         json!({
             "kind": "run_started", "schema": "blut.run-ledger/v1", "run_uid": run_uid,
             "recipe": "train", "intent": "probe", "started_unix": self.started,
@@ -501,6 +566,57 @@ impl Fixture {
             "identity": {"blut_job_id": run_uid}, "track": track,
             "some_future_field": {"x": 1},
         })
+    }
+
+    /// Write `job`'s tenant marker and a v2 custody record of `verdict`,
+    /// over recipe args whose `optimizer` is a recorded token.
+    pub fn custody(&self, job: &str, tenant: &str, verdict: blut_types::trust::VerdictWord) {
+        use blut_types::trust::{
+            CUSTODY_INPUTS, CUSTODY_INPUTS_SCHEMA_V2, CUSTODY_MARKER, CUSTODY_RECORD,
+            CUSTODY_SCHEMA_V2, CUSTODY_WORD_V2, CustodyRecordV2, Grant, LaunchBase, Reason,
+            ReasonCode, TENANT_MARKER, VerdictWord,
+        };
+        use sha2::Digest as _;
+        let dir = self.jobs.join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inputs = serde_json::to_vec(&json!({
+            "schema": CUSTODY_INPUTS_SCHEMA_V2, "job_id": job,
+            "inputs": [{"origin": {"source": "recipe-args"}, "value": {"optimizer": "adamw"}}],
+            "leaves": {"/0/optimizer": {"class": "token"}},
+        }))
+        .unwrap();
+        std::fs::write(dir.join(CUSTODY_INPUTS), &inputs).unwrap();
+        let reasons = match verdict {
+            VerdictWord::Open => vec![],
+            VerdictWord::Restricted => vec![Reason {
+                code: ReasonCode::UnknownPath,
+                origin: None,
+                pointer: String::new(),
+            }],
+        };
+        let record = CustodyRecordV2 {
+            schema: CUSTODY_SCHEMA_V2.into(),
+            judge: 1,
+            resolver: 1,
+            job_id: job.into(),
+            tenant: tenant.into(),
+            minted_unix: 0,
+            verdict,
+            reasons,
+            base: LaunchBase::default(),
+            inputs_digest: faster_hex::hex_string(&sha2::Sha256::digest(&inputs)),
+            grants: vec![Grant::OwnJob],
+            reads: vec![],
+            restriction_epoch: 1,
+        };
+        std::fs::write(
+            dir.join(CUSTODY_RECORD),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(TENANT_MARKER), tenant).unwrap();
+        std::fs::write(dir.join(CUSTODY_MARKER), CUSTODY_WORD_V2).unwrap();
+        cover(&self.data, job);
     }
 
     pub fn resumed(&self, job: &str, attempt: u32) -> Value {
@@ -528,21 +644,24 @@ impl Fixture {
         self.jobs.join(job).join("track").join("params.jsonl")
     }
 
-    /// Point `seq` at `step` with `values`.
+    /// Point `seq` at `step` with `values`, from a line with no mark.
     pub fn point(&self, job: &str, seq: u64, step: i64, values: Value) {
         self.append(
             &self.metrics_path(job),
             &json!({
                 "kind": "metric", "v": 1, "seq": seq, "at_ms": 1_000 + seq, "node_idx": 0,
                 "stage": "train", "step": step, "source": "metric", "values": values,
+                "restricted": false,
             }),
         );
     }
 
+    /// `params`, from a line with no mark.
     pub fn params(&self, job: &str, params: Value) {
         self.append(
             &self.params_path(job),
-            &json!({"kind": "params", "at_ms": 1, "origin": "trainer", "params": params}),
+            &json!({"kind": "params", "at_ms": 1, "origin": "trainer", "params": params,
+                    "restricted": false}),
         );
     }
 

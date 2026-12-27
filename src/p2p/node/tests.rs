@@ -156,6 +156,65 @@ async fn scheduler_dispatches_to_worker_only_node() {
     );
 }
 
+/// L4: after a runner returned, the node granted the dispatcher its
+/// result's content id with no check. That grant replaced nothing while
+/// the runner's own checked grant lived, but once that one was evicted (a
+/// full per-peer map) or never made, the output was served for hours with
+/// no check, and a runner whose result merely names an id (the smoke and
+/// echo runners echo the task's expected id) opened whatever this node
+/// stores under it. The node grants nothing: a runner that stores its
+/// output grants it, checked.
+#[tokio::test]
+async fn a_task_result_grants_nothing_the_runner_did_not() {
+    let c_keypair = Arc::new(KeyPair::generate());
+    let runner: Arc<dyn MeshTaskRunner> = Arc::new(EchoRunner {
+        keypair: c_keypair.clone(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let peers = PeerRegistry::load(&dir.path().join("peers.json")).unwrap();
+    let c = MeshNode::bind(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        c_keypair.clone(),
+        peers,
+        NodeCapabilities {
+            worker: true,
+            scheduler: false,
+        },
+        Some(runner),
+        false,
+    )
+    .await
+    .unwrap();
+    let objects = Arc::new(crate::p2p::objects::MeshObjects::new(
+        crate::framework::object_store::ObjectStore::filesystem(dir.path().join("objects")),
+        dir.path().join("chunks"),
+    ));
+    c.set_objects(objects.clone());
+    let (a, a_kp, _a_dir) = spawn_node(
+        NodeCapabilities {
+            worker: false,
+            scheduler: true,
+        },
+        None,
+    )
+    .await;
+    let conn = a
+        .connect_to(c.local_addr().unwrap(), c_keypair.verifying.to_bytes())
+        .await
+        .unwrap();
+    let task = echo_task(a.node_id(), &a_kp);
+    let named = task.expected_content_id.unwrap();
+    let result = tokio::time::timeout(crate::TEST_HANG_GUARD, a.dispatch(&conn, task))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.content_id, named);
+    assert!(
+        !objects.is_granted(a.node_id(), named),
+        "the node granted the dispatcher an id its runner never checked"
+    );
+}
+
 /// A scheduler-only node refuses a Task (no worker capability) with a clean
 /// error, not a panic or hang.
 #[tokio::test]
@@ -311,76 +370,6 @@ async fn gossip_learns_addresses_from_known_sender_only() {
     assert!(
         format!("{err}").contains("claims to be from"),
         "forged-origin gossip rejected, got: {err}"
-    );
-}
-
-/// D5: a worker forwards a lifecycle event to an initiator over the mesh;
-/// the initiator ingests it (host-tagged) into its status hub → its
-/// status.jsonl carries the worker's event.
-#[tokio::test]
-async fn worker_forwards_status_to_initiator() {
-    use crate::framework::artifact::ContentHash;
-    use crate::framework::status::{StageEvent, StatusHub, spawn_status_writer};
-
-    // Initiator node with a status hub + writer.
-    let (initiator, initiator_kp, _dir) = spawn_node(NodeCapabilities::default(), {
-        let r: Arc<dyn MeshTaskRunner> = Arc::new(EchoRunner {
-            keypair: Arc::new(KeyPair::generate()),
-        });
-        Some(r)
-    })
-    .await;
-    let (hub, lifecycle_rx) = StatusHub::new();
-    let hub = hub.with_host("initiator");
-    let td = tempfile::tempdir().unwrap();
-    let writer = spawn_status_writer(&hub, lifecycle_rx, td.path()).unwrap();
-    initiator.set_status_hub(hub.clone());
-
-    // Worker dials the initiator and forwards a lifecycle event.
-    let (worker, _wkp, _dir) = spawn_node(
-        NodeCapabilities {
-            worker: true,
-            scheduler: false,
-        },
-        {
-            let r: Arc<dyn MeshTaskRunner> = Arc::new(EchoRunner {
-                keypair: Arc::new(KeyPair::generate()),
-            });
-            Some(r)
-        },
-    )
-    .await;
-    let worker_host = worker.node_id().short();
-    let conn = worker
-        .connect_to(
-            initiator.local_addr().unwrap(),
-            initiator_kp.verifying.to_bytes(),
-        )
-        .await
-        .unwrap();
-    worker
-        .forward_status(
-            &conn,
-            StageEvent::StageEnd {
-                node_idx: 3,
-                stage_name: "worker-stage".into(),
-                content_id: Some(crate::framework::ArtifactContentId::from_digest(
-                    ContentHash::of_bytes(b"o"),
-                )),
-                legacy_output_hash: None,
-                elapsed: std::time::Duration::from_millis(2),
-            },
-        )
-        .await
-        .expect("forward_status");
-
-    // Flush the writer (drop the hub) and read the initiator's status.jsonl.
-    drop(hub);
-    let _ = tokio::time::timeout(crate::TEST_HANG_GUARD, writer).await;
-    let body = std::fs::read_to_string(td.path().join("status.jsonl")).unwrap();
-    assert!(
-        body.contains(&format!("\"host\":\"{worker_host}\"")) && body.contains("worker-stage"),
-        "initiator status.jsonl carries the worker's host-tagged event: {body}"
     );
 }
 

@@ -9,6 +9,9 @@ reversed, so a test can check the value while a scan for it finds nothing.
   recording it.
 - A ``log`` whose data has the key ``explode`` raises an error whose message
   holds the data.
+- ``Settings`` takes the fields wandb 0.31.3's ``wandb.Settings`` has of the
+  ones the bridge sets, and refuses any other, as the real one does
+  (``extra="forbid"``). ``$FAKE_WANDB_SETTINGS=refuse`` makes it refuse all.
 """
 
 import json
@@ -53,6 +56,31 @@ def _maybe_crash():
         f.write(str(count))
     if count == int(at):
         os._exit(9)
+
+
+# Fields of wandb 0.31.3's ``Settings`` (wandb/sdk/wandb_settings.py).
+_SETTINGS_FIELDS = {
+    "console",
+    "disable_code",
+    "disable_git",
+    "disable_job_creation",
+    "host",
+    "save_code",
+    "x_disable_machine_info",
+    "x_disable_meta",
+    "x_disable_stats",
+    "x_save_requirements",
+}
+
+
+class Settings(dict):
+    def __init__(self, **kwargs):
+        if os.environ.get("FAKE_WANDB_SETTINGS") == "refuse":
+            raise ValueError("refused %r" % (kwargs,))
+        unknown = set(kwargs) - _SETTINGS_FIELDS
+        if unknown:
+            raise ValueError("Extra inputs are not permitted: %s" % sorted(unknown))
+        dict.__init__(self, kwargs)
 
 
 class _Config(dict):
@@ -105,6 +133,7 @@ def init(**kwargs):
             "cmdline": _cmdline(),
             "api_key_reversed": _reversed(os.environ.get("WANDB_API_KEY")),
             "env_mode": os.environ.get("WANDB_MODE"),
+            "env_names": sorted(os.environ),
             "cwd": os.getcwd(),
         }
     )

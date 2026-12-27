@@ -78,6 +78,7 @@
     "eval_job_id": "20261201-120000-000000101",
     "eval_report_hashes": [
       "f5a40cf39e104d0fcc07088c8c23295fe75fb3e8dc8f9baa5765267b5b93e9b3"
-    ]
+    ],
+    "restricted": false
   }
 }

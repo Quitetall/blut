@@ -185,6 +185,10 @@ pub(super) enum RecipeCommand {
         /// stdout. Not with `--dry-run`, a sweep or `--launcher k8s`.
         #[arg(long)]
         json: bool,
+        /// Refuse the launch, before any job exists, unless its custody is
+        /// Open (exit 77).
+        #[arg(long)]
+        require_open: bool,
     },
     /// Declare a recipe's partitions and backfill them cell by cell.
     Partition {
@@ -560,6 +564,7 @@ async fn run_recipe_cmd(
             intent,
             mesh: mesh_args,
             json,
+            require_open,
         } => {
             if json {
                 let config_mode = config_dir.is_some()
@@ -618,7 +623,10 @@ async fn run_recipe_cmd(
                         sync_io,
                         tenant,
                         dry_run,
-                        launch: super::launch_options::LaunchFlags::default(),
+                        launch: super::launch_options::LaunchFlags {
+                            require_open,
+                            ..Default::default()
+                        },
                         intent,
                         json,
                     },
@@ -718,6 +726,7 @@ async fn run_recipe_cmd(
                         tenant,
                         experiment,
                         intent,
+                        require_open,
                     )
                     .await?;
                     Ok(None)
@@ -756,6 +765,7 @@ async fn run_recipe_cmd(
                         tenant,
                         experiment,
                         intent,
+                        require_open,
                     )
                     .await
                     .map(Some)
@@ -832,19 +842,22 @@ fn dry_run_footprint(
     };
     let line = format!(
         "[dry-run] recipe={name} resolved RAM footprint ≈ {} ({basis}; before \
-         auto-tune). Admission would gate it against free RAM + the {}G floor. \
-         No ingredients executed; no GPU/cgroup acquired.",
+         auto-tune). On the host queue each node waits until it fits the RAM \
+         BLUT may commit (docs/PARTICIPATION.md P14). No ingredients executed; \
+         no GPU/cgroup acquired.",
         human_bytes(footprint.ram_bytes),
-        crate::broker::admission::DEFAULT_FLOOR_GIB
     );
     Ok((footprint, line))
 }
 
-/// Write a starting job's records: tenant, experiment, launch provenance, the
+/// Write a starting job's records: first its custody record
+/// (`custody.json`, its inputs, the tenant marker, the index rows:
+/// docs/EXPORT_BOUNDARY.md §4.1), then experiment, launch provenance, the
 /// resume marker (registry recipes only — a declared plan has no recipe to
 /// re-compile on resume), `trial.json` when the run facts name a trial (any
 /// role, never a preflight), `state = running`, and last the run ledger's
-/// `RunStarted` when the launch is a run ([`crate::run_record::start_run`]).
+/// `RunStarted` when the launch is a run ([`crate::run_record::start_run`],
+/// which takes the custody record's receipt).
 ///
 /// `run` says what the launch knows about its run. The arguments its config
 /// fingerprint is taken over, and its datasets, come from `marker` when there
@@ -853,13 +866,12 @@ fn persist_launch_records(
     job_id: &str,
     job_dir: &std::path::Path,
     tenant: &crate::tenant::Tenant,
-    custody: &crate::export::LaunchCustody,
+    custody: &crate::custody::gate::JudgedLaunch,
     experiment: &str,
     marker: Option<RecipeMarker>,
     run: crate::run_record::LaunchFacts<'_>,
 ) -> Result<()> {
-    crate::jobs::write_launch_markers(job_id, tenant, custody)
-        .with_context(|| format!("persist tenant and custody for {job_id}"))?;
+    let receipt = launch::record_custody(custody, job_id)?;
     crate::jobs::write_experiment(job_id, experiment)
         .with_context(|| format!("persist experiment for {job_id}"))?;
     crate::jobs::write_provenance(job_id, crate::lineage_db::git_head_sha())
@@ -878,7 +890,7 @@ fn persist_launch_records(
         handles: marker.as_ref().map(|m| &m.resolved_handles),
         ..run
     };
-    crate::run_record::start_run(job_id, tenant, &run)
+    crate::run_record::start_run(&receipt, tenant, &run)
         .with_context(|| format!("record the start of {job_id} in the run ledger"))?;
     Ok(())
 }

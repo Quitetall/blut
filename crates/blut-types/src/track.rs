@@ -267,11 +267,19 @@ pub struct MetricPoint {
     pub source: MetricSource,
     /// The values, by metric name.
     pub values: BTreeMap<String, MetricValue>,
+    /// Whether the line said it carries restricted data
+    /// ([`crate::trust::line_marked_restricted`]; docs/EXPORT_BOUNDARY.md §9).
+    /// Always written. No export draws from a record that is, nor from one
+    /// without the field, which an engine wrote before it kept the mark
+    /// (fail closed).
+    #[serde(default = "unjudged")]
+    pub restricted: bool,
 }
 
 impl MetricPoint {
     /// Point `seq`, read at `at_ms` from node `node_idx` of stage `stage`, with
-    /// no coordinates and no values.
+    /// no coordinates and no values. It is restricted until
+    /// [`with_restricted`](Self::with_restricted) says its line was not.
     pub fn new(
         seq: u64,
         at_ms: u64,
@@ -293,6 +301,7 @@ impl MetricPoint {
             phase: None,
             source,
             values: BTreeMap::new(),
+            restricted: true,
         }
     }
 }
@@ -305,6 +314,7 @@ builders!(MetricPoint {
     with_event(event: Option<String>),
     with_phase(phase: Option<String>),
     with_values(values: BTreeMap<String, MetricValue>),
+    with_restricted(restricted: bool),
 });
 
 /// Who recorded a [`ParamRecord`].
@@ -336,10 +346,18 @@ pub struct ParamRecord {
     pub origin: ParamOrigin,
     /// The parameters, by dotted name. No value is an object.
     pub params: BTreeMap<String, Value>,
+    /// Whether the line said it carries restricted data
+    /// ([`crate::trust::line_marked_restricted`]; docs/EXPORT_BOUNDARY.md §9).
+    /// Always written. No export draws from a record that is, nor from one
+    /// without the field, which an engine wrote before it kept the mark
+    /// (fail closed).
+    #[serde(default = "unjudged")]
+    pub restricted: bool,
 }
 
 impl ParamRecord {
-    /// `params`, recorded at `at_ms` by `origin` for the whole job.
+    /// `params`, recorded at `at_ms` by `origin` for the whole job. They are
+    /// restricted until [`with_restricted`](Self::with_restricted) says not.
     pub fn new(at_ms: u64, origin: ParamOrigin, params: BTreeMap<String, Value>) -> Self {
         Self {
             at_ms,
@@ -347,6 +365,7 @@ impl ParamRecord {
             stage: None,
             origin,
             params,
+            restricted: true,
         }
     }
 }
@@ -354,6 +373,7 @@ impl ParamRecord {
 builders!(ParamRecord {
     with_node_idx(node_idx: Option<u32>),
     with_stage(stage: Option<String>),
+    with_restricted(restricted: bool),
 });
 
 /// The headline values a trainer summed its run up with.
@@ -369,10 +389,19 @@ pub struct SummaryRecord {
     /// The values, by name. A later line's value for a name replaces an
     /// earlier one.
     pub values: BTreeMap<String, MetricValue>,
+    /// Whether the line said it carries restricted data
+    /// ([`crate::trust::line_marked_restricted`]; docs/EXPORT_BOUNDARY.md §9).
+    /// Always written. No export draws from a record that is, nor from one
+    /// without the field, which an engine wrote before it kept the mark
+    /// (fail closed).
+    #[serde(default = "unjudged")]
+    pub restricted: bool,
 }
 
 impl SummaryRecord {
-    /// `values`, read at `at_ms` from node `node_idx` of stage `stage`.
+    /// `values`, read at `at_ms` from node `node_idx` of stage `stage`. They
+    /// are restricted until [`with_restricted`](Self::with_restricted) says
+    /// not.
     pub fn new(
         at_ms: u64,
         node_idx: u32,
@@ -384,9 +413,14 @@ impl SummaryRecord {
             node_idx,
             stage: stage.into(),
             values,
+            restricted: true,
         }
     }
 }
+
+builders!(SummaryRecord {
+    with_restricted(restricted: bool),
+});
 
 /// The join keys a trainer knows about its run. The fields are those of the
 /// run ledger's identity, less the job id, which the engine knows.
@@ -450,10 +484,19 @@ pub struct IdentityRecord {
     pub stage: String,
     /// The keys it gave. A later line's key replaces an earlier one.
     pub identity: TrackIdentity,
+    /// Whether the line said it carries restricted data
+    /// ([`crate::trust::line_marked_restricted`]; docs/EXPORT_BOUNDARY.md §9).
+    /// Always written. No export draws from a record that is, nor from one
+    /// without the field, which an engine wrote before it kept the mark
+    /// (fail closed).
+    #[serde(default = "unjudged")]
+    pub restricted: bool,
 }
 
 impl IdentityRecord {
-    /// `identity`, read at `at_ms` from node `node_idx` of stage `stage`.
+    /// `identity`, read at `at_ms` from node `node_idx` of stage `stage`. It
+    /// is restricted until [`with_restricted`](Self::with_restricted) says
+    /// not.
     pub fn new(
         at_ms: u64,
         node_idx: u32,
@@ -465,8 +508,19 @@ impl IdentityRecord {
             node_idx,
             stage: stage.into(),
             identity,
+            restricted: true,
         }
     }
+}
+
+builders!(IdentityRecord {
+    with_restricted(restricted: bool),
+});
+
+/// A record's `restricted` when it has none: written before the engine kept
+/// the mark, so nothing judged it open.
+fn unjudged() -> bool {
+    true
 }
 
 /// Lines the engine did not record.
@@ -525,12 +579,28 @@ pub enum TrainerLine {
     /// strings. [`Measurement::from_object`] reads it.
     Metric(Map<String, Value>),
     /// A `BLUT_PARAMS` payload, nested objects flattened to dotted names.
-    Params(BTreeMap<String, Value>),
+    Params {
+        /// The parameters.
+        params: BTreeMap<String, Value>,
+        /// Whether the payload said it carries restricted data
+        /// ([`crate::trust::line_marked_restricted`]).
+        restricted: bool,
+    },
     /// The values of a `BLUT_SUMMARY` payload that are numbers or non-finite
     /// tokens.
-    Summary(BTreeMap<String, MetricValue>),
+    Summary {
+        /// The values.
+        values: BTreeMap<String, MetricValue>,
+        /// Whether the payload said it carries restricted data.
+        restricted: bool,
+    },
     /// A `BLUT_IDENTITY` payload.
-    Identity(TrackIdentity),
+    Identity {
+        /// The keys.
+        identity: TrackIdentity,
+        /// Whether the payload said it carries restricted data.
+        restricted: bool,
+    },
     /// A `BLUT_ERROR` payload, as written. Never progress.
     Error(Map<String, Value>),
     /// A progress bar at `current` of `total`, such as tqdm's
@@ -616,6 +686,9 @@ fn classify_prefixed(line: &str) -> TrainerLine {
         Ok(obj) => obj,
         Err(reason) => return malformed(reason),
     };
+    // The mark is read before a payload is reduced to what it records: a
+    // summary keeps only numbers, and an identity only its keys.
+    let restricted = || crate::trust::line_marked_restricted(&Value::Object(obj.clone()));
     match prefix {
         STATUS_PREFIX => {
             if obj.get("kind").is_some_and(Value::is_string) {
@@ -626,19 +699,28 @@ fn classify_prefixed(line: &str) -> TrainerLine {
         }
         METRIC_PREFIX => TrainerLine::Metric(obj),
         PARAMS_PREFIX => {
+            let restricted = restricted();
             let mut params = BTreeMap::new();
             flatten_params("", obj, &mut params);
-            TrainerLine::Params(params)
+            TrainerLine::Params { params, restricted }
         }
-        SUMMARY_PREFIX => TrainerLine::Summary(
-            obj.iter()
+        SUMMARY_PREFIX => TrainerLine::Summary {
+            restricted: restricted(),
+            values: obj
+                .iter()
                 .filter_map(|(k, v)| Some((k.clone(), MetricValue::from_json(v)?)))
                 .collect(),
-        ),
-        IDENTITY_PREFIX => match serde_json::from_value::<TrackIdentity>(Value::Object(obj)) {
-            Ok(identity) => TrainerLine::Identity(identity),
-            Err(e) => malformed(e.to_string()),
         },
+        IDENTITY_PREFIX => {
+            let restricted = restricted();
+            match serde_json::from_value::<TrackIdentity>(Value::Object(obj)) {
+                Ok(identity) => TrainerLine::Identity {
+                    identity,
+                    restricted,
+                },
+                Err(e) => malformed(e.to_string()),
+            }
+        }
         ERROR_PREFIX => TrainerLine::Error(obj),
         _ => TrainerLine::Plain,
     }
@@ -883,6 +965,11 @@ impl TrainerLine {
     /// - a params, summary or identity line that is not empty is its record;
     /// - nothing else is recorded. A progress bar is progress and not a
     ///   metric, and an error line is the stage's to report.
+    ///
+    /// Every record carries the line's mark as `restricted`
+    /// ([`crate::trust::line_marked_restricted`]): a line that says it
+    /// carries restricted data is recorded, for local views, and no export
+    /// draws from its record (docs/EXPORT_BOUNDARY.md §9).
     pub fn to_track(
         &self,
         stamp: &TrackStamp,
@@ -890,11 +977,12 @@ impl TrainerLine {
         next_seq: &mut u64,
     ) -> Option<TrackLine> {
         match self {
-            Self::Status(_) | Self::Metric(_) => {
+            Self::Status(obj) | Self::Metric(obj) => {
                 let (source, m) = self.measurement()?;
                 if m.values.is_empty() {
                     return None;
                 }
+                let restricted = crate::trust::line_marked_restricted(&Value::Object(obj.clone()));
                 let seq = *next_seq;
                 *next_seq = seq.saturating_add(1);
                 Some(TrackLine::Metric(
@@ -905,19 +993,26 @@ impl TrainerLine {
                         .with_total(m.total)
                         .with_event(m.event)
                         .with_phase(m.phase)
-                        .with_values(m.values),
+                        .with_values(m.values)
+                        .with_restricted(restricted),
                 ))
             }
-            Self::Params(params) if !params.is_empty() => Some(TrackLine::Params(
+            Self::Params { params, restricted } if !params.is_empty() => Some(TrackLine::Params(
                 ParamRecord::new(at_ms, ParamOrigin::Trainer, params.clone())
                     .with_node_idx(stamp.node_idx)
-                    .with_stage(stamp.stage.clone()),
+                    .with_stage(stamp.stage.clone())
+                    .with_restricted(*restricted),
             )),
-            Self::Summary(values) if !values.is_empty() => Some(TrackLine::Summary(
-                SummaryRecord::new(at_ms, stamp.node_idx, stamp.stage.clone(), values.clone()),
+            Self::Summary { values, restricted } if !values.is_empty() => Some(TrackLine::Summary(
+                SummaryRecord::new(at_ms, stamp.node_idx, stamp.stage.clone(), values.clone())
+                    .with_restricted(*restricted),
             )),
-            Self::Identity(identity) if !identity.is_empty() => Some(TrackLine::Identity(
-                IdentityRecord::new(at_ms, stamp.node_idx, stamp.stage.clone(), identity.clone()),
+            Self::Identity {
+                identity,
+                restricted,
+            } if !identity.is_empty() => Some(TrackLine::Identity(
+                IdentityRecord::new(at_ms, stamp.node_idx, stamp.stage.clone(), identity.clone())
+                    .with_restricted(*restricted),
             )),
             _ => None,
         }
@@ -1098,5 +1193,79 @@ mod tests {
             Some(TrackLine::Params(_))
         ));
         assert_eq!(seq, 8, "params take no number");
+    }
+
+    /// EMIT-S1: a line that says it carries restricted data gives a record
+    /// that says so, whatever it is reduced to (a summary keeps only numbers,
+    /// an identity only its keys, params are flattened); an unmarked line's
+    /// record says it is not; and a record written before the field reads
+    /// as restricted.
+    #[test]
+    fn the_mark_travels_with_every_record() {
+        let stamp = TrackStamp::new(0, "train");
+        let marked = |line: &str| -> bool {
+            let record = classify_line(line)
+                .to_track(&stamp, 1, &mut 0)
+                .unwrap_or_else(|| panic!("{line} gives a record"));
+            match record {
+                TrackLine::Metric(r) => r.restricted,
+                TrackLine::Params(r) => r.restricted,
+                TrackLine::Summary(r) => r.restricted,
+                TrackLine::Identity(r) => r.restricted,
+                other => panic!("{other:?}"),
+            }
+        };
+        for payload in [
+            r#""data_class":"restricted""#,
+            r#""data_class":"RESTRICTED ""#,
+            r#""data_class":"phi""#,
+            r#""data_class":{"x":1}"#,
+            r#""data_class":null"#,
+        ] {
+            for line in [
+                format!(r#"{{"kind":"step","step":1,"loss":0.5,{payload}}}"#),
+                format!(r#"BLUT_STATUS {{"kind":"eval","acc":0.5,{payload}}}"#),
+                format!(r#"BLUT_METRIC {{"loss":0.5,{payload}}}"#),
+                format!(r#"BLUT_PARAMS {{"lr":0.1,{payload}}}"#),
+                format!(r#"BLUT_SUMMARY {{"best":0.9,{payload}}}"#),
+                format!(r#"BLUT_IDENTITY {{"git_sha":"abc",{payload}}}"#),
+            ] {
+                assert!(marked(&line), "{line}");
+            }
+        }
+        for line in [
+            r#"{"kind":"step","step":1,"loss":0.5}"#,
+            r#"BLUT_METRIC {"loss":0.5,"data_class":"internal"}"#,
+            r#"BLUT_PARAMS {"lr":0.1,"data_class":"public"}"#,
+            r#"BLUT_SUMMARY {"best":0.9}"#,
+            r#"BLUT_IDENTITY {"git_sha":"abc"}"#,
+        ] {
+            assert!(!marked(line), "{line}");
+        }
+        // Written before the mark was kept: no field reads as restricted.
+        for old in [
+            r#"{"kind":"metric","v":1,"seq":0,"at_ms":1,"node_idx":0,"stage":"t","source":"metric","values":{"loss":1}}"#,
+            r#"{"kind":"params","at_ms":1,"origin":"trainer","params":{"lr":0.1}}"#,
+            r#"{"kind":"summary","at_ms":1,"node_idx":0,"stage":"t","values":{"best":1}}"#,
+            r#"{"kind":"identity","at_ms":1,"node_idx":0,"stage":"t","identity":{"git_sha":"a"}}"#,
+        ] {
+            let read: TrackLine = serde_json::from_str(old).unwrap();
+            let restricted = match read {
+                TrackLine::Metric(r) => r.restricted,
+                TrackLine::Params(r) => r.restricted,
+                TrackLine::Summary(r) => r.restricted,
+                TrackLine::Identity(r) => r.restricted,
+                other => panic!("{other:?}"),
+            };
+            assert!(restricted, "{old}");
+        }
+        // And the field is always written, false included.
+        let line = classify_line("BLUT_METRIC {\"loss\":0.5}");
+        let record = line.to_track(&stamp, 1, &mut 0).unwrap();
+        assert!(
+            serde_json::to_string(&record)
+                .unwrap()
+                .ends_with(r#","restricted":false}"#)
+        );
     }
 }

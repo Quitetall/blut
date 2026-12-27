@@ -4,7 +4,7 @@ use super::*;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use blut_types::admission::HoldKind;
+use blut_types::admission::{HoldKind, HoldNumbers};
 
 use super::command::read_command;
 use super::readings::{ProbeState, SharedCache, time_lock};
@@ -47,6 +47,73 @@ fn a_value_over_the_limit_holds_with_the_rule_reading_and_limit() {
     );
     assert_eq!(holds[0].kind, HoldKind::Ambient);
     assert_eq!(holds[0].resource, "gpu_largest_proc_mib");
+}
+
+/// AL-W1: a rule's hold states its numbers as the host's own only when its
+/// reading and every credit in its limit probe the whole host. One
+/// process's GPU memory (perhaps one withheld job's), a process count (of
+/// jobs, too), a job cgroup's pressure and a command's output state none,
+/// so an export shows neither number of such a hold.
+#[test]
+fn a_rule_hold_states_numbers_only_for_host_sensors() {
+    let held = |rule: Rule, key: &str| {
+        let readings = fixed(&[
+            (key, Reading::Value(99_999.0)),
+            ("cpu_count", Reading::Value(4.0)),
+        ]);
+        let holds = evaluate(&[rule], &readings, QueueClass::Batch);
+        assert_eq!(holds.len(), 1, "{key}");
+        holds[0].numbers
+    };
+    let over = |metric: Metric| Rule::new("r", metric, Cmp::Le, Limit::Value(1.0));
+    assert_eq!(
+        held(over(Metric::RamAvailableGib), "ram_available_gib"),
+        HoldNumbers::Sensor
+    );
+    assert_eq!(held(over(Metric::Load1), "load1"), HoldNumbers::Sensor);
+    assert_eq!(
+        held(over(Metric::GpuUsedMib), "gpu_used_mib"),
+        HoldNumbers::Sensor
+    );
+    let host_psi = Metric::psi("/", PsiResource::Cpu, PsiKind::Some, PsiWindow::Avg10);
+    let key = host_psi.key();
+    assert_eq!(held(over(host_psi), &key), HoldNumbers::Sensor);
+
+    assert_eq!(
+        held(gpu_rule(), "gpu_largest_proc_mib"),
+        HoldNumbers::Unstated
+    );
+    let count = Metric::ProcessCount {
+        names: vec!["python".into()],
+    };
+    let key = count.key();
+    assert_eq!(held(over(count), &key), HoldNumbers::Unstated);
+    let command = Metric::command(vec!["count-clinical-jobs".into()], 5);
+    let key = command.key();
+    assert_eq!(held(over(command), &key), HoldNumbers::Unstated);
+    let job_psi = Metric::psi(
+        "blut-job.slice",
+        PsiResource::Memory,
+        PsiKind::Full,
+        PsiWindow::Avg10,
+    );
+    let key = job_psi.key();
+    assert_eq!(held(over(job_psi), &key), HoldNumbers::Unstated);
+    let foreign = Metric::GpuForeignMib { ignore: Vec::new() };
+    let key = foreign.key();
+    assert_eq!(held(over(foreign), &key), HoldNumbers::Unstated);
+
+    // A sensor reading whose limit adds a command's output: the limit is
+    // not the host's own, so neither number is.
+    let credited = Rule::new("load", Metric::Load1, Cmp::Le, Limit::PerCore(0.1))
+        .with_credit(Credit::new(Metric::command(vec!["ci".into()], 5), 0.0));
+    let readings = fixed(&[
+        ("cpu_count", Reading::Value(4.0)),
+        ("load1", Reading::Value(20.0)),
+        ("command:ci", Reading::Value(2.0)),
+    ]);
+    let holds = evaluate(&[credited], &readings, QueueClass::Batch);
+    assert_eq!(holds[0].numbers, HoldNumbers::Unstated, "{}", holds[0]);
 }
 
 #[test]

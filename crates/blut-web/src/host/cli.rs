@@ -47,11 +47,20 @@ pub enum Failed {
 
 impl Failed {
     pub fn text(self) -> &'static str {
+        self.template().as_str()
+    }
+
+    /// The fixed text an answer carries for it.
+    pub fn template(self) -> blut_types::cloud::Template {
         match self {
-            Failed::Start => "the CLI could not be started",
-            Failed::Timeout => "the CLI did not answer in time and was stopped",
-            Failed::TooMuch => "the CLI printed more than blut-web reads and was stopped",
-            Failed::Io => "the CLI's output could not be read",
+            Failed::Start => blut_types::template!("the CLI could not be started"),
+            Failed::Timeout => {
+                blut_types::template!("the CLI did not answer in time and was stopped")
+            }
+            Failed::TooMuch => {
+                blut_types::template!("the CLI printed more than blut-web reads and was stopped")
+            }
+            Failed::Io => blut_types::template!("the CLI's output could not be read"),
         }
     }
 }

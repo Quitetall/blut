@@ -138,9 +138,12 @@ pub fn pin(
             now_unix,
         ],
     ) {
-        Ok(_) => query_resolution(conn, &tenant_key, name, version)?.ok_or_else(|| {
-            TrainError::other("dataset pin succeeded but the binding could not be read back")
-        }),
+        Ok(_) => {
+            crate::custody::sweep::after_write(conn);
+            query_resolution(conn, &tenant_key, name, version)?.ok_or_else(|| {
+                TrainError::other("dataset pin succeeded but the binding could not be read back")
+            })
+        }
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -165,7 +168,7 @@ pub fn pin(
 /// Resolve a URI in exactly one tenant. Restricted/clinical bindings are
 /// node-local: every non-local launcher is refused before a path is returned.
 /// Whether a binding is restricted is derived again on every resolve, by
-/// the one marker rule ([`crate::export::args_marked`]) over its source's metadata
+/// the one marker rule ([`crate::custody::markers::marked`]) over its source's metadata
 /// as it is now, and by its tenant: a binding pinned with its clinical bit
 /// clear is not trusted alone. The source file is re-hashed so a pinned name
 /// never silently follows changed bytes.
@@ -246,7 +249,7 @@ pub(crate) fn source_name_for_version(
     .map_err(|e| TrainError::other(format!("resolve dataset version: {e}")))
 }
 
-fn ensure_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(CREATE_SCHEMA)
         .map_err(|e| TrainError::other(format!("create dataset registry schema: {e}")))
 }
@@ -338,10 +341,10 @@ fn classify_source(source: &DatasetRecord, tenant: &Tenant) -> Result<bool> {
 
 /// Whether a record's `metadata` makes it restricted, failing closed: by the
 /// one marker rule recipe arguments are judged by
-/// ([`crate::export::args_marked`], at any depth): a restricted, unparseable
-/// or non-string (`null` included) `tenant` tag, `restricted` or `clinical`
-/// set to anything but `false`, a restricted or unclassifiable `data_class`,
-/// `security_class` or `access_class`, a restricted `classification`; and
+/// ([`crate::custody::markers::marked`], at any depth): a restricted,
+/// unparseable or non-string (`null` included) `tenant` tag, `restricted` or
+/// `clinical` set to anything but `false`, a restricted or unclassifiable
+/// `classification`, `data_class`, `security_class` or `access_class`; and
 /// metadata that is not valid JSON. No metadata is not restricted. Pinning
 /// (into which tenant) and resolving (for which launcher) ask it too.
 pub(crate) fn metadata_restricted(metadata: Option<&str>) -> bool {
@@ -464,6 +467,62 @@ mod tests {
     /// marker rule, is never pinned into an open tenant, and a binding of
     /// it pinned before (its clinical bit clear) resolves for this node
     /// only: the bit is derived again from the metadata as it is now.
+    /// X4, X15: pinning and resolving judge a source by its metadata as it
+    /// is now, by the classifier the export boundary uses: a source marked
+    /// restricted after it was pinned with its clinical bit clear resolves
+    /// restricted (node-local only), metadata that is not text cannot be
+    /// classified, and a restricted source is refused a pin into an open
+    /// tenant.
+    #[test]
+    fn classify_source_and_resolve_uri_rederive_restriction() {
+        let td = tempfile::tempdir().unwrap();
+        let conn = datasets_db::open_at(&td.path().join("datasets.db")).unwrap();
+        let dev = Tenant::parse("research/dev").unwrap();
+        let rec = source(&conn, td.path(), "eeg", "{\"x\":1}\n");
+        let pinned = pin(&conn, "eeg", "dataset://eeg@v1", &dev, 1).unwrap();
+        assert!(!pinned.clinical);
+        // Marked after the pin: the old binding's clinical bit is not
+        // trusted alone.
+        conn.execute(
+            "UPDATE datasets SET metadata = '{\"data_class\":\"phi\"}' WHERE id = ?1",
+            params![rec.id],
+        )
+        .unwrap();
+        let refused = resolve_uri(&conn, "dataset://eeg@v1", &dev, LaunchTarget::Slurm)
+            .expect_err("restricted now, so node-local");
+        assert!(refused.to_string().contains("node-local"), "{refused}");
+        assert!(
+            resolve_uri(&conn, "dataset://eeg@v1", &dev, LaunchTarget::Local)
+                .unwrap()
+                .clinical
+        );
+        // Metadata that is not text cannot be classified.
+        conn.execute(
+            "UPDATE datasets SET metadata = x'7b7d' WHERE id = ?1",
+            params![rec.id],
+        )
+        .unwrap();
+        assert!(
+            resolve_uri(&conn, "dataset://eeg@v1", &dev, LaunchTarget::Local)
+                .unwrap()
+                .clinical
+        );
+        // The same classifier refuses a new pin into an open tenant; the
+        // bytes keep their one owning tenant.
+        conn.execute(
+            "UPDATE datasets SET metadata = '{\"Clinical\":\"yes\"}' WHERE id = ?1",
+            params![rec.id],
+        )
+        .unwrap();
+        assert!(metadata_restricted(Some(r#"{"Clinical":"yes"}"#)));
+        assert!(pin(&conn, "eeg", "dataset://eeg@v2", &dev, 2).is_err());
+        let ward = Tenant::parse("clinical/icu").unwrap();
+        assert!(
+            pin(&conn, "eeg", "dataset://eeg@v1", &ward, 2).is_err(),
+            "one owner per bytes"
+        );
+    }
+
     #[test]
     fn a_source_restricted_by_the_one_marker_rule_stays_on_the_node() {
         let td = tempfile::tempdir().unwrap();

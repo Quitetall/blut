@@ -54,7 +54,7 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 const T: &str = "default";
 const EXP: &str = "digits";
 const MODEL: &str = "digits";
-const SUITE: &str = "sha256:suite-1";
+const SUITE: &str = "sha256:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 const POLICY: &str = "sha256:policy-1";
 const CHILD_ARGS_ENV: &str = "BLUT_EXP_CHAMPION_TEST_CLI_ARGS";
 const BEGIN: &str = "EXP-CHAMPION-CLI-BEGIN";
@@ -63,6 +63,18 @@ const END: &str = "EXP-CHAMPION-CLI-END";
 /// A checkpoint hash made of one repeated hex digit.
 fn h(c: char) -> String {
     std::iter::repeat_n(c, 64).collect()
+}
+
+/// A content id of `label`: `sha256:` and the label's bytes in hex,
+/// padded to 64 digits.
+fn content_id(label: &str) -> String {
+    let hex: String = label.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex:0<64}")
+}
+
+/// A content id as an export names it: its hex.
+fn hex(id: &str) -> String {
+    id.trim_start_matches("sha256:").to_string()
 }
 
 fn fp(arm: &str) -> String {
@@ -280,7 +292,7 @@ fn trained(sb: &Sandbox, name: &str, seed: u64, index: u32, hash: &str) -> Strin
         model_id: hash.to_string(),
         config_fingerprint: fp(name),
     };
-    scored(sb, subject, &format!("sha256:card-{name}-s{seed}"))
+    scored(sb, subject, &content_id(&format!("card-{name}-s{seed}")))
 }
 
 fn scored(sb: &Sandbox, subject: ScoredSubject, id: &str) -> String {
@@ -290,7 +302,7 @@ fn scored(sb: &Sandbox, subject: ScoredSubject, id: &str) -> String {
         subject,
         SUITE,
         metrics(),
-        ScoreProvenance::new("job-eval", Vec::new()),
+        ScoreProvenance::new("job-eval", Vec::new()).with_restricted(false),
     );
     sb.append(ScorecardRecorded::new(4, id, card));
     id.to_string()
@@ -320,7 +332,7 @@ fn verdict(
     .with_champion_scorecards(vec![champion_card.to_string()])
     .with_challenger_scorecards(vec![challenger_card.to_string()])
     .with_evidence_digest(format!("evidence-{name}-{champion_hash}"));
-    let id = format!("sha256:verdict-{name}-{}", &champion_hash[..4]);
+    let id = content_id(&format!("verdict-{name}-{}", &champion_hash[..4]));
     let recorded = VerdictRecorded::new(5, id, v, action, "driver");
     sb.append(recorded.clone());
     recorded
@@ -861,7 +873,7 @@ fn indexed_runs(sb: &Sandbox, runs: &[(&str, &str)]) {
             ..Default::default()
         })
         .unwrap();
-        db.record_run_scan(job, true, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
 }
 
@@ -885,9 +897,9 @@ fn lineage_artifact(sb: &Sandbox, job: &str, hash: &str) {
         produced_unix: Some(10),
     })
     .unwrap();
-    // Scanned at ingest, with a known file list: the export boundary judges
-    // the run clean and the checkpoint exportable.
-    db.record_run_scan(job, true, &[]).unwrap();
+    // An Open v2 custody record and a known file list: the export boundary
+    // allows the run and the checkpoint.
+    db.mirror_open_custody(job).unwrap();
     db.record_artifact_digests(hash, &[]).unwrap();
 }
 
@@ -1193,18 +1205,42 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
 
     let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
     assert!(card.verify());
-    assert_eq!(card.content.job_id.as_deref(), Some("job-conv-s7"));
-    assert_eq!(card.content.recipe.as_deref(), Some("train"));
-    let section = card.content.experiment.clone().unwrap();
-    assert_eq!((section.arm.as_str(), section.seed), ("conv", 7));
-    assert_eq!(section.scorecard_id, b_card);
-    assert_eq!(section.suite_hash, SUITE);
+    assert_eq!(
+        card.job_id.as_ref().map(|j| j.as_str()),
+        Some("job-conv-s7")
+    );
+    assert_eq!(card.recipe.as_ref().map(|r| r.as_str()), Some("train"));
+    let section = card.experiment.clone().unwrap();
+    assert_eq!((section.arm.as_str(), section.seed.get()), ("conv", 7));
+    assert_eq!(
+        section
+            .scorecard_id
+            .as_ref()
+            .map(|d| d.as_str().to_string()),
+        Some(hex(&b_card))
+    );
+    assert_eq!(
+        section.suite_hash.as_ref().map(|d| d.as_str().to_string()),
+        Some(hex(SUITE))
+    );
     assert_eq!(section.verdicts.len(), 1);
-    assert_eq!(section.verdicts[0].verdict_id, conv.verdict_id);
-    assert_eq!(section.verdicts[0].champion_hash, a);
-    let without = card.content.clone().with_experiment(None);
-    assert_ne!(without.content_hash(), card.card_hash);
-    assert!(!card.pointers.iter().any(|p| p.ends_with("@champion")));
+    assert_eq!(
+        section.verdicts[0].verdict_id.as_str(),
+        hex(&conv.verdict_id)
+    );
+    assert_eq!(section.verdicts[0].champion_hash.as_str(), a);
+    let mut without = card.clone();
+    without.experiment = None;
+    assert!(!without.verify(), "the experiment section is hashed");
+    let mut unpointed = card.clone();
+    unpointed.pointers.clear();
+    assert!(unpointed.verify(), "the pointers are not");
+    assert!(
+        !card
+            .pointers
+            .iter()
+            .any(|p| p.as_str().ends_with("@champion"))
+    );
 
     run(champion::promote_manual(
         &sb.src(),
@@ -1221,7 +1257,8 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
     assert!(
         after
             .pointers
-            .contains(&"model://digits@champion".to_string()),
+            .iter()
+            .any(|p| p.as_str() == "model://digits@champion"),
         "{:?}",
         after.pointers
     );
@@ -1229,8 +1266,67 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
     let (code, out, err) = cli(&["exp", "card", EXP, "--json"]);
     assert_eq!(code, 0, "{err}");
     let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(printed["card_hash"], json!(card.card_hash));
+    assert_eq!(printed["card_hash"], json!(card.card_hash.as_str()));
     assert_eq!(printed["experiment"]["arm"], json!("conv"));
+}
+
+/// G1: an arm whose name holds the spelling of a record the export boundary
+/// withholds (`conv`, here a clinical record's name) is no name a card
+/// shows, as an experiment so named is none: the card has no experiment
+/// section, and no pointer (`model://digits@arm.conv`) names it. Before the
+/// record is registered, both are shown.
+#[test]
+fn a_card_names_no_arm_or_pointer_spelling_a_withheld_record() {
+    let sb = Sandbox::new();
+    sb.append(declared(PromotionPolicy::Approve, SUITE));
+    let (a, b) = (h('a'), h('b'));
+    let a_card = bootstrap_base(&sb, &a);
+    arm(&sb, "conv", false, None);
+    let b_card = trained(&sb, "conv", 7, 0, &b);
+    verdict(
+        &sb,
+        "conv",
+        (&a, &a_card),
+        &b_card,
+        Decision::Promote,
+        VerdictAction::AwaitingApproval,
+    );
+    lineage_artifact(&sb, "job-conv-s7", &b);
+    indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+    // The job's own id (`job-conv-s7`) is an admitted job, not a name.
+    let named = |card: &blut::export::cloud::Card| {
+        card.pointers.iter().any(|p| p.as_str().contains("conv"))
+            || card
+                .experiment
+                .as_ref()
+                .is_some_and(|section| section.arm.as_str() == "conv")
+    };
+    let open = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+    assert!(open.experiment.is_some());
+    assert!(named(&open));
+
+    let conn =
+        blut::datasets_db::open_at(&blut::datasets_db::registry_location().unwrap()).unwrap();
+    blut::datasets_db::add(
+        &conn,
+        &blut::datasets_db::DatasetRecord {
+            id: "id-conv".into(),
+            name: "conv".into(),
+            kind: "jsonl".into(),
+            source_path: sb.dir.path().join("conv.jsonl"),
+            sha256: "ab".repeat(32),
+            n_examples: 1,
+            n_tokens: None,
+            created_at: 1,
+            metadata: Some(r#"{"clinical":true}"#.into()),
+        },
+    )
+    .unwrap();
+    drop(conn);
+    let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+    assert!(card.verify());
+    assert!(card.experiment.is_none());
+    assert!(!named(&card), "{:?}", card.pointers);
 }
 
 /// A card's experiment section leaves out what an export of the experiment
@@ -1258,7 +1354,105 @@ fn a_card_shows_no_scorecard_or_verdict_a_withheld_job_measured() {
         indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
         // The checkpoint measured again, newer, by an eval job of `tenant`,
         // and a verdict computed from that scorecard.
-        let again = "sha256:card-conv-s7-again";
+        let again = content_id("card-conv-s7-again");
+        let subject = ScoredSubject::Trial {
+            arm: "conv".to_string(),
+            trial_id: trial_id(EXP, "conv", 7),
+            seed: 7,
+            seed_index: 0,
+            run_uid: "job-conv-s7".to_string(),
+            model_id: b.clone(),
+            config_fingerprint: fp("conv"),
+        };
+        let card = Scorecard::new(
+            EXP,
+            T,
+            subject,
+            SUITE,
+            metrics(),
+            ScoreProvenance::new("job-eval-again", Vec::new()).with_restricted(false),
+        );
+        sb.append(ScorecardRecorded::new(6, &again, card));
+        indexed_runs(&sb, &[("job-eval-again", tenant)]);
+        let v = ExpVerdict::new(
+            EXP,
+            T,
+            "conv",
+            fp("conv"),
+            StatsLevel::Checkpoint,
+            &a,
+            Decision::Promote,
+        )
+        .with_suite_hash(SUITE.to_string())
+        .with_policy_hash(POLICY.to_string())
+        .with_champion_scorecards(vec![a_card.clone()])
+        .with_challenger_scorecards(vec![again.clone()]);
+        let second = content_id("verdict-conv-again");
+        sb.append(VerdictRecorded::new(
+            7,
+            &second,
+            v,
+            VerdictAction::None,
+            "driver",
+        ));
+
+        let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        assert!(card.verify(), "{tenant}");
+        let section = card.experiment.clone().unwrap();
+        let ids: Vec<String> = section
+            .verdicts
+            .iter()
+            .map(|v| v.verdict_id.as_str().to_string())
+            .collect();
+        let scorecard = section
+            .scorecard_id
+            .as_ref()
+            .map(|d| d.as_str().to_string());
+        if shown {
+            assert_eq!(scorecard, Some(hex(&again)), "the newest");
+            assert_eq!(ids, [hex(&first.verdict_id), hex(&second)], "{tenant}");
+        } else {
+            assert_eq!(scorecard, Some(hex(&b_card)), "{tenant}");
+            assert_eq!(ids, [hex(&first.verdict_id)], "{tenant}");
+            let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap()
+                + card.render().unwrap().as_str();
+            assert!(
+                !printed.contains(&hex(&again))
+                    && !printed.contains(&hex(&second))
+                    && !printed.contains("clinical"),
+                "{printed}"
+            );
+        }
+    }
+}
+
+/// A card's experiment section leaves out a scorecard drawn from a status
+/// line or track record marked restricted (docs/EXPORT_BOUNDARY.md §9), and
+/// one whose record carries no mark (not judged: fail closed), with the
+/// verdict computed from it, though its eval job is open. With the mark
+/// cleared (`restricted: false`), both are shown.
+#[test]
+fn a_card_shows_no_scorecard_or_verdict_drawn_from_a_marked_line() {
+    for (mark, shown) in [(Some(false), true), (Some(true), false), (None, false)] {
+        let sb = Sandbox::new();
+        sb.append(declared(PromotionPolicy::Approve, SUITE));
+        let (a, b) = (h('a'), h('b'));
+        let a_card = bootstrap_base(&sb, &a);
+        arm(&sb, "conv", false, None);
+        let b_card = trained(&sb, "conv", 7, 0, &b);
+        let first = verdict(
+            &sb,
+            "conv",
+            (&a, &a_card),
+            &b_card,
+            Decision::Reported,
+            VerdictAction::None,
+        );
+        lineage_artifact(&sb, "job-conv-s7", &b);
+        indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+        // The checkpoint measured again, newer, by an open eval job, from
+        // lines marked `mark`.
+        let again = content_id("card-conv-s7-again");
         let subject = ScoredSubject::Trial {
             arm: "conv".to_string(),
             trial_id: trial_id(EXP, "conv", 7),
@@ -1276,8 +1470,15 @@ fn a_card_shows_no_scorecard_or_verdict_a_withheld_job_measured() {
             metrics(),
             ScoreProvenance::new("job-eval-again", Vec::new()),
         );
-        sb.append(ScorecardRecorded::new(6, again, card));
-        indexed_runs(&sb, &[("job-eval-again", tenant)]);
+        let mut value = serde_json::to_value(&card).unwrap();
+        let provenance = value["provenance"].as_object_mut().unwrap();
+        match mark {
+            Some(m) => provenance.insert("restricted".into(), m.into()),
+            None => provenance.remove("restricted"),
+        };
+        let card: Scorecard = serde_json::from_value(value).unwrap();
+        sb.append(ScorecardRecorded::new(6, &again, card));
+        indexed_runs(&sb, &[("job-eval-again", T)]);
         let v = ExpVerdict::new(
             EXP,
             T,
@@ -1290,37 +1491,388 @@ fn a_card_shows_no_scorecard_or_verdict_a_withheld_job_measured() {
         .with_suite_hash(SUITE.to_string())
         .with_policy_hash(POLICY.to_string())
         .with_champion_scorecards(vec![a_card.clone()])
-        .with_challenger_scorecards(vec![again.to_string()]);
-        let second = "sha256:verdict-conv-again";
+        .with_challenger_scorecards(vec![again.clone()]);
+        let second = content_id("verdict-conv-again");
         sb.append(VerdictRecorded::new(
             7,
-            second,
+            &second,
             v,
             VerdictAction::None,
             "driver",
         ));
 
         let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
-        assert!(card.verify(), "{tenant}");
-        let section = card.content.experiment.clone().unwrap();
-        let ids: Vec<&str> = section
+        assert!(card.verify(), "{mark:?}");
+        let section = card.experiment.clone().unwrap();
+        let ids: Vec<String> = section
             .verdicts
             .iter()
-            .map(|v| v.verdict_id.as_str())
+            .map(|v| v.verdict_id.as_str().to_string())
             .collect();
+        let scorecard = section
+            .scorecard_id
+            .as_ref()
+            .map(|d| d.as_str().to_string());
         if shown {
-            assert_eq!(section.scorecard_id, again, "the newest");
-            assert_eq!(ids, [first.verdict_id.as_str(), second], "{tenant}");
+            assert_eq!(scorecard, Some(hex(&again)), "the newest");
+            assert_eq!(ids, [hex(&first.verdict_id), hex(&second)], "{mark:?}");
         } else {
-            assert_eq!(section.scorecard_id, b_card, "{tenant}");
-            assert_eq!(ids, [first.verdict_id.as_str()], "{tenant}");
-            let printed = serde_json::to_string(&card).unwrap() + &card.render();
+            assert_eq!(scorecard, Some(hex(&b_card)), "{mark:?}");
+            assert_eq!(ids, [hex(&first.verdict_id)], "{mark:?}");
+            let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap()
+                + card.render().unwrap().as_str();
             assert!(
-                !printed.contains("again") && !printed.contains("clinical"),
+                !printed.contains(&hex(&again)) && !printed.contains(&hex(&second)),
                 "{printed}"
             );
         }
     }
+}
+
+/// EXP-1: `@champion` moved to a checkpoint by a promotion resting on a
+/// verdict the export withholds (computed from a scorecard drawn from lines
+/// marked restricted, or with no mark) is that verdict's outcome: the card
+/// of `@champion` points at nothing, and the checkpoint's card lists no
+/// `@champion` pointer. Marked open, both show it.
+#[test]
+fn a_card_shows_no_champion_a_withheld_verdict_promoted() {
+    for (mark, shown) in [(Some(false), true), (Some(true), false), (None, false)] {
+        let sb = Sandbox::new();
+        sb.append(declared(PromotionPolicy::Approve, SUITE));
+        let (a, b) = (h('a'), h('b'));
+        let a_card = bootstrap_base(&sb, &a);
+        arm(&sb, "conv", false, None);
+        let _ = trained(&sb, "conv", 7, 0, &b);
+        lineage_artifact(&sb, "job-conv-s7", &b);
+        indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+        let again = content_id("card-conv-s7-again");
+        let subject = ScoredSubject::Trial {
+            arm: "conv".to_string(),
+            trial_id: trial_id(EXP, "conv", 7),
+            seed: 7,
+            seed_index: 0,
+            run_uid: "job-conv-s7".to_string(),
+            model_id: b.clone(),
+            config_fingerprint: fp("conv"),
+        };
+        let card = Scorecard::new(
+            EXP,
+            T,
+            subject,
+            SUITE,
+            metrics(),
+            ScoreProvenance::new("job-eval-again", Vec::new()),
+        );
+        let mut value = serde_json::to_value(&card).unwrap();
+        let provenance = value["provenance"].as_object_mut().unwrap();
+        match mark {
+            Some(m) => provenance.insert("restricted".into(), m.into()),
+            None => provenance.remove("restricted"),
+        };
+        let card: Scorecard = serde_json::from_value(value).unwrap();
+        sb.append(ScorecardRecorded::new(6, &again, card));
+        indexed_runs(&sb, &[("job-eval-again", T)]);
+        let v = ExpVerdict::new(
+            EXP,
+            T,
+            "conv",
+            fp("conv"),
+            StatsLevel::Checkpoint,
+            &a,
+            Decision::Promote,
+        )
+        .with_suite_hash(SUITE.to_string())
+        .with_policy_hash(POLICY.to_string())
+        .with_champion_scorecards(vec![a_card.clone()])
+        .with_challenger_scorecards(vec![again.clone()]);
+        sb.append(VerdictRecorded::new(
+            7,
+            content_id("verdict-conv-again"),
+            v,
+            VerdictAction::None,
+            "driver",
+        ));
+        run(champion::promote_manual(
+            &sb.src(),
+            None,
+            EXP,
+            "conv",
+            "win",
+            "tester",
+            false,
+        ))
+        .unwrap();
+
+        let champion = champion::card(&sb.src(), None, EXP, "champion");
+        let arm_card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        let lists_champion = arm_card
+            .pointers
+            .iter()
+            .any(|p| p.as_str() == "model://digits@champion");
+        if shown {
+            assert!(champion.is_ok(), "{mark:?}");
+            assert!(lists_champion, "{mark:?}: {:?}", arm_card.pointers);
+        } else {
+            let err = format!("{:#}", champion.unwrap_err());
+            assert!(err.contains("points at nothing"), "{mark:?}: {err}");
+            assert!(!lists_champion, "{mark:?}: {:?}", arm_card.pointers);
+        }
+    }
+}
+
+/// `@champion` is shown only at the checkpoint the newest move the export
+/// shows moved to (an allowlist): with the promote line missing from the
+/// ledger, or cut short so it does not parse, no move accounts for the
+/// registry's pointer, so the card of `@champion` points at nothing and
+/// the checkpoint's card lists no `@champion` pointer.
+#[test]
+fn a_card_shows_no_champion_no_move_shown_accounts_for() {
+    for cut in [false, true] {
+        let sb = Sandbox::new();
+        sb.append(declared(PromotionPolicy::Approve, SUITE));
+        let (a, b) = (h('a'), h('b'));
+        let a_card = bootstrap_base(&sb, &a);
+        arm(&sb, "conv", false, None);
+        let b_card = trained(&sb, "conv", 7, 0, &b);
+        verdict(
+            &sb,
+            "conv",
+            (&a, &a_card),
+            &b_card,
+            Decision::Promote,
+            VerdictAction::AwaitingApproval,
+        );
+        lineage_artifact(&sb, "job-conv-s7", &b);
+        indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+        run(champion::promote_manual(
+            &sb.src(),
+            None,
+            EXP,
+            "conv",
+            "win",
+            "tester",
+            false,
+        ))
+        .unwrap();
+        let lists_champion = |card: &blut::export::cloud::Card| {
+            card.pointers
+                .iter()
+                .any(|p| p.as_str() == "model://digits@champion")
+        };
+        assert!(champion::card(&sb.src(), None, EXP, "champion").is_ok());
+        let before = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        assert!(lists_champion(&before), "{:?}", before.pointers);
+
+        let path = sb.src().exp_ledger;
+        let ledger = std::fs::read_to_string(&path).unwrap();
+        let promote = |l: &str| l.contains("\"cause\":\"promote\"");
+        assert_eq!(ledger.lines().filter(|l| promote(l)).count(), 1);
+        let edited: String = ledger
+            .lines()
+            .filter_map(|l| match (promote(l), cut) {
+                (false, _) => Some(format!("{l}\n")),
+                (true, true) => Some(format!("{}\n", &l[..l.len() / 2])),
+                (true, false) => None,
+            })
+            .collect();
+        std::fs::write(&path, edited).unwrap();
+
+        let err = format!(
+            "{:#}",
+            champion::card(&sb.src(), None, EXP, "champion").unwrap_err()
+        );
+        assert!(err.contains("points at nothing"), "cut {cut}: {err}");
+        let after = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        assert!(!lists_champion(&after), "cut {cut}: {:?}", after.pointers);
+    }
+}
+
+/// A card shows a verdict only when an export of the experiment shows it
+/// (AL-V2): not one computed from the scorecard of a checkpoint the export
+/// boundary withholds (seed 8's, which a clinical job also produced), and
+/// not one citing a scorecard id the ledger holds no record of. A verdict
+/// drawn from what is shown stays.
+#[test]
+fn a_card_shows_only_the_verdicts_an_export_of_the_experiment_shows() {
+    let sb = Sandbox::new();
+    sb.append(declared(PromotionPolicy::Approve, SUITE));
+    let (a, b, c) = (h('a'), h('b'), h('c'));
+    let a_card = bootstrap_base(&sb, &a);
+    arm(&sb, "conv", false, None);
+    let b_card = trained(&sb, "conv", 7, 0, &b);
+    let c_card = trained(&sb, "conv", 8, 1, &c);
+    lineage_artifact(&sb, "job-conv-s7", &b);
+    lineage_artifact(&sb, "job-conv-s8", &c);
+    indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+    // A clinical job produced seed 8's checkpoint too.
+    let db = LineageDb::open_at(sb.root().join("data").join("lineage.db")).unwrap();
+    db.record_run(&RunRow {
+        job_id: "job-ward".to_string(),
+        recipe: "train".into(),
+        tenant: "clinical/icu".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    db.record_artifact(&ArtifactRow {
+        job_id: "job-ward".to_string(),
+        stage_idx: 0,
+        stage_name: "train".into(),
+        content_hash: c.clone(),
+        kind: "test.checkpoint".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(11),
+    })
+    .unwrap();
+    // Its record is mirrored in its tenant, which the export withholds.
+    db.mirror_open_custody("job-ward").unwrap();
+    drop(db);
+    let shown = verdict(
+        &sb,
+        "conv",
+        (&a, &a_card),
+        &b_card,
+        Decision::Reported,
+        VerdictAction::None,
+    );
+    let mut ids = Vec::new();
+    for (label, challenger) in [
+        ("verdict-conv-both", vec![b_card.clone(), c_card.clone()]),
+        (
+            "verdict-conv-unrecorded",
+            vec![b_card.clone(), content_id("card-never-recorded")],
+        ),
+    ] {
+        let v = ExpVerdict::new(
+            EXP,
+            T,
+            "conv",
+            fp("conv"),
+            StatsLevel::Checkpoint,
+            &a,
+            Decision::Promote,
+        )
+        .with_suite_hash(SUITE.to_string())
+        .with_policy_hash(POLICY.to_string())
+        .with_champion_scorecards(vec![a_card.clone()])
+        .with_challenger_scorecards(challenger);
+        let id = content_id(label);
+        sb.append(VerdictRecorded::new(
+            7,
+            &id,
+            v,
+            VerdictAction::None,
+            "driver",
+        ));
+        ids.push(id);
+    }
+
+    let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+    assert!(card.verify());
+    let section = card.experiment.clone().unwrap();
+    let verdicts: Vec<String> = section
+        .verdicts
+        .iter()
+        .map(|v| v.verdict_id.as_str().to_string())
+        .collect();
+    assert_eq!(verdicts, [hex(&shown.verdict_id)]);
+    let printed =
+        blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().unwrap().as_str();
+    for id in &ids {
+        assert!(!printed.contains(&hex(id)), "{id} in {printed}");
+    }
+    assert!(!printed.contains("promote"), "{printed}");
+}
+
+/// AL-V2: the card keeps the records an export of the experiment shows,
+/// not every record of an id it shows. A second verdict record under the
+/// id of a shown one, computed from the scorecard of a checkpoint the
+/// export boundary withholds (seed 8's), is not on the card: neither its
+/// decision nor a second copy of the id.
+#[test]
+fn a_card_keeps_no_withheld_record_under_the_id_of_a_shown_one() {
+    let sb = Sandbox::new();
+    sb.append(declared(PromotionPolicy::Approve, SUITE));
+    let (a, b, c) = (h('a'), h('b'), h('c'));
+    let a_card = bootstrap_base(&sb, &a);
+    arm(&sb, "conv", false, None);
+    let b_card = trained(&sb, "conv", 7, 0, &b);
+    let c_card = trained(&sb, "conv", 8, 1, &c);
+    lineage_artifact(&sb, "job-conv-s7", &b);
+    lineage_artifact(&sb, "job-conv-s8", &c);
+    indexed_runs(&sb, &[("job-base-s0", T), ("job-eval", T)]);
+    // A clinical job produced seed 8's checkpoint too.
+    let db = LineageDb::open_at(sb.root().join("data").join("lineage.db")).unwrap();
+    db.record_run(&RunRow {
+        job_id: "job-ward".to_string(),
+        recipe: "train".into(),
+        tenant: "clinical/icu".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    db.record_artifact(&ArtifactRow {
+        job_id: "job-ward".to_string(),
+        stage_idx: 0,
+        stage_name: "train".into(),
+        content_hash: c.clone(),
+        kind: "test.checkpoint".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(11),
+    })
+    .unwrap();
+    db.mirror_open_custody("job-ward").unwrap();
+    drop(db);
+    let shown = verdict(
+        &sb,
+        "conv",
+        (&a, &a_card),
+        &b_card,
+        Decision::Reported,
+        VerdictAction::None,
+    );
+    let v = ExpVerdict::new(
+        EXP,
+        T,
+        "conv",
+        fp("conv"),
+        StatsLevel::Checkpoint,
+        &a,
+        Decision::Promote,
+    )
+    .with_suite_hash(SUITE.to_string())
+    .with_policy_hash(POLICY.to_string())
+    .with_champion_scorecards(vec![a_card.clone()])
+    .with_challenger_scorecards(vec![b_card.clone(), c_card.clone()]);
+    sb.append(VerdictRecorded::new(
+        7,
+        &shown.verdict_id,
+        v,
+        VerdictAction::None,
+        "driver",
+    ));
+
+    let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+    assert!(card.verify());
+    let section = card.experiment.clone().unwrap();
+    let verdicts: Vec<(String, String)> = section
+        .verdicts
+        .iter()
+        .map(|v| {
+            (
+                v.verdict_id.as_str().to_string(),
+                v.decision.as_str().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [(hex(&shown.verdict_id), "reported".to_string())],
+        "{verdicts:?}"
+    );
+    let printed =
+        blut_types::cloud::gatekeeper::to_string(&card).unwrap() + card.render().unwrap().as_str();
+    assert!(!printed.contains("promote"), "{printed}");
 }
 
 /// When the index has no card for a checkpoint, its card falls back to the
@@ -1375,9 +1927,10 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
                 metric: "secret_metric".into(),
                 value: 0.5,
                 wall_unix: None,
+                restricted: false,
             }])
             .unwrap();
-            db.record_run_scan("job-conv-s7", true, &[]).unwrap();
+            db.mirror_open_custody("job-conv-s7").unwrap();
         }
         if let (Some(db), true) = (&db, artifact) {
             db.record_artifact(&ArtifactRow {
@@ -1397,26 +1950,28 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
 
         let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
         assert!(card.verify(), "{case}");
-        let printed = serde_json::to_string(&card).unwrap() + &card.render();
+        let printed = blut_types::cloud::gatekeeper::to_string(&card).unwrap()
+            + card.render().unwrap().as_str();
         if shown {
             assert_eq!(
-                card.content.job_id.as_deref(),
+                card.job_id.as_ref().map(|j| j.as_str()),
                 Some("job-conv-s7"),
                 "{case}"
             );
             assert_eq!(
-                card.content.recipe.as_deref(),
+                card.recipe.as_ref().map(|r| r.as_str()),
                 Some("secret-recipe"),
                 "{case}"
             );
             assert!(printed.contains("secret_metric"), "{case}: {printed}");
         } else {
             assert!(!printed.contains("secret"), "{case}: {printed}");
-            assert_eq!(card.content.job_id, None, "{case}");
+            assert_eq!(card.job_id, None, "{case}");
         }
         // The experiment section does not come from the run.
         assert_eq!(
-            card.content.experiment.map(|e| (e.arm, e.seed)),
+            card.experiment
+                .map(|e| (e.arm.as_str().to_string(), e.seed.get())),
             Some(("conv".to_string(), 7)),
             "{case}"
         );

@@ -15,6 +15,8 @@
 //! input, which blut closes when it is done with it.
 #![cfg(unix)]
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -198,6 +200,23 @@ impl Sandbox {
         assert_eq!(jobs.len(), 1, "{jobs:?}");
         jobs.into_iter().next().unwrap()
     }
+
+    /// Run `f` with the state variables pointing at `side`'s directories,
+    /// then at the submitter's again.
+    fn on_side<T>(&self, side: &str, f: impl FnOnce() -> T) -> T {
+        let point = |side: &str| {
+            let root = self.side(side);
+            for var in STATE_VARS {
+                // SAFETY: TEST_LOCK, held by the sandbox, serializes every
+                // env mutation in this binary.
+                unsafe { std::env::set_var(var, root.join(var.to_ascii_lowercase())) };
+            }
+        };
+        point(side);
+        let out = f();
+        point("local");
+        out
+    }
 }
 
 impl Drop for Sandbox {
@@ -261,6 +280,19 @@ after = ["remote"]
 async fn a_node_launched_on_an_ssh_host_runs_there_and_reports_its_host() {
     let sandbox = Sandbox::new();
     let file = sandbox.dag("two", TWO_NODES);
+    // Only an Open launch leaves the box: it reads its work directory and
+    // the checkout it is launched from (its project label), both declared
+    // open.
+    support::custody::declare_open_roots(
+        sandbox.path(),
+        &[file.parent().unwrap(), support::custody::checkout()],
+    );
+    // The remote host judges the node by its own stores (R1.2,
+    // docs/EXPORT_BOUNDARY.md §4.3): the work directory its command writes
+    // in is declared open there too.
+    sandbox.on_side("remote", || {
+        support::custody::declare_open_roots(sandbox.path(), &[file.parent().unwrap()]);
+    });
     let result = run_file(&file, &[]).await;
     let job = sandbox.job();
     assert!(
@@ -316,6 +348,11 @@ async fn a_node_its_host_holds_is_held_here_and_not_admitted_within_wait() {
     let sandbox = Sandbox::new();
     sandbox.remote_holds();
     let file = sandbox.dag("held", TWO_NODES);
+    // Only an Open launch is placed on another host (see above).
+    support::custody::declare_open_roots(
+        sandbox.path(),
+        &[file.parent().unwrap(), support::custody::checkout()],
+    );
     let result = run_file(&file, &["--wait", "0"]).await;
     let err = result.expect_err("not admitted");
     assert_eq!(blut::cli::exit_code_of(&err), 75, "{err:#}");

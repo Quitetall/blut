@@ -226,6 +226,14 @@ pub(crate) fn step_coordinate(
 /// and `total`, are not recorded as metrics. The LATEST value per (node,
 /// metric) is also emitted at `step = -1` (the run's headline, what
 /// `final_metric` reads).
+///
+/// Every row says whether it was drawn from a line marked restricted
+/// (`MetricRow::restricted`, docs/EXPORT_BOUNDARY.md §9): a status line by its
+/// own `data_class`, a track point by its record's mark, which a record
+/// written before the engine kept it lacks, and so reads as restricted. A
+/// final row carries the mark of the value it repeats. Local views read
+/// every row; an export reads only unrestricted ones
+/// (`LineageDb::open_final_metrics`).
 pub fn fold_metrics(job_id: &str) -> Result<Vec<crate::lineage_db::MetricRow>> {
     let id = jobs::resolve_job_id(job_id)?;
     fold_metrics_at(&crate::paths::jobs_dir()?.join(id))
@@ -246,13 +254,19 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut rows: Vec<MetricRow> = Vec::new();
-    let mut last: BTreeMap<(u32, String), f64> = BTreeMap::new();
+    let mut last: BTreeMap<(u32, String), (f64, bool)> = BTreeMap::new();
     let tracked = fold_track_points(job_dir, &id, &mut rows, &mut last);
     let mut counter: BTreeMap<u32, i64> = BTreeMap::new();
     for line in jobs::read_status_lines_at(job_dir)? {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        // The line, or the trainer update it forwards, says whether it
+        // carries restricted data (§9).
+        let restricted = blut_types::trust::line_marked_restricted(&value);
         let Ok(StageEvent::StageStep {
             node_idx, update, ..
-        }) = serde_json::from_str::<StageEvent>(&line)
+        }) = serde_json::from_value::<StageEvent>(value)
         else {
             continue;
         };
@@ -286,12 +300,13 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
                     metric: k.clone(),
                     value: x,
                     wall_unix: None,
+                    restricted,
                 });
-                last.insert((node_idx, k.clone()), x);
+                last.insert((node_idx, k.clone()), (x, restricted));
             }
         }
     }
-    for ((node_idx, metric), value) in last {
+    for ((node_idx, metric), (value, restricted)) in last {
         rows.push(MetricRow {
             job_id: id.clone(),
             node_idx: node_idx as i64,
@@ -299,6 +314,7 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
             metric,
             value,
             wall_unix: None,
+            restricted,
         });
     }
     Ok(rows)
@@ -316,12 +332,13 @@ pub const EPOCH_METRIC: &str = "epoch";
 /// so epoch 3 never lands on step 3 of the step axis; before any step it goes
 /// at its epoch, else at the next number of a per-node counter. A point's
 /// `epoch` is kept under its own key, [`EPOCH_METRIC`]. `wall_unix` is the
-/// point's `at_ms / 1000`. Values that are not finite are left out.
+/// point's `at_ms / 1000`. Values that are not finite are left out. Each row,
+/// and each last value, carries the point's `restricted` mark.
 fn fold_track_points(
     job_dir: &std::path::Path,
     id: &str,
     rows: &mut Vec<crate::lineage_db::MetricRow>,
-    last: &mut BTreeMap<(u32, String), f64>,
+    last: &mut BTreeMap<(u32, String), (f64, bool)>,
 ) -> std::collections::BTreeSet<u32> {
     use crate::lineage_db::MetricRow;
     use blut_types::track::TrackLine;
@@ -350,6 +367,7 @@ fn fold_track_points(
             },
         };
         let wall_unix = i64::try_from(point.at_ms / 1000).ok();
+        let restricted = point.restricted;
         let mut push = |metric: &str, value: f64| {
             rows.push(MetricRow {
                 job_id: id.to_string(),
@@ -358,6 +376,7 @@ fn fold_track_points(
                 metric: metric.to_string(),
                 value,
                 wall_unix,
+                restricted,
             });
         };
         if let Some(epoch) = point.epoch {
@@ -369,7 +388,7 @@ fn fold_track_points(
             }
             if let Some(x) = value.finite() {
                 push(&metric, x);
-                last.insert((node, metric), x);
+                last.insert((node, metric), (x, restricted));
             }
         }
     }
@@ -538,14 +557,20 @@ pub struct ArtifactRecord {
     pub job_id: String,
 }
 
+/// The folder of a job directory that holds its stage directories.
+const STAGES_DIR: &str = "stages";
+
+/// The sidecar of a stage directory's output.
+const STAGE_SIDECAR: &str = "output.metadata.json";
+
 /// Scan one job's `stages/*/output.metadata.json` sidecars.
 pub fn scan_artifacts(job_id: &str) -> Result<Vec<ArtifactRecord>> {
     let id = jobs::resolve_job_id(job_id)?;
-    let stages = jobs::job_dir_path(&id)?.join("stages");
+    let stages = jobs::job_dir_path(&id)?.join(STAGES_DIR);
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&stages) {
         for e in rd.flatten() {
-            let sidecar = e.path().join("output.metadata.json");
+            let sidecar = e.path().join(STAGE_SIDECAR);
             if let Ok(meta) = ArtifactMetadata::read_from(&sidecar) {
                 out.push(ArtifactRecord {
                     meta,
@@ -560,9 +585,21 @@ pub fn scan_artifacts(job_id: &str) -> Result<Vec<ArtifactRecord>> {
     Ok(out)
 }
 
+/// The fewest hex digits of a content hash that name it by prefix. The
+/// launch judge reads a hex run this long or longer as a read of each hash
+/// it begins (docs/EXPORT_BOUNDARY.md §3.3 item 3), so nothing shorter may
+/// resolve.
+pub const HASH_PREFIX_MIN: usize = 12;
+
 /// Find artifacts whose content hash starts with `prefix` across ALL
-/// jobs (single-box scale — a directory scan is cheap).
+/// jobs (single-box scale — a directory scan is cheap). A prefix shorter
+/// than [`HASH_PREFIX_MIN`] hex digits, or not hex, is refused.
 pub fn find_by_hash_prefix(prefix: &str) -> Result<Vec<ArtifactRecord>> {
+    if prefix.len() < HASH_PREFIX_MIN || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::error::TrainError::other(format!(
+            "a content hash prefix is {HASH_PREFIX_MIN} hex digits or more"
+        )));
+    }
     // `to_hex()` is lowercase; normalize the query so an uppercase prefix
     // still matches.
     let prefix = prefix.to_lowercase();
@@ -587,9 +624,199 @@ pub fn find_by_hash_prefix(prefix: &str) -> Result<Vec<ArtifactRecord>> {
     Ok(out)
 }
 
+/// Why [`sidecar_hashes_under`] could not list every hash.
+#[derive(Debug)]
+pub(crate) enum SidecarScanError {
+    /// More than the bound of directory entries.
+    Bound,
+    /// A directory that exists could not be read.
+    Io(PathBuf, std::io::Error),
+}
+
+impl std::fmt::Display for SidecarScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bound => f.write_str("the job directories hold too many stage directories"),
+            Self::Io(path, error) => write!(f, "read {}: {error}", path.display()),
+        }
+    }
+}
+
+/// The hash (lowercase hex) of every artifact sidecar under the jobs root
+/// `jobs_root` that [`find_by_hash_prefix`] could resolve: each
+/// `<dir>/stages/*/output.metadata.json`, for every directory in it, a
+/// running job's included (`blut artifact inspect` reads the sidecars, not
+/// the lineage index). The launch judge asks it which hashes a hex run may
+/// name (docs/EXPORT_BOUNDARY.md §3.3 item 3). It reads at most `bound`
+/// directory entries, and fails past them, and on any directory or sidecar
+/// that exists but cannot be read or parsed (one being written, or
+/// unreadable now and readable when a stage resolves it), rather than
+/// leave a hash out. Only what is absent is skipped.
+pub(crate) fn sidecar_hashes_under(
+    jobs_root: &std::path::Path,
+    bound: usize,
+) -> std::result::Result<Vec<String>, SidecarScanError> {
+    fn absent(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    }
+    fn entries(
+        dir: &std::path::Path,
+        seen: &mut usize,
+        bound: usize,
+    ) -> std::result::Result<Vec<std::fs::DirEntry>, SidecarScanError> {
+        let read = match std::fs::read_dir(dir) {
+            Ok(read) => read,
+            Err(error) if absent(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(SidecarScanError::Io(dir.to_path_buf(), error)),
+        };
+        let mut out = Vec::new();
+        for entry in read {
+            *seen += 1;
+            if *seen > bound {
+                return Err(SidecarScanError::Bound);
+            }
+            out.push(entry.map_err(|error| SidecarScanError::Io(dir.to_path_buf(), error))?);
+        }
+        Ok(out)
+    }
+    let mut seen = 0usize;
+    let mut out = Vec::new();
+    for job in entries(jobs_root, &mut seen, bound)? {
+        for stage in entries(&job.path().join(STAGES_DIR), &mut seen, bound)? {
+            let sidecar = stage.path().join(STAGE_SIDECAR);
+            match ArtifactMetadata::read_from(&sidecar) {
+                Ok(meta) => out.extend(meta.display_hash().map(ContentHash::to_hex)),
+                Err(error) if absent(&error) => {}
+                Err(error) => return Err(SidecarScanError::Io(sidecar, error)),
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sidecar scan the launch judge asks (G9) lists the hash of every
+    /// stage sidecar under every directory of the jobs root, and skips only
+    /// what is absent: an entry that is no directory, a stage without a
+    /// sidecar yet. It fails past its bound, and on a `stages` folder or a
+    /// sidecar it cannot read or parse (a sidecar being written, or one
+    /// unreadable now that a stage may read later), rather than leave a
+    /// hash out.
+    #[test]
+    fn the_sidecar_scan_lists_every_stage_hash_and_fails_closed() {
+        let td = tempfile::tempdir().unwrap();
+        for (job, byte) in [("a", 1u8), ("b", 2)] {
+            let stage = td.path().join(job).join("stages/0-s");
+            std::fs::create_dir_all(&stage).unwrap();
+            ArtifactMetadata::new("k", 1, ArtifactContentId::from_bytes([byte; 32]))
+                .write_to(&stage.join(STAGE_SIDECAR))
+                .unwrap();
+        }
+        std::fs::create_dir_all(td.path().join("b/stages/1-running")).unwrap();
+        std::fs::write(td.path().join("b/stages/notes.txt"), b"x").unwrap();
+        std::fs::write(td.path().join("a-file"), b"x").unwrap();
+        assert_eq!(
+            sidecar_hashes_under(td.path(), 100).unwrap(),
+            vec!["01".repeat(32), "02".repeat(32)]
+        );
+        // Three entries in the root, one in `a/stages`, three in
+        // `b/stages`: seven.
+        assert!(sidecar_hashes_under(td.path(), 7).is_ok());
+        assert!(matches!(
+            sidecar_hashes_under(td.path(), 6),
+            Err(SidecarScanError::Bound)
+        ));
+        assert!(
+            sidecar_hashes_under(&td.path().join("missing"), 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A sidecar cut short as it is written, and one that is no JSON.
+        let writing = td.path().join("b/stages/1-running").join(STAGE_SIDECAR);
+        let whole = serde_json::to_vec(&ArtifactMetadata::new(
+            "k",
+            1,
+            ArtifactContentId::from_bytes([3; 32]),
+        ))
+        .unwrap();
+        let bodies: [&[u8]; 3] = [&whole[..whole.len() / 2], b"", b"not json"];
+        for body in bodies {
+            std::fs::write(&writing, body).unwrap();
+            match sidecar_hashes_under(td.path(), 100) {
+                Err(SidecarScanError::Io(path, _)) => assert_eq!(path, writing),
+                other => panic!("{:?}: {other:?}", String::from_utf8_lossy(body)),
+            }
+        }
+        std::fs::write(&writing, &whole).unwrap();
+        assert_eq!(sidecar_hashes_under(td.path(), 100).unwrap().len(), 3);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &std::path::Path, mode: u32| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            // Root reads them anyway; anyone else cannot.
+            mode(&writing, 0o000);
+            if std::fs::read(&writing).is_err() {
+                assert!(matches!(
+                    sidecar_hashes_under(td.path(), 100),
+                    Err(SidecarScanError::Io(path, _)) if path == writing
+                ));
+            }
+            mode(&writing, 0o644);
+            let stages = td.path().join("b/stages");
+            mode(&stages, 0o000);
+            if std::fs::read_dir(&stages).is_err() {
+                assert!(matches!(
+                    sidecar_hashes_under(td.path(), 100),
+                    Err(SidecarScanError::Io(..))
+                ));
+            }
+            mode(&stages, 0o755);
+        }
+    }
+
+    /// A sidecar is replaced whole, never rewritten in place (G9): a reader
+    /// that opened the old one keeps reading all of it (a link to it still
+    /// holds it), a reader after finds all of the new one, and no
+    /// temporary file is left beside it.
+    #[test]
+    fn a_sidecar_is_written_whole() {
+        let td = tempfile::tempdir().unwrap();
+        let sidecar = td.path().join("stage").join(STAGE_SIDECAR);
+        let old = ArtifactMetadata::new("k", 1, ArtifactContentId::from_bytes([4; 32]));
+        old.write_to(&sidecar).unwrap();
+        let held = td.path().join("held.json");
+        std::fs::hard_link(&sidecar, &held).unwrap();
+        let new = ArtifactMetadata::new("k", 1, ArtifactContentId::from_bytes([5; 32]));
+        new.write_to(&sidecar).unwrap();
+        assert_eq!(
+            ArtifactMetadata::read_from(&sidecar)
+                .unwrap()
+                .display_hash(),
+            new.display_hash()
+        );
+        assert_eq!(
+            ArtifactMetadata::read_from(&held).unwrap().display_hash(),
+            old.display_hash(),
+            "the old sidecar was rewritten in place"
+        );
+        let names: Vec<_> = std::fs::read_dir(sidecar.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(STAGE_SIDECAR)]);
+    }
 
     #[test]
     fn cache_stats_tallies_hits_and_misses() {
@@ -701,6 +928,50 @@ mod tests {
                 None => std::env::remove_var("LAMU_TRAIN_JOBS_DIR"),
             }
         }
+    }
+
+    /// EMIT-S1: every metric row carries the mark of what it was drawn
+    /// from: a status line's own `data_class`, or the update's it forwards;
+    /// a track point's `restricted`, which a record without the field reads
+    /// as set. A final row carries the mark of the value it repeats.
+    #[test]
+    fn each_metric_row_carries_its_lines_mark() {
+        let td = tempfile::tempdir().unwrap();
+        let job = td.path().join("20261225-000000-000000001");
+        std::fs::create_dir_all(job.join("track")).unwrap();
+        let status = [
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","update":{"step":1,"open":0.5}}"#,
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","update":{"step":2,"open":0.25,"data_class":"restricted"}}"#,
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","data_class":"phi","update":{"step":3,"marked":1.0}}"#,
+            r#"{"kind":"stage_step","node_idx":1,"stage_name":"a","update":{"step":4,"plain":2.0,"data_class":"internal"}}"#,
+        ];
+        std::fs::write(job.join("status.jsonl"), status.join("\n") + "\n").unwrap();
+        let track = [
+            r#"{"kind":"metric","v":1,"seq":0,"at_ms":1000,"node_idx":2,"stage":"b","step":1,"source":"metric","values":{"loss":1.0,"acc":0.5},"restricted":false}"#,
+            r#"{"kind":"metric","v":1,"seq":1,"at_ms":2000,"node_idx":2,"stage":"b","step":2,"source":"metric","values":{"loss":0.5},"restricted":true}"#,
+            r#"{"kind":"metric","v":1,"seq":2,"at_ms":3000,"node_idx":2,"stage":"b","step":3,"source":"metric","values":{"older":0.75}}"#,
+        ];
+        std::fs::write(job.join("track/metrics.jsonl"), track.join("\n") + "\n").unwrap();
+        let rows = fold_metrics_at(&job).unwrap();
+        let mark = |node: i64, step: i64, metric: &str| {
+            rows.iter()
+                .find(|r| r.node_idx == node && r.step == step && r.metric == metric)
+                .unwrap_or_else(|| panic!("{node} {step} {metric}: {rows:?}"))
+                .restricted
+        };
+        assert!(!mark(1, 1, "open"));
+        assert!(mark(1, 2, "open"), "a mark on the update");
+        assert!(mark(1, 3, "marked"), "a mark on the line");
+        assert!(!mark(1, 4, "plain"));
+        assert!(mark(1, -1, "open"), "the final value is the marked one");
+        assert!(mark(1, -1, "marked"));
+        assert!(!mark(1, -1, "plain"));
+        assert!(!mark(2, 1, "loss"));
+        assert!(mark(2, 2, "loss"));
+        assert!(mark(2, 3, "older"), "a record without the field");
+        assert!(mark(2, -1, "loss"));
+        assert!(!mark(2, -1, "acc"));
+        assert!(mark(2, -1, "older"));
     }
 
     /// The index tells a job that produced an artifact from one that served

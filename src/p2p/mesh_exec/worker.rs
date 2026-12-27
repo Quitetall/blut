@@ -56,6 +56,9 @@ pub struct MeshStageWorker {
     running: AtomicU32,
     memory_gib: u32,
     admission: WorkerAdmission,
+    /// The judge of this host's own stores; `None` asks
+    /// [`launch_judge`](crate::custody::gate::launch_judge) at each stage.
+    judge: Option<Arc<dyn crate::custody::gate::LaunchJudge>>,
 }
 
 impl MeshStageWorker {
@@ -92,7 +95,15 @@ impl MeshStageWorker {
             .map(|admission| admission.snapshot().mem_total_gb.max(0.0) as u32)
             .unwrap_or(0),
             admission: WorkerAdmission::new(),
+            judge: None,
         }
+    }
+
+    /// Judge each stage's work by `judge` instead of the judge of this
+    /// host's stores (tests).
+    pub fn with_judge(mut self, judge: Arc<dyn crate::custody::gate::LaunchJudge>) -> Self {
+        self.judge = Some(judge);
+        self
     }
 
     /// Run stages for the submitter holding `key`.
@@ -367,6 +378,61 @@ impl MeshStageWorker {
             }
         };
         let manifest = dispatch.manifest;
+        // The coordinator judged the work by its own stores. What it names
+        // is judged by this host's (docs/EXPORT_BOUNDARY.md §4.3, §14): a
+        // path open there may name what is restricted here, and restricted
+        // data never leaves the host that holds it. The judgement is asked
+        // again right before the output is stored, granted and announced.
+        let judged = {
+            let judge = self
+                .judge
+                .clone()
+                .unwrap_or_else(crate::custody::gate::launch_judge);
+            let stage_name = manifest.stage_name.clone();
+            let args = manifest.args.clone();
+            let scope = crate::custody::JobScope {
+                job_id: manifest.task_id.clone(),
+                job_dir: self.work_root.join(&manifest.task_id),
+            };
+            tokio::task::spawn_blocking(move || {
+                Arc::new(crate::custody::gate::HostJudged::remote_node(
+                    judge,
+                    &stage_name,
+                    &args,
+                    &crate::tenant::Tenant::default(),
+                    &scope,
+                ))
+            })
+            .await
+            .ok()
+        };
+        let verdict = judged.as_ref().map_or_else(
+            || {
+                crate::custody::Verdict::Restricted(vec![crate::custody::Reason {
+                    code: crate::custody::ReasonCode::Unjudgeable,
+                    origin: None,
+                    pointer: String::new(),
+                }])
+            },
+            |judged| judged.verdict(),
+        );
+        let judged = match judged {
+            Some(judged) if verdict == crate::custody::Verdict::Open => judged,
+            _ => {
+                let refusal = refuse(StageRefusal::new(
+                    RefusalCode::StaysLocal,
+                    format!(
+                        "stage '{}' is not Open by this worker's own stores ({}), and restricted \
+                     data never leaves the host that holds it",
+                        manifest.stage_name,
+                        verdict.stderr_line(&manifest.task_id)
+                    ),
+                ));
+                let _ = write_msg(&mut send, &StageReply::Refused(refusal)).await;
+                let _ = send.finish();
+                return None;
+            }
+        };
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             let refusal = refuse(StageRefusal::new(
                 RefusalCode::Busy,
@@ -399,19 +465,16 @@ impl MeshStageWorker {
             }
         };
         let gpu_devices = granted_gpu_devices(host_lease.as_ref(), &needs);
-        // Memory admission, as for a local run of the same stage.
-        let envelope = stage.resource_envelope(&manifest.args);
-        let footprint = crate::broker::Footprint {
-            ram_bytes: envelope.ram_bytes.max(crate::broker::GIB),
-            vram_mib: 0,
-        };
+        // Memory admission (P14), as `reserve_stage_memory` says.
+        let ram_admitted = host_lease.as_ref().is_some_and(|lease| lease.ram_admitted);
+        let envelope_ram = stage.resource_envelope(&manifest.args).ram_bytes;
         // The resource probe reads the host and may start a GPU tool, so it
         // stays off the task that serves this connection's other streams.
         let admitted = tokio::task::spawn_blocking(move || {
+            let default_ram = crate::config::broker::load()?.queue.admission().default_ram;
+            let footprint = peer_footprint(envelope_ram, default_ram);
             crate::broker::tenant_quota::TenantAdmission::prepare(crate::tenant::Tenant::default())
-                .and_then(|admission| {
-                    admission.reserve(&footprint, crate::broker::admission::DEFAULT_FLOOR_GIB)
-                })
+                .and_then(|admission| reserve_stage_memory(&admission, &footprint, ram_admitted))
         })
         .await;
         let admitted = admitted
@@ -472,6 +535,7 @@ impl MeshStageWorker {
             cancel.clone(),
             progress_tx,
             gpu_devices,
+            &judged,
         );
         tokio::pin!(run);
         let outcome = loop {
@@ -493,9 +557,19 @@ impl MeshStageWorker {
             watcher.abort();
             None
         };
+        // The output goes back only while the work is still Open by this
+        // host's stores, asked right before it is granted and announced, and
+        // again before each read of it (docs/EXPORT_BOUNDARY.md §4.3). So
+        // does a failure: its text can quote what the stage read.
+        let outcome = if crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+            outcome
+        } else {
+            Err(withheld(&manifest, &judged))
+        };
         let (reply, signal) = match outcome {
             Ok(result) => {
-                self.objects.grant(peer, result.content_id);
+                self.objects
+                    .grant_checked(peer, result.content_id, Some(judged.clone()));
                 tracing::info!(
                     "mesh worker: stage '{}' ({}) done in {} ms, output {}",
                     manifest.stage_name,
@@ -528,7 +602,8 @@ impl MeshStageWorker {
         signal
     }
 
-    /// Fetch the input, run the stage, publish the output.
+    /// Fetch the input, run the stage, publish the output while the work
+    /// is still Open by `judged`, this host's judgement of it.
     #[allow(clippy::result_large_err)] // Canonical adapter trait fixes ExecutionFailure by value.
     #[allow(clippy::too_many_arguments)]
     async fn execute(
@@ -540,6 +615,7 @@ impl MeshStageWorker {
         cancel: CancellationToken,
         progress: tokio::sync::mpsc::Sender<()>,
         gpu_devices: Vec<usize>,
+        judged: &Arc<crate::custody::gate::HostJudged>,
     ) -> Result<TaskResult, ExecutionFailure> {
         let stage_dir = self.work_root.join(&manifest.task_id);
         let _cleanup = RemoveOnDrop(stage_dir.clone());
@@ -664,6 +740,11 @@ impl MeshStageWorker {
             pack: out_pack,
         })
         .map_err(|e| ExecutionFailure::artifact(format!("encode output: {e}")))?;
+        // The store may be shared, off this machine: the work must still be
+        // Open here (§4.3).
+        if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+            return Err(withheld(manifest, judged));
+        }
         self.objects
             .store()
             .put(ObjectKey::Artifact(output_id), bytes)
@@ -689,6 +770,20 @@ impl MeshStageWorker {
     }
 }
 
+/// The refusal of the output of `manifest`'s stage, which `judged` (this
+/// host's judgement of the work, asked again) no longer holds Open.
+fn withheld(
+    manifest: &TaskManifest,
+    judged: &crate::custody::gate::HostJudged,
+) -> ExecutionFailure {
+    ExecutionFailure::withheld(format!(
+        "the output of stage '{}' is not Open by this worker's own stores ({}), and \
+         restricted data never leaves the host that holds it",
+        manifest.stage_name,
+        judged.verdict().stderr_line(&manifest.task_id)
+    ))
+}
+
 struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
@@ -703,4 +798,79 @@ pub(super) async fn read_stored(
 ) -> Option<StoredArtifact> {
     let bytes = objects.store().get(ObjectKey::Artifact(id)).await.ok()??;
     bincode::deserialize(&bytes).ok()
+}
+
+/// What a peer's stage is billed on this worker (P14, M6): what its
+/// envelope says, else `[queue.admission] default_ram`, as the host ledger
+/// bills a node with nothing declared or learned (a peer's stage writes no
+/// `usage.json`, so nothing is learned for it).
+fn peer_footprint(envelope_ram: u64, default_ram: u64) -> crate::broker::Footprint {
+    crate::broker::Footprint {
+        ram_bytes: crate::broker::mem_admit::billed_ram(envelope_ram, None, default_ram, u64::MAX),
+        vram_mib: 0,
+    }
+}
+
+/// Reserve a peer's stage's memory on this worker (docs/PARTICIPATION.md
+/// P14). When this host's ledger admitted its memory (`ram_admitted`), the
+/// stage waited there until its footprint fit beside what was committed, so
+/// only a footprint the box can never hold is refused. Otherwise nothing
+/// here looked at memory (no ledger, or a class with `ram = false`), and a
+/// peer's stage cannot wait on this host: it is checked against what is
+/// free now, and refused (`NoMemory`) for its submitter to place elsewhere
+/// rather than started on a box that cannot hold it.
+fn reserve_stage_memory(
+    admission: &crate::broker::tenant_quota::TenantAdmission,
+    footprint: &crate::broker::Footprint,
+    ram_admitted: bool,
+) -> crate::error::Result<crate::broker::tenant_quota::TenantQuotaReservation> {
+    if ram_admitted {
+        admission.reserve(footprint)
+    } else {
+        admission.reserve_now(footprint)
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::{peer_footprint, reserve_stage_memory};
+    use crate::broker::tenant_quota::TenantAdmission;
+    use crate::broker::{Footprint, GIB, ResourceSnapshot};
+
+    /// A box with 6 of 62.5 GiB free: a stage whose memory this host's
+    /// ledger admitted starts (it waited for room there); one no ledger
+    /// looked at is refused, to be placed elsewhere.
+    #[test]
+    fn a_stage_no_ledger_admitted_is_checked_against_free_ram() {
+        let busy = TenantAdmission::from_snapshot_for_test(
+            crate::tenant::Tenant::default(),
+            1.0,
+            ResourceSnapshot {
+                mem_total_gb: 62.5,
+                mem_avail_gb: 6.0,
+                ..Default::default()
+            },
+        );
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        drop(reserve_stage_memory(&busy, &fp, true).expect("the ledger admitted it"));
+        assert!(reserve_stage_memory(&busy, &fp, false).is_err());
+        // Never fits: refused either way.
+        let huge = Footprint {
+            ram_bytes: 100 * GIB,
+            vram_mib: 0,
+        };
+        assert!(reserve_stage_memory(&busy, &huge, true).is_err());
+    }
+
+    /// M6: an undeclared peer stage is billed the default, as the host
+    /// ledger bills one, not a flat 1 GiB; a declared one its envelope.
+    #[test]
+    fn a_peer_stage_is_billed_as_the_ledger_bills_it() {
+        assert_eq!(peer_footprint(0, 2 * GIB).ram_bytes, 2 * GIB);
+        assert_eq!(peer_footprint(6 * GIB, 2 * GIB).ram_bytes, 6 * GIB);
+        assert_eq!(peer_footprint(GIB / 2, 2 * GIB).ram_bytes, GIB / 2);
+    }
 }

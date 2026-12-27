@@ -32,6 +32,9 @@ pub struct Paths {
     pub exp_ledger: PathBuf,
     /// The jobs directory: `<jobs>/<job id>/track/…`.
     pub jobs_dir: PathBuf,
+    /// The data directory, which holds both ledgers and the sweep's
+    /// `custody-validated.json`.
+    pub data_dir: PathBuf,
 }
 
 /// `new`, unless it is absent and the pre-0.4 `legacy` exists (the engine's
@@ -87,6 +90,7 @@ impl Paths {
             run_ledger: data.join("run-ledger.jsonl"),
             exp_ledger: data.join("exp-ledger.jsonl"),
             jobs_dir: jobs,
+            data_dir: data,
         })
     }
 

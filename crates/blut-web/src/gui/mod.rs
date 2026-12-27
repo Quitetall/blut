@@ -5,10 +5,10 @@
 //! checking and running go through the same CLI a person types.
 //!
 //! It is off unless blut-web is started with `--workspace DIR`. Then
-//! [`router`] serves the routes below, every one behind
-//! [`security::guard`] (host, origin, launch or store token), and the
-//! `/plan` page is the editor. Off, [`off_router`] answers every GUI route
-//! with a 404 that says how to turn it on.
+//! the server's route table (`routes::ROUTES`) serves the routes below,
+//! every one behind [`security::guard`] (host, origin, launch or store
+//! token), and the `/plan` page is the editor. Off, every GUI route answers
+//! a 404 that says how to turn it on.
 //!
 //! | Route | Package | Handler |
 //! |---|---|---|
@@ -29,12 +29,9 @@
 //! this file, [`types`] and [`workspace`] are the seams between them.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
 
 pub mod comfy;
 pub mod editor;
@@ -93,6 +90,21 @@ pub struct GuiState {
     /// working directory here, with `state_dir` where a program runs when
     /// blut-web was started in the workspace.
     pub launcher: crate::program::Launcher,
+    /// Whether clients on other machines may use the GUI: it was started
+    /// with `--allow-remote-gui`, or bound to an address that is not
+    /// loopback (which [`security::Access::new`] refuses without it). Then
+    /// every answer of a workspace route is judged before it leaves
+    /// (`crate::stamp::mint_workspace`, O9), and the session names no
+    /// workspace or tenant ([`security::session`]).
+    ///
+    /// The bind alone cannot say: behind a TLS proxy on this machine (the
+    /// deployment docs/GUI.md §2, item 7 recommends) the bind is loopback
+    /// and every remote client reaches it as a loopback peer.
+    pub remote: bool,
+    /// That no client on another machine can reach this GUI: `Some`
+    /// exactly when [`remote`](Self::remote) is false, both decided once
+    /// from [`remote_clients`] in [`GuiState::new`].
+    pub(crate) this_machine: Option<ThisMachineOnly>,
 }
 
 impl GuiState {
@@ -142,6 +154,10 @@ impl GuiState {
             ));
         }
         let launcher = crate::program::Launcher::from_env(workspace.root(), &state_dir)?;
+        // The one place a GUI's reach is decided: from its flag and its
+        // bind, never from a request.
+        #[allow(clippy::disallowed_methods)]
+        let this_machine = ThisMachineOnly::of(cfg.allow_remote, cfg.bind);
         Ok(Self {
             workspace,
             access,
@@ -151,7 +167,46 @@ impl GuiState {
             state_dir,
             editor: editor::slots::Capacity::default(),
             launcher,
+            remote: this_machine.is_none(),
+            this_machine,
         })
+    }
+}
+
+/// Whether clients on other machines may reach a GUI started with
+/// `--allow-remote-gui` as `allow_remote` and bound to `bind`
+/// ([`GuiState::remote`]): with the flag, on any bind; without it, only on
+/// a bind that is not loopback, which [`security::Access::new`] refuses.
+/// A loopback bind with the flag is the TLS-proxy deployment, whose remote
+/// clients arrive as loopback peers.
+fn remote_clients(allow_remote: bool, bind: std::net::SocketAddr) -> bool {
+    allow_remote || !bind.ip().is_loopback()
+}
+
+/// That no client on another machine can reach a server: it is bound to a
+/// loopback address and was not started with `--allow-remote-gui`
+/// ([`remote_clients`] is false). An answer for the box owner alone, such
+/// as the Computer page's whole view (docs/EXPORT_BOUNDARY.md §11, O18),
+/// is made only with one, and only for a request the launch token admitted
+/// ([`security::ByLaunchToken`], `crate::stamp::LocalResponse`).
+///
+/// It is decided once per server, at start-up, from the server's own flag
+/// and bind ([`ThisMachineOnly::of`]), never from a request: a `Host`, an
+/// `Origin` or a peer address can be anything behind a proxy. A request
+/// can only lose the local view (a proxy's headers do,
+/// `crate::host::local::PROXY_HEADERS`), never gain it. Where the decision
+/// cannot be made there is none, and the typed answer is served.
+#[derive(Debug, Clone, Copy)]
+pub struct ThisMachineOnly(());
+
+impl ThisMachineOnly {
+    /// `Some` exactly when [`remote_clients`] says no client on another
+    /// machine may reach a server started with `--allow-remote-gui` as
+    /// `allow_remote` and bound to `bind`. In blut-web's
+    /// `disallowed-methods`: only a server's start-up decides it
+    /// ([`GuiState::new`], `host::Computer::standalone`).
+    pub(crate) fn of(allow_remote: bool, bind: std::net::SocketAddr) -> Option<Self> {
+        (!remote_clients(allow_remote, bind)).then_some(Self(()))
     }
 }
 
@@ -271,41 +326,42 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// The GUI routes, behind the guard. See the module documentation.
-pub fn router(gui: Arc<GuiState>) -> Router {
-    Router::new()
-        .route("/api/gui/session", get(security::session))
-        .route("/api/plan/files", get(editor::list_files))
-        .route(
-            "/api/plan/file",
-            get(editor::open_file).put(editor::save_file),
-        )
-        .route("/api/plan/apply", post(editor::apply))
-        .route("/api/plan/check", post(editor::check))
-        .route("/api/plan/catalog", get(editor::catalog))
-        .route("/api/plan/star", post(editor::star))
-        .route("/api/plan/run", post(run::start))
-        .route("/api/plan/runs/{launch}", get(run::status))
-        .route("/api/comfy/import", post(comfy::import))
-        .route("/api/comfy/export", post(comfy::export))
-        .route_layer(axum::middleware::from_fn_with_state(
-            gui.clone(),
-            security::guard,
-        ))
-        .with_state(gui)
-}
-
 /// The message every GUI route answers with when the GUI is off.
 pub const OFF: &str = "the editor is off: start blut-web with --workspace DIR (docs/GUI.md)";
 
-async fn off() -> Response {
+/// What every GUI route answers when the GUI is off ([`OFF`]); the route
+/// table mounts it ([`crate::routes`]).
+pub(crate) async fn off() -> Response {
     ApiError::new(StatusCode::NOT_FOUND, OFF).into_response()
 }
 
-/// Every GUI route, answering [`OFF`].
-pub fn off_router() -> Router {
-    Router::new()
-        .route("/api/gui/{*rest}", any(off))
-        .route("/api/plan/{*rest}", any(off))
-        .route("/api/comfy/{*rest}", any(off))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O18: only a loopback bind without `--allow-remote-gui` is this
+    /// machine's alone; the flag on a loopback bind (a TLS proxy on this
+    /// machine) and any other bind, the wildcard included, are not.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn only_a_loopback_bind_without_the_flag_is_this_machines_alone() {
+        for (allow_remote, bind, alone) in [
+            (false, "127.0.0.1:7838", true),
+            (false, "[::1]:7838", true),
+            (true, "127.0.0.1:7838", false),
+            (true, "[::1]:7838", false),
+            (false, "0.0.0.0:7838", false),
+            (false, "[::]:7838", false),
+            (false, "192.0.2.10:7838", false),
+            (true, "192.0.2.10:7838", false),
+        ] {
+            let bind: std::net::SocketAddr = bind.parse().unwrap();
+            assert_eq!(
+                ThisMachineOnly::of(allow_remote, bind).is_some(),
+                alone,
+                "allow_remote {allow_remote}, bind {bind}"
+            );
+            assert_eq!(remote_clients(allow_remote, bind), !alone);
+        }
+    }
 }

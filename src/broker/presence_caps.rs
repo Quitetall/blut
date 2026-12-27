@@ -278,7 +278,7 @@ fn efficiency_cores(sysfs: &Path, online: Option<&BTreeSet<u32>>) -> Result<Stri
 /// ([`super::probe::user_manager_cgroup`]), else
 /// `/user.slice/user-<uid>.slice/user@<uid>.service` of its login session's
 /// `user-<uid>.slice` (as scripts/responsiveness/sample.py finds it).
-fn manager_cgroup(proc: &Path) -> Result<String, String> {
+pub(crate) fn manager_cgroup(proc: &Path) -> Result<String, String> {
     let path = proc.join("self/cgroup");
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;

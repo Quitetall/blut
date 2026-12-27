@@ -330,7 +330,7 @@ impl crate::framework::execution::ExecutionAdapter for MockExecutionAdapter {
 #[tokio::test]
 async fn canonical_execution_adapter_returns_validated_artifact_through_run_node() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (td, base) = fresh_ctx();
+    let (td, base) = open_ctx();
     let base = base.with_resource_limit(Resource::Cpu, 1);
     let held_local_cpu = base
         .resources
@@ -386,7 +386,7 @@ async fn canonical_execution_adapter_returns_validated_artifact_through_run_node
 #[tokio::test]
 async fn unavailable_canonical_adapter_falls_back_before_local_work_starts() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (_td, base) = fresh_ctx();
+    let (_td, base) = open_ctx();
     let submit_count = Arc::new(AtomicU32::new(0));
     let adapter = Arc::new(MockExecutionAdapter {
         outcome: CanonicalAdapterOutcome::Unavailable,
@@ -411,7 +411,7 @@ async fn unavailable_canonical_adapter_falls_back_before_local_work_starts() {
 #[tokio::test]
 async fn canonical_adapter_failure_fails_the_plan() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (_td, base) = fresh_ctx();
+    let (_td, base) = open_ctx();
     let submit_count = Arc::new(AtomicU32::new(0));
     let adapter = Arc::new(MockExecutionAdapter {
         outcome: CanonicalAdapterOutcome::Failed,
@@ -498,7 +498,7 @@ async fn a_remote_placement_with_an_execution_adapter_runs_through_it() {
     use crate::config::launcher::LaunchTarget;
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     for target in [LaunchTarget::P2P, LaunchTarget::Cloud] {
-        let (_td, base) = fresh_ctx();
+        let (_td, base) = open_ctx();
         let submit_count = Arc::new(AtomicU32::new(0));
         let adapter = Arc::new(MockExecutionAdapter {
             outcome: CanonicalAdapterOutcome::Succeeded(Counter { n: 42 }),
@@ -535,7 +535,7 @@ async fn no_peer_under_launcher_p2p_fails_the_stage_and_runs_nothing_here() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     for parallel in [false, true] {
         DISPATCHABLE_LOCAL_RUNS.store(0, Ordering::SeqCst);
-        let (_td, base) = fresh_ctx();
+        let (_td, base) = open_ctx();
         let submit_count = Arc::new(AtomicU32::new(0));
         let adapter = Arc::new(MockExecutionAdapter {
             outcome: CanonicalAdapterOutcome::Unavailable,
@@ -585,7 +585,7 @@ async fn a_stage_declared_local_stays_here_whatever_the_name_list_says() {
     use crate::config::launcher::LaunchTarget;
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     MAKE_RUN_COUNT.store(0, Ordering::SeqCst);
-    let (_td, base) = fresh_ctx();
+    let (_td, base) = open_ctx();
     let submit_count = Arc::new(AtomicU32::new(0));
     let adapter = Arc::new(MockExecutionAdapter {
         outcome: CanonicalAdapterOutcome::Succeeded(Counter { n: 42 }),

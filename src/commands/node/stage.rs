@@ -79,6 +79,23 @@ pub const ENV_OPENS: &str = "BLUT_OPENS";
 pub const OPENS_FILE: &str = "opens";
 /// The trial's seed, for a program that reads it from its environment.
 pub const ENV_SEED: &str = "BLUT_SEED";
+
+/// The variables this stage sets on the program after its `env_pass`
+/// (`commands::stage::ENGINE_ENV` and the run facts come after these):
+/// the launch judge reads a reference to one in a node's `run` as
+/// unjudgeable (`custody::env`, docs/EXPORT_BOUNDARY.md §3.2).
+pub(crate) const NODE_ENV: &[&str] = &[
+    "PATH",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED",
+    ENV_OPENS,
+    ENV_OUT_DIR,
+    ENV_SEED,
+    ENV_SMOKE,
+    "CUDA_VISIBLE_DEVICES",
+];
 /// Where the scoring helper is written, inside the copy.
 pub const HELPER_PATH: &str = ".blut/blut_score.py";
 /// What `plan check`'s lowering puts where an id would be.
@@ -277,6 +294,12 @@ pub(crate) async fn run_node(
     for warning in &prepared.warnings {
         tracing::warn!("node {}: {warning}", args.id);
     }
+    // The values blut itself fills in are judged before the command starts
+    // (docs/EXPORT_BOUNDARY.md §4.2, G12): the node's args never held them,
+    // so no launch or node gate did.
+    if !prepared.defaults.is_empty() {
+        judge_defaults(ctx, args, stage_name, &prepared.defaults).await?;
+    }
 
     let ran = run_command(ctx, &prepared.spec, stage_name, gpu).await;
     if !matches!(ran, Err(StageError::Cancelled | StageError::BadInput(_))) {
@@ -365,6 +388,10 @@ struct Prepared {
     /// Relative paths of the data linked into the copy.
     linked: Vec<String>,
     warnings: Vec<String>,
+    /// The declared defaults `{args}` gives the arguments the node's args
+    /// leave out (G12): from the code snapshot's manifest or an arm's
+    /// recorded declaration, neither of which the launch judged.
+    defaults: serde_json::Map<String, Value>,
 }
 
 fn bad(e: anyhow::Error) -> StageError {
@@ -478,6 +505,7 @@ fn prepare(
 
     // 5. The command line and the environment.
     let decls = arg_decls(args, &work, tenant).map_err(StageError::BadInput)?;
+    let defaults = filled_defaults(args, &decls);
     let bindings = crate::cookbooks::argv::Bindings::new(&args.args, &decls, &work, &out)
         .with_seed(args.seed)
         .with_inputs(&inputs)
@@ -540,6 +568,11 @@ fn prepare(
         // without this a program with no GPU lease would still find the card.
         env.insert("CUDA_VISIBLE_DEVICES".into(), String::new());
     }
+    debug_assert!(
+        env.keys().all(|name| NODE_ENV.contains(&name.as_str())),
+        "a node stage variable is not in NODE_ENV: {:?}",
+        env.keys().collect::<Vec<_>>()
+    );
     let spec = CommandSpec::from_argv(args.id.clone(), argv, work.clone())
         .with_env(env)
         .with_env_pass(args.env_pass.clone())
@@ -554,7 +587,75 @@ fn prepare(
         snapshot_files: snapshot.files.into_iter().map(|f| f.path).collect(),
         linked,
         warnings,
+        defaults,
     })
+}
+
+/// Judge the declared defaults `defaults` node `args` is handed (G12). In
+/// a recorded run one not Open tightens the job (§4.2). A stage another
+/// host sent here under the class it was given (a cloud worker's, a
+/// peer's) has no record here to tighten: one not Open by this host's
+/// stores refuses it (§4.3), as its args would have been. A stage that runs
+/// Restricted already sends nothing off this machine.
+async fn judge_defaults(
+    ctx: &StageContext,
+    args: &NodeArgs,
+    stage_name: &str,
+    defaults: &serde_json::Map<String, Value>,
+) -> Result<(), StageError> {
+    let filled = serde_json::json!({ "args": defaults });
+    if let Some(run) = ctx.custody.run() {
+        run.gate_node(&args.id, &filled).map_err(|e| {
+            StageError::Backend(anyhow!(
+                "node {}: judge the defaults its declaration fills in: {e}",
+                args.id
+            ))
+        })?;
+        return Ok(());
+    }
+    if ctx.custody.class() == blut_types::trust::DataClass::Restricted {
+        return Ok(());
+    }
+    let scope = crate::custody::JobScope {
+        job_id: ctx
+            .job_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        job_dir: ctx.job_dir.clone(),
+    };
+    let judge = crate::custody::gate::launch_judge();
+    let tenant = ctx.tenant.clone();
+    let stage = stage_name.to_string();
+    let verdict = tokio::task::spawn_blocking(move || {
+        crate::custody::gate::judge_remote_node(&*judge, &stage, &filled, &tenant, &scope)
+    })
+    .await
+    .map_err(|e| StageError::Backend(anyhow!("judge node {}: {e}", args.id)))?;
+    if verdict != crate::custody::Verdict::Open {
+        return Err(StageError::BadInput(format!(
+            "node {}: a default its declaration fills in is not Open by this host's stores \
+             ({}), and restricted data never leaves the host that holds it",
+            args.id,
+            verdict.stderr_line(&args.id)
+        )));
+    }
+    Ok(())
+}
+
+/// The declared defaults `{args}` fills in for `args`: each argument of
+/// `decls` with a default that the node's args do not give (a `seed` the
+/// node's seed takes is not one).
+fn filled_defaults(
+    args: &NodeArgs,
+    decls: &BTreeMap<String, ArgDecl>,
+) -> serde_json::Map<String, Value> {
+    decls
+        .iter()
+        .filter(|(name, _)| !args.args.contains_key(name.as_str()))
+        .filter(|(name, _)| !(name.as_str() == "seed" && args.seed.is_some()))
+        .filter_map(|(name, decl)| Some((name.clone(), decl.default.clone()?)))
+        .collect()
 }
 
 /// Link each relative data pin into the copy at its own path, and check

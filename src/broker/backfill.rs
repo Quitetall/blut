@@ -297,7 +297,7 @@ impl Plan {
             profile.add(
                 now,
                 lease_end(lease, now),
-                dims.amounts(&policy.gated(lease.class, &lease.needs)),
+                dims.amounts(&policy.held(lease)),
             );
         }
         let mut depth = policy.reserve_depth;
@@ -431,7 +431,7 @@ mod tests {
 
     fn rules(d: &Decision) -> Vec<String> {
         match d {
-            Decision::Admit { backfilled } => vec![format!("admit backfilled={backfilled}")],
+            Decision::Admit { backfilled, .. } => vec![format!("admit backfilled={backfilled}")],
             Decision::Hold(h) => h.iter().map(|h| h.rule.clone()).collect(),
             Decision::Refuse(m) => vec![format!("refuse: {m}")],
         }

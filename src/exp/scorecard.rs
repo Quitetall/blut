@@ -127,10 +127,17 @@ pub fn from_eval_job_at(
     let eval_code = eval_code(job_dir, job_id)?;
 
     let reports = reports(job_dir)?;
-    let (metrics, mut comparability, hashes) = if reports.is_empty() {
-        (final_metrics(job_dir, job_id)?, BTreeMap::new(), Vec::new())
+    // Whether the evaluation touched restricted data is the eval job's own
+    // lines' word, whichever path the values come from (a block's reports,
+    // or the final values its lines report): the scorecard is open only
+    // when every status line and track record of the job is read, parses
+    // and is positively unmarked ([`job_lines_open`], §9).
+    let open = job_lines_open(job_dir);
+    let ((metrics, mut comparability, hashes), restricted) = if reports.is_empty() {
+        let (metrics, restricted) = final_metrics(job_dir, job_id)?;
+        ((metrics, BTreeMap::new(), Vec::new()), restricted || !open)
     } else {
-        merge(&reports, &marker.tenant, state_dir)?
+        (merge(&reports, &marker.tenant, state_dir)?, !open)
     };
     if let Some(theirs) = comparability.get(EVAL_CODE_KEY)
         && *theirs != eval_code
@@ -147,7 +154,7 @@ pub fn from_eval_job_at(
         subject,
         suite_hash,
         metrics,
-        ScoreProvenance::new(job_id, hashes),
+        ScoreProvenance::new(job_id, hashes).with_restricted(restricted),
     )
     .with_comparability(comparability))
 }
@@ -577,10 +584,77 @@ fn rename_columns(bytes: &[u8], renamed: &BTreeMap<&str, &str>) -> anyhow::Resul
     Ok(out)
 }
 
+/// Whether every record of the eval job at `job_dir` a scorecard may rest
+/// on is positively open (an allowlist, docs/EXPORT_BOUNDARY.md §9): each
+/// line of `status.jsonl` (and its rotated `.1`) is a JSON object that
+/// parses as a stage event or a trainer status update, is not a `StepGap`
+/// (lines not recorded, whose marks are not known), and is not marked
+/// restricted, on the line or on the update it forwards; each line of the
+/// track files is a metric point, parameters, summary or identity record
+/// whose `restricted` is `false` (a record without it reads as marked), and
+/// not a gap, a kind this build does not know or a line that does not
+/// parse. A file that is there but cannot be read is not open. A job with
+/// no lines is open.
+fn job_lines_open(job_dir: &Path) -> bool {
+    use crate::framework::status::StageEvent;
+    use crate::framework::track::{METRICS_FILE, PARAMS_FILE, TRACK_DIR};
+    use blut_types::track::TrackLine;
+    let Ok(lines) = crate::jobs::read_status_lines_at(job_dir) else {
+        return false;
+    };
+    for line in &lines {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        if !value.is_object() || blut_types::trust::line_marked_restricted(&value) {
+            return false;
+        }
+        let read = match serde_json::from_value::<StageEvent>(value.clone()) {
+            Ok(StageEvent::StepGap { .. }) => false,
+            Ok(_) => true,
+            Err(_) => serde_json::from_value::<crate::protocol::StatusUpdate>(value).is_ok(),
+        };
+        if !read {
+            return false;
+        }
+    }
+    let track = job_dir.join(TRACK_DIR);
+    for name in [METRICS_FILE, PARAMS_FILE] {
+        let body = match std::fs::read(track.join(name)) {
+            Ok(body) => body,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        for line in body.split(|b| *b == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let open = match serde_json::from_slice::<TrackLine>(line) {
+                Ok(TrackLine::Metric(point)) => !point.restricted,
+                Ok(TrackLine::Params(params)) => !params.restricted,
+                Ok(TrackLine::Summary(summary)) => !summary.restricted,
+                Ok(TrackLine::Identity(identity)) => !identity.restricted,
+                _ => false,
+            };
+            if !open {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The final value of each metric the job's nodes reported: for an eval job
-/// without a scorecard block. Each is one opaque number.
-fn final_metrics(job_dir: &Path, job_id: &str) -> anyhow::Result<BTreeMap<String, MetricScore>> {
+/// without a scorecard block. Each is one opaque number. And whether any
+/// point folded was drawn from a line or track record marked restricted, or
+/// whose mark is not known (`MetricRow::restricted`, docs/EXPORT_BOUNDARY.md
+/// §9): then the scorecard is marked, and no export shows it.
+fn final_metrics(
+    job_dir: &Path,
+    job_id: &str,
+) -> anyhow::Result<(BTreeMap<String, MetricScore>, bool)> {
     let rows = crate::framework::lineage::fold_metrics_at(job_dir)?;
+    let restricted = rows.iter().any(|row| row.restricted);
     let mut finals: BTreeMap<String, (f64, i64)> = BTreeMap::new();
     for row in rows.into_iter().filter(|row| row.step == -1) {
         match finals.get(&row.metric) {
@@ -598,10 +672,11 @@ fn final_metrics(job_dir: &Path, job_id: &str) -> anyhow::Result<BTreeMap<String
     if finals.is_empty() {
         bail!("eval job {job_id} has no scorecard block and reported no metric");
     }
-    Ok(finals
+    let metrics = finals
         .into_iter()
         .map(|(name, (value, _))| (name, MetricScore::measured(value, 1, Aggregate::Opaque)))
-        .collect())
+        .collect();
+    Ok((metrics, restricted))
 }
 
 // ── recording ───────────────────────────────────────────────────────

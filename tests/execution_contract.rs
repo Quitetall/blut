@@ -109,6 +109,7 @@ fn request(deadline: ExecutionDeadline) -> ExecutionRequest {
         data_class: DataClassification::Public,
         deadline,
         queue_class: None,
+        leave_check: None,
     }
 }
 

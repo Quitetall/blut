@@ -648,27 +648,6 @@ impl MeshNode {
         Ok(id)
     }
 
-    /// Forward one lifecycle status event to a connected initiator (D5), tagged
-    /// with this node's short id. The initiator ingests it into its status hub.
-    pub async fn forward_status(
-        &self,
-        conn: &quinn::Connection,
-        event: crate::framework::status::StageEvent,
-    ) -> Result<(), TrainError> {
-        let frame = MeshFrame::Status {
-            host: self.node_id.short(),
-            event: Box::new(event),
-        };
-        match mesh_request(conn, &frame).await? {
-            MeshFrame::Ack => Ok(()),
-            MeshFrame::Error { message } => Err(TrainError::other(message)),
-            other => Err(TrainError::other(format!(
-                "unexpected status response: {}",
-                other.kind()
-            ))),
-        }
-    }
-
     /// Dial a seed/peer node and return the connection to dispatch over. The
     /// mutual-TLS handshake (A1) binds the peer's identity; `server_pubkey`
     /// pins the peer we intend to reach. The node then serves the mesh

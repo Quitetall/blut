@@ -212,14 +212,14 @@ pub struct ExecCtx {
     /// itself declares, and a `cpu=` above this machine's cores is not an
     /// error: the kernel shares the CPU.
     pub(crate) node_cpu_admission: bool,
-    /// The launch custody (docs/EXPORT_BOUNDARY.md, "Launch custody"): what
-    /// the export boundary judged the launch to read. Every way off the box
+    /// The custody the launch recorded (docs/EXPORT_BOUNDARY.md §4): its
+    /// record and log, the judged leaves the node-start gate checks, and
+    /// the judge the spawn and node-start gates ask. Every way off the box
     /// (an execution adapter, an SSH host, a cluster launch target, a stage
-    /// that sends bytes itself) obeys it as well as the tenant. `None` until
-    /// the launcher sets it ([`with_custody`](Self::with_custody)); the
-    /// executor then has the boundary judge the plan's arguments, every
-    /// node's included, the first time anything asks.
-    pub(crate) custody: Option<blut_types::trust::DataClass>,
+    /// that sends bytes itself, the remote cache tier) obeys it, as it is
+    /// when asked. Without one the run is Restricted for every dispatch
+    /// (O8): no caller can declare a run's custody without recording it.
+    pub(crate) run_custody: Option<std::sync::Arc<crate::custody::gate::RunCustody>>,
 }
 
 /// What a failed node does to the rest of the plan (general runner, #137).
@@ -312,7 +312,7 @@ impl ExecCtx {
             ticket_meta: blut_types::sched::TicketMeta::default(),
             node_class_settings: None,
             node_cpu_admission: false,
-            custody: None,
+            run_custody: None,
         }
     }
 
@@ -369,15 +369,13 @@ impl ExecCtx {
         self
     }
 
-    /// The launch custody the export boundary judged
-    /// ([`crate::export::launch_custody`]), which the job directory records:
-    /// a node, a stage's own put or the whole plan leaves this machine only
-    /// when it and the tenant allow it
-    /// ([`blut_types::trust::custody_allows_off_box`]). Unset, the executor
-    /// has the boundary judge the plan's arguments the first time anything
-    /// asks.
-    pub fn with_custody(mut self, custody: blut_types::trust::DataClass) -> Self {
-        self.custody = Some(custody);
+    /// The custody the launch recorded
+    /// ([`crate::custody::gate::JudgedLaunch::run_custody`]).
+    pub fn with_run_custody(
+        mut self,
+        run: std::sync::Arc<crate::custody::gate::RunCustody>,
+    ) -> Self {
+        self.run_custody = Some(run);
         self
     }
 
@@ -535,6 +533,13 @@ impl ExecCtx {
     pub fn with_run_env(mut self, env: Vec<(String, String)>) -> Self {
         self.run_env = Arc::new(env);
         self
+    }
+
+    /// The variables [`with_run_env`](Self::with_run_env) set: with the
+    /// launching process's environment, what a stage's `$NAME` expands from
+    /// (docs/EXPORT_BOUNDARY.md §3.2).
+    pub(crate) fn run_env(&self) -> &[(String, String)] {
+        &self.run_env
     }
 
     pub fn with_retry_hook(mut self, hook: crate::framework::retry::RetryHook) -> Self {

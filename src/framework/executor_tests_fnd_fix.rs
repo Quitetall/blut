@@ -224,10 +224,12 @@ fn node_env(ctx: ExecCtx) -> NodeEnv {
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
-        custody: crate::framework::stage::LaunchCustody::given(
-            ctx.custody
-                .unwrap_or(blut_types::trust::DataClass::Internal),
-        ),
+        custody: match &ctx.run_custody {
+            Some(run) => crate::framework::stage::LaunchCustody::recorded(run.clone()),
+            None => crate::framework::stage::LaunchCustody::given(
+                blut_types::trust::DataClass::Internal,
+            ),
+        },
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,
@@ -273,6 +275,7 @@ fn one_cpu() -> AdmissionRequest {
         memory_gib: 0,
         host_needs: ResourceNeeds::default(),
         host_label: None,
+        host_step: None,
         preemptible: false,
         drain: false,
     }
@@ -461,30 +464,26 @@ async fn reading_admission_state_creates_no_directory() {
 
 /// A request that runs here carried a class from the tenant alone: a launch
 /// whose custody was Restricted was Internal to the local adapter. It now
-/// carries the launch custody, without having the boundary judge a run no
-/// launcher judged.
+/// carries the launch custody as it is when asked.
 #[test]
 fn a_local_request_carries_the_launch_custody() {
     use crate::framework::execution::DataClassification;
-    use blut_types::trust::DataClass;
     let td = tempfile::tempdir().unwrap();
+    let judge = crate::custody::gate::testing::RuleJudge::new();
     let class = |ctx: ExecCtx| super::request::local_class(&node_env(ctx));
-    let ctx = || ExecCtx::new(td.path().to_path_buf());
-    assert_eq!(
-        class(ctx().with_custody(DataClass::Restricted)),
-        DataClassification::Restricted
-    );
-    assert_eq!(
-        class(ctx().with_custody(DataClass::Internal)),
-        DataClassification::Internal
-    );
+    let ctx = |run: &std::sync::Arc<crate::custody::gate::RunCustody>| {
+        ExecCtx::new(td.path().join(run.job_id())).with_run_custody(run.clone())
+    };
+    let open = crate::custody::gate::testing::open_run(judge.clone(), td.path(), "open");
+    assert_eq!(class(ctx(&open)), DataClassification::Internal);
     let clinical = crate::tenant::Tenant::parse("clinical/prod").unwrap();
     assert_eq!(
-        class(
-            ctx()
-                .with_tenant(clinical)
-                .with_custody(DataClass::Internal)
-        ),
+        class(ctx(&open).with_tenant(clinical)),
         DataClassification::Restricted
     );
+    let tightened = crate::custody::gate::testing::open_run(judge, td.path(), "tightened");
+    tightened
+        .tighten(crate::custody::Cause::Node { node: "0".into() }, Vec::new())
+        .unwrap();
+    assert_eq!(class(ctx(&tightened)), DataClassification::Restricted);
 }

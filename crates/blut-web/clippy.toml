@@ -1,6 +1,10 @@
-# The web sidecar is an export surface (docs/EXPORT_BOUNDARY.md): what it
-# serves passes `blut::export::ExportBoundary`. These readers do not, so a
-# call to one fails clippy before it fails the export matrix's source scan.
+# The web sidecar is an export surface (docs/EXPORT_BOUNDARY.md §7.1): what
+# it serves is drawn from what `blut::export::ExportBoundary` admits, except
+# on a server only this machine reaches (its own local views, below). These
+# readers are local: they read every tenant's jobs, runs and records,
+# unfiltered, so a call to one fails clippy. The few admission sites that
+# read one and admit each row as it is read carry an `#[allow]` beside the
+# call (`admitted_jobs`, the queue's `read_cloud`).
 disallowed-methods = [
     { path = "blut::lineage_db::LineageDb::consumers_of", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
     { path = "blut::lineage_db::LineageDb::producing_stage", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
@@ -9,5 +13,67 @@ disallowed-methods = [
     { path = "blut::lineage_db::LineageDb::get_run", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
     { path = "blut::lineage_db::LineageDb::all_runs", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
     { path = "blut::lineage_db::LineageDb::input_hashes_for_run", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
-    { path = "blut::jobs::read_tenant", reason = "one tenant source of several; ask blut::export::ExportBoundary::allows(Subject::Job)" },
+    { path = "blut::lineage_db::LineageDb::runs_for_experiment_tenant", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::top_runs_by_metric", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::metric_series", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::metric_series_node", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::metric_series_stage", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::final_metrics", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::final_metrics_for_nodes", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::final_metrics_stage", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::params", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::graph_upstream", reason = "local-only lineage walker; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::model_card", reason = "local-only lineage walker; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::run_diff", reason = "local-only lineage walker; export views go through blut::export::ExportBoundary" },
+    { path = "blut::jobs::list_jobs", reason = "local-only: every tenant's jobs; admit each (crate::admitted_jobs)" },
+    { path = "blut::jobs::read_status", reason = "local-only job reader; an export draws ExportLine from an admitted job" },
+    { path = "blut::jobs::read_status_lines", reason = "local-only job reader; an export draws ExportLine from an admitted job" },
+    { path = "blut::jobs::open_progress", reason = "reads any job's status lines; ask it only of an admitted job (crate::admitted_jobs)" },
+    { path = "blut::jobs::tail_log", reason = "local-only job reader: a log is never exported" },
+    { path = "blut::jobs::read_spec", reason = "local-only job reader: a spec is never exported" },
+    { path = "blut::jobs::read_tenant", reason = "one tenant source of several; ask blut::export::ExportBoundary::admit_job" },
+    { path = "blut::queue::snapshot", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
+    { path = "blut::queue::snapshot_with", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
+    { path = "blut::queue::snapshot_admitted", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
+    { path = "blut::queue::waiting_order", reason = "local-only: every tenant's queue; admit each row (queue::read_cloud)" },
+    { path = "blut::experiment_registry::compare_latest", reason = "local-only: an unfiltered run diff (argument deltas, input hashes, metrics); export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LocalOnly::box_owner", reason = "the capability of the unfiltered lineage walkers is a local view's (docs/EXPORT_BOUNDARY.md §11); export views go through blut::export::ExportBoundary" },
+    # This crate's own local views (docs/EXPORT_BOUNDARY.md §11, O18): only
+    # a server's start-up decides that no other machine can reach it, only
+    # the guard marks the launch token, and each answer for the box owner
+    # alone carries an allow attribute saying why. (No closing bracket in
+    # this list's text: export_matrix reads it.)
+    { path = "blut_web::gui::ThisMachineOnly::of", reason = "only a server's start-up decides its reach, from its bind and --allow-remote-gui (GuiState::new, host::Computer::standalone), never a request" },
+    { path = "blut_web::stamp::LocalResponse::json", reason = "a local view (O18): answer it only to the launch token (ByLaunchToken) where the server holds a ThisMachineOnly, with an allow attribute saying why" },
+    # The off-box clients of the repository's clippy.toml, which this file
+    # takes the place of here (docs/EXPORT_BOUNDARY.md §15).
+    { path = "reqwest::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::blocking::Client::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::blocking::ClientBuilder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::blocking::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::get", reason = "an HTTP request leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "reqwest::blocking::get", reason = "an HTTP request leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::SmtpTransport::relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::SmtpTransport::starttls_relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::SmtpTransport::builder_dangerous", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::SmtpTransport::from_url", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::SmtpTransport::unencrypted_localhost", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::starttls_relay", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::builder_dangerous", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::from_url", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "lettre::AsyncSmtpTransport::unencrypted_localhost", reason = "an SMTP transport leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "quinn::Endpoint::client", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "quinn::Endpoint::server", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "quinn::Endpoint::new", reason = "a QUIC endpoint leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "object_store::aws::AmazonS3Builder::new", reason = "an S3 store leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "object_store::aws::AmazonS3Builder::from_env", reason = "an S3 store leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "object_store::parse_url", reason = "a URL store may leave the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "object_store::parse_url_opts", reason = "a URL store may leave the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "hyper_util::client::legacy::Client::builder", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "hyper_util::client::legacy::Builder::new", reason = "an HTTP client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "kube::Client::try_default", reason = "a Kubernetes API client leaves the box: only in a file EGRESS lists", allow-invalid = true },
+    { path = "kube::Client::new", reason = "a Kubernetes API client leaves the box: only in a file EGRESS lists", allow-invalid = true },
 ]

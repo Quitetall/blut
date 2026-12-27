@@ -82,6 +82,36 @@ impl ResourceSnapshot {
     }
 }
 
+/// The text of `/proc/meminfo`, or of the file `BLUT_MEMINFO` names (tests
+/// and containers point it at their own copy). `None` when it can't be read.
+pub(crate) fn meminfo_text() -> Option<String> {
+    meminfo_text_from(std::env::var_os(super::mem_admit::MEMINFO_ENV), |path| {
+        std::fs::read_to_string(path).ok()
+    })
+}
+
+/// [`meminfo_text`] with `named` as `BLUT_MEMINFO` and `read` reading a
+/// file. A named file that cannot be read is an error in the log and
+/// `/proc/meminfo` is read instead: a typo there must not leave RAM
+/// ungated (M6), as a capacity with no reading is unbounded.
+fn meminfo_text_from(
+    named: Option<std::ffi::OsString>,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<String> {
+    let proc = std::path::Path::new("/proc/meminfo");
+    match named.filter(|p| !p.is_empty()) {
+        Some(path) => read(std::path::Path::new(&path)).or_else(|| {
+            tracing::error!(
+                "{}={} cannot be read; reading /proc/meminfo instead",
+                super::mem_admit::MEMINFO_ENV,
+                std::path::Path::new(&path).display()
+            );
+            read(proc)
+        }),
+        None => read(proc),
+    }
+}
+
 fn probe_meminfo_kib(prefix: &str) -> f64 {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -1218,5 +1248,33 @@ mod reading_tests {
             let _scope = allow_seams();
             assert_eq!(seams(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod meminfo_source_tests {
+    use super::meminfo_text_from;
+
+    /// M6: an unreadable `BLUT_MEMINFO` falls back to `/proc/meminfo`, so RAM
+    /// capacity is never left unbounded by it.
+    #[test]
+    fn an_unreadable_named_meminfo_falls_back_to_proc() {
+        let read = |path: &std::path::Path| {
+            (path == std::path::Path::new("/proc/meminfo")).then(|| "proc".to_string())
+        };
+        assert_eq!(
+            meminfo_text_from(Some("/nonexistent/meminfo".into()), read).as_deref(),
+            Some("proc")
+        );
+        assert_eq!(meminfo_text_from(None, read).as_deref(), Some("proc"));
+        assert_eq!(
+            meminfo_text_from(Some("".into()), read).as_deref(),
+            Some("proc")
+        );
+        let fixture = |path: &std::path::Path| Some(path.display().to_string());
+        assert_eq!(
+            meminfo_text_from(Some("/fixture".into()), fixture).as_deref(),
+            Some("/fixture")
+        );
     }
 }

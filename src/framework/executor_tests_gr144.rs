@@ -996,6 +996,7 @@ impl Sandbox {
                 code_identity: crate::ssh::protocol::identity_hex(
                     crate::framework::code_identity::current_digest(),
                 ),
+                judge: crate::custody::gate::testing::RuleJudge::new(),
             },
         )
     }
@@ -1048,12 +1049,41 @@ fn text(text: &str) -> serde_json::Value {
     serde_json::json!({ "text": text })
 }
 
-/// A context for `job` with SSH hosts `remote`, launched with an Internal
-/// custody (the launcher's verdict, which these tests do not judge).
+/// A context for `job` with SSH hosts `remote`, launched with an Open
+/// custody recorded in its directory (a remote host runs a node only for
+/// an origin that names its record; these tests do not judge).
 fn context(job: &Path, remote: Option<Arc<RemoteExecutor>>) -> ExecCtx {
-    let mut ctx = ExecCtx::new(job.to_path_buf()).with_custody(DataClass::Internal);
+    let job_id = job.file_name().unwrap().to_string_lossy().into_owned();
+    let custody = crate::custody::gate::JudgedLaunch::judge_by(
+        crate::custody::gate::testing::RuleJudge::new(),
+        &job_id,
+        job,
+        &crate::tenant::Tenant::default(),
+        crate::custody::LaunchInputs::default(),
+        None,
+        &[],
+    );
+    custody
+        .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+        .unwrap();
+    let mut ctx = ExecCtx::new(job.to_path_buf()).with_run_custody(custody.run_custody());
     ctx.dag_optimizer = None;
     ctx.remote = remote;
+    ctx
+}
+
+/// `ctx` with its recorded custody tightened: Restricted from now on.
+fn tightened(ctx: ExecCtx) -> ExecCtx {
+    ctx.run_custody
+        .as_ref()
+        .expect("a recorded custody")
+        .tighten(
+            crate::custody::Cause::Node {
+                node: "test".into(),
+            },
+            Vec::new(),
+        )
+        .unwrap();
     ctx
 }
 
@@ -1266,7 +1296,7 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
 
     // An explicit host fails the node, naming the custody; nothing is sent.
     let job = sandbox.job("job-gr144-custody-ssh");
-    let ctx = context(&job, Some(remote(&transport))).with_custody(DataClass::Restricted);
+    let ctx = tightened(context(&job, Some(remote(&transport))));
     let (result, lines) = run(plan(serde_json::Value::Null, ssh(&["gpu"])), ctx).await;
     assert!(result.is_err(), "{lines:?}");
     let error = failure(&lines, 0);
@@ -1275,8 +1305,7 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
 
     // auto keeps it here.
     let job = sandbox.job("job-gr144-custody-auto");
-    let ctx = context(&job, Some(remote(&transport)))
-        .with_custody(DataClass::Restricted)
+    let ctx = tightened(context(&job, Some(remote(&transport))))
         .with_resource_limit(Resource::Cpu, 0)
         .with_deadline(Duration::from_secs(1));
     let (_, lines) = run(plan(serde_json::Value::Null, NodeLaunch::Auto), ctx).await;
@@ -1285,13 +1314,12 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
     assert_eq!(placed[0]["target"], "local");
     assert!(transport.spawned().is_empty(), "no host was asked");
 
-    // No custody given: the executor judges the plan's arguments, and a
-    // restriction marker in them keeps the node here.
+    // No custody record (a library caller): Restricted, so the node stays
+    // here whatever its arguments (O8).
     let job = sandbox.job("job-gr144-custody-judged");
     let mut ctx = context(&job, Some(remote(&transport)));
-    ctx.custody = None;
-    let marked = serde_json::json!({ "data_class": "clinical" });
-    let (result, lines) = run(plan(marked, ssh(&["gpu"])), ctx).await;
+    ctx.run_custody = None;
+    let (result, lines) = run(plan(serde_json::json!({ "lr": 1 }), ssh(&["gpu"])), ctx).await;
     assert!(result.is_err(), "{lines:?}");
     assert!(
         failure(&lines, 0).contains("launch custody is restricted"),
@@ -1307,6 +1335,69 @@ async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
     )
     .await;
     assert_eq!(final_note(&result), "a@job-gr144-custody-open.n0");
+}
+
+/// Admits every node, and the first time it is asked tightens the custody
+/// it holds: a job that tightens while a host takes its node (another
+/// node's gate, a spawn).
+#[derive(Debug)]
+struct TightensOnFirstAsk(std::sync::Mutex<Option<Arc<crate::custody::gate::RunCustody>>>);
+
+impl HostAdmission for TightensOnFirstAsk {
+    fn name(&self) -> &str {
+        "tightens"
+    }
+    fn try_admit(&self, _q: &AdmissionQuery, _prior: &[HoldReason]) -> HostVerdict {
+        if let Some(custody) = self.0.lock().unwrap().take() {
+            custody
+                .tighten(
+                    crate::custody::Cause::Node {
+                        node: "elsewhere".into(),
+                    },
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        HostVerdict::Admit(HostLease::new("tightens"))
+    }
+}
+
+/// Launch-review gap: placement captured the job's custody before a host
+/// took the node, and the request was stamped with it, so a job that
+/// tightened while its node was being placed still sent it, as Internal.
+/// The node-start gate runs after placement, just before the node is
+/// sent: a job no longer Open places the node again, which keeps it on
+/// this machine (an explicit host fails it, naming the custody), and the
+/// host got nothing but the probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_tightens_while_its_node_is_placed_sends_nothing() {
+    let sandbox = Sandbox::new();
+    let job = sandbox.job("job-gr144-tightens");
+    let mut ctx = context(&job, None);
+    let custody = ctx.run_custody.clone().expect("a recorded custody");
+    let transport = sandbox.host(Some(Arc::new(TightensOnFirstAsk(std::sync::Mutex::new(
+        Some(custody.clone()),
+    )))));
+    ctx.remote = Some(remote(&transport));
+    let mut plan = compile(vec![(Arc::new(Where), text("a"))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+
+    let (result, lines) = run(plan, ctx).await;
+    assert!(!custody.is_open(), "the host's admission tightened it");
+    assert!(result.is_err(), "{lines:?}");
+    assert!(
+        failure(&lines, 0).contains("launch custody is restricted"),
+        "{lines:?}"
+    );
+    let spawned = transport.spawned();
+    assert!(
+        !spawned.is_empty()
+            && spawned
+                .iter()
+                .all(|(_, argv)| argv.last().map(String::as_str) == Some("--probe")),
+        "only the probe reached the host: {spawned:?}"
+    );
+    assert!(!sandbox.remote_jobs().join("job-gr144-tightens.n0").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1404,6 +1495,51 @@ async fn cancelling_the_plan_stops_the_remote_node() {
         "{:?}",
         result.map(|r| r.n_stages)
     );
+}
+
+/// Launch-review follow-up of L6: the withdrawal watcher was chosen by the
+/// plan's launcher, so a node an SSH host ran while the plan's launcher was
+/// local ran on there after its job stopped being Open. Its job's custody
+/// is asked while it runs on the host: the node is stopped there and fails,
+/// withdrawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ssh_node_is_withdrawn_when_its_job_tightens_while_it_runs() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+    let job = sandbox.job("job-gr144-withdrawn");
+    let mut plan = compile(vec![(Arc::new(Wait), text(""))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let ctx = context(&job, Some(remote(&transport)));
+    let custody = ctx.run_custody.clone().expect("a recorded custody");
+    let tightens = custody.clone();
+    let tightener = tokio::spawn(async move {
+        let deadline = Instant::now() + BOUND;
+        while !WAIT_STARTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tightens
+            .tighten(
+                crate::custody::Cause::Node {
+                    node: "another".into(),
+                },
+                Vec::new(),
+            )
+            .unwrap();
+    });
+    let (result, lines) = run(plan, ctx).await;
+    tightener.await.unwrap();
+    assert!(
+        WAIT_STARTED.load(Ordering::SeqCst),
+        "the node ran on the host"
+    );
+    assert!(!custody.is_open(), "its job tightened");
+    assert!(result.is_err(), "{lines:?}");
+    let error = failure(&lines, 0);
+    assert!(
+        error.contains("an SSH host runs it off this machine") && error.contains("withdrawn"),
+        "{error}"
+    );
+    assert!(WAIT_STOPPED.load(Ordering::SeqCst), "the host stopped it");
 }
 
 // ── stopping a cancelled remote node ────────────────────────────────────

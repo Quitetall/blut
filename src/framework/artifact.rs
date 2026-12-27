@@ -850,12 +850,13 @@ impl ArtifactMetadata {
         }
     }
 
+    /// Write the sidecar at `sidecar_path`, whole: to a temporary file
+    /// beside it, synced, then renamed over it. A reader (the launch
+    /// judge's sidecar scan, `blut artifact inspect`) never finds part of
+    /// one, and a crash leaves the old sidecar or the new one, never a
+    /// truncated file the judge must refuse (docs/EXPORT_BOUNDARY.md §3.3
+    /// item 3).
     pub fn write_to(&self, sidecar_path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = sidecar_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         // Compact JSON (opt-5): ~2× smaller on disk than pretty,
         // faster to serialize, and sidecars are read by tools not
         // humans 99% of the time. Use `jq .` if a human needs to
@@ -866,7 +867,7 @@ impl ArtifactMetadata {
                 format!("serialize sidecar: {e}"),
             )
         })?;
-        std::fs::write(sidecar_path, body)
+        crate::framework::cache::write_atomic(sidecar_path, &body)
     }
 
     pub fn read_from(sidecar_path: &Path) -> std::io::Result<Self> {

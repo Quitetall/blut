@@ -18,6 +18,7 @@ use super::wire::{
     RefusalCode, StageDispatch, StageRefusal, StageReply, StageRequest, open_stage_stream,
     read_msg, write_msg,
 };
+use crate::custody::gate::testing::RuleJudge;
 use crate::error::TrainError;
 use crate::framework::artifact::{Artifact, ArtifactContentId, ContentHash, InvocationKey};
 use crate::framework::artifact_store::{ArtifactRole, capture};
@@ -81,6 +82,63 @@ impl Stage for Hold {
     }
 }
 
+/// Names a path in its args and echoes its input as `p2p-echo` does: work a
+/// worker judges by what the path is in its own stores.
+struct NamesPath;
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct NamesPathArgs {
+    data: String,
+}
+
+#[async_trait]
+impl Stage for NamesPath {
+    const NAME: &'static str = "mesh_exec_test.names_path";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [crate::framework::Resource] = &[];
+    type Input = SmokeText;
+    type Output = SmokeText;
+    type Args = NamesPathArgs;
+    async fn run(
+        &self,
+        ctx: &StageContext,
+        input: SmokeText,
+        _: &NamesPathArgs,
+    ) -> Result<SmokeText, StageError> {
+        SmokeEcho
+            .run(ctx, input, &crate::p2p::smoke::SmokeArgs::default())
+            .await
+    }
+    fn placement(&self, _: &NamesPathArgs) -> StagePlacement {
+        StagePlacement::remote(DataClassification::Public)
+    }
+}
+
+/// Names its path, like [`NamesPath`], and fails with an error that quotes
+/// it: a stage whose failure text carries what it read (L2).
+struct FailsNaming;
+
+#[async_trait]
+impl Stage for FailsNaming {
+    const NAME: &'static str = "mesh_exec_test.fails_naming";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [crate::framework::Resource] = &[];
+    type Input = SmokeText;
+    type Output = SmokeText;
+    type Args = NamesPathArgs;
+    async fn run(
+        &self,
+        _: &StageContext,
+        _: SmokeText,
+        args: &NamesPathArgs,
+    ) -> Result<SmokeText, StageError> {
+        Err(StageError::BadInput(format!("bad row in '{}'", args.data)))
+    }
+    fn placement(&self, _: &NamesPathArgs) -> StagePlacement {
+        StagePlacement::remote(DataClassification::Public)
+    }
+}
+
 /// Declares nothing: it must stay where its plan runs.
 struct StaysHome;
 
@@ -114,6 +172,8 @@ impl Cookbook for TestCookbook {
     fn stages_erased(&self) -> &'static [(&'static str, ErasedStageCtor)] {
         static S: &[(&str, ErasedStageCtor)] = &[
             (Hold::NAME, || Arc::new(Hold)),
+            (NamesPath::NAME, || Arc::new(NamesPath)),
+            (FailsNaming::NAME, || Arc::new(FailsNaming)),
             (StaysHome::NAME, || Arc::new(StaysHome)),
         ];
         S
@@ -155,6 +215,26 @@ async fn worker(code: &CodeIdentity, accept: &KeyPair) -> Worker {
 /// A worker whose registry holds `accept` at `trust` (a cluster member
 /// at `Registered` sees its full advert).
 async fn worker_with(code: &CodeIdentity, accept: &KeyPair, trust: Option<TrustLevel>) -> Worker {
+    worker_judged_by(code, accept, trust, RuleJudge::new()).await
+}
+
+/// [`worker_with`], judging the work it gets by `judge`.
+async fn worker_judged_by(
+    code: &CodeIdentity,
+    accept: &KeyPair,
+    trust: Option<TrustLevel>,
+    judge: Arc<RuleJudge>,
+) -> Worker {
+    worker_configured(code, accept, trust, |w| w.with_judge(judge)).await
+}
+
+/// [`worker_with`], with `configure` applied to its stage worker.
+async fn worker_configured(
+    code: &CodeIdentity,
+    accept: &KeyPair,
+    trust: Option<TrustLevel>,
+    configure: impl FnOnce(MeshStageWorker) -> MeshStageWorker,
+) -> Worker {
     let dir = tempfile::tempdir().unwrap();
     let key = Arc::new(KeyPair::generate());
     let mut peers = PeerRegistry::load(&dir.path().join("peers.json")).unwrap();
@@ -184,7 +264,7 @@ async fn worker_with(code: &CodeIdentity, accept: &KeyPair, trust: Option<TrustL
     .await
     .unwrap();
     node.set_objects(objects.clone());
-    node.set_stage_worker(Arc::new(
+    node.set_stage_worker(Arc::new(configure(
         MeshStageWorker::new(
             Arc::new(registry),
             objects,
@@ -192,8 +272,9 @@ async fn worker_with(code: &CodeIdentity, accept: &KeyPair, trust: Option<TrustL
             dir.path().join("work"),
         )
         .accept_from(accept.verifying)
-        .with_code_identity(code.clone()),
-    ));
+        .with_code_identity(code.clone())
+        .with_judge(RuleJudge::new()),
+    )));
     let addr = node.local_addr().unwrap();
     Worker {
         node,
@@ -303,6 +384,7 @@ impl Submitter {
             data_class: class,
             deadline: ExecutionDeadline::from_now(None, Duration::from_secs(120)),
             queue_class: None,
+            leave_check: None,
         }
     }
 }
@@ -1085,6 +1167,57 @@ async fn a_worker_refuses_unknown_local_only_unaccepted_and_forged_work() {
     );
 }
 
+/// R1.2: a worker checked only the data class the coordinator declared;
+/// nothing judged what the work names against this host's own stores, so
+/// a path open on the coordinator that is restricted here was read and
+/// its output sent back. The worker judges it, and refuses it unless Open.
+#[tokio::test]
+async fn a_worker_judges_the_work_against_its_own_stores() {
+    let code = identity("1");
+    let sub_key = Arc::new(KeyPair::generate());
+    let judge = RuleJudge::new();
+    judge.restrict("/r12-ward");
+    let w = worker_judged_by(&code, &sub_key, None, judge.clone()).await;
+    let s = submitter(sub_key.clone(), &[&w]).await;
+    let restricted = sign_dispatch(
+        &sub_key,
+        &code,
+        manifest(
+            &s,
+            SMOKE_STAGE,
+            serde_json::json!({ "data": "/r12-ward/rec.edf" }),
+        ),
+    );
+    let refused = refusal(raw_run(&s, &w, &restricted).await);
+    assert_eq!(refused.code, RefusalCode::StaysLocal, "{refused:?}");
+    assert!(
+        refused.message.contains("this worker's own stores"),
+        "{}",
+        refused.message
+    );
+    // Work that names nothing restricted here gets past the judge (and
+    // fails later, on the input it does not have).
+    let open = sign_dispatch(
+        &sub_key,
+        &code,
+        manifest(&s, SMOKE_STAGE, serde_json::json!({})),
+    );
+    assert!(!matches!(
+        raw_run(&s, &w, &open).await,
+        StageReply::Refused(StageRefusal {
+            code: RefusalCode::StaysLocal,
+            ..
+        })
+    ));
+    assert!(
+        judge
+            .judged()
+            .iter()
+            .any(|(origin, _)| matches!(origin, crate::custody::Origin::Node { .. })),
+        "the work was judged here"
+    );
+}
+
 /// With no peer able to take an eligible stage, the attempt fails as
 /// unavailable within the configured wait, not retryable, naming why
 /// each peer was passed over.
@@ -1219,4 +1352,232 @@ async fn a_worker_that_loses_its_submitter_stops_the_stage() {
         "the worker's stage stopped when its submitter closed"
     );
     run.abort();
+}
+
+/// A leave check a test turns off.
+#[derive(Debug)]
+struct Leaves(std::sync::atomic::AtomicBool);
+
+impl crate::custody::gate::LeaveCheck for Leaves {
+    fn may_leave(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// LAUNCH-1, LAUNCH-5: a stage waiting for a busy peer (up to its
+/// deadline) asked nothing again before it was sent: a job no longer Open
+/// by then was granted and offered all the same. Each turn of the wait,
+/// and right before each grant and offer, the request's custody is asked
+/// again; once it says no, nothing is granted or sent and the attempt fails
+/// as a custody refusal, which the executor places again. The input is
+/// granted only to the peer it is offered to, and never after the dispatch
+/// ends.
+#[tokio::test]
+async fn a_stage_waiting_for_a_busy_peer_is_not_sent_once_its_custody_says_no() {
+    use std::sync::atomic::Ordering;
+    let code = identity("1");
+    let sub_key = Arc::new(KeyPair::generate());
+    let w = worker_configured(&code, &sub_key, None, |w| w.with_max_tasks(1)).await;
+    let s = submitter(sub_key, &[&w]).await;
+    let worker_id = PeerId::from_pubkey(&w.key.verifying);
+
+    // The worker's one slot is taken.
+    let first = tempfile::tempdir().unwrap();
+    let busy = CancellationToken::new();
+    let held = start_hold(&s, &code, first.path(), busy.clone()).await;
+    assert!(wait_for(&first.path().join("started"), Duration::from_secs(30)).await);
+
+    // A second stage waits for it, its custody Open.
+    let second = tempfile::tempdir().unwrap();
+    let leaves = Arc::new(Leaves(std::sync::atomic::AtomicBool::new(true)));
+    let stage: Arc<dyn StageDyn> = Arc::new(Hold);
+    let mut request = s.request(
+        stage.as_ref(),
+        "waits",
+        serde_json::json!({ "markers": second.path() }),
+        DataClassification::Public,
+    );
+    request.leave_check = Some(leaves.clone());
+    let input_id = request.input.as_ref().unwrap().manifest.content_id;
+    let adapter = s.adapter(&code, Duration::from_secs(10));
+    let out = s.dir.path().join("out-waits");
+    let waiting = tokio::spawn(async move {
+        drive_execution(
+            &adapter,
+            request,
+            &CancellationToken::new(),
+            stage,
+            &out,
+            Duration::from_millis(20),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!waiting.is_finished(), "it waits for the busy peer");
+
+    // Its job is restricted while it waits; then the slot frees.
+    leaves.0.store(false, Ordering::SeqCst);
+    busy.cancel();
+    let _ = tokio::time::timeout(crate::TEST_HANG_GUARD, held).await;
+    let result = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the waiting stage ends")
+        .unwrap();
+    let ExecutionResult::Failed(failure) = result else {
+        panic!("a stage whose custody says no is not sent");
+    };
+    assert!(failure.is_custody(), "{failure}");
+    assert!(!failure.retryable, "{failure}");
+    assert!(
+        !second.path().join("started").exists(),
+        "the stage never ran on the peer"
+    );
+    assert!(
+        !s.objects.is_granted(&worker_id, input_id),
+        "the input is not granted to the peer"
+    );
+}
+
+/// LAUNCH-5: a dispatch granted its input to every peer it offered it to,
+/// for six hours, and never revoked the grant. The peer that ran it reads
+/// it no longer once the dispatch ends.
+#[tokio::test]
+async fn a_dispatch_revokes_its_input_grant_when_it_ends() {
+    let code = identity("1");
+    let sub_key = Arc::new(KeyPair::generate());
+    let w = worker(&code, &sub_key).await;
+    let s = submitter(sub_key, &[&w]).await;
+    let adapter = s.adapter(&code, Duration::from_secs(10));
+    let stage: Arc<dyn StageDyn> = Arc::new(SmokeEcho);
+    let request = s.request(
+        stage.as_ref(),
+        "granted while it runs",
+        serde_json::json!({}),
+        DataClassification::Public,
+    );
+    let input_id = request.input.as_ref().unwrap().manifest.content_id;
+    let out = tempfile::tempdir().unwrap();
+    let result = tokio::time::timeout(
+        crate::TEST_HANG_GUARD,
+        drive_execution(
+            &adapter,
+            request,
+            &CancellationToken::new(),
+            stage,
+            &out.path().join("attempt"),
+            Duration::from_millis(20),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, ExecutionResult::Succeeded { .. }),
+        "the stage ran"
+    );
+    assert!(
+        !s.objects
+            .is_granted(&PeerId::from_pubkey(&w.key.verifying), input_id),
+        "the grant ended with the dispatch"
+    );
+}
+
+/// LAUNCH-2: a worker judged the work by its own stores once, as it took
+/// it, then stored, granted and announced the output with no judgement
+/// again: a restriction that committed while the stage ran sent its output
+/// all the same. The worker asks again right before the output leaves.
+#[tokio::test]
+async fn a_worker_keeps_an_output_its_stores_restricted_while_it_ran() {
+    let code = identity("1");
+    let sub_key = Arc::new(KeyPair::generate());
+    let judge = RuleJudge::new();
+    // Committed as the worker's judgement of the work ends: it took the
+    // work Open, and the registry moved before the output left.
+    judge.restrict_while_judging("/r-late");
+    let w = worker_judged_by(&code, &sub_key, None, judge.clone()).await;
+    let s = submitter(sub_key, &[&w]).await;
+    let adapter = s.adapter(&code, Duration::from_secs(10));
+    let stage: Arc<dyn StageDyn> = Arc::new(NamesPath);
+    let request = s.request(
+        stage.as_ref(),
+        "restricted while it ran",
+        serde_json::json!({ "data": "/r-late/rec.edf" }),
+        DataClassification::Public,
+    );
+    let out = tempfile::tempdir().unwrap();
+    let result = tokio::time::timeout(
+        crate::TEST_HANG_GUARD,
+        drive_execution(
+            &adapter,
+            request,
+            &CancellationToken::new(),
+            stage,
+            &out.path().join("attempt"),
+            Duration::from_millis(20),
+        ),
+    )
+    .await
+    .unwrap();
+    let ExecutionResult::Failed(failure) = result else {
+        panic!("the output must stay on the worker");
+    };
+    assert!(
+        failure.message.contains("this worker's own stores"),
+        "{failure}"
+    );
+    assert!(!failure.retryable, "{failure}");
+    assert!(
+        judge
+            .judged()
+            .iter()
+            .filter(|(origin, _)| matches!(origin, crate::custody::Origin::Node { .. }))
+            .count()
+            >= 2,
+        "judged as it was taken and again before the output left: {:?}",
+        judge.judged()
+    );
+}
+
+/// L2: a worker that took the work Open re-checked its output before it
+/// left, but a stage's failure went back with no check: its text (here the
+/// row it read) left this host after the registry restricted what the work
+/// names. A failure is asked about too, and one no longer Open goes back
+/// as the withheld refusal, with none of the stage's text.
+#[tokio::test]
+async fn a_worker_keeps_the_failure_text_of_work_its_stores_restricted() {
+    let code = identity("1");
+    let sub_key = Arc::new(KeyPair::generate());
+    let judge = RuleJudge::new();
+    judge.restrict_while_judging("/r-fails");
+    let w = worker_judged_by(&code, &sub_key, None, judge.clone()).await;
+    let s = submitter(sub_key, &[&w]).await;
+    let adapter = s.adapter(&code, Duration::from_secs(10));
+    let stage: Arc<dyn StageDyn> = Arc::new(FailsNaming);
+    let request = s.request(
+        stage.as_ref(),
+        "fails after a restriction",
+        serde_json::json!({ "data": "/r-fails/rec.edf" }),
+        DataClassification::Public,
+    );
+    let out = tempfile::tempdir().unwrap();
+    let result = tokio::time::timeout(
+        crate::TEST_HANG_GUARD,
+        drive_execution(
+            &adapter,
+            request,
+            &CancellationToken::new(),
+            stage,
+            &out.path().join("attempt"),
+            Duration::from_millis(20),
+        ),
+    )
+    .await
+    .unwrap();
+    let ExecutionResult::Failed(failure) = result else {
+        panic!("the stage failed");
+    };
+    assert!(
+        failure.message.contains("this worker's own stores"),
+        "{failure}"
+    );
+    assert!(!failure.message.contains("bad row"), "{failure}");
 }

@@ -38,8 +38,8 @@ use blut::framework::{RetryPolicy, StageTimeout};
 use blut_types::admission::{CachePolicy, NodeLaunch, ResourceNeeds};
 use blut_web::gui::comfy::cli::{ComfyCommand, is_unsafe};
 use blut_web::gui::comfy::client::{
-    self, Limits, MAX_OUTPUT_FILES, RESULT_FILE, RESULT_SCHEMA, RunError, RunRequest, RunResult,
-    ServerUrl,
+    self, Limits, MAX_OUTPUT_FILES, RESULT_FILE, RESULT_SCHEMA, Reach, RunError, RunRequest,
+    RunResult, ServerUrl,
 };
 use blut_web::gui::comfy::convert::{self, DEFAULT_SERVER, DEFAULT_TIMEOUT, ObjectInfo};
 use blut_web::gui::editor::slots::{CONCURRENT_INTAKE, CONCURRENT_WORK, Capacity};
@@ -1404,11 +1404,19 @@ async fn serve(fake: Arc<Fake>) -> String {
 /// `blut-web ARGS…`, waited for (at most 60 s) while this runtime keeps
 /// serving the fake.
 async fn run_bin(args: Vec<OsString>) -> Ran {
-    let child = tokio::process::Command::new(BIN)
-        .args(&args)
-        .env_remove("RUST_LOG")
-        .kill_on_drop(true)
-        .output();
+    run_bin_told(args, None).await
+}
+
+/// [`run_bin`], with `BLUT_MAY_LEAVE_BOX` set to `may_leave`, or unset (a
+/// shell) when it is `None`.
+async fn run_bin_told(args: Vec<OsString>, may_leave: Option<&str>) -> Ran {
+    let mut command = tokio::process::Command::new(BIN);
+    command.args(&args).env_remove("RUST_LOG");
+    match may_leave {
+        Some(value) => command.env(client::ENV_MAY_LEAVE_BOX, value),
+        None => command.env_remove(client::ENV_MAY_LEAVE_BOX),
+    };
+    let child = command.kill_on_drop(true).output();
     let out = tokio::time::timeout(Duration::from_secs(60), child)
         .await
         .expect("blut-web comfy run finishes within 60 s")
@@ -1448,6 +1456,72 @@ fn two_images() -> Value {
         {"filename": "lighthouse_00001_.png", "subfolder": "", "type": "output"},
         {"filename": "lighthouse_00002_.png", "subfolder": "lighthouse runs/a&b", "type": "output"}
     ]}})
+}
+
+/// EMIT-3: `blut-web comfy run` is the program of the `comfy.prompt`
+/// cookbook node, so its prompt is a job's data. It goes to a server on
+/// another machine only when the engine told the process that the job's
+/// custody lets data leave this one (`BLUT_MAY_LEAVE_BOX=1`, set on every
+/// node after its own environment). Unset (a shell), `0` (a restricted
+/// job) or anything else, such a server is refused with exit 77 before
+/// anything opens, an address or a name alike, and no output directory is
+/// made. The operator's own server on this machine is served as before,
+/// by a loopback address or by `localhost`.
+#[tokio::test]
+async fn a_prompt_leaves_this_machine_only_when_its_job_may() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = fixture_json(API);
+    for (server, told) in [
+        ("http://192.0.2.1:8188", None),
+        ("http://192.0.2.1:8188", Some("0")),
+        ("http://gpu-box.invalid:8188", Some("0")),
+        ("http://192.0.2.1:8188", Some("yes")),
+    ] {
+        let out = dir.path().join("refused");
+        let ran = run_bin_told(run_args(server, &prompt, 1, &out), told).await;
+        assert_eq!(ran.code, Some(77), "{server} {told:?}: {}", ran.stderr);
+        assert!(
+            ran.stderr.contains("is not on this machine"),
+            "{server} {told:?}: {}",
+            ran.stderr
+        );
+        assert!(!out.exists(), "{server} {told:?}");
+    }
+    // The control: told it may leave, it goes on to the network (a
+    // documentation address: unreachable, or out of its one second).
+    let out = dir.path().join("told");
+    let ran = run_bin_told(
+        run_args("http://192.0.2.1:8188", &prompt, 1, &out),
+        Some("1"),
+    )
+    .await;
+    assert!(
+        matches!(ran.code, Some(1 | 75)),
+        "{:?}: {}",
+        ran.code,
+        ran.stderr
+    );
+    assert!(
+        !ran.stderr.contains("is not on this machine"),
+        "{}",
+        ran.stderr
+    );
+
+    // This machine, unset as at a shell: by address and by name.
+    for by_name in [false, true] {
+        let fake = Fake::new(Script::Success {
+            pending: 0,
+            outputs: two_images(),
+        });
+        let mut server = serve(fake.clone()).await;
+        if by_name {
+            server = server.replace("127.0.0.1", "localhost");
+        }
+        let out = dir.path().join(format!("here-{by_name}"));
+        let ran = run_bin_told(run_args(&server, &prompt, 60, &out), None).await;
+        assert_eq!(ran.code, Some(0), "{server}: {}", ran.stderr);
+        fake.seen(|seen| assert_eq!(seen.prompts.len(), 1, "{server}"));
+    }
 }
 
 #[tokio::test]
@@ -1842,6 +1916,7 @@ async fn run_here(
         timeout,
         out: out.to_path_buf(),
         limits,
+        reach: Reach::ThisMachine,
     };
     client::run(&request, cancel).await
 }

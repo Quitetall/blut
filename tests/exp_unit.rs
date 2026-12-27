@@ -177,6 +177,10 @@ StartLimitIntervalSec=1h
 StartLimitBurst=3
 -p
 TimeoutStopSec=60
+-p
+OOMScoreAdjust=500
+-p
+OOMPolicy=kill
 {setenv}{expand}--working-directory=<root>/experiments/{EXP}
 --
 <exe>

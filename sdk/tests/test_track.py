@@ -94,6 +94,32 @@ def test_standalone_writes_the_records_the_engine_makes(monkeypatch, tmp_path):
     assert (track_dir / "params.jsonl").read_text().splitlines() == expected_params
 
 
+def test_standalone_params_carry_the_engines_mark(tmp_path):
+    """EMIT-S1: a config whose ``data_class`` the engine reads as restricted
+    gives a params record marked restricted, as the engine's would be; every
+    other record says it is not (docs/EXPORT_BOUNDARY.md §9)."""
+    cases = [
+        ({"lr": 0.1}, False),
+        ({"lr": 0.1, "data_class": "public"}, False),
+        ({"lr": 0.1, "data_class": " Internal\n"}, False),
+        ({"lr": 0.1, "data_class": "restricted"}, True),
+        ({"lr": 0.1, "data_class": "phi"}, True),
+        ({"lr": 0.1, "data_class": None}, True),
+        ({"lr": 0.1, "data_class": {"x": 1}}, True),
+        ({"lr": 0.1, "update": {"data_class": "RESTRICTED"}}, True),
+        # Stricter than the engine, which trims Unicode white space too.
+        ({"lr": 0.1, "data_class": "\u00a0public"}, True),
+    ]
+    for n, (config, marked) in enumerate(cases):
+        run = track.init(project="p", dir=str(tmp_path), id=f"r{n}", config=config)
+        run.log({"loss": 1.0}, step=1)
+        run.finish()
+        params = (tmp_path / f"r{n}" / "track" / "params.jsonl").read_text().splitlines()
+        assert json.loads(params[0])["restricted"] is marked, config
+        metrics = (tmp_path / f"r{n}" / "track" / "metrics.jsonl").read_text().splitlines()
+        assert all(json.loads(line)["restricted"] is False for line in metrics), config
+
+
 # -- values ------------------------------------------------------------------
 
 

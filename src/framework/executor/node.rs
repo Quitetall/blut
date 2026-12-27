@@ -95,12 +95,14 @@ pub(super) struct NodeEnv {
 }
 
 impl NodeEnv {
-    /// Whether a node of this plan may leave the machine: the one custody
-    /// rule ([`blut_types::trust::custody_allows_off_box`]) over the tenant
-    /// and the launch custody. Every dispatch off the box (p2p, cloud, SSH)
-    /// asks it first.
+    /// Whether a node of this plan may leave the machine now: the one
+    /// custody rule ([`blut_types::trust::custody_allows_off_box`]) over the
+    /// tenant and the launch custody, settled at the restriction epoch as it
+    /// reads now. Every dispatch off the box (p2p, cloud, SSH) asks it
+    /// first, and the adapter asks the custody again right before each send
+    /// ([`ExecutionRequest::may_leave_now`](crate::framework::execution::ExecutionRequest::may_leave_now)).
     pub(super) fn may_leave_box(&self) -> bool {
-        self.custody.allows_off_box(&self.tenant)
+        self.custody.allows_leaving_now(&self.tenant)
     }
 
     /// The host-admission query of node `idx`: its label, needs and class,
@@ -120,6 +122,7 @@ impl NodeEnv {
             .unwrap_or((None, None));
         crate::broker::host_admission::AdmissionQuery::new(self.job_id.clone(), idx, stage_name)
             .with_label(request.host_label.clone())
+            .with_step(request.host_step.clone())
             .with_needs(request.host_needs.clone())
             .with_class(self.class)
             .with_meta(if request.preemptible {
@@ -272,6 +275,11 @@ pub(super) struct NodeOutcome {
     pub(super) content_id: ArtifactContentId,
     pub(super) logical: ContentHash,
     pub(super) cache_hit: bool,
+    /// The cache key the node ran under, once its reads salted it
+    /// (`cache::salted_with_reads`): a speculative run's output is
+    /// published under this key, as the node's own run would publish it,
+    /// never under the key it was planned with.
+    pub(super) key: InvocationKey,
 }
 
 pub(super) struct StageRunOutput {
@@ -288,6 +296,106 @@ pub(super) type AttemptRunResult = Result<
     ),
     StageError,
 >;
+
+/// How often a running node of a launcher that runs the plan off this
+/// machine (slurm, ray, cloud) asks whether its job's bytes may still leave
+/// (docs/EXPORT_BOUNDARY.md §4.2, §4.4).
+pub(super) const WITHDRAW_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a withdrawn node is given to stop once it is told to.
+const WITHDRAW_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why [`withdraw_when_closed`] stopped waiting for a node.
+#[derive(Debug)]
+pub(super) struct Withdrawn;
+
+/// Run `run_fut`, a node a launcher sends off this machine (a stage that
+/// submits itself to a cluster, or an attempt an adapter placed on a cloud
+/// queue), and withdraw it once `check` (its job's custody, with the
+/// restriction epoch settled) says its bytes may no longer leave: a job
+/// tightened, revoked or restricted in the registry while the node runs
+/// there. The node is told to stop (`stage_cancel`: a stage stops its
+/// cluster job, an adapter cancels its queued or running job, and the
+/// executor cancels a Slurm job of the node), given [`WITHDRAW_GRACE`] to do
+/// so, and the answer is [`Withdrawn`]. With no `check` (a job with no
+/// recorded custody, which never runs off the box), `run_fut` runs as it
+/// is.
+pub(super) async fn withdraw_when_closed<F: std::future::Future>(
+    run_fut: F,
+    check: Option<Arc<dyn crate::custody::gate::LeaveCheck>>,
+    stage_cancel: &CancellationToken,
+    poll: std::time::Duration,
+) -> Result<F::Output, Withdrawn> {
+    let Some(check) = check else {
+        return Ok(run_fut.await);
+    };
+    tokio::pin!(run_fut);
+    let mut tick = tokio::time::interval(poll);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is now: the node-start gate has just asked.
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            res = &mut run_fut => return Ok(res),
+            _ = tick.tick() => {
+                if crate::custody::gate::may_leave_off_thread(check.clone()).await {
+                    continue;
+                }
+                stage_cancel.cancel();
+                let _ = tokio::time::timeout(WITHDRAW_GRACE, &mut run_fut).await;
+                return Err(Withdrawn);
+            }
+        }
+    }
+}
+
+/// [`withdraw_when_closed`] for a stage run: withdrawn, the node fails with
+/// the refusal `what` says, not to be retried.
+pub(super) async fn withdrawn_when_closed<T>(
+    run_fut: impl std::future::Future<Output = Result<T, StageError>>,
+    check: Option<Arc<dyn crate::custody::gate::LeaveCheck>>,
+    stage_cancel: &CancellationToken,
+    poll: std::time::Duration,
+    what: impl FnOnce() -> String,
+) -> Result<T, StageError> {
+    withdraw_when_closed(run_fut, check, stage_cancel, poll)
+        .await
+        .unwrap_or_else(|Withdrawn| Err(crate::broker::placement::refusal(what())))
+}
+
+/// The leave check a node this machine drives is watched by while it runs:
+/// its job's recorded custody when the launcher runs the plan off this
+/// machine (slurm, ray, cloud: the stage sends itself to the cluster), none
+/// when the node runs here.
+pub(super) fn launched_off_box_check(
+    env: &NodeEnv,
+) -> Option<Arc<dyn crate::custody::gate::LeaveCheck>> {
+    env.launch_target
+        .runs_plan_off_box()
+        .then(|| placed_off_box_check(env))
+        .flatten()
+}
+
+/// The leave check a node placed off this machine (by an execution adapter:
+/// a mesh peer, a cloud queue; or on an SSH host) is watched by while it
+/// runs there: its job's recorded custody, whatever the plan's launcher.
+pub(super) fn placed_off_box_check(
+    env: &NodeEnv,
+) -> Option<Arc<dyn crate::custody::gate::LeaveCheck>> {
+    env.custody
+        .run()
+        .cloned()
+        .map(|run| run as Arc<dyn crate::custody::gate::LeaveCheck>)
+}
+
+/// The refusal a withdrawn node fails with; `how` says how it runs off
+/// this machine.
+pub(super) fn withdrawn_refusal(idx: u32, stage_name: &str, how: &str) -> String {
+    format!(
+        "node {idx} ({stage_name}): {how} runs it off this machine and its job's custody is \
+         no longer Open; it was withdrawn"
+    )
+}
 
 /// Bound one stage attempt by an optional soft/hard timeout (D2). With
 /// neither set, awaits the run directly. The SOFT deadline fires

@@ -16,6 +16,53 @@ cycle; a Fixed or Security entry that names one of them hardens code that no
 release has had.
 
 ### Breaking
+- **`P2pNode::forward_status` is removed.** It sent any stage event to a peer with no leave check, and nothing called it. A worker's status reaches its submitter through the gated paths only.
+- **`LaunchJudge::restriction_epoch` returns `Option<custody::gate::RestrictionEpoch>`**,
+  not a `u64` (Security, L3): each store's epoch and generation, compared
+  with `custody::gate::same_epoch`; `None` is unknown and never the same.
+- **`TrainerLine::Params`, `Summary` and `Identity` are struct variants
+  with a `restricted` field** (`{params, restricted}`, `{values,
+  restricted}`, `{identity, restricted}`), and `MetricPoint`,
+  `ParamRecord`, `SummaryRecord`, `IdentityRecord` and
+  `lineage_db::MetricRow` gain `restricted` (Security, EMIT-S1). A record's
+  `new` sets it `true`, and a record or row read without it is `true`. A
+  `match` on the old tuple variants, and a `MetricRow { .. }` literal, need
+  the field; `MetricRow` no longer derives `Default`. In blut-track,
+  `DeliverError` gains `Unjudged` (the engine gave no verdict on the names)
+  and an off-box delivery needs the engine's CLI
+  (`Custody::judging_names_with`).
+- **`AdmissionQuery` gains `step`, and `FootprintStore` writes fail closed.**
+  `AdmissionQuery::step` (`with_step`) is the node's identity memory
+  admission learns its footprint under; code that builds the struct names
+  it. `FootprintStore::record`, `record_flat`, `forget` and `forget_recipe`
+  return an error, writing nothing, when the store file cannot be read
+  (`FootprintStore::health`, `StoreHealth`), where they rewrote it from an
+  empty map.
+- **Memory is admitted by default (docs/PARTICIPATION.md P14, owner decision
+  2026-12-26).** `[queue.admission] ram` now defaults to `true`, for every
+  class: on the host queue a node is billed a footprint (its declared `ram=`
+  raised to its step's measured peak, else that peak, else the new
+  `[queue.admission] default_ram`, 2 GiB) and waits on `capacity.ram` until
+  BLUT's committed memory (each running node at the larger of its footprint
+  and its units' use now, plus `MemTotal - MemAvailable` outside them) and
+  its footprint fit the probed RAM less the new `[queue.admission] reserve`
+  (2 GiB), or `[queue.capacity] ram` as it is. A measured or default
+  footprint is billed at most that, and only a declared `ram=` above it is
+  refused. While present, a profile's `ram` is also an admission cap for
+  its classes (`presence.ram`). `ram = false` (globally or per class) turns
+  it off. CPU stays ungated. `blut queue simulate` bills the default
+  footprint too, except for a trace recorded before `[queue.admission]`
+  existed. `AdmissionConfig` gains `reserve` and `default_ram`.
+- **The launch-wide RAM gates no longer take a floor or read free RAM.**
+  `TenantAdmission::executor_budget_gib()` and `TenantAdmission::reserve(fp)`
+  lose their `floor_gib` argument: the executor's budget is the tenant's
+  share of `MemTotal` less `[queue.admission] reserve`, and a reservation is
+  refused only when the footprint could never fit that.
+  `live_headroom_hold` and `wait_for_live_headroom` are removed, and no
+  launch is held on `free_ram` any more (a `[[rules]]` rule of that name
+  still holds as configured). Of this cycle's additions, `LiveRam` and
+  `wait_for_live_headroom_reading` are gone again, and
+  `TenantAdmission::prepare_from(tenant, snapshot)` takes no `LiveRam`.
 - **`StageError::Preempted { detail }` and `run_ledger::Outcome::Preempted`
   are new variants** (GPU release modes, P12). Neither enum is
   `#[non_exhaustive]`, so an exhaustive `match` on them needs an arm. A stage
@@ -24,30 +71,91 @@ release has had.
   error. The run ledger's `outcome` gains `"preempted"`: binaries at or
   before 0.4.0-alpha.1 count such a line as malformed and refuse
   `mark-canonical` and `gc` while it is there (docs/EXPERIMENTS.md D5).
+- **`ExecutionRequest` gains `leave_check`, and `p2p::mesh_runner::dispatch_stage`
+  takes a `LeaveCheck`.** The request carries the job's custody, which an
+  adapter asks right before each send (`ExecutionRequest::may_leave_now`);
+  it is not serialized. Code that builds a request names it, usually
+  `leave_check: None` (a request with none is judged by its class alone).
+  A caller of `dispatch_stage` passes the check its input is sent under
+  (docs/EXPORT_BOUNDARY.md §4.2).
 - **`StageContext` gains `handoff` and `release`.** It is
   `#[non_exhaustive]`; code that builds one uses `StageContext::for_test`.
 - **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
   `profile` field** (the participation profile, PT-EST). Code that builds
   them names it, usually `profile: None`. Status lines without it still parse.
-- **`LineageDb::graph_upstream` and `LineageDb::model_card` take a
-  `Visibility` in place of `exclude_restricted: bool`.** `Visibility::All` is
-  the old `false`. `Visibility::Export(&boundary)` is the old `true`; it
-  carries a `blut::export::ExportBoundary` built over the same index
-  (`ExportBoundary::open(&db, &Stores::from_env()?)`), and a view refuses a
-  boundary built over another index.
-- **`LineageDb::trace` and `LineageDb::run_diff` take a `Visibility`.**
-  `trace(hash, Visibility::All)` walks every artifact and no longer refuses a
-  restricted one; `Visibility::Export` ends the chain, silently, at the first
-  artifact the boundary withholds. `run_diff(a, b, Visibility::All)` keeps the
-  old refusals; under `Visibility::Export` both runs must pass the boundary
-  and every refusal reads `unknown run` (recorded in
+- **The export boundary is an allowlist: what it does not know is withheld
+  (D9 reversed).** In 0.4.0-alpha.1 an export showed what no marker
+  restricted, and a hash no store knew was shown. Now a job, hash, record,
+  model, tenant or path is shown only when the boundary can vouch for it
+  (docs/EXPORT_BOUNDARY.md), and a launch argument that names what no store
+  knows (a hash, a job, a `run://`, `dataset://` or `model://` handle, a
+  remote URL outside the open prefixes) makes the launch Restricted, so
+  `--require-open` and the web's launches refuse it.
+- **Legacy jobs are withheld.** A job minted by 0.4.0-alpha.1 or earlier
+  has no v2 custody record, so it leaves no export, no web answer and no
+  sidecar line, and its outputs are not shown, until it is re-run or `blut
+  export attest <job> --open --note TEXT` opens it on the owner's word
+  (`--before DATE --tenant T` lists first and needs `--yes`). `blut export
+  migrate` (run by the first `lineage reindex`) rewrites every `custody`
+  word to `restricted`; `why`, `audit` and `rejudge` say what is withheld
+  and why (docs/EXPORT_BOUNDARY.md §12).
+- **A job's custody is its v2 record, `custody.json`.** A launch writes it
+  once, before the run (owner-only, read-only, beside `custody-inputs.json`
+  and the append-only `custody.log.jsonl`), through
+  `custody::record::record_launch`, the one writer; the unreleased
+  `write_custody` and `write_launch_markers` are removed. The job's
+  `custody` marker holds the word `v2`, which `DataClass::from_marker` reads
+  as Restricted, so a 0.4.0-alpha.1 binary or sidecar keeps every new job on
+  the box. `blut_types::trust::JobCustody::of_markers` (new this cycle)
+  reads a missing custody marker as Restricted for every job and an
+  unreadable one as Restricted; the sidecars admit a job only by
+  `JobCustody::of_record`.
+- **The lineage walkers take a `LocalOnly`.** `LineageDb::trace(local,
+  hash)`, `graph_upstream(local, hash)`, `model_card(local, hash)` and
+  `run_diff(local, a, b)`, and `dataset_sources::upstream_licences(local,
+  lineage, datasets, hash)` and `model_card_with_licences`, take the
+  capability of a view that stays on this box (`LocalOnly::box_owner()`) in
+  place of the trailing `exclude_restricted: bool` (`trace` and `run_diff`
+  had none), and walk every artifact: `trace` no longer refuses a restricted
+  one, and `run_diff` keeps its refusals. blut-web cannot make a
+  `LocalOnly`; an export builds its views through `ExportBoundary` (`graph`,
+  `card`, `trace`, `diff`, `catalog`). `trace` and `run_diff` gain a
+  parameter (recorded in `scripts/semver_exemptions.tsv`).
+- **Exports print typed cloud forms.** `lineage graph|card|trace --json`,
+  `dataset catalog search --cloud`, `exp card --json`, the experiment export
+  forms and every blut-web export answer are the `blut_types::cloud` forms,
+  built only of admitted ids and classed values and emitted through
+  `cloud::gatekeeper`: a graph or trace ends at the first withheld hop with
+  no placeholder, no form counts what it leaves out, and a refusal is a
+  kind and fixed text. The unreleased backstop (`export::redact`, `scrub`,
+  the `WITHHELD` placeholder) is removed.
+- **`--include-error-text` reaches local sinks only.** In 0.4.0-alpha.1
+  blut-notify put an event's error text and a verdict's reason text in
+  every sink's summary, off-box ones included, where custody allowed. Now
+  an off-box sink receives only an `OffBoxBody`, the JSON of a typed
+  `Notice` about a job `JobCustody::of_record` admitted, never free text,
+  and the flag adds the text to local sinks' summaries alone, never for
+  restricted data.
+- **blut-notify holds what it cannot send.** `NotifyError::RestrictedOutbound`
+  is replaced by `NotifyError::Held` (an off-box sink, and nothing typed of
+  an admitted job to send it); `breach_to_envelope` is removed, and
+  `notify_breaches(sink, breaches, jobs_dir, custodian)` admits each
+  breach's job before a breach leaves the box. `SlaBreach` gains `admitted`,
+  written only when the producer's boundary admitted the job (recorded in
   `scripts/semver_exemptions.tsv`).
-- **`catalog::project` and `catalog::build_index` take a `Visibility`.**
-  `Visibility::All` is the old behaviour. Under `Visibility::Export`
-  `build_index` holds only the entries the boundary allows, and `project`
-  refuses a record the boundary withholds instead of marking it `clinical`.
-- **`dataset_sources::upstream_licences` and `model_card_with_licences` take
-  a `Visibility` in place of `exclude_restricted: bool`.**
+- **The stage cache has custody namespaces.** The remote tier is read and
+  written under `custody-v2/open/` (after the tenant's `cache/<tenant>/`),
+  only by an Open launch, and the global cache under
+  `<global>/<tenant>/custody-v2/{open,restricted}/`; entries written before
+  are never read, so the first runs after the upgrade miss. An invocation
+  record is version 2 and names its writer (`CacheRecord` gains `writer`,
+  recorded in `scripts/semver_exemptions.tsv`): the host, job id and
+  SHA-256 of `custody.json`, and a lookup takes an `open` entry only on the
+  writer's host while that job is Open (docs/EXPORT_BOUNDARY.md §10).
+- **`TrainError` gains `NotOpen`**: a launch let through by `--require-open`
+  that is not Open once recorded. `TrainError` is not `#[non_exhaustive]`,
+  so an exhaustive `match` needs the arm (recorded in
+  `scripts/semver_exemptions.tsv`).
 - **`ArtifactMetadata` gains `files`**, each file of the artifact by its
   plain SHA-256 (`FileDigest`), `None` when unknown. Code that builds it uses
   `ArtifactMetadata::new` or `legacy`, which leave it `None` (recorded in
@@ -82,11 +190,12 @@ release has had.
   /api/jobs/{id}/cancel` answers `message` in place of the CLI's `stdout`
   and `stderr`, and `404 no such job` for a job it does not know or the
   boundary withholds. `POST /api/jobs` drops `log`, and answers 403 for a
-  launch that reads restricted data. The job
-  routes answer `no such job` where they answered `job is not exportable`,
-  the lineage card `unknown artifact` where it answered `no card for
-  artifact`, and the run diff `404 unknown run` for a run it does not know
-  or the boundary withholds, where it answered the engine's error. A launch
+  launch that reads restricted data or names what no store knows. The job
+  routes answer `no such job` where they answered `job is not exportable`.
+  The lineage graph, card and run diff and every `/api/exp` route answer
+  `503 export refused` to every request until their typed forms are served:
+  the card's `no card for artifact` and the run diff's engine errors are
+  gone. A launch
   or cancel whose CLI process fails to start answers 502 with a fixed text
   where it answered `exec <cli> failed: <error>`; in the GUI (`blut-web
   --workspace`, new in this cycle), a CLI that was not found when blut-web
@@ -97,8 +206,9 @@ release has had.
   claimed by a key (`p2p::rotation::check_key` over its registry and node
   bindings); `|_, _| KeyCheck::Unbound` refuses nothing. Code that builds a
   `StatusRow` names the new fields (`false`, `None`, `None` for a node that
-  answered itself). `MeshFrame` gains `AdvertGossip` (recorded in
-  `scripts/semver_exemptions.tsv`).
+  answered itself). `MeshFrame` gains `AdvertGossip` and, with key
+  rotation (see Added), `KeyRotation`; it is not `#[non_exhaustive]`
+  (recorded in `scripts/semver_exemptions.tsv`).
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
@@ -459,22 +569,87 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
-- **A launch on the host queue is no longer held or refused for the box's
-  free RAM unless its class gates `ram`.** With no `[queue.admission]` (the
-  default since the owner's decision of 2026-12-19), `blut run`, `plan run`,
-  `recipe run`, `plan resume` and `hpo run` read the box as a whole: the
-  executor's memory budget is the tenant's share of `MemTotal` less the 6 GiB
-  floor, and only a footprint larger than that is refused. Before, a launch
+- **Every Slurm spelling of `--chdir` and `--output` in the launcher's `extra` is read (L5).** Only `--chdir=DIR` and `-D=DIR` (not Slurm syntax) were: `-D DIR`, `-DDIR` or `--chdir DIR` got a second `--chdir` (the job's directory) beside the caller's, and the batch log was looked for where the job did not start; an `-o FILE` also got the default `--output` line. A value given apart from its option joins its `#SBATCH` line (docs/SLURM.md).
+- **Memory admission: a node billed near capacity no longer waits forever
+  (P14).** An estimate-billed node (measured or default, not declared) that
+  does not fit beside what is in use outside BLUT, which is never 0, waited
+  on `capacity.ram` for good, and under conservative backfill held every
+  ticket behind it, contrary to "such a node runs alone rather than never".
+  It now starts as soon as no BLUT lease holds RAM and some memory is free
+  beyond the reserve. Such a start says so (`Decision::Admit::ram_unchecked`)
+  and its lease does not claim the memory admitted (`ram_admitted` false),
+  so a mesh worker still checks a peer's stage against free memory. An OOM bound is never
+  billed above the unit's `MemoryMax=` (a step killed at 44G was billed
+  55G, which fits only beside 5G of outside use), and an OOM kill under
+  host pressure no longer raises the bill.
+- **Memory admission: footprints are keyed by the node, not its display
+  text (P14).** The step key was the project and the node's label, else
+  the command's first 80 characters or its script's first line, so every
+  shell node starting `set -e` shared one footprint and a small clean run
+  of one replaced another's OOM bound. A step is now
+  `step|<project>|<plan>|<idx>-<stage>|<digest of its arguments>`
+  (`AdmissionQuery::step`), and a node without one (a fused chain) is
+  billed its declaration or the default and learns nothing. Footprints
+  learned under the old keys are not read.
+- **`footprints.json` fails closed.** A store that did not parse was read as
+  empty (every OOM bound forgotten) and the next record rewrote it from that
+  empty map; writers shared one `footprints.json.tmp` and only the host
+  ledger's took a lock, so two writers could interleave or lose an update.
+  Every writer now holds `footprints.json.lock`, reads the file again,
+  writes through a temp file of its own and keeps the file it replaces as
+  `footprints.json.bak`. A store that cannot be read is read from that copy,
+  or, with none, every bound is treated as unknown (an undeclared node is
+  billed the whole capacity and runs alone); nothing is written until the
+  file is fixed or moved away, and the log says so (`StoreHealth`).
+- **A mesh worker's free-RAM check counts a peer stage once (P14).** A
+  stage reserved against what is free now was subtracted from
+  `MemAvailable` for its whole life, after its memory already showed there;
+  it now counts only until the worker process grows by it, and only while
+  it is the one such stage live: with several live, or one left after
+  others ended, growth cannot be told whose and each counts whole. A peer stage
+  with no envelope RAM is billed `default_ram`, not 1 GiB. A `BLUT_MEMINFO`
+  that cannot be read is logged and `/proc/meminfo` read instead, where it
+  left RAM capacity unbounded.
+- **A launch is no longer refused or held for the box's free RAM.** `blut
+  run`, `plan run`, `recipe run`, `plan resume`, `hpo run` and a partition
+  backfill read the box as a whole: the executor's memory budget is the
+  tenant's share of `MemTotal` less `[queue.admission] reserve`, and only a
+  footprint larger than that is refused, with a message that says it can
+  never run there. A p2p worker does the same for a peer's stage whose
+  memory its host ledger admitted (`HostLease::ram_admitted`, new); one no
+  ledger looked at cannot wait there, and is still checked against the
+  memory free now and refused (`no_memory`) for its submitter to place
+  elsewhere (`TenantAdmission::reserve_now`, new). That check reads the
+  free memory again under the tracker's lock and takes every live
+  reservation made this way off it, so two stages arriving together cannot
+  both fit into the same free memory (`TenantQuotaTracker::reserve_now`). Before, a launch
   that arrived while other jobs held the box failed with exit 1 ("effective
   RAM ceiling 0.000 GiB ... live 0.000 GiB": jobs p11 to p13 of the recorded
-  trace13 bake-off of 2026-12-20, at 1.5 GiB free) and, after #309, waited
-  for free RAM it had not been told to wait for. A class that gates ram is
-  still held on `free_ram` within `--wait`, and is now admitted against the
-  reading that ended the hold: a second probe used to refuse, with exit 1,
-  what the hold had just let through. Without `broker.toml` nothing changes.
-  New: `broker::tenant_quota::LiveRam`, `TenantAdmission::prepare_from` and
-  `TenantAdmission::live_ram`, and `wait_for_live_headroom_reading`, which
-  returns the reading that ended the hold.
+  trace13 bake-off of 2026-12-20, at 1.5 GiB free; `tests/command_cache.rs`
+  and `tests/command_nodes.rs` on 2026-12-25, at 7.9 GiB free) and, after
+  #309, waited for free RAM it had not been told to wait for. On the host
+  queue each node now waits for memory instead (P14, under Breaking).
+- **An overrun kills the BLUT job, not the desktop.** Every systemd unit
+  BLUT starts asks for `OOMScoreAdjust=500` (or the user manager's own, if
+  higher) and `OOMPolicy=kill` unless its class sets either, so under host
+  memory pressure the kernel's OOM killer picks a BLUT unit first and takes
+  the whole unit. That includes the units started with a `systemd-run` line
+  of their own: a recovered job's runner (`blut recover`) and an
+  experiment's trial driver, which host the engine and its library stages
+  (they had neither property before this was fixed in the same cycle). When
+  a node's lease is released, the peak its command stage measured
+  (`usage.json`, which now records its unit's `MemoryMax=` as
+  `mem_max_bytes`) is recorded for its step in `footprints.json`, so the
+  next run is admitted with room for it: a successful run's peak, when it
+  stayed below 90% of its cap (declared `ram=` or the unit's `MemoryMax=`,
+  the smaller), as the step's footprint; an OOM kill of its own (at its
+  unit's cap, or above what it was billed) as a bound the next run is
+  billed a quarter above, never above the unit's `MemoryMax=`; an OOM kill
+  within what it was billed and below its cap (host pressure) as nothing; a
+  run that failed, or rode its cap, only as a bound above what it was
+  billed, so a crash or an early exit never lowers a step below the default
+  or an earlier bound. Library stages write no `usage.json` and learn
+  nothing (open).
 - **A launch that supersedes others finishes cancelling them before it
   ends.** The cancel ran as a task on the launch's own runtime, so a launch
   whose job ended first (a quick job, or one that failed) took it down: the
@@ -599,6 +774,291 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **blut-web on a loopback bind checks where every request comes from
+  (W1).** The read API (`/api/*`) and the static pages had no host or
+  origin check: with no token store (the shipped
+  `contrib/systemd/blut-web.service`, `--computer --bind 127.0.0.1:7838`),
+  any web page could make the browser post to `/api/jobs/{id}/cancel` in a
+  loop, each request building the export boundary and appending an audit
+  row, and a page that rebound its DNS name to 127.0.0.1 could read the
+  exportable answers. On a loopback bind every route now gets the GUI
+  guard's host, `Sec-Fetch-Site` and `Origin` checks (`gui::security::Site`;
+  a top-level navigation to a page may come from a link elsewhere), except
+  the webhook, which its HMAC authenticates. An anonymous mutation is
+  refused before the boundary is built or an audit row is written (it was
+  denied, and audited, after both). The owner's browser on this machine,
+  `blut-web open` and the Computer page work as before.
+- **An experiment scorecard drawn from marked numbers stays on this
+  machine.** A scorecard of an eval job's final metric values (an eval job
+  without a scorecard block) included values from trainer lines marked
+  restricted, and was recorded with no mark, so its values and digest
+  reached `exp card`, the exported scorecard diff and verdicts. Its record
+  now carries `provenance.restricted`, set when any value it folds is
+  marked or of unknown mark; a record without the field reads as marked.
+  Every export view, `exp card` and the notify relay leave such a scorecard
+  out, with the verdicts and champion moves computed from it; local views
+  still show it. Scorecards recorded before this read as marked
+  (docs/EXPORT_BOUNDARY.md §8, §9).
+- **`SSH_CLIENT` and `SSH2_CLIENT` are shell startup variables to the launch
+  judge.** Debian's bash sources `~/.bashrc` when either is set, even for a
+  non-interactive shell, so a launch that hands one to a command node now
+  leaves its shell's startup reads unjudgeable, as `BASH_ENV` does
+  (docs/EXPORT_BOUNDARY.md §3.3). blut's own `SSH_CLIENT` (started over
+  SSH) never reaches a command, which starts with the base variables only;
+  zsh's `~/.zshenv`, read whatever the environment, may change the
+  directory its relative paths are read from, and is named in §14 "Not
+  judged" (EXP-3).
+- **An export shows no champion move whose verdict it withholds (EXP-1).**
+  A move of `@champion` was left out of the export views only when the
+  checkpoint it moved to was withheld, so a promotion resting on a verdict
+  the export withholds (one computed from a scorecard drawn from marked
+  lines, say) still showed in `champion_changes` with its cause, made its
+  arm read `promoted`, named the champion, its arm and cause on the board,
+  marked older verdicts stale and gave the curves a champion arm: the
+  comparison's outcome left the machine. A move that names a verdict is
+  now shown only when the export of the experiment that wrote it shows
+  that verdict (a verdict id with no record backs nothing), and a move
+  with no verdict back to a checkpoint such a move moved to is left out
+  too; all of the above is drawn from the moves shown. The registry's
+  `@champion` pointer at such a checkpoint is not shown on the board, and
+  `exp card` resolves `@champion` to nothing and lists no `@champion`
+  pointer for it. blut-notify already held such a move; a test now covers
+  a verdict id with no record (docs/EXPORT_BOUNDARY.md §8).
+- **A scorecard from a block carries its eval job's mark (EXP-2).** A
+  scorecard built from a scorecard block was always marked open, though
+  the same job's metric lines marked restricted (the trainer's own word
+  that the evaluation touched restricted data) would have marked the same
+  numbers without a block. On both paths the mark is now an allowlist over
+  the job's raw status lines and track records: the scorecard is open only
+  when every one is read, parses as a kind this build knows and is
+  positively unmarked. A marked line with no numeric value, a marked
+  summary, parameters or identity record, a `StepGap` or gap record, a
+  line that does not parse and a file that cannot be read each mark it;
+  the folded metric rows used before never saw them (docs/EXPORT_BOUNDARY.md
+  §9).
+- **`@champion` is shown only where a move shown put it.** The pointer was
+  hidden only when a move left out named its checkpoint, so with the
+  promote line missing from the ledger, or cut short, the board and `exp
+  card` still showed `@champion` at the promoted checkpoint. It is now
+  shown only at the checkpoint the newest move the export shows moved to,
+  and a move shown reads as moving from the checkpoint the move shown
+  before it moved to (docs/EXPORT_BOUNDARY.md §8).
+- **The web side closes five gaps of the export attack round (EMIT-1 to EMIT-5).** With `--allow-remote-gui` on a loopback bind, the TLS-proxy deployment docs/GUI.md §2 recommends, a client on another machine reached the workspace routes as a loopback peer, and they served every answer unjudged, because the bind decided whether clients were remote: now the flag decides (`GuiState::remote`), so `/api/plan/file`, `/files`, `/apply`, `/check`, `/catalog`, `/star` and `/api/comfy/import` are judged on any bind with it (EMIT-1). `/api/queue?all=true` windowed the last 20 finished jobs before admission, so how many fewer were shown counted the withheld ones among the recent; the window now counts admitted jobs only (`blut::queue::snapshot_admitted`, EMIT-2). The `comfy.prompt` cookbook node runs `blut-web comfy run`, which posted its prompt to any server: the engine now sets `BLUT_MAY_LEAVE_BOX` (`1` or `0`, from `StageContext::may_leave_box`) on every command and cookbook node after the node's own environment, and `comfy run` sends to a server on another machine only when it is exactly `1`; otherwise only to a loopback address or `localhost` (connected to at its loopback addresses only), and any other server is refused with exit 77 before a connection opens. The operator's own ComfyUI on this machine works from a shell as before; one on another machine needs `BLUT_MAY_LEAVE_BOX=1` there. The `EGRESS` entry now says what runs it (EMIT-3). A GUI that remote clients may use answers `GET /api/gui/session` with the principal and its role only, without the workspace's absolute path or the principal's tenant (EMIT-4). A queue pool hold leaves as its kind alone, never naming its pool, which beside the pool's `used` over the jobs shown said that withheld jobs hold its slots (EMIT-5). docs/EXPORT_BOUNDARY.md §8, §10; docs/GUI.md §2 item 7, §5.
+- **The launch judge holds to its spec where a review found it Open.**
+  (1) A `node` or `node_gpu` stage whose program is a Python function
+  (`call`, with no `run` list) runs with a command node's environment, but
+  the judge read its args in the launch's: `${X}` read the launch's value
+  where the program, not handed `X`, reads none (the clinical `icu` beside
+  an absent `izzcu`), and a variable the stage sets (`VIRTUAL_ENV`) read
+  the launch's value. Any object with a string `id` and `code` is now read as a node
+  stage's args. (2) A command node handed every variable of the launch was
+  given the stage environment's own id, so its leaves could read a
+  variable it is not handed (`${NOPE}` as empty) and a DAG file it runs was
+  read with the run facts the inner run sets anew; a command node is now
+  one whatever its environment holds. (3) The forms of a leaf composed in
+  one order, so text an expansion, the shell or a JSON escape produced was
+  never percent-decoded (`$P` holding `…/%69cu`, `%6'9'cu`, `\u002569cu`,
+  `%2569cu`); every reading now applies to every form until none adds one,
+  within the 16-form bound, and a leaf's forms hold at most 16 times its
+  bytes plus 1 MiB in all, so a value that names itself many times over (`A`
+  holding `$A` 64 times, whose fifth reading alone is 2 GiB) is past the
+  bound before it is built. (4) A carriage return that does not end a line
+  makes a leaf unjudgeable (a tab and a line break still separate words),
+  and `compgen` and `complete`, which run a command or a function they are
+  given, are not commands in a script. (5) One name asked in another case
+  decided whether a directory matches without case, so a filesystem that
+  folds that name otherwise (ASCII letters only, or not the dotless `ı`)
+  made such a directory look case-sensitive, and a name spelled in another
+  case read as absent; any of up to eight probes, each name asked with its
+  ASCII letters flipped and with every letter of any script whose case pair
+  leads back to it flipped, now decides. The spec now says the judge starts
+  over for a config's new directory at most three times, as it does
+  (docs/EXPORT_BOUNDARY.md §3.2, §3.3).
+- **The sidecars send nothing drawn from a line marked restricted, and
+  their clients cannot be steered elsewhere** (EMIT-S1 to S6,
+  docs/EXPORT_BOUNDARY.md §9).
+  - A trainer line whose `data_class` reads restricted was kept out of the
+    status exports, but its track records (metric points, params,
+    summaries) carried no mark, so blut-track sent its numbers to an
+    off-box MLflow, W&B or Trackio run, and the lineage index folded them
+    into the final metrics an export card and the cloud run diff show. Each
+    §11 track record now carries `restricted` (CONTRACT.md revision 1.4),
+    always written; one without the field, written by an older engine, is
+    read as restricted. blut-track sends an off-box sink nothing drawn from
+    a restricted record, the index keeps a mark per metric (an additive
+    `metrics.restricted` column, 1 for rows indexed before it until
+    `blut lineage reindex`), and the card, the cloud run diff and an
+    experiment's exported curves read only unrestricted rows. The local
+    views still show everything. **An older
+    job's track records have no mark, so blut-track no longer mirrors them
+    off the box, and its final metrics leave no card, even after a
+    reindex.** The standalone SDK writes the mark too.
+  - blut-track's MLflow client and blut-notify's HTTP client follow no
+    redirect: a 307 or 308 resent the batch or notice, with its token, to
+    whatever host the server named, which no custody judged. A redirect is
+    now a failed send.
+  - The W&B and Trackio bridge child starts with an empty environment plus
+    an allowlist (paths, locale, the libraries' local directories; proxies
+    and CA files off-box only; `WANDB_BASE_URL` for W&B), so an inherited
+    `TRACKIO_WRITE_TOKEN`, `WANDB_API_KEY`, `HF_TOKEN`, `GRADIO_SHARE`,
+    `TRACKIO_WEBHOOK_URL` or `WANDB_*` setting no longer reaches it: a
+    credential comes only from the sink's config. A W&B run is opened with
+    settings that keep system metadata, system metrics, console output,
+    git state, code and requirements out of what `wandb sync` uploads, and
+    a Trackio run with GPU and CPU logging, console capture and the
+    dashboard off (settings checked against wandb 0.31.3 and trackio
+    0.47.0, the versions blut-track was last run with; an off-box sink
+    whose library will not take them opens no run).
+  - An off-box sink is no longer sent the run id `blut exp link
+    --external-id` recorded (free text): it finds its run by the job.
+  - blut-metrics judges each job again at every scrape: a job revoked
+    after a pass read it was served until the next pass ended, and is now
+    dropped at the next scrape. It also
+    reads a status line's mark by the shared rule, the forwarded update's
+    included.
+  - blut-track sends a metric name, parameter key or project off the box
+    only once the engine judged it (owner decision 2026-12-26), by the rule
+    every export holds a chosen name to: new `blut export names [--json]`
+    reads names on stdin and prints those an export may show (a `Name`
+    holding no withheld record's spelling as a word). A metric or
+    parameter whose name the engine does not admit, such as
+    `train/ward7_loss` while a clinical record `ward7` is registered, is
+    dropped with its value, and a project it does not admit is not sent.
+    **If the engine gives no verdict, nothing is sent off the box:** a
+    `track.blut` CLI that is missing, fails, takes over 30 s, or predates
+    `export names` now stops every off-box mirror (an error each poll,
+    the cursor kept; it catches up once the engine answers). A job whose
+    custody is not open sends nothing off the box and asks nothing.
+    Loopback sinks are unchanged.
+- **Every point where a job's bytes leave this machine asks its custody again right before it sends (LAUNCH-1..5, CACHE-1, CACHE-2).** Custody was asked once, at node start, and by `is_open`, which reads only the job's log: a `--launcher p2p` stage that waited for a busy peer (up to an hour), a cloud stage's upload, the remote cache write-through and `connector_store`'s put sent a job whose arguments a registry change had restricted meanwhile. `RunCustody::check_before_leaving` settles the restriction epoch (everything judged so far is judged again when it moved, and a job no longer Open is revoked) and is asked by placement (`NodeEnv::may_leave_box`), `StageContext::may_leave_box`, the remote cache's writes, and by the mesh, cloud and legacy p2p adapters right before each publish, upload, enqueue, grant and offer, through the job's custody the request now carries (`ExecutionRequest::leave_check`, `ExecutionRequest::may_leave_now`). An adapter that refuses answers `EXECUTION_CUSTODY`; the executor places the node again, so it runs here. A mesh dispatch grants its input only to the peer it offers it to, serves it only while the custody still lets it leave, and revokes the grant when that peer refuses or the dispatch ends (it lasted six hours, to every peer offered). A host that runs another host's work (a cloud worker, a mesh worker, the Task-frame `SharedCacheRunner`, which now judges each task by its own stores before it fetches anything, and an SSH host) holds its judgement (`custody::gate::HostJudged`) and asks it again before the output, or an SSH node's events, leave; one no longer Open is stopped and its output stays there (`EXECUTION_WITHHELD`). `p2p node --dispatch-stage` judges its `--input` file by this host's stores and sends nothing not Open, and `mesh_runner::dispatch_stage` takes the `LeaveCheck` its input is sent under. A speculative node publishes under the key its reads salted, not the key it was planned with (docs/EXPORT_BOUNDARY.md §4.2, §4.3, §10).
+- **The last off-box points settle the restriction epoch too, and a failure's text is held like the output (L1, L2, L4).** `recipe run --launcher k8s` asked `is_open` (the job's log) right before `kubectl create` and in its follower, so a registry restriction no sweep had reached let the BlutPlan run on; both now ask `check_before_leaving`, and the follower deletes the plan. An SSH host, a mesh worker, the Task-frame `SharedCacheRunner` and a cloud worker re-checked a remote node's output but sent its failure back unchecked, and an error's text can quote what the stage read (`bad row '<record>'`); a failure now goes back only while the work is still Open there, else as the withheld refusal alone. A mesh node granted the dispatcher its task result's content id with no check after the runner returned: once the runner's own checked grant was evicted (or a runner never stored the bytes: the smoke and echo runners echo the task's expected id), that id was served for six hours unchecked. The node grants nothing of its own; `SharedCacheRunner` grants its output, checked (docs/EXPORT_BOUNDARY.md §4.2, §4.3, §4.4).
+- **The restriction epoch is a tuple compared whole, and an unreadable one is never 0 (L3).** It was the dataset registry's and the model registry's epochs summed, each 0 when it could not be read: a registry restriction while the model store read as 0 (its triggers gone, or a read error), or while a replaced model store started over, left the sum where it was, and nothing was judged again. `LaunchJudge::restriction_epoch` now returns `Option<custody::gate::RestrictionEpoch>`: each store's epoch and generation (or that it is absent), compared by equality (`same_epoch`), and `None` when any part cannot be read, which is the same as nothing. A launch or resume judged at an unknown epoch is Restricted (`store`), a running job's next send settles to unjudgeable and revokes it, and a `HostJudged` keeps the work. Records and `Revoked` lines still name a number, the epochs summed, which is never compared. **Breaking for `LaunchJudge` implementors** (docs/EXPORT_BOUNDARY.md §5.5).
+- **A node placed on a mesh peer or an SSH host is withdrawn too, whatever the plan's launcher.** The withdrawal watcher was chosen by `--launcher` (slurm, ray, cloud), so a node a peer or an SSH host ran while the plan's launcher was local ran on there after its job stopped being Open. It is now chosen by where the node runs: every node placed off this machine is watched by its job's custody, cancelled there and failed, withdrawn (docs/EXPORT_BOUNDARY.md §4.2, §4.3).
+- **A cloud node is withdrawn as a Slurm or Ray node is.** The L6 watcher covered only a node that submits itself to the cluster; a node the cloud adapter placed on the queue ran on after its job stopped being Open. It is now asked about every two seconds too: once its job may not leave, the adapter is told to cancel the queue job, given 30 seconds, and the node fails, not retried (docs/EXPORT_BOUNDARY.md §4.4).
+- **An SSH host asks again right before an event that carries the stage's text.** A remote node's events went back on a leave check up to a second old, so a failure's text (which can quote what the stage read) could leave between a registry restriction and the gated final reply. A failure, a retry's error, a prune's reason, a checkpoint's detail, a pause's reason and a step's update are now each sent only on a check made right before them, and a no stops the node's events (docs/EXPORT_BOUNDARY.md §4.3).
+- **A Slurm or Ray node is withdrawn when its job stops being Open while it runs (L6).** Only a node that had not started was refused; one already on the cluster ran on after its job was tightened, revoked or restricted in the registry (K8s alone deleted its plan). The executor now asks the job's custody every two seconds while such a node runs, cancels the stage's token, gives it 30 seconds and fails the node (not retried); a Slurm job of the node is `scancel`ed. A Ray job is stopped only if the stage stops it, which §14 records (docs/EXPORT_BOUNDARY.md §4.4, §14).
+- **What a cluster launcher hands the cluster is judged or withheld**
+  (docs/EXPORT_BOUNDARY.md §4.4).
+  - Slurm: `srun` and `sbatch` forwarded the submitting process's whole
+    environment (`--export=ALL`) to the controller and every task. A job
+    is now handed `PATH`, `HOME` and the variables its caller hands the new
+    `Launcher::wrap_env` (`SlurmLauncher::submit_async_env`), named with
+    `--export=` on the command line; a job step of a multi-task batch job
+    the same, with its rendezvous. An `--export` in `extra`, and a name
+    `--export` cannot carry, are refused. **Breaking for Slurm users:** a
+    variable exported in your shell, or set on `srun` but not handed to
+    `wrap_env`, no longer reaches the job (docs/SLURM.md).
+  - Slurm: a job started, and logged, in the directory it was submitted
+    from, whose path went to the controller. It now starts in its BLUT
+    job's directory (`BLUT_JOB_DIR`), else `HOME` (`--chdir`); a batch
+    job's `slurm-<id>.out` is written there. `BLUT_SLURM_PARTITION`, `_MEM`
+    and `_TIME` are judged with the launch.
+  - Ray: `BLUT_RAY_RUNTIME_ENV` went to `ray job submit` unjudged. It must
+    be a JSON object whose `working_dir`, `py_modules` and `java_jars`
+    entries are absolute paths or URIs, or the launch is refused, and it is
+    judged with the launch (origin `Cluster`).
+  - K8s: a recipe file's name and stem went to the cluster in the manifest.
+    It is shipped as `plan.<ext>` in a plan named `plan-<job>`, and the
+    words of the settings the manifest carries (image, command, namespace,
+    store, store Secret) are judged with the launch; an `s3://` store needs
+    an owner-declared open URL prefix.
+  - K8s: a plan kept running after its job was tightened or revoked. The
+    plan is created only while the job is Open, and the follower deletes
+    it as soon as the job is not; the job ends `cancelled`. A plan whose
+    follower is gone is still deleted only by `blut cancel` (§14).
+- **A cache entry's writer is sealed by its host.** A writer (host name,
+  job id, custody record SHA-256) is in every entry a host writes to a
+  shared tier, so anyone who could write the tier could name one of its
+  Open jobs over content of their own. A record that names a writer is now
+  version 3, sealed by a keyed BLAKE3 under a key kept beside the jobs
+  directory (`<jobs>.cache-seal.key`); an entry is taken only under this
+  host's seal. Version 2 entries are misses and are replaced on insert
+  (docs/EXPORT_BOUNDARY.md §10).
+- **The Computer page is served on the export boundary's allowlist.**
+  `GET` and `POST /api/host/presence` (blut-web's GPU handoff page) are an
+  export route, so every answer of theirs, each refusal included, is now a
+  cloud value answered through `CloudResponse`, and the routes are mounted
+  from the route table with the class `WEB_ROUTES` gives them (the
+  `host::router` and `host::off_router` of the page's first version built
+  routers of their own, which the table refuses). A GPU job leaves only
+  when the boundary admits its job, as an `Open` job with its numbers drawn
+  from its admitted row; the host's own numbers (presence times, the
+  override's, drain and grace limits, caps, a change's answer) from a row
+  admitted for the `default` tenant the page's changes act in (owner
+  decision O18). States, release modes and sources leave as words of the
+  code; profile, trigger, class, node and cap names only as names of the
+  metric grammar; free text the CLI prints (why you count as present or
+  away, a trigger's why, who set the override and their reason, a profile's
+  summary) no longer leaves, and a job's release fallback leaves only as
+  fixed text. Where the stores refuse, a change is refused (503) before the
+  CLI runs, as the view is (docs/GUI.md §8, docs/EXPORT_BOUNDARY.md §8,
+  `crates/blut-web/src/host/cloud.rs`).
+- **The Computer page shows its owner everything on a server only this
+  machine reaches, and the typed view to anyone else** (owner decision O18,
+  2026-12-26). Opened with its launch token on a loopback bind without
+  `--allow-remote-gui` (`blut-web open`, `--computer`, `--workspace` on
+  loopback), `/api/host/presence` serves the whole view and a change's
+  answer, marked `"local": true`, without asking the stores: why you count
+  as present or away, a trigger's why, who set the override and why, each
+  profile's summary, a job's release fallback in the engine's words, and
+  every GPU job, one the export boundary withholds included; the page shows
+  them and says it shows everything. Everyone else gets the typed export,
+  as before: every client of a server remote clients may reach (any other
+  bind, the flag), a store token on any server (whatever its id: the guard
+  marks the launch token itself, `gui::security::ByLaunchToken`, rather
+  than trust a token id a store can share), and a request with a proxy's
+  header (`Forwarded`, `X-Forwarded-For`, `-Host`, `-Proto`, `X-Real-IP`,
+  `Via`; headers only narrow). Each server decides its reach once at
+  start-up from its bind and the flag (`gui::remote_clients`) and holds it
+  as a capability (`gui::ThisMachineOnly`); the local answer
+  (`stamp::LocalResponse`) takes both capabilities, and it and
+  `ThisMachineOnly::of` are in blut-web's `disallowed-methods`. The controls
+  alone served beside a GUI that other machines may use are typed too
+  (docs/GUI.md §8, docs/EXPORT_BOUNDARY.md §8, §11,
+  `crates/blut-web/src/host/local.rs`).
+- **`--allow-remote-gui` without `--workspace` is refused with a reason.**
+  The Computer page alone (`--computer`) serves this machine only: its
+  guard takes loopback names only, which a proxy on this machine would get
+  round. `blut-web --computer --allow-remote-gui` stops before it
+  listens and says to serve other machines through the editor
+  (`--workspace --allow-remote-gui --tokens --public-origin`) instead;
+  `host::Computer::standalone` no longer takes the flag (docs/GUI.md §8).
+- **A GUI run's plan is parsed and judged on the allowlist in an editor
+  `work` slot.** `POST /api/plan/run`, a dry run's answer and
+  `GET /api/plan/runs/{launch}` parse the plan (`stamp::json_document`)
+  and judge it (`launch_is_open`) only while holding one of the editor's
+  `work` slots, on the blocking pool; with none free, a run or a status is
+  refused (503, fixed text) and a dry run that has run waits for one. A
+  request that is not a run request is refused with fixed text, none of
+  serde's message (`tests/gui_run.rs`).
+- **Launch custody closes the final round's launch gaps (G10, G11, G12, G17, AL-L10, AL-L11).** A `blut cloud worker` judges each job by its own stores (`custody::gate::judge_remote_node`), as an SSH host and a mesh worker do, and fails one not Open before it makes a stage directory, so a path open on the submitter's host that names a clinical record on the worker's is never read or uploaded. Every job of a trial is handed one scratch directory (`BLUT_TRIAL_DIR`), so a trial job's launch options now name the trial's jobs started before it (`run_facts.trial_jobs`, any tenant), each judged as a job: one not Open makes the launch Restricted, an Open one is a grant a later revocation reaches it through, and a resume of a trial job is judged with the trial's jobs as they are then. A cookbook node handed a declared default its args leave out (from the code snapshot's `blut-cookbook.toml` or an arm's recorded declaration) puts the defaults through the node-start gate before its command starts, so one naming a clinical folder tightens the job; on a host that runs the stage for another under the class it was given (a cloud worker), a default not Open by that host's stores refuses the stage. `record_launch` writes the tenant marker before the lineage-index mirror, so a sweep that finds a new job never revokes it for a marker not yet written. A resume whose recorded environment value the stage environment no longer holds with its digest (unset or changed) is Restricted (`drifted`), and a resumed run's gates judge what the job recorded with the record's bases too when the registry moves. `RunCustody::resume` and `resume_by` take the launch-level values the resumed run is handed beside its plan (`options`).
+- **A hash prefix of a running job's artifact is a read at launch (G9 residual).** `blut artifact inspect <prefix>` resolves a prefix of 12 hex digits or more against the artifact sidecars in the job directories (`<job>/stages/*/output.metadata.json`), a running job's included, but the launch judge asked only the lineage index and the registries, which hold a job's artifacts only once it has been indexed. A hex run that began only a running Restricted job's artifact hash was inert, so an Open launch could run `blut artifact inspect` on it and read that artifact's metadata. The boundary now also answers with every sidecar hash (`lineage::sidecar_hashes_under`, the scan `find_by_hash_prefix` reads), read once per judgement and at most 65,536 directory entries; past them, or when a `stages` folder or a sidecar that exists cannot be read or parsed (one cut short as it is written, or unreadable now and readable when a stage asks), the launch is Restricted (`store`): only what is absent is skipped. `ArtifactMetadata::write_to` now writes a sidecar whole (a temporary file beside it, synced, then renamed over it), so no reader finds part of one and a crash leaves no truncated sidecar to refuse. Such a hash is known to no authority, so a launch that names it is Restricted (`unknown-hash`) until its job is indexed (docs/EXPORT_BOUNDARY.md §3.3 item 3).
+- **`POST /events/{trigger}` parses a webhook body only after its signature verifies (LG-2.5).** It parsed the body first, so a body that was no JSON object got 400 where a well-formed one got 401: the split told an unsigned caller a stage was passed, and any caller could make the server parse up to axum's 2 MiB default. The HMAC is now checked over the raw bytes first, at most 256 KiB of the body is read (a longer body gets the same 401 `webhook request refused`, never 413), and a verified body that is no JSON object still gets 400 (docs/EXPORT_BOUNDARY.md §8).
+- **What leaves through the sidecars and the export views closes four gaps of the second attack round (G1, G2, G3, G7).** An engine export (`blut exp card`, the experiment views, a card's and a run diff's metric names) shows an arm, model, pointer, recipe, trial or metric name only when no spelling of a record the boundary withholds is found in it, as it already held experiment names to (`ExportBoundary::admit_name`); an arm so named is not shown at all. blut-notify's off-box ledger notices carry no arm name (the sidecar cannot ask the registry), and a trial queued, approved or refused is held, since beside the trials started it counted those that ran on withheld data. A status line marked restricted on the trainer update a `stage_step` forwards is withheld as one marked on the line is (`ExportLine::of` refuses both, so the web's status and event stream and blut-notify drop it), and `/api/jobs`'s last step and loss and `/api/queue`'s observed usage are drawn from no marked line (`blut::jobs::open_progress`, `blut_types::trust::line_marked_restricted`). An object key of an Open run's arguments leaves only when the launch judge classed it a token: a key it read a path in, or classed as text, is left out with its value (docs/EXPORT_BOUNDARY.md §7.1, §7.2, §8, §9).
+- **The export predicate and the sweep the sidecars trust agree on five more custody-state gaps (STATE-1 to STATE-5).** The predicate holds the name rule itself: a record withheld after a launch withholds every Open job whose custody inputs spell it at once (the job directory's inputs, or the index's mirror once pruned; inputs that cannot be read withhold), where before an export allowed the job until a sweep revoked it; the records are judged by every rule but the name rule, as the sweep judged them, so two jobs spelling each other's outputs are no cycle. The sweep re-judges with the predicate alone, so the sidecars admit exactly what an export allows. The sweep's reach is closed over the bytes, so a job granted an open copy of a tightened job's checkpoint (by record, or by the file's hash) is revoked, not left covered while the predicate withheld it. A pruned job is held to the owner's `judged_env` list by its mirror (the new `custody_env` index table, written by ingest and the prune; none mirrored withholds while the list is not empty), and its index `args_json` must hold only strings its launch judged. A cache-hit row of bytes a job consumed no longer makes them the job's own output, so a consumer of a withheld job's bytes is withheld. A Restricted launch leaves itself pending in the index and makes the validation stale, so the sidecars hold an Open job reading at or around the jobs root until the next sweep revokes it; each Restricted launch pauses the relays for at most one sidecar poll interval (docs/EXPORT_BOUNDARY.md §5.6, §6.2, §9).
+- **Three more gaps a review of the custody state found are closed.** A prune that resumes a removal keeps its first run's mirror only while the job's `state` file is as that run read it (or gone) and what is left of the custody record and log does not say the job is not Open; otherwise it holds the mirror restricted. With the digest bridge present, every hash counts as known while a job that is not allowed holds an artifact whose file list is not known, so a remote GUI no longer serves such a file's digest as unknown. The sweep files a reader under every job its read reaches as the predicate places it, spelled and canonical, at, inside or around a job directory, so a read spelled inside one job's directory that resolves into another's is reached by tightening either (docs/EXPORT_BOUNDARY.md §5.6, §6.3, §9).
+- **Five gaps a review of the custody state fixes found are closed.** The sweep reaches a job that read a tightened job's directory wherever the predicate places the read (any `train-jobs/<job id>` folder, given or canonical); a file digest of open artifacts is judged by its registry records and models too, so open artifacts never stand in for a withheld record of the same bytes; an index that holds artifacts without a usable digest bridge knows every hash; a prune that resumes a removal keeps the mirror its first run wrote (an older binary's removal leaves the mirror restricted), and the removal deletes the custody record first; and a prune makes the validation stale before a mirror stops holding a job Open, and sweeps whenever the index holds a job pending (docs/EXPORT_BOUNDARY.md §5.6, §6.3, §9).
+- **Custody state after launch holds when a job directory is pruned, rejudged or read at runtime.** `blut queue prune-jobs` mirrors each job's custody into the lineage index before it removes the directory (the record, the custody inputs, and an `effective` that is Open only when the boundary allows the job then), keeps a directory it cannot mirror (`unchecked`), and sweeps when the mirror stopped holding a job Open, so a job a runtime gate tightened but no sweep or ingest reached is no longer allowed once pruned (G13); a mirror write never loosens a row the index holds restricted, so an ingest or reindex that read the log before a revocation cannot reopen it (only `attest` and `rejudge` do); a pruned job whose runtime additions were never mirrored is withheld and revoked by the sweep (G14, AL-P13); `blut export rejudge` that finds a job Restricted makes the validation stale and the command sweeps, so the sidecars stop relaying what rests on it (G15); `custody-validated.json`'s schema names the judge floor (`blut.custody-validated/v2+judge1`), so a binary that raises `MIN_ACCEPTED_JUDGE` reads every older validation as stale and sweeps in full (G15); a tightening reaches the jobs that read inside the tightened job's directory at runtime (AL-P12); every status line written while a job is not Open carries `"data_class":"restricted"`, so a blut-notify 0.4.0-alpha.1 keeps it on the box (G16; ledger lines still need the sidecar upgrade, O15); a registry record inside a withheld job's directory under any spelling the jobs root has had (`$LAMU_TRAIN_JOBS_DIR`, the pre-0.4 `lamu/train-jobs`, any `train-jobs/<job id>`) is withheld with the job (the allowlist audit's four KnightLM records); and a file digest a scan recorded of an artifact is judged by the artifacts holding it, while a remote GUI's workspace answer is served with a digest only when the boundary allows it or no store knows it, and only for the route's own `/answer/version` (AL-W4). `ExportBoundary::knows_hash` is new (docs/EXPORT_BOUNDARY.md §5.4, §5.6, §5.7, §6.2, §6.3, §6.4, §9).
+- **A script whose environment holds a shell startup variable that the launch set is unjudgeable, at any depth of DAG files.** A shell runs code and takes options from its environment before the script: bash sources `BASH_ENV` and imports each `BASH_FUNC_name%%` as a function (so does `/bin/sh` where it is bash), it takes `SHELLOPTS` and `BASHOPTS` (`xtrace` runs `$PS4`'s substitutions), and zsh and fish read files under `$HOME`. A command node's own `env`, `env_pass` and `[defaults]` already could not set these for a script, and the launching process's variables never reach a command node, which starts clean. But a DAG file a command node hands to `blut run` takes its base variables from that node's environment, so a `HOME` the outer node set reached the inner node's zsh. Now every name a shell reads in a script's environment must be a base variable that has the launching process's own value (`StageEnv::sets_shell_reads`). docs/EXPORT_BOUNDARY.md §3.3.
+- **`blut run FILE.toml` launches Open again, and the allowlist judge closes the final round's gaps.** A DAG file a plan-name token reads (`cached` reads `cached.toml`) was judged as a generic config, so its nodes' `sh` and `run` were plain leaves and every DAG with an operator or a redirection launched Restricted (unjudgeable); a `.toml` config that lowers to a plan is now judged with the DAG schema: `sh` as a shell script, `run` as an argv, with `[defaults]` and the node's own `env` and `env_pass`, and a DAG file a command node hands to `blut run` with environments built from that node's, so a name it does not hold is unset there; and a record the engine keeps directly in the job's own directory (`launch.json`, `custody.json`, …) is not parsed when a token found it by a guess at its name, so a plan's `launch` key no longer reads the job's `launch.json` at a node's start and withholds every node placed on another host, while every other config there, a node's output a later node reads among them, is. A node stage's `run` is a command's argv. A reference to a variable the engine sets after a command's own environment (the checkpoint slot's, the drain handoff's, a nested lease's, `CUDA_VISIBLE_DEVICES`, and a node stage's `PATH`, `PYTHONPATH`, `BLUT_OUT_DIR`, …: one list, `commands::stage::ENGINE_ENV` and `commands::node::stage::NODE_ENV`, beside the code that sets them) or to one whose value is not UTF-8 is unjudgeable, and so is an `env_pass` entry naming one. A script that runs a runner which may replace the environment reads no `$` anywhere, since text reaches it through a pipe or a file as well as its words (`echo '…$X' | env -i sh`): the runners that keep it are an allowlist read exactly (a POSIX shell with only `set`'s flags, `-c` and `-s`; `env` with only `-0`, `-v`, the signal flags and assignments of names the shell does not read, so `--ignore-env`, `--unse=X`, `-S '-i …'` in any spelling, `-a -sh` and `env BASH_ENV=f` replace it; `flock` but `flock f -c`, which runs `$SHELL`; `watch`), and a runner the command runs through anything but `env`, `nice`, `nohup`, `timeout` or `flock` read exactly (`docker run i sh`, `stdbuf -oL sh`) replaces it too, as do `sudo`, `ssh`, `tmux`, `zsh`, `bash -l`, `nix-shell`, a batch submitter, and the container, namespace and environment launchers now known as runners (`docker`, `podman`, `kubectl`, `systemd-run`, `setpriv`, `chroot`, `unshare`, `nsenter`, `srun`, `conda`, `direnv`, …); a leaf with a `$` whose reading filled from the environment runs one (`$RUN 'cat $X'`) is unjudgeable too, and `env -S '… ${X}'` is now refused. A name a script binds under quotes (`export D'X'=…`) counts as spelled; `time --` and `wait -fp` no longer hide a binding; zsh's and the other shells' startup variables (`ZDOTDIR`, `NULLCMD`, `XDG_…`) may not be set; the script grammar reads each text once per depth and at most 4 MiB in all; and a `?` inside a list item or a call (`ic?,notes.txt`) is a glob. docs/EXPORT_BOUNDARY.md §3.2, §3.3.
+- **The allowlist boundary closes eleven gaps of its second repair round (R2), and records three as owner decisions.** A command node's `${X}` is judged with what the node is handed (the stage base, `env_pass`, its own `env`, the run facts), not the launch's environment, and a variable the node binds is unjudgeable in every field, with 83 script runners (`env -S`, `sbatch --wrap`, `tmux`, `nix-shell --run`, `docker` among them); a job-id prefix of 13 or more characters and a hash prefix of 12 or more read what they name, and the CLI resolves no shorter one; a token reads the entries it cuts short (`tuh` reads `tuh_eeg`); `POST /events/{trigger}` answers 401 `webhook request refused` to every request it cannot verify, whatever the configuration; `/api/queue` no longer shows a pool's capacity or a capacity or presence cap's limit, which beside the jobs shown counted the withheld ones' use; a cloud answer passes the gatekeeper's run-time check in release builds too; reinstalling a changed or missing epoch trigger rotates the store's generation, so the next sweep is full; an empty `-wal` fingerprints as missing, so opens that write nothing keep the validation fresh; a sweep that began before a tightening no longer validates; and a sidecar reports a sweep that fails, is killed at its timeout, or a `blut` without `export sweep`, and holds its jobs. The web launch refusal as a name oracle (O16), the 0.4.0-alpha.1 sidecars against v2 stores (O15: upgrade them with the engine or stop them) and the quick sweep's cost (O17) wait on the owner (docs/EXPORT_BOUNDARY.md §5.4, §13.2, §14).
+- **The allowlist boundary closes eleven gaps of its repair round (R1).** A listed directory entry whose name is not UTF-8 is matched by globs and prefixes, so it no longer hides a symlink into a restricted path; an SSH host and a P2P mesh worker judge a remote node's args and handed environment by their own stores before it runs; the restriction epoch is the sum of the dataset and model registries', so a model-registry write moves it; an experiment name leaves only as a short word that is not id-shaped and names no withheld record, and `--experiment` and the run facts are judged with the launch options; a W&B or Trackio sink moved off the box mirrors each run afresh from records kept apart from its local era, and `wandb sync` uploads only the folders the off-box bridge wrote; the Gatekeeper checks every emitted value in release builds too, and the source guard holds `impl Grammar` and hand-written `Serialize` on classes to listed files; a runtime tightening (and a restricted resume) makes the validation stale and runs a quick sweep, so a job resting on the tightened one is held and re-judged (the doc no longer promises a sweep on daemon ticks or at launch, which never ran); `Rejudged` records how many log entries it judged, so a tightening appended while it judged stands; `custody-validated.json` (now v2) names the Open jobs the sweep covered, and the sidecars admit only those and sweep for any other; each store's generation nonce and change-row digest make the sweep full after a registry is replaced in place or restored from a backup; and a name added to `judged_env` reaches the jobs whose stage environment held it, which the predicate withholds when no gate judged that value.
+- **An Open run's arguments no longer say which withheld hashes begin with a token, and the run diff no longer counts what it withholds.** A token or key of an Open run's arguments that was hex and began a hash any store held, admitted or not, was `withheld`, at any length: a token of one to eleven hex characters (`bad22`) left as itself in a world without restricted data and as `withheld` where a restricted hash began with it, so an operator who can launch could read prefixes of withheld hashes off a trace a token at a time, and a restricted record registered later flipped a token the same way. No store is asked now: a token long enough to name a hash (12 hex or more) or shaped like a job id is no label and is `withheld` in every world, and a shorter one leaves as itself in every world (`Judge::names_a_hash`, `LineageDb::names_hash_prefix` and its table list are gone). The run diff's input hashes are the inputs of the run's edges whose input and output are both admitted, as the graph draws an edge, with no `withheld` placeholder (an input on an edge to a withheld output said the run made one). The export matrix now classes each leaf of its fixture runs as the launch judge does, so it compares their tokens across the worlds; compares the run diff across them; drives the web's launches through a CLI stand-in that records each argv and refuses as the CLI does, so a launch handed over without `--require-open` fails it; asks the queue without `all`, the experiment routes with `tenant` and `metric`, and `exp card --tenant`; adds pool grants to the worlds; hides only times near the clock, with the restricted jobs' files dated 2100; and its source scans see code inside macros, every socket constructor that dials out and a module file declared both with and without `cfg(test)`. clippy.toml names the client builders it missed (`reqwest::ClientBuilder::new`, the blocking one, `lettre::AsyncSmtpTransport`'s constructors, `hyper_util::client::legacy::Builder::new`); a trait impl's `default()` cannot be named there and the source scan holds it.
+- **The export matrix holds the allowlist to its claims, and the egress allowlist to `cargo metadata`.** Every export surface answers two worlds that add only restricted data (jobs, records, pins, models, trials, a withheld job's cost row in an open tenant, queue entries, pool grants, malformed ledger lines, an upstream hop behind a withheld hash) byte for byte as the open-only world does, with no store changed, every id an answer names minted by the boundary and every answer through the Gatekeeper (`KNOWN_LEAKS` and the text heuristics are gone); the web's launches and `recipe`/`plan run --require-open` refuse each read kind and form and an unknown reference; a property test puts adversarial strings (path, percent, JSON and shell encodings, id shapes, hex runs, multi-word names) in arguments, names, stages, log lines, holds, hypotheses and refusals, 10,000 cases per surface (200,000 in the slow tier); the `syn` guards skip only `#[cfg(test)]` items, and a by-hand `impl Classified` stays in the files listed; every off-box client constructor (reqwest, lettre, quinn, the S3 store, hyper's client, kube) is a clippy `disallowed-methods` entry allowed only under an `#[expect]` in a file `EGRESS` classifies, every `Command::new` and off-box crate use is classified, the program runners and transports that were not included, and the list matches the crates `cargo metadata` resolves both ways; `tools/plant_check.py` plants each known bug in the slow tier and requires its guard to fail.
+- **blut-notify backs a verdict only with ledger lines it reads.** A verdict, a champion move or an arm disposition resting on one left an off-box sink when a trial behind it had no job line this build could parse (a newer shape, another schema, a later kind, a torn line), since that trial then had no job to admit; now any such line holds every verdict of the experiment it names (of every experiment when it names none), a seed whose outcome says a job ran needs a recorded job of its trial, the verdict judged must be in the ledger read, and a line of another schema leaves in no form (AL-S3).
+- **The experiment and argument exports close what the views review left open.** A champion move shown from a checkpoint the boundary withholds reads as the move from the champion shown before it, not as a move from nothing that says one was withheld; `exp card` keeps the verdict and scorecard records the experiment's export shows, not every record under a shown id, so a second record under that id, computed from a withheld checkpoint, no longer puts its decision on the card; a token or an object key that holds a withheld record's spelling as a word (`ward7_eeg`, `WARD7.v2`, the key `data/ward7`) is withheld, matched as the launch judge and the sweep match registry names.
+- **A queue hold's numbers leave only when its maker states they are the host's own, and the web judges no JSON with a key twice.** `HoldReason::numbers` (default: none) is set where a hold is made: `/api/queue` shows a reading only for a probe of the whole host and a limit only for such a rule's or a capacity or presence cap, so a lease sum, a process count, one process's GPU memory, a command's output and any hold another host took (relabelled `host`, or a p2p worker's) leave no number (AL-W1, AL-W2); a remote workspace answer and a GUI plan run whose JSON holds a key twice in one object are refused (403), since the judge read only the last value (AL-W3).
+- **The launch judge reads a shell script only through an allowlist grammar.** A command's `shell`, each script entry of an `argv`, and an `argv` that runs a shell read whole, are judged only when every form parses into a narrow script grammar (plain and quoted words, `$NAME`, assignments and `export` of names the shell does not read, the usual separators and redirections, `if`/`while` keywords, `set` options); anything else is Restricted (`unjudgeable`): a glob, brace, parenthesis, `~`, comment, here-document, `cd`/`source`/`eval`/`exec`/`command`/`builtin` in any place or quoting, `.` or a binder as a command (`command . f`, `exec . f`), a computed binding (`env $N=…`), and words after `ssh`, `watch` or `sudo` that are not a script themselves; each quoted part is read as a script too. A variable a script reads must be in the stage environment and spelled nowhere else in the launch (a node's `env` key, `env D=…` in another `argv` entry), but an `env_pass` entry; and a scripted command's `env` or `env_pass` may not set a variable the shell reads (`IFS`, `HOME`, `BASH_ENV`). A word ending in `?` in any leaf reads each entry it matches (`ic?` in an `argv` reads `icu`).
+- **A launch, spawn, resume and cache entry are held to custody as they are now.** A launch let through only because it was Open (`--require-open`, a slurm, ray, k8s or cloud launcher) is refused when it is no longer Open once recorded (exit 77 for `--require-open`; k8s creates nothing). A spawned sub-plan's `env_pass` values are judged with it. A resume judges everything the job recorded again, and its gates start from all of it. The node-start gate reads the registry's epoch before it judges and commits only at one epoch. Under `--launcher slurm` or `ray`, no node of a job that tightened is run. A shared or remote cache entry names its writer (host, job, custody record digest) in its invocation record: it is taken only on the writer's host while the writer is Open, an insert replaces an entry whose writer is not, and a remote hit copied locally keeps its writer (AL-L1, AL-L2, AL-L4..L9).
+- **The sweep reaches what a job read at runtime and what rests on a job restricted between sweeps.** The sweep finds an Open job by the reads its runtime additions name, which the index's `custody_reads` never held: a path inside a folder registered clinical since, a run a runtime gate tightened since, a hash whose bytes were registered clinical since, from the job directory or the index once pruned (AL-P8); and a path a job read at runtime must be covered now by a grant the launch judge would find, so one read through an open root the owner removed withholds the job, as a launch's root grant does. A job the mirror stops holding Open (a sweep cut short, a rejudge, an ingest of a tightened log) stays in a new `custody_pending` table, written in the same transaction, until a sweep has re-judged what rests on it, so a crash no longer leaves its dependents relayed by the sidecars (AL-P9). The name rule decodes percent escapes leniently and repeatedly, so a bad escape (`%57ardname%ZZ`) or an escape of an escape no longer hides a withheld record's name (AL-P10). Tests over the real boundary hold the launch judge to every case the deleted interim gate missed (AL-G1 to AL-G9).
+- **The sidecars admit a job by its v2 record.** blut-notify, blut-track and blut-metrics read each job through `JobCustody::of_record` (the v2 record, its log, the tenant marker and the sweep's `custody-validated.json`, whose store files and `-wal` they stat), so a job with no v2 record, a legacy job, the bare word `internal`, a revoked or tightened job, or a stale validation stays on the box; a held sidecar runs `blut export sweep --quick` at most once per poll interval (`--cli`), and notify owes off-box sinks a line it held while the validation was stale (kept in the cursor file) instead of dropping it. Off-box notify sinks get only typed notices: status lines as `ExportLine` (no `after:<job>`, path or record name), SLA breaches as `{rule, kind, job, observed, limit}` when the predicate marked them `admitted` (`sla::judge_breaches` now writes every breach Restricted, so blut-notify 0.4.0-alpha.1 keeps them local), and ledger events as tenant, kind and arm with no hash, a verdict or champion move only when every scorecard and trial behind it is admitted; summaries and `--include-error-text` reach local sinks only, and an `exec` sink is off-box unless it says `boundary = "local"`. blut-track judges the job at each off-box call, after reading what it sends, and leaves the cursor of a refused batch; blut-metrics judges after reading, and finds the engine's data directory without `--data-dir`. MLflow gets parameters whose key is a `Name` and whose value is a JSON number, a JSON boolean or a JSON string that is one of the job's recorded tokens (`"00012345"` is text), metrics by `Name`, and the job, recipe and tenant tags; the scrape labels a series by job, `--stage` and metric `Name` only. For library callers: `NotifySink::send` takes a `Payload` and notify's `deliver` a `Notification`; `ledger_notice` takes a `Backing`; `SlaBreach` has `admitted`; `blut_metrics::status_exportable` is now `status_job` and `scrape_pass`; blut-track's `Custody` is built by `of_run`, its chokepoint is `deliver_open`, `deliver_floor`, `deliver` (of a `Pending` with typed `ParamValue`s) and `deliver_status`, and `PARAM_VALUE_MAX` moved to `sinks`.
+- **The web sidecar is on the allowlist.** Every route of `blut-web` comes from one table with the class `WEB_ROUTES` gives it, and a middleware over the whole app answers 500 `export refused` for any answer without a stamp; an export answers only through `CloudResponse`, from cloud types drawn from what the boundary admitted. Jobs, status lines and the event stream are admitted ids and `ExportLine`s; the queue is `QueueCloud`, whose holds carry no rule or reason text and a reading only when it is this host's own (never a capacity or presence cap's sum of leases, nor a remote host's relabelled hold), whose positions rank and whose pool `used` counts only the jobs shown, and which carries no estimate (each is drawn from every live job and every past run); the cost rollup sums admitted rows and drops rows that name no job; `POST /api/jobs` and the GUI's runs are judged with their base (the CLI's folder, the workspace), run with `--require-open` and answered with the CLI's verdict (a refusal is 403 however long the judgement took, a dry run's included), and the GUI's run status carries no log tail; a remote GUI's workspace answers, `POST /api/comfy/import` included, are judged as the file's name and its parsed leaves before they leave; no source file but the route table builds, merges or layers a router or names a stamp-minting middleware (a `syn` scan that skips only `#[cfg(test)]` items), and `serve` refuses an unstamped answer of anything added after the table. The `Exported` trait, the queue's scrub and the typed redaction are gone; lineage and experiment views refuse until their typed forms land.
+- **Every launch is judged once, before anything of it is written, and runs by that judgement.** A recipe, plan, cookbook, trial, smoke, `hpo`/study, k8s and `blut run` launch judges every input a stage is given (each compiled node's and map template's args, an HPO choice in the shape a trial runs with, the marker, the PlanSpec, launch options, `env_pass` values, a k8s named recipe compiled here), prints `custody: open` or `custody: restricted (…; blut export why <job>)`, and records `custody.json` first: `run_record::start_run` takes its receipt, and `write_launch_markers`, `write_custody` and the lazy judgement of an unrecorded run are gone (a library run with no record is Restricted for every dispatch). `--require-open` refuses a launch that is not Open before a job exists (exit 77, `not_open`). A spawned sub-plan and a node whose arguments changed or whose reads drifted are judged at run time and tighten the job; a resume is the stricter of its record and `resume-N`; under Open custody a command starts only in a folder the custody was judged in; an SSH host runs a node only for an Open origin naming its record and writes `custody.remote.json`. The shared stage cache is split into `custody-v2/{open,restricted}` (an Open entry is taken only while its writer is still Open), the remote tier is used only while Open under `custody-v2/open/` (never by a cache with no custody record), and an Open node's key is salted with the reads it starts with. The launch judge asks the stores about every bare word (a registry name such as `tuh_eeg`, a job id in `resume_from`) and judges with the stage environment, run-facts variables included; the restriction epoch is read before judging, and a launch whose registry changed before its record reached the index is revoked before it runs. The node-start gate runs again just before each attempt starts (after the cache lookup, the pause gate, a host's hold, admission and retries), judges the node's environment values as they are then, and judges every input again when the restriction epoch moved; a node placed off this machine whose job tightened meanwhile is placed again. A tightening, revocation or resume the custody log cannot record cancels the run instead of running on Open, and `ExecCtx::with_custody` (which could declare a run Internal with no record) is gone.
+- **The export boundary allows only what it can vouch for.** A job is allowed only by its v2 custody record (a job without one is withheld until `blut export attest` opens it), with every grant and read checked again at each export, a hash only through a job that computed it (never a cache hit) with a known file list, and bytes a withheld job's directory holds as a registry record stay withheld wherever else they are registered; argument scanners are gone. Registry writes run a sweep that revokes the Open jobs they affect (through the records, artifacts and tightened jobs a change reaches, and any job whose inputs it cannot check for a newly withheld name) and validates the stores for the sidecars; a rejudge keeps a runtime tightening it cannot vouch is gone, a URL with `..` or `%2e%2e` segments lies under no open prefix, and the binary's folder is no longer a built-in open root. New: `blut export why|audit|attest|rejudge|sweep|migrate|open-root`.
+- **The allowlist export boundary's seam.** One restriction-marker classifier (`custody::markers`) serves the registry, partitions and the launch judge, and now marks a `classification` that is not a word as every class key does (`{"classification": true}` withholds, as `data_class: true` did); `docs/EXPORT_BOUNDARY.md` is the allowlist design, and the custody record types, the registry triggers, the typed emission classes and `Open<K>` land without changing what an export shows. A job's custody files are owner-only (0400 in a 0700 job directory) and keep an environment value only as its digest; the launch writes the record into the lineage index before the run; the sidecars hold to the judge floor and read the validation before the record; a tightening that gives no reasons can no longer be loosened.
+- **The launch judge resolves every leaf.** `custody::judge_launch` reads each string and key of a launch in every form (percent, JSON, backslash, shell, `$VAR`, `~`) and lets the filesystem decide where a path ends, so a restricted record, a job that is not Open, a withheld hash or an unknown job is found through spaces, `=`, `:`, parentheses, `//`, `file:` URLs, glued flags, relative paths from every base (a sibling `root` included), `..`, symlinks, dangling links, truncated or extended names, hex runs, glued job ids, registry handles and names in prose; whatever it cannot resolve, code that builds a path, and a judge past its bounds are Restricted.
+- **The launch judge reads a script as a shell would.** In a command's `shell`, or an `argv` that runs a shell or holds a command list, `cd` in any quoting, a variable the script may bind or the environment does not hold, and a `?` glob are Restricted, while any other `argv` entry is read as exec'd (`--title "Brian's run"` and `-m "cd fix"` stay Open); a URL ends where a URL cannot go on, a `/` or `~` after a glued short flag is a path, a directory any input or config names is a base for every leaf, a config is known by the name the leaf spells and is Restricted when larger than 1 MiB or not a regular file, an unlistable directory and a store error on a write target are Restricted, `experiment://` is a run handle, and a URL filled in from the environment is recorded only as its digest.
+- **The export views are built from what the boundary admits.** `lineage graph`, `lineage card`, `lineage trace`, `dataset catalog search --cloud`, `exp card` and the experiment export forms (`exp::view::*_export`) are typed cloud builders (`export::cloud`, `blut_types::cloud::experiment`) printed through `json_out::emit_export` and `print_cloud`; `Visibility::Export` and the redaction backstop (`export::redact`, `views`, `tree`) are gone. A graph or trace ends at the first withheld hop with no placeholder; a card is built from admitted content and licences and hashed once, so it verifies and matches the local card's hash when nothing is left out; the catalog keeps an open version's name beside a withheld sibling, and `clinical: false`; a record named `train` no longer refuses the board; a trial with a withheld job is left out before any count or sum, a scorecard with no producer or a withheld champion-eval job is withheld with its verdicts, and a refusal is a kind plus fixed text with no amount; a move of the champion to a withheld checkpoint is not shown and nothing is drawn from it (no arm reads as promoted, no curves name its arm); a verdict citing a scorecard the export does not show, or one the ledger holds no record of, is left out of the board, the history and `exp card`; a run whose index arguments are none of its custody inputs is named by no view; an argument key is checked as a token is; the lineage walkers (`trace`, `graph_upstream`, `model_card`, `run_diff`, `dataset_sources::upstream_licences` and `model_card_with_licences`) take a `LocalOnly` capability that blut-web cannot make (a signature change for library callers); `model show` stays local, with `card_hash` none when the card is refused.
 - **blut-web judges every path by identity, a bind mount of part of the
   workspace included (docs/GUI.md §2 item 8).** Only `leads_in` and
   `contains` compared a step with the workspace by device and inode. A list
@@ -688,8 +1148,10 @@ release has had.
 - **`POST /api/jobs` authorizes a launch before it parses the body.**
   Before, a viewer's or anonymous body was parsed into a `serde_json` value
   first, and a body that was not a launch got a 400 or 422 for anyone. Now
-  anyone who may not launch gets a 403, whatever they send. Test:
-  `tests::a_launch_is_authorized_before_its_body_is_parsed`.
+  anyone who may not launch gets a 403, whatever they send. An operator's
+  body that is not a launch is still a 415, 400 or 422, answered with fixed
+  text through `CloudResponse` (the route is an export), never serde's
+  message. Test: `tests::a_launch_is_authorized_before_its_body_is_parsed`.
 - **A test holds the key fingerprint `blut p2p keys` prints to the one
   `blut p2p peers rotate` checks (PARTICIPATION.md P11).** Nothing tied
   the pubkey line and fingerprint that `keys generate`, `keys show` and

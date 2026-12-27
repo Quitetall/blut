@@ -26,5 +26,13 @@ Generated once, from commit `618eff1` (origin/main after PR #170), with
     BLUT_GOLD_OUT=tests/fixtures/stores cargo test --locked -p blut \
       --test golden_exp_surfaces generate_store_fixtures -- --ignored --exact
 
+`datasets_v04.sql` is the dataset registry as the `blut-v0.4.0-alpha.1` release
+creates it (`datasets_db::open_at`; the schema is unchanged since
+`blut-v0.3.0-alpha.2`), with two synthetic records and no `dataset_refs`, as on
+a box that never pinned. `src/custody/schema.rs` (`schema_is_additive`) loads it
+and installs the custody tables and triggers over it. It was generated once by
+executing that tag's `datasets_db::CREATE_SCHEMA`, read with `git show`, with
+Python's `sqlite3`, inserting the two rows, and dumping in the layout above.
+
 Do not regenerate them to make a test pass; a fixture that a new binary cannot
 open is the failure this directory exists to catch.

@@ -231,8 +231,8 @@ jobs:
           files: dist/*
 
   # ── publish: the crate chain to crates.io, in dependency order ──────
-  # MANUAL + owner-gated. blut-types → blut-stats → blut-notify → blut →
-  # blut-dsl, then
+  # MANUAL + owner-gated. blut-export-derive → blut-types → blut-stats →
+  # blut-notify → blut → blut-dsl, then
   # blut-operator. blut-web is publish=false and ships as a binary above.
   # blut-tui is NOT: it is published (0.2.0-alpha.1 is on crates.io) and ships
   # both ways. It is not in this chain because the chain is the four crates the
@@ -287,11 +287,14 @@ jobs:
             done
             echo "::error::failed to publish $pkg"; return 1
           }
-          # blut-types is the ONLY chain root: blut-notify and blut depend on
-          # it, so it must be indexed before either packages ("no matching
-          # package named `blut-types` found" otherwise). blut-notify goes
-          # before blut because the root package declares it as a versioned
+          # blut-export-derive is the ONLY chain root: blut-types depends on
+          # it (the Classified derive), so it must be indexed first. Then
+          # blut-types: blut-notify and blut depend on it, so it must be
+          # indexed before either packages ("no matching package named
+          # `blut-types` found" otherwise). blut-notify goes before blut
+          # because the root package declares it as a versioned
           # dev-dependency, which cargo publish resolves against the registry.
+          publish blut-export-derive
           publish blut-types
           # blut-stats (new in 0.4) depends only on blut-types; blut depends
           # on it at the exact version, so it must be indexed before blut.

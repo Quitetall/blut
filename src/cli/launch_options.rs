@@ -52,6 +52,10 @@ pub struct LaunchFlags {
     /// `blut run` DAG file).
     #[arg(long)]
     pub fail_fast: bool,
+    /// Refuse the launch, before any job exists, unless its custody is
+    /// Open (exit 77).
+    #[arg(long)]
+    pub require_open: bool,
     /// The scheduling flags (docs/HOST_SCHEDULING.md). Boxed: the
     /// subcommand enums that flatten these flags stay small.
     #[command(flatten)]
@@ -140,11 +144,10 @@ pub(crate) struct LaunchOptions {
     /// Whether declared `cpu=` takes in-process CPU permits
     /// (`[queue.admission] cpu` for the class).
     pub(crate) node_cpu_admission: bool,
-    /// `[queue.admission] ram` for the class: whether the box's free RAM
-    /// holds the launch on the host queue ([`Self::live_ram`]).
-    node_ram_admission: bool,
     /// Keep the job directory this long after the job ends (`--retain`).
     pub(crate) retain: Option<Duration>,
+    /// Refuse the launch unless its custody is Open (`--require-open`).
+    pub(crate) require_open: bool,
 }
 
 /// `launch.json`: how a job was launched.
@@ -265,6 +268,7 @@ impl LaunchOptions {
             pools: flags.pools.clone(),
             wait: flags.wait.as_deref().map(parse_wait).transpose()?,
             ticket_meta: ticket_meta_of(&flags.sched)?,
+            require_open: flags.require_open,
             retain: flags
                 .sched
                 .retain
@@ -291,6 +295,64 @@ impl LaunchOptions {
         self
     }
 
+    /// Refuse the launch unless its custody is Open (`--require-open`).
+    pub(crate) fn with_require_open(mut self, require_open: bool) -> Self {
+        self.require_open = require_open;
+        self
+    }
+
+    /// What of these options a stage or the queue is handed, which the
+    /// launch's custody judges (docs/EXPORT_BOUNDARY.md §3.1,
+    /// `LaunchOptions`): the ticket's project, supersede key and `--after`
+    /// jobs, the class, the pools, the deadline, and the experiment, arm
+    /// and trial its run facts name (the ledgers and exports carry them).
+    /// Null when none is set.
+    pub(crate) fn judged(&self) -> serde_json::Value {
+        let mut judged = serde_json::Map::new();
+        if let Ok(meta) = serde_json::to_value(&self.ticket_meta)
+            && meta.as_object().is_some_and(|meta| !meta.is_empty())
+        {
+            judged.insert("ticket".into(), meta);
+        }
+        if let Some(class) = self.class {
+            judged.insert("class".into(), serde_json::json!(class.as_str()));
+        }
+        if !self.pools.is_empty() {
+            judged.insert("pools".into(), serde_json::json!(self.pools));
+        }
+        if let Some(deadline) = self.deadline {
+            judged.insert(
+                "deadline_secs".into(),
+                serde_json::json!(deadline.as_secs()),
+            );
+        }
+        if let Some(facts) = &self.run_facts {
+            let mut named = serde_json::Map::new();
+            for (key, value) in [
+                ("experiment", &facts.experiment),
+                ("arm", &facts.arm),
+                ("trial_id", &facts.trial_id),
+            ] {
+                if let Some(value) = value {
+                    named.insert(key.into(), serde_json::json!(value));
+                }
+            }
+            // The trial's earlier jobs, which were handed the scratch this
+            // run is (`BLUT_TRIAL_DIR`, G11): each is judged as a job.
+            if !facts.trial_jobs.is_empty() {
+                named.insert("trial_jobs".into(), serde_json::json!(facts.trial_jobs));
+            }
+            if !named.is_empty() {
+                judged.insert("run_facts".into(), serde_json::Value::Object(named));
+            }
+        }
+        if judged.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(judged)
+        }
+    }
+
     /// Record the PlanSpec the job runs, so it can be resumed from it.
     pub(crate) fn with_resume_spec(mut self, spec: PlanSpec) -> Self {
         self.resume_spec = Some(spec);
@@ -300,27 +362,6 @@ impl LaunchOptions {
     /// The queue class that was asked for.
     pub(crate) fn class(&self) -> Option<QueueClass> {
         self.class
-    }
-
-    /// How long the launch waits for admission: `--wait`, else the class
-    /// default once resolved. `None` waits without limit.
-    pub(crate) fn admission_wait(&self) -> Option<Duration> {
-        self.wait
-    }
-
-    /// Whether the box's free RAM gates this launch, once resolved. On the
-    /// host queue it does only for a class that gates `ram`
-    /// (`[queue.admission]`, off by default since the owner's decision of
-    /// 2026-12-19): the kernel and the class's cgroup limits share memory,
-    /// and no launch is held or refused because other jobs use RAM at that
-    /// instant. Without `broker.toml` there is no queue and the slice-1
-    /// refusal stands.
-    pub(crate) fn live_ram(&self) -> crate::broker::tenant_quota::LiveRam {
-        if self.gpu_via_ledger && !self.node_ram_admission {
-            crate::broker::tenant_quota::LiveRam::Shared
-        } else {
-            crate::broker::tenant_quota::LiveRam::Gate
-        }
     }
 
     /// Set the queue class.
@@ -644,7 +685,6 @@ impl LaunchOptions {
         self.node_class_settings = crate::config::broker::classes::class_settings_for(cfg, class);
         let admission = cfg.queue.admission_for(class);
         self.node_cpu_admission = admission.cpu;
-        self.node_ram_admission = admission.ram;
         if self.default_needs.is_none()
             && parent.is_none()
             && let Some(needs) = cfg.queue.default_needs(class)

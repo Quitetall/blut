@@ -197,6 +197,10 @@ raft = ["p2p"]
 
 [dev-dependencies]
 tempfile = "3"
+# The export boundary's source guard (src/export/token.rs, docs/EXPORT_BOUNDARY.md
+# §15) parses every shipped source.
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
 blut-notify = { path = "crates/blut-notify", version = "0.4.0-alpha.1" }
 criterion = { version = "0.5", features = ["async_tokio"] }
 # Property-based testing (ADR 0072 A7) — monotonicity / soundness / never-panics
@@ -222,6 +226,11 @@ opt-level = 3
 
 # Its tests simulate thousands of experiments to check the error rates.
 [profile.dev.package.blut-stats]
+opt-level = 3
+
+# The bundled SQLite, whose C is built at -O0 otherwise: parsing statements
+# was most of the export property test's time (tests/export_property.rs).
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
 [profile.release]

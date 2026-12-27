@@ -47,10 +47,8 @@ impl CacheProof {
             .get(record_key)
             .ok()
             .flatten()
-            .and_then(|body| deserialize_capped::<CacheRecord>(&body, MAX_CACHE_RECORD_BYTES).ok())
-            .filter(|record| {
-                record.version == CACHE_RECORD_VERSION && record.invocation_key == self.key
-            })
+            .and_then(|body| decode_record(&body).ok())
+            .filter(|record| known_version(record) && record.invocation_key == self.key)
         else {
             return false;
         };

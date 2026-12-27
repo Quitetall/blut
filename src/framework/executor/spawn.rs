@@ -8,6 +8,9 @@ use super::*;
 /// training-I/O admission refusal.
 pub(super) enum SpawnInjectionError {
     Structural(PlanError),
+    /// An admission refusal, which fails the plan: a child's training-I/O
+    /// profile or calibration, or a spawn whose custody tightening the
+    /// job's log could not record (docs/EXPORT_BOUNDARY.md §4.2).
     TrainingIo(PlanError),
 }
 
@@ -410,6 +413,16 @@ pub(super) fn inject_spawn(
     let local_order = subplan
         .topo_order()
         .map_err(SpawnInjectionError::Structural)?;
+    // Spawn admission (docs/EXPORT_BOUNDARY.md §4.2): the sub-plan is judged
+    // and recorded before it is injected, and one that is not Open tightens
+    // an Open job, which runs on Restricted (O12). A tightening the job's
+    // log cannot record cancels the run, and the sub-plan is not injected.
+    // A run without a recorded custody is Restricted already.
+    if let Some(run) = env.custody.run() {
+        run.admit_spawn(&subplan).map_err(|error| {
+            SpawnInjectionError::TrainingIo(PlanError::Other(error.to_string()))
+        })?;
+    }
     let base = (orig_n + appended.len()) as NodeId;
     // Resolve every declaring node from the SAME immutable launch witness as
     // the static plan. This happens before any structural mutation or ready-set

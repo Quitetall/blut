@@ -333,6 +333,15 @@ class Manifest(unittest.TestCase):
 
 @unittest.skipIf(tomllib is None, "needs Python 3.11+")
 @unittest.skipIf(shutil.which("bash") is None, "needs bash")
+def _outside_a_slot():
+    """The test's environment without the slot variables of a wrapper it runs under.
+
+    A test run inside ``oneoff`` or ``heavy`` inherits ``HEAVY_POOL`` and the
+    other ``HEAVY_*`` settings, which the fake wrappers would echo back.
+    """
+    return {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_")}
+
+
 class WrappersArm(unittest.TestCase):
     """The same trace through heavy/oneoff/priority-build, here as logging shims."""
 
@@ -362,7 +371,7 @@ class WrappersArm(unittest.TestCase):
         return out_dir
 
     def run_script(self, out_dir, job, fail=""):
-        env = dict(os.environ, BLUT_RESP_WRAPPERS=self.bin, FAIL_MATCH=fail, TMPDIR=self.tmp.name)
+        env = dict(_outside_a_slot(), BLUT_RESP_WRAPPERS=self.bin, FAIL_MATCH=fail, TMPDIR=self.tmp.name)
         return subprocess.run(
             ["bash", os.path.join(out_dir, "jobs", f"blut-resp-{job}.sh")],
             env=env,
@@ -430,7 +439,7 @@ class WrappersArm(unittest.TestCase):
             for rec in recs:
                 rec["arrival_s"] = 0
                 f.write(json.dumps(rec) + "\n")
-        env = dict(os.environ, BLUT_RESP_WRAPPERS=self.bin, FAIL_MATCH="--timeout 200s", TMPDIR=self.tmp.name)
+        env = dict(_outside_a_slot(), BLUT_RESP_WRAPPERS=self.bin, FAIL_MATCH="--timeout 200s", TMPDIR=self.tmp.name)
         done = subprocess.run(
             [sys.executable, os.path.join(SCRIPTS, "load.py"), "replay", "--dir", wrap_dir],
             env=env,

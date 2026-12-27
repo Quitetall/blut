@@ -1,0 +1,20 @@
+error[E0308]: mismatched types
+ --> tests/ui/fail_capturing_measure.rs:7:25
+  |
+7 |     let _ = row.measure(|_| secret);
+  |                 ------- ^^^^^^^^^^ expected fn pointer, found closure
+  |                 |
+  |                 arguments to this method are incorrect
+  |
+  = note: expected fn pointer `for<'a> fn(&'a (u64, u64)) -> u64`
+                found closure `{closure@$DIR/tests/ui/fail_capturing_measure.rs:7:25: 7:28}`
+note: closures can only be coerced to `fn` types if they do not capture any variables
+ --> tests/ui/fail_capturing_measure.rs:7:29
+  |
+7 |     let _ = row.measure(|_| secret);
+  |                             ^^^^^^ `secret` captured here
+note: method defined here
+ --> $WORKSPACE/crates/blut-types/src/cloud/classes.rs
+  |
+  |     pub fn measure<T: Number>(&self, of: fn(&R) -> T) -> Measure<T> {
+  |            ^^^^^^^

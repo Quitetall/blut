@@ -130,17 +130,19 @@ pub(crate) struct LaunchFacts<'a> {
     pub(crate) handles: Option<&'a ResolvedHandles>,
 }
 
-/// Record the start of job `job_id`'s run, when its launch is a run
+/// Record the start of the run of the job whose custody `receipt` proves
+/// recorded (docs/EXPORT_BOUNDARY.md §4.1), when its launch is a run
 /// ([`records_run`]). Returns its `run_uid`, or `None` when nothing was
 /// written. Starting a run that already started writes nothing more.
 ///
 /// Call it after the job's launch provenance is written: the git SHA, the code
 /// identity and the start time come from there.
 pub(crate) fn start_run(
-    job_id: &str,
+    receipt: &crate::custody::CustodyReceipt,
     tenant: &Tenant,
     facts: &LaunchFacts<'_>,
 ) -> Result<Option<String>> {
+    let job_id = receipt.job_id();
     let Some(run_facts) = facts.run_facts.filter(|f| records_run(Some(*f))) else {
         return Ok(None);
     };
@@ -217,6 +219,42 @@ pub(crate) fn start_run(
     Ok(Some(run_uid))
 }
 
+/// The variables the processes of the next `plan resume` of job `job_id`
+/// (in `job_dir`) get, as [`resume_run`] will return them, without counting
+/// the attempt or touching the ledger: what its custody is judged with
+/// before it holds its admission and lock (docs/EXPORT_BOUNDARY.md §3.2).
+pub(crate) fn resume_env(job_id: &str, job_dir: &Path) -> Result<Vec<(String, String)>> {
+    let (attempt, facts) = resume_facts(job_dir)?;
+    Ok(facts.env(job_id, job_dir, attempt))
+}
+
+/// The other jobs of the trial job `job_id` (in `job_dir`) belongs to, by
+/// its `trial.json`, that the experiment ledger records as started: each was
+/// handed the scratch its resume is handed again (`BLUT_TRIAL_DIR`), so the
+/// resume is judged with them (G11). None for a job of no trial.
+pub(crate) fn resume_trial_jobs(job_id: &str, job_dir: &Path) -> Result<Vec<String>> {
+    let Some(marker) = crate::exp::marker::read_trial_marker(job_dir)? else {
+        return Ok(Vec::new());
+    };
+    let read = crate::exp::ledger::ExpLedger::at(crate::paths::exp_ledger_path()?).read()?;
+    Ok(crate::run_facts::trial_jobs(
+        &read,
+        &marker.exp,
+        &marker.trial_id,
+        job_id,
+    ))
+}
+
+/// The next resume's attempt number and run facts: the trial's, from its
+/// `trial.json`, with that attempt.
+fn resume_facts(job_dir: &Path) -> Result<(u32, RunFacts)> {
+    let attempt = current_attempt(job_dir).saturating_add(1);
+    let marker = crate::exp::marker::read_trial_marker(job_dir)?;
+    let mut facts = marker.as_ref().map(facts_of_marker).unwrap_or_default();
+    facts.resume_attempt = Some(attempt);
+    Ok((attempt, facts))
+}
+
 /// A `plan resume` of job `job_id` (in `job_dir`) is about to run: count the
 /// attempt, and start its run when the launch it continues was one. Returns the
 /// variables its processes get (`BLUT_RUN_UID=<job>~a<n>`, `BLUT_JOB_ID=<job>`,
@@ -240,13 +278,10 @@ pub(crate) fn resume_run(job_id: &str, job_dir: &Path) -> Result<Vec<(String, St
         })
         .unwrap_or(JobState::Failed);
     end_run(job_id, previous, &OutcomeSrc::State)?;
-    let attempt = current_attempt(job_dir).saturating_add(1);
+    let (attempt, facts) = resume_facts(job_dir)?;
     let path = job_dir.join(ATTEMPT_FILE);
     crate::framework::cache::write_atomic(&path, attempt.to_string().as_bytes())
         .map_err(|source| TrainError::Io { path, source })?;
-    let marker = crate::exp::marker::read_trial_marker(job_dir)?;
-    let mut facts = marker.as_ref().map(facts_of_marker).unwrap_or_default();
-    facts.resume_attempt = Some(attempt);
 
     let read = ledger()?.read()?;
     let original = read
@@ -607,6 +642,23 @@ pub(crate) mod test_support {
             dir
         }
 
+        /// Record an Open custody for job `id` (as a launch does first) and
+        /// hand back its receipt: what [`crate::run_record::start_run`]
+        /// takes. Once per job: a custody record is created once.
+        pub(crate) fn custody(&self, id: &str) -> crate::custody::CustodyReceipt {
+            crate::custody::gate::JudgedLaunch::judge_by(
+                crate::custody::gate::testing::RuleJudge::new(),
+                id,
+                &crate::paths::jobs_dir().unwrap().join(id),
+                &crate::tenant::Tenant::default(),
+                crate::custody::LaunchInputs::default(),
+                None,
+                &[],
+            )
+            .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+            .unwrap()
+        }
+
         /// Every ledger line, as JSON.
         pub(crate) fn ledger(&self) -> Vec<Value> {
             std::fs::read_to_string(self.root().join("data").join("run-ledger.jsonl"))
@@ -669,7 +721,9 @@ mod tests {
         }
     }
 
-    fn start(job: &str, facts: &RunFacts) -> Option<String> {
+    /// Start job `job`'s run, recording its custody the first time, as a
+    /// launch does.
+    fn start(sandbox: &Sandbox, job: &str, facts: &RunFacts) -> Option<String> {
         let launch = LaunchFacts {
             recipe: "r",
             args: &json!({"seed": 4, "lr": 1}),
@@ -677,7 +731,18 @@ mod tests {
             run_facts: Some(facts),
             handles: None,
         };
-        start_run(job, &Tenant::default(), &launch).unwrap()
+        thread_local! {
+            static RECEIPTS: std::cell::RefCell<
+                std::collections::HashMap<std::path::PathBuf, crate::custody::CustodyReceipt>,
+            > = Default::default();
+        }
+        RECEIPTS.with(|receipts| {
+            let mut receipts = receipts.borrow_mut();
+            let receipt = receipts
+                .entry(sandbox.root().join(job))
+                .or_insert_with(|| sandbox.custody(job));
+            start_run(receipt, &Tenant::default(), &launch).unwrap()
+        })
     }
 
     #[test]
@@ -795,8 +860,8 @@ mod tests {
     async fn a_racing_cancel_ends_the_run_once() {
         let sandbox = Sandbox::new();
         sandbox.job("j1");
-        assert_eq!(start("j1", &plan_facts()), Some("j1".to_string()));
-        assert_eq!(start("j1", &plan_facts()), Some("j1".to_string()));
+        assert_eq!(start(&sandbox, "j1", &plan_facts()), Some("j1".to_string()));
+        assert_eq!(start(&sandbox, "j1", &plan_facts()), Some("j1".to_string()));
         assert_eq!(sandbox.records("run_started", "j1").len(), 1, "idempotent");
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -818,7 +883,7 @@ mod tests {
         // `blut cancel` of a job whose driver is gone ends its run killed,
         // and the launcher that ends it after that adds nothing.
         sandbox.job("j2");
-        start("j2", &plan_facts());
+        start(&sandbox, "j2", &plan_facts());
         crate::jobs::cancel_job("j2", std::time::Duration::ZERO)
             .await
             .unwrap();
@@ -833,7 +898,7 @@ mod tests {
     async fn recovery_fails_the_run_and_a_resume_closes_a_dangling_attempt() {
         let sandbox = Sandbox::new();
         let dir = sandbox.job("j3");
-        start("j3", &plan_facts());
+        start(&sandbox, "j3", &plan_facts());
         crate::broker::recover::fail_job("j3", &dir, "interrupted by reboot").unwrap();
         let ended = sandbox.records("run_ended", "j3");
         assert_eq!(ended.len(), 1);
@@ -854,7 +919,7 @@ mod tests {
         )
         .with_trial_attempt(2u32);
         crate::exp::marker::write_trial_marker(&dir, &marker).unwrap();
-        start("j4", &plan_facts());
+        start(&sandbox, "j4", &plan_facts());
         let env: BTreeMap<String, String> = resume_run("j4", &dir).unwrap().into_iter().collect();
         assert_eq!(sandbox.records("run_ended", "j4")[0]["outcome"], "failed");
         let started = sandbox.records("run_started", "j4~a2");

@@ -1,0 +1,5 @@
+error: #[serde(serialize_with)] on a field serializes through a function of its own, which could write any text: an export emits only classes (docs/EXPORT_BOUNDARY.md §7.1)
+  --> tests/ui/fail_serde_serialize_with.rs:10:13
+   |
+10 |     #[serde(serialize_with = "as_text")]
+   |             ^^^^^^^^^^^^^^

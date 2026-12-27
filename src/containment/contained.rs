@@ -156,6 +156,8 @@ pub struct ContainedChild {
     stderr_pump: Option<tokio::task::JoinHandle<()>>,
     stdout_pump: Option<tokio::task::JoinHandle<()>>,
     finished: bool,
+    /// The memory cap its containment holds it to, when known.
+    mem_max: Option<u64>,
 }
 
 impl std::fmt::Debug for ContainedChild {
@@ -295,6 +297,7 @@ impl ContainedChild {
             stderr_pump: None,
             stdout_pump: None,
             finished: false,
+            mem_max: None,
         })
     }
 
@@ -465,6 +468,19 @@ impl ContainedChild {
     /// `0` for any other result; it does not count processes.
     pub fn oom_kills(&self) -> Option<u64> {
         self.oom_kills
+    }
+
+    /// The same child, held to `bytes` of memory by its containment (what
+    /// its spawner applied; `None`: no cap, or unknown).
+    pub fn with_mem_max(mut self, bytes: Option<u64>) -> Self {
+        self.mem_max = bytes;
+        self
+    }
+
+    /// The memory cap its containment holds it to, when its spawner said
+    /// ([`Self::with_mem_max`]).
+    pub fn mem_max(&self) -> Option<u64> {
+        self.mem_max
     }
 
     /// Wait for the child to exit, then tear down what is left of the tree,

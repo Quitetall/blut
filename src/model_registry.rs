@@ -92,7 +92,7 @@ pub use names::*;
 pub use origin::*;
 pub use pointers::*;
 
-const CREATE_SCHEMA: &str = "
+pub(crate) const CREATE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS models (
     model_hash   TEXT PRIMARY KEY,
     name         TEXT NOT NULL,
@@ -192,6 +192,9 @@ pub fn open_at(path: &std::path::Path) -> Result<Connection> {
         conn.query_row::<rusqlite::types::Value, _, _>("PRAGMA journal_mode=WAL", [], |r| r.get(0));
     conn.execute_batch(CREATE_SCHEMA)
         .map_err(|e| TrainError::other(format!("create model registry schema: {e}")))?;
+    // The restriction epoch and its triggers (docs/EXPORT_BOUNDARY.md §5.5):
+    // every write to `models`, by any writer, bumps it.
+    crate::custody::schema::install(&conn, crate::custody::schema::Store::Models)?;
     // A registry created before rollbacks walked the history has no `kind`
     // column: add it. Its old rows count as promotions, since the old trail did
     // not record which moves were rollbacks (as the plan trail migrates).
@@ -310,7 +313,10 @@ pub fn register(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![model_hash, name, tenant, source, now_unix],
     ) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            crate::custody::sweep::after_write(conn);
+            Ok(())
+        }
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -410,6 +416,7 @@ fn promote_unchecked(
     )?;
     tx.commit()
         .map_err(|e| TrainError::other(format!("promote commit: {e}")))?;
+    crate::custody::sweep::after_write(conn);
     Ok(())
 }
 
@@ -582,6 +589,7 @@ pub fn rollback(
     )?;
     tx.commit()
         .map_err(|e| TrainError::other(format!("rollback commit: {e}")))?;
+    crate::custody::sweep::after_write(conn);
     Ok(prev)
 }
 

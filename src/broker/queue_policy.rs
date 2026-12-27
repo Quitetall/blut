@@ -14,10 +14,13 @@
 //! - a node is admitted all-or-nothing: every gated resource it needs must
 //!   fit what the live leases leave free. GPU devices and pool slots are
 //!   always gated; cpu and ram only where `[queue.admission]` (or the
-//!   class's `[queue.class.<class>.admission]`) turns them on, which is off
-//!   by default. A need that is not gated is never a hold: it reserves
-//!   nothing, and a lease of a class that does not gate it holds none of it
-//!   (`Policy::gated`);
+//!   class's `[queue.class.<class>.admission]`) turns them on: ram by
+//!   default (docs/PARTICIPATION.md P14), cpu not. A need that is not gated
+//!   is never a hold: it reserves nothing, and a lease of a class that does
+//!   not gate it holds none of it (`Policy::gated`). A gated lease holds the
+//!   larger of its footprint and what its units use now, and memory in use
+//!   outside BLUT arrives as one more lease (`LeaseView::outside_ram`,
+//!   `Policy::held`);
 //! - conservative backfill: a node behind others starts only when it still
 //!   fits after reserving the needs of every ticket ahead of it that is not
 //!   held by an earlier layer, so it never delays them; EASY backfill asks
@@ -31,14 +34,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use blut_types::admission::{HoldKind, HoldReason, QueueClass, ResourceNeeds};
+use blut_types::admission::{HoldKind, HoldNumbers, HoldReason, QueueClass, ResourceNeeds};
 use blut_types::queue::Estimate;
 use blut_types::sched::{BackfillMode, QueuePolicyName, TicketMeta};
 
 use super::fair_share::{self, FairUsage};
 use super::objective::{self, ObjectiveKey};
 use super::starvation;
-use crate::config::broker::policy::AdmissionConfig;
+use crate::config::broker::policy::{AdmissionConfig, DEFAULT_RAM_RESERVE, DEFAULT_UNKNOWN_RAM};
 
 /// The rule name of a queue-order hold.
 pub(crate) const QUEUE_ORDER: &str = "queue.order";
@@ -63,6 +66,10 @@ pub(crate) struct Waiting {
     pub(crate) timeout_ms: Option<u64>,
     /// Filed by a nested launch under a parent lease.
     pub(crate) nested: bool,
+    /// Its RAM is billed above what it declares (a measured or default
+    /// estimate, P14): with no BLUT lease holding RAM it runs alone, however
+    /// much is in use outside BLUT, rather than never (M1).
+    pub(crate) ram_estimated: bool,
 }
 
 impl Waiting {
@@ -84,6 +91,7 @@ impl Waiting {
             cp_ms: None,
             timeout_ms: None,
             nested: false,
+            ram_estimated: false,
         }
     }
 
@@ -122,6 +130,12 @@ impl Waiting {
         self.nested = nested;
         self
     }
+
+    /// Mark its RAM as billed by an estimate (or not).
+    pub(crate) fn with_ram_estimated(mut self, estimated: bool) -> Self {
+        self.ram_estimated = estimated;
+        self
+    }
 }
 
 /// One live lease as the policy sees it. Use outside the ledger (legacy
@@ -134,6 +148,13 @@ pub(crate) struct LeaseView {
     pub(crate) admitted_ms: Option<u64>,
     pub(crate) p80_ms: Option<u64>,
     pub(crate) timeout_ms: Option<u64>,
+    /// What the lease's processes use now (bytes, file pages not counted),
+    /// when it could be read. It holds at least this much RAM, whatever its
+    /// footprint ([`Policy::held`]).
+    pub(crate) ram_actual: Option<u64>,
+    /// Memory in use outside BLUT's leases (P14): its `needs.ram_bytes`
+    /// counts against RAM for every class, gated or not.
+    pub(crate) outside: bool,
 }
 
 impl LeaseView {
@@ -143,6 +164,21 @@ impl LeaseView {
             needs,
             ..Self::default()
         }
+    }
+
+    /// `bytes` of memory in use outside BLUT's leases.
+    pub(crate) fn outside_ram(bytes: u64) -> Self {
+        Self {
+            outside: true,
+            ..Self::of_needs(ResourceNeeds::new().with_ram_bytes(bytes))
+        }
+    }
+
+    /// The same lease, using `bytes` now.
+    #[cfg(test)]
+    pub(crate) fn with_ram_actual(mut self, bytes: Option<u64>) -> Self {
+        self.ram_actual = bytes;
+        self
     }
 }
 
@@ -180,15 +216,19 @@ pub(crate) struct Gates {
 }
 
 impl Gates {
-    /// Neither cpu nor ram gated for any class: the default.
-    pub(crate) const OFF: Self = Self::all(AdmissionConfig {
-        cpu: false,
-        ram: false,
-    });
     /// cpu and ram gated for every class: 0.3.
     pub(crate) const ON: Self = Self::all(AdmissionConfig {
         cpu: true,
         ram: true,
+        reserve: DEFAULT_RAM_RESERVE,
+        default_ram: DEFAULT_UNKNOWN_RAM,
+    });
+    /// ram gated for every class, cpu not: the default (P14).
+    pub(crate) const RAM: Self = Self::all(AdmissionConfig {
+        cpu: false,
+        ram: true,
+        reserve: DEFAULT_RAM_RESERVE,
+        default_ram: DEFAULT_UNKNOWN_RAM,
     });
 
     /// `gates` for every class.
@@ -272,8 +312,7 @@ pub(crate) fn class_index(class: QueueClass) -> usize {
 impl Policy {
     /// The 0.3 policy: ageing every 300 s, fifo, conservative backfill, no
     /// starvation bound, fair share off, cpu and ram gated. An empty
-    /// `[queue]` table is this with cpu and ram not gated
-    /// ([`Gates::OFF`]).
+    /// `[queue]` table is this with only ram gated ([`Gates::RAM`], P14).
     pub(crate) const fn legacy() -> Self {
         Self {
             age_step_ms: 300_000,
@@ -365,6 +404,31 @@ impl Policy {
         Cow::Owned(out)
     }
 
+    /// What `lease` holds as admission counts it: its gated needs
+    /// ([`Self::gated`]), with RAM raised to what it uses now when that is
+    /// more (P14: a node holds at least its footprint, and at least what it
+    /// uses). Use outside BLUT's leases is counted as it is, for every class.
+    pub(crate) fn held<'n>(&self, lease: &'n LeaseView) -> Cow<'n, ResourceNeeds> {
+        if lease.outside {
+            return Cow::Borrowed(&lease.needs);
+        }
+        let gated = self.gated(lease.class, &lease.needs);
+        match lease.ram_actual {
+            Some(actual) if actual > gated.ram_bytes => {
+                let mut out = gated.into_owned();
+                out.ram_bytes = actual;
+                Cow::Owned(out)
+            }
+            _ => gated,
+        }
+    }
+
+    /// The footprint of a node with none declared or measured
+    /// (`[queue.admission] default_ram`).
+    pub(crate) fn default_ram(&self) -> u64 {
+        self.gates.unclassed.default_ram
+    }
+
     /// The starvation bound of `class`.
     pub(crate) fn max_wait_ms(&self, class: QueueClass) -> Option<u64> {
         self.max_wait_ms[class_index(class)]
@@ -375,8 +439,15 @@ impl Policy {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Decision {
     /// Start now. `backfilled` is true exactly when unheld tickets were ahead
-    /// of it.
-    Admit { backfilled: bool },
+    /// of it. `ram_unchecked` is true when it runs alone (P14, M1): its
+    /// estimated RAM did not fit beside what is in use outside BLUT and was
+    /// let through, so this is no admission of its memory
+    /// (`HostLease::ram_admitted` is false, and a mesh worker checks the
+    /// stage against free memory itself).
+    Admit {
+        backfilled: bool,
+        ram_unchecked: bool,
+    },
     /// Not yet, for these reasons.
     Hold(Vec<HoldReason>),
     /// Never: the needs exceed the host's capacity.
@@ -501,6 +572,11 @@ fn sum<'a>(dim: &Dim, needs: impl IntoIterator<Item = &'a ResourceNeeds>) -> u64
         .fold(0u64, |acc, n| acc.saturating_add(dim.get(n)))
 }
 
+/// `v` to two decimals.
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
 /// A reading as holds print it: whole numbers bare, else two decimals at most.
 fn fmt_amount(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -516,9 +592,11 @@ fn capacity_hold(dim: &Dim, used: u64, capacity: u64, need: u64) -> HoldReason {
     let (current, unit) = dim.shown(used);
     let (limit, _) = dim.shown(capacity);
     let (needed, _) = dim.shown(need);
-    let kind = match dim {
-        Dim::Pool(_) => HoldKind::Pool,
-        _ => HoldKind::Capacity,
+    // The capacity is the host's configuration; the reading sums the
+    // leases, and a pool's limit is left to the pool's own row (AL-W1).
+    let (kind, numbers) = match dim {
+        Dim::Pool(_) => (HoldKind::Pool, HoldNumbers::Unstated),
+        _ => (HoldKind::Capacity, HoldNumbers::Cap),
     };
     HoldReason::new(dim.rule(), kind)
         .with_resource(dim.resource())
@@ -526,14 +604,12 @@ fn capacity_hold(dim: &Dim, used: u64, capacity: u64, need: u64) -> HoldReason {
         .with_limit("<=", limit)
         .with_unit(unit)
         .with_reason(format!("needs {}{unit}", fmt_amount(needed)))
+        .with_numbers(numbers)
 }
 
 /// The text of a queue hold around its count, `behind {n} higher-priority
 /// node(s)`: an export drops the count (docs/EXPORT_BOUNDARY.md, D7).
 pub(crate) const QUEUE_HOLD_TEXT: (&str, &str) = ("behind ", " higher-priority node(s)");
-
-/// A queue hold as an export shows it, without the count.
-pub(crate) const QUEUE_HOLD_UNCOUNTED: &str = "behind higher-priority work";
 
 /// The hold of a node behind `n` others.
 pub(crate) fn queue_hold(n: usize) -> HoldReason {
@@ -563,8 +639,14 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
     // them are neither asked for nor held (`[queue.admission]`).
     let me = policy.gated(Some(candidate.class), &candidate.needs);
     if let Err(over) = me.fits_within(capacity) {
+        let ram = if me.ram_bytes > capacity.ram_bytes {
+            "; RAM capacity is what BLUT may commit: the host's memory less \
+             [queue.admission] reserve, or [queue.capacity] ram"
+        } else {
+            ""
+        };
         return Decision::Refuse(format!(
-            "needs {} can never fit this host ({})",
+            "needs {} can never fit this host ({}){ram}",
             candidate.needs,
             over.join("; ")
         ));
@@ -583,11 +665,23 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         .into_iter()
         .filter(|t| !t.held && fair_share::cap_holds(t, ctx, policy).is_empty())
         .collect();
-    let held: Vec<Cow<'_, ResourceNeeds>> = ctx
+    let held: Vec<Cow<'_, ResourceNeeds>> = ctx.leases.iter().map(|l| policy.held(l)).collect();
+    let outside_ram = ctx
         .leases
         .iter()
-        .map(|l| policy.gated(l.class, &l.needs))
-        .collect();
+        .filter(|l| l.outside)
+        .fold(0u64, |acc, l| acc.saturating_add(l.needs.ram_bytes));
+    // An estimate-billed node runs alone rather than never (P14, M1): its
+    // RAM is not held back by what is in use outside BLUT while no BLUT
+    // lease holds RAM, as long as some memory is free beyond the reserve
+    // now (the live reading: with none, starting it would only OOM). What
+    // is in use outside BLUT is never part of what "can ever fit" (above:
+    // the capacity alone).
+    let alone = candidate.ram_estimated
+        && !held
+            .iter()
+            .zip(ctx.leases)
+            .any(|(needs, lease)| !lease.outside && needs.ram_bytes > 0);
     let leases: Vec<&ResourceNeeds> = held.iter().map(|n| n.as_ref()).collect();
     let reserved: Vec<Cow<'_, ResourceNeeds>> = blocking
         .iter()
@@ -601,6 +695,7 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
     );
 
     let mut holds = Vec::new();
+    let mut ram_unchecked = false;
     for dim in &dims {
         let need = dim.get(&me);
         if need == 0 {
@@ -608,13 +703,29 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         }
         let cap = dim.get(capacity);
         let used = sum(dim, leases.iter().copied());
+        if used.saturating_add(need) > cap && *dim == Dim::Ram && alone && used < cap {
+            ram_unchecked = true;
+            continue;
+        }
         if used.saturating_add(need) > cap {
-            holds.push(capacity_hold(dim, used, cap, need));
+            let mut hold = capacity_hold(dim, used, cap, need);
+            if *dim == Dim::Ram && outside_ram > 0 {
+                let (outside, unit) = dim.shown(outside_ram);
+                hold.reason = Some(format!(
+                    "{}; {}{unit} of it is in use outside BLUT's jobs",
+                    hold.reason.as_deref().unwrap_or_default(),
+                    fmt_amount(round2(outside))
+                ));
+            }
+            holds.push(hold);
         }
     }
     if blocking.is_empty() {
         return if holds.is_empty() {
-            Decision::Admit { backfilled: false }
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked,
+            }
         } else {
             Decision::Hold(holds)
         };
@@ -627,7 +738,10 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
     match policy.backfill {
         BackfillMode::Off => Decision::Hold(vec![behind]),
         BackfillMode::Easy => match super::backfill::check(candidate, ctx, policy, &blocking) {
-            Ok(()) => Decision::Admit { backfilled: true },
+            Ok(()) => Decision::Admit {
+                backfilled: true,
+                ram_unchecked,
+            },
             Err(holds) => Decision::Hold(holds),
         },
         // Conservative backfill: fit after reserving every unheld ticket
@@ -642,7 +756,10 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
                         <= dim.get(capacity)
             });
             if fits {
-                Decision::Admit { backfilled: true }
+                Decision::Admit {
+                    backfilled: true,
+                    ram_unchecked,
+                }
             } else {
                 Decision::Hold(vec![behind])
             }
@@ -756,6 +873,8 @@ mod tests {
                 assert_eq!(h[0].kind, HoldKind::Capacity);
                 assert_eq!(h[0].current, Some(2.0));
                 assert_eq!(h[0].limit, Some(4.0));
+                // AL-W1: the capacity is the host's own, the lease sum is not.
+                assert_eq!(h[0].numbers, HoldNumbers::Cap);
                 assert_eq!(
                     h[0].to_string(),
                     "held by capacity.cpu: 2 (limit <= 4) - needs 3"
@@ -794,6 +913,7 @@ mod tests {
                 assert_eq!(h[0].rule, "pool.lic");
                 assert_eq!(h[0].kind, HoldKind::Pool);
                 assert_eq!((h[0].current, h[0].limit), (Some(1.0), Some(1.0)));
+                assert_eq!(h[0].numbers, HoldNumbers::Unstated);
             }
             other => panic!("{other:?}"),
         }
@@ -1183,18 +1303,211 @@ mod tests {
     }
 
     #[test]
-    fn legacy_is_the_policy_of_an_empty_queue_table_with_cpu_and_ram_ungated() {
+    fn legacy_is_the_policy_of_an_empty_queue_table_with_only_ram_gated() {
         let empty = crate::config::broker::pools::QueueConfig::new();
         assert_eq!(
             Policy::from_config(&empty).unwrap(),
             Policy {
-                gates: Gates::OFF,
+                gates: Gates::RAM,
                 ..Policy::legacy()
             }
         );
         let all_on = crate::config::broker::pools::QueueConfig::new()
             .with_admission(AdmissionConfig::gate_all());
         assert_eq!(Policy::from_config(&all_on).unwrap(), Policy::legacy());
+    }
+
+    /// P14: a lease holds the larger of its footprint and what it uses now;
+    /// memory in use outside BLUT holds for every class; a node waits for
+    /// memory (`capacity.ram`, naming the outside use) and is refused only
+    /// when it could never fit. CPU stays ungated by default.
+    #[test]
+    fn memory_is_held_at_the_larger_of_footprint_and_use_and_outside_use_counts() {
+        const G: u64 = 1 << 30;
+        let policy =
+            Policy::from_config(&crate::config::broker::pools::QueueConfig::new()).unwrap();
+        let cap = ResourceNeeds::new()
+            .with_cpu_millis(4000)
+            .with_ram_bytes(10 * G);
+        let ram = |g: u64| ResourceNeeds::new().with_ram_bytes(g * G);
+        // Billed 2G, using 5G: holds 5G. Billed 4G, using 1G: holds 4G.
+        let over = lease_of(QueueClass::Batch, ram(2)).with_ram_actual(Some(5 * G));
+        let under = lease_of(QueueClass::Ci, ram(4)).with_ram_actual(Some(G));
+        assert_eq!(policy.held(&over).ram_bytes, 5 * G);
+        assert_eq!(policy.held(&under).ram_bytes, 4 * G);
+        // A class that does not gate ram holds what it uses, not its footprint.
+        let ungated = Policy::from_config(
+            &crate::config::broker::pools::QueueConfig::new()
+                .with_admission(AdmissionConfig::new().with_ram(false)),
+        )
+        .unwrap();
+        assert_eq!(ungated.held(&over).ram_bytes, 5 * G);
+        assert_eq!(ungated.held(&lease_of(QueueClass::Ci, ram(4))).ram_bytes, 0);
+        // Outside use holds as it is, gated or not.
+        let outside = LeaseView::outside_ram(G);
+        assert_eq!(ungated.held(&outside).ram_bytes, G);
+
+        let decide_with = |leases: &[LeaseView], me: &Waiting| {
+            let ctx = OrderCtx {
+                capacity: &cap,
+                leases,
+                waiting: std::slice::from_ref(me),
+                fair: &NO_FAIR,
+                now_ms: 0,
+            };
+            decide(&ctx, me, &policy)
+        };
+        // 5 + 4 + 1 = 10 of 10: a 1G node waits, naming the outside use.
+        let me = ticket("m", QueueClass::Batch, ram(1), 0);
+        let leases = [over.clone(), under.clone(), outside.clone()];
+        match decide_with(&leases, &me) {
+            Decision::Hold(h) => {
+                assert_eq!(h.len(), 1, "{h:?}");
+                assert_eq!(h[0].rule, "capacity.ram");
+                assert_eq!((h[0].current, h[0].limit), (Some(10.0), Some(10.0)));
+                assert!(
+                    h[0].reason
+                        .as_deref()
+                        .unwrap()
+                        .ends_with("1G of it is in use outside BLUT's jobs"),
+                    "{:?}",
+                    h[0].reason
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Without the outside use it fits; CPU is not gated, so 64 cores do too.
+        let me = ticket("m", QueueClass::Batch, ram(1).with_cpu_millis(64_000), 0);
+        assert!(matches!(
+            decide_with(&[over, under], &me),
+            Decision::Admit { .. }
+        ));
+        // Never fits: refused at once, saying what the capacity is.
+        let me = ticket("m", QueueClass::Batch, ram(11), 0);
+        match decide_with(&[], &me) {
+            Decision::Refuse(why) => assert!(why.contains("[queue.admission] reserve"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An alone admission (M1) is not an admission of the node's memory:
+    /// it says so, and the ledger's lease does not claim it, so a mesh
+    /// worker checks the stage against free memory itself. A node that fits
+    /// is admitted as before, and with nothing free beyond the reserve now
+    /// no node runs alone: it would only OOM.
+    #[test]
+    fn an_alone_admission_says_its_memory_was_not_checked() {
+        const G: u64 = 1 << 30;
+        let policy =
+            Policy::from_config(&crate::config::broker::pools::QueueConfig::new()).unwrap();
+        let cap = ResourceNeeds::new()
+            .with_cpu_millis(4000)
+            .with_ram_bytes(60 * G);
+        let ram = |g: u64| ResourceNeeds::new().with_ram_bytes(g * G);
+        let decide_with = |outside: u64, me: &Waiting| {
+            let leases = [LeaseView::outside_ram(outside * G)];
+            let ctx = OrderCtx {
+                capacity: &cap,
+                leases: &leases,
+                waiting: std::slice::from_ref(me),
+                fair: &NO_FAIR,
+                now_ms: 1,
+            };
+            decide(&ctx, me, &policy)
+        };
+        let big = ticket("a", QueueClass::Batch, ram(55), 0).with_ram_estimated(true);
+        assert_eq!(
+            decide_with(8, &big),
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked: true
+            }
+        );
+        let small = ticket("a", QueueClass::Batch, ram(10), 0).with_ram_estimated(true);
+        assert_eq!(
+            decide_with(8, &small),
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked: false
+            }
+        );
+        assert!(matches!(decide_with(60, &big), Decision::Hold(_)));
+        assert!(matches!(decide_with(60, &small), Decision::Hold(_)));
+    }
+
+    /// M1 (P14: "runs alone rather than never"): a node billed by an
+    /// estimate more than fits beside what is in use outside BLUT is
+    /// admitted once no BLUT lease holds RAM, and holds the queue behind it
+    /// only until then. A declared need is not: it waits for room.
+    #[test]
+    fn an_estimate_billed_node_runs_alone_rather_than_never() {
+        const G: u64 = 1 << 30;
+        let policy =
+            Policy::from_config(&crate::config::broker::pools::QueueConfig::new()).unwrap();
+        let cap = ResourceNeeds::new()
+            .with_cpu_millis(4000)
+            .with_ram_bytes(60 * G);
+        let ram = |g: u64| ResourceNeeds::new().with_ram_bytes(g * G);
+        let decide_with = |leases: &[LeaseView], waiting: &[Waiting], me: &Waiting| {
+            let ctx = OrderCtx {
+                capacity: &cap,
+                leases,
+                waiting,
+                fair: &NO_FAIR,
+                now_ms: 1,
+            };
+            decide(&ctx, me, &policy)
+        };
+        // Billed 55G by an OOM bound; the desktop and BLUT itself use 8G.
+        let big = ticket("a-big", QueueClass::Batch, ram(55), 0).with_ram_estimated(true);
+        let outside = LeaseView::outside_ram(8 * G);
+        assert!(matches!(
+            decide_with(
+                std::slice::from_ref(&outside),
+                std::slice::from_ref(&big),
+                &big
+            ),
+            Decision::Admit { .. }
+        ));
+        // A BLUT lease holding RAM: it waits for that lease, not forever.
+        let running = lease_of(QueueClass::Batch, ram(2));
+        let both = [outside.clone(), running.clone()];
+        assert!(matches!(
+            decide_with(&both, std::slice::from_ref(&big), &big),
+            Decision::Hold(_)
+        ));
+        // The same need declared waits for room beside the outside use.
+        let declared = ticket("a-big", QueueClass::Batch, ram(55), 0);
+        assert!(matches!(
+            decide_with(
+                std::slice::from_ref(&outside),
+                std::slice::from_ref(&declared),
+                &declared
+            ),
+            Decision::Hold(_)
+        ));
+        // A small node behind it is held only while the big one waits for
+        // the running lease to end; once that ends the big one runs.
+        let small = ticket("b-small", QueueClass::Batch, ram(1), 5);
+        let queue = [big.clone(), small.clone()];
+        assert!(matches!(
+            decide_with(&both, &queue, &small),
+            Decision::Hold(_)
+        ));
+        assert!(matches!(
+            decide_with(std::slice::from_ref(&outside), &queue, &big),
+            Decision::Admit { .. }
+        ));
+        // Outside use never makes a node "never fit": only the capacity does.
+        let huge_outside = LeaseView::outside_ram(59 * G);
+        assert!(!matches!(
+            decide_with(
+                std::slice::from_ref(&huge_outside),
+                std::slice::from_ref(&declared),
+                &declared
+            ),
+            Decision::Refuse(_)
+        ));
     }
 
     /// The policy of a `[queue]` table written as TOML.
@@ -1324,17 +1637,28 @@ mod tests {
     }
 
     #[test]
-    fn by_default_ram_needs_over_capacity_are_admitted_together() {
-        // cap(..) has 64 GiB.
+    fn by_default_ram_over_capacity_waits_and_never_fits_is_refused() {
+        // cap(..) has 64 GiB. Memory is admitted by default (P14): the
+        // second 40G waits, 128G is refused.
         let policy = policy_of("");
         let capacity = cap(4, 0);
         let b = ticket("b", QueueClass::Ci, ram_gib(40), 1);
         let running = [lease_of(QueueClass::Ci, ram_gib(40))];
         assert_eq!(
             rules(&decide_one(&capacity, &running, &b, &policy)),
-            ["admit"]
+            ["capacity.ram"]
         );
         let big = ticket("big", QueueClass::Batch, ram_gib(128), 0);
+        assert!(matches!(
+            decide_one(&capacity, &[], &big, &policy),
+            Decision::Refuse(_)
+        ));
+        // `ram = false`: the kernel shares memory, and both start.
+        let policy = policy_of("[admission]\nram = false\n");
+        assert_eq!(
+            rules(&decide_one(&capacity, &running, &b, &policy)),
+            ["admit"]
+        );
         assert_eq!(rules(&decide_one(&capacity, &[], &big, &policy)), ["admit"]);
     }
 
@@ -1370,7 +1694,7 @@ mod tests {
         let batch = ticket("batch", QueueClass::Batch, ram_gib(40), 1);
         let ci_running = [lease_of(QueueClass::Ci, ram_gib(40))];
         let batch_running = [lease_of(QueueClass::Batch, ram_gib(40))];
-        let policy = policy_of("[class.ci.admission]\nram = true\n");
+        let policy = policy_of("[admission]\nram = false\n[class.ci.admission]\nram = true\n");
         assert_eq!(
             rules(&decide_one(&capacity, &ci_running, &ci, &policy)),
             ["capacity.ram"]
@@ -1451,9 +1775,9 @@ mod tests {
 
     #[test]
     fn no_capacity_hold_names_an_ungated_resource() {
-        // A full host on cpu and ram, a long queue ahead: whatever holds the
-        // node, it is never capacity.cpu or capacity.ram.
-        let policy = policy_of("");
+        // A full host on cpu and ram, a long queue ahead, neither gated:
+        // whatever holds the node, it is never capacity.cpu or capacity.ram.
+        let policy = policy_of("[admission]\nram = false\n");
         let capacity = cap(4, 0);
         let leases = [lease_of(QueueClass::Batch, cpu(4).with_ram_bytes(64 << 30))];
         let ahead = ticket(
@@ -1532,7 +1856,10 @@ mod tests {
         let tickets = [head.clone(), small.clone()];
         assert_eq!(
             decide_at(&cap(4, 0), &[lic], &tickets, &small, 3, &POLICY),
-            Decision::Admit { backfilled: true }
+            Decision::Admit {
+                backfilled: true,
+                ram_unchecked: false
+            }
         );
         assert_eq!(
             decide_at(
@@ -1543,7 +1870,10 @@ mod tests {
                 3,
                 &POLICY
             ),
-            Decision::Admit { backfilled: false }
+            Decision::Admit {
+                backfilled: false,
+                ram_unchecked: false
+            }
         );
     }
 }

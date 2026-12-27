@@ -428,23 +428,159 @@ pub struct FootprintEntry {
 pub struct FootprintStore {
     path: PathBuf,
     entries: HashMap<String, FootprintEntry>,
+    /// How the file read at load (or at the last write).
+    health: StoreHealth,
+}
+
+/// Whether the store file could be read (M5, fail closed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoreHealth {
+    /// Read, or absent (nothing learned yet).
+    #[default]
+    Read,
+    /// The file could not be read or parsed; the last good copy
+    /// (`footprints.json.bak`) was read instead. Nothing is written until
+    /// the file is fixed or moved away.
+    FromBackup,
+    /// The file could not be read or parsed and no good copy was found:
+    /// every bound it held is unknown. Nothing is written, and the host
+    /// ledger bills an undeclared node as if it needed the whole capacity.
+    Lost,
+}
+
+/// A unique temp-file suffix per write in this process.
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The entries of a store file's text; `None` when it does not parse.
+fn parse_entries(body: &str) -> Option<HashMap<String, FootprintEntry>> {
+    serde_json::from_str::<HashMap<String, FootprintEntry>>(body).ok()
+}
+
+/// Read the store at `path`: its entries and how they were read. A missing
+/// file is an empty store. A file that cannot be read or parsed is never
+/// read as empty (that would forget every bound it held, fail open): its
+/// last good copy (`.bak`) is read instead, or the store is [`StoreHealth::Lost`],
+/// and either way it is logged as an error.
+fn read_store(path: &Path) -> (HashMap<String, FootprintEntry>, StoreHealth) {
+    let why = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (HashMap::new(), StoreHealth::Read);
+        }
+        Err(e) => e.to_string(),
+        Ok(body) => match parse_entries(&body) {
+            Some(entries) => return (entries, StoreHealth::Read),
+            None => "it does not parse".to_string(),
+        },
+    };
+    let backup = backup_path(path);
+    match std::fs::read_to_string(&backup)
+        .ok()
+        .and_then(|body| parse_entries(&body))
+    {
+        Some(entries) => {
+            tracing::error!(
+                "footprint store {}: {why}; reading its last good copy {} instead. Nothing                  is recorded until the file is fixed or moved away",
+                path.display(),
+                backup.display()
+            );
+            (entries, StoreHealth::FromBackup)
+        }
+        None => {
+            tracing::error!(
+                "footprint store {}: {why}, and it has no good copy: every memory bound it                  held is unknown, so a node with no declared ram= is billed the whole RAM                  capacity (it runs alone). Nothing is recorded until the file is fixed or                  moved away",
+                path.display()
+            );
+            (HashMap::new(), StoreHealth::Lost)
+        }
+    }
+}
+
+/// The last good copy of the store at `path`, kept by each write.
+fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+/// The lock every writer of the store at `path` holds around its
+/// read-modify-write.
+fn lock_path(path: &Path) -> PathBuf {
+    path.with_extension("json.lock")
+}
+
+/// The pure merge of one record into `prev` (see [`FootprintStore::record_flat`]).
+fn merged_entry(
+    prev: Option<FootprintEntry>,
+    ram_bytes: u64,
+    vram_mib: u64,
+    source: FootprintSource,
+    now: u64,
+) -> FootprintEntry {
+    match prev {
+        Some(prev) => {
+            // B2 self-heal — converge from BOTH directions:
+            //  * A clean `Measured` peak is AUTHORITATIVE over a stored
+            //    `OomCorrected` bound: it REPLACES it (ram + source), even
+            //    if lower. An OOM cap is often a SPURIOUS contention/co-tenant
+            //    kill, not the run's intrinsic need; a same-key run that
+            //    cleanly exited with ≥10% cap headroom proves the true need.
+            //    This lets a low run pull the cap DOWN (Q1) and de-ratchets a
+            //    spurious OOM so it can't inflate every future run (Q2). The
+            //    host ledger's keys name one node of one plan (with its
+            //    arguments), so a measurement only ever replaces the bound of
+            //    the same node (docs/PARTICIPATION.md P14).
+            //  * `Measured`-vs-`Measured` MAX-merges (a higher real peak can
+            //    recur → keep it; variance-safe).
+            //  * `OomCorrected` (rank 2) still wins over `Measured`/`Default`
+            //    and MAX-merges UP — an OOM proved the prior cap insufficient,
+            //    escalate-for-retry (now PROVISIONAL: a later clean `Measured`
+            //    can override it via the first rule).
+            // The "clean run proves the true need" headroom check is enforced
+            // UPSTREAM at classification (record_train_footprint,
+            // mem_admit::record_step): only a clean exit with peak <90% of ITS
+            // cap is labelled `Measured`. `ram_bytes > 0` guards a
+            // pathological 0-byte measurement from zeroing a valid bound.
+            let measured_overrides_oom = source == FootprintSource::Measured
+                && prev.source == FootprintSource::OomCorrected
+                && ram_bytes > 0;
+            let (winning_source, winning_ram) = if measured_overrides_oom {
+                (FootprintSource::Measured, ram_bytes)
+            } else if source.rank() >= prev.source.rank() {
+                (source, ram_bytes.max(prev.ram_bytes))
+            } else {
+                (prev.source, ram_bytes.max(prev.ram_bytes))
+            };
+            FootprintEntry {
+                ram_bytes: winning_ram,
+                // VRAM is MAX-merged regardless of the RAM override: a GPU
+                // high-water mark is a real hard limit even on a run that
+                // RAM-OOM'd spuriously, so it never shrinks here.
+                vram_mib: vram_mib.max(prev.vram_mib),
+                n_samples: prev.n_samples.saturating_add(1),
+                source: winning_source,
+                updated_unix: now,
+            }
+        }
+        None => FootprintEntry {
+            ram_bytes,
+            vram_mib,
+            n_samples: 1,
+            source,
+            updated_unix: now,
+        },
+    }
 }
 
 impl FootprintStore {
     /// Load from the default store path
-    /// ([`crate::config::footprint_store_path`]). A missing or corrupt
-    /// file degrades to an empty store (a calibration miss only falls
-    /// back to the conservative hint — never a hard failure).
+    /// ([`crate::config::footprint_store_path`]). A missing file is an
+    /// empty store; a corrupt one is read from its last good copy, or is
+    /// [`StoreHealth::Lost`] (see [`FootprintStore::health`]).
     pub fn load() -> Self {
         Self::load_from(crate::config::footprint_store_path())
     }
 
     /// Load from an explicit path (tests pin a tempdir here).
     pub fn load_from(path: PathBuf) -> Self {
-        let entries = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|body| serde_json::from_str::<HashMap<String, FootprintEntry>>(&body).ok())
-            .unwrap_or_default();
+        let (entries, health) = read_store(&path);
         // Phase 3: a pre-warm-key entry has 4 pipe-delimited segments (no
         // trailing `w`/`c`); the warm-aware key has 5. Such entries no longer
         // resolve, so their calibration is IGNORED until a new run re-measures
@@ -454,17 +590,51 @@ impl FootprintStore {
         // see it, without spamming the warn channel on every load.
         let stale = entries
             .keys()
-            .filter(|k| k.matches('|').count() == 3)
+            .filter(|k| !k.starts_with("step|") && k.matches('|').count() == 3)
             .count();
         if stale > 0 {
             tracing::debug!(
-                "footprint store: {stale} pre-Phase-3 entries (no warm/cold key suffix) \
-                 are ignored — re-calibration needed for those configs"
+                "footprint store: {stale} pre-Phase-3 entries (no warm/cold key suffix)                  are ignored — re-calibration needed for those configs"
             );
         }
-        Self { path, entries }
+        Self {
+            path,
+            entries,
+            health,
+        }
     }
 
+    /// Whether the file read, or what was read in its place.
+    pub fn health(&self) -> StoreHealth {
+        self.health
+    }
+
+    /// Under the store's lock: read the file again (so a write from another
+    /// process since this store was loaded is kept), apply `change`, and
+    /// write the result. Refused, the file left as it is, when the file
+    /// cannot be read ([`StoreHealth`] other than `Read`).
+    pub(crate) fn modify(
+        &mut self,
+        change: impl FnOnce(&mut HashMap<String, FootprintEntry>),
+    ) -> std::io::Result<()> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let _lock = crate::fslock::lock_path(&lock_path(&self.path))?;
+        let (entries, health) = read_store(&self.path);
+        self.entries = entries;
+        self.health = health;
+        if health != StoreHealth::Read {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "footprint store {} cannot be read; it is not overwritten (fix it or move                      it away)",
+                    self.path.display()
+                ),
+            ));
+        }
+        change(&mut self.entries);
+        self.save()
+    }
     /// In-memory entry count (test/inspection helper).
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -575,64 +745,59 @@ impl FootprintStore {
         vram_mib: u64,
         source: FootprintSource,
     ) -> std::io::Result<()> {
+        self.record_flat(&key.flat(), ram_bytes, vram_mib, source)
+    }
+
+    /// The entry stored under `flat`, if any.
+    pub fn entry(&self, flat: &str) -> Option<FootprintEntry> {
+        self.entries.get(flat).copied()
+    }
+
+    /// [`record`](Self::record) by flat key: the host ledger records a
+    /// step's measured peak under `step|<project>|<workload>`
+    /// (`broker::mem_admit::step_key`, docs/PARTICIPATION.md P14).
+    pub fn record_flat(
+        &mut self,
+        flat: &str,
+        ram_bytes: u64,
+        vram_mib: u64,
+        source: FootprintSource,
+    ) -> std::io::Result<()> {
         let now = now_unix();
-        let flat = key.flat();
-        let merged = match self.entries.get(&flat).copied() {
-            Some(prev) => {
-                // B2 self-heal — converge from BOTH directions:
-                //  * A clean `Measured` peak is AUTHORITATIVE over a stored
-                //    `OomCorrected` bound: it REPLACES it (ram + source), even
-                //    if lower. An OOM cap is often a SPURIOUS contention/co-tenant
-                //    kill, not the run's intrinsic need; a same-key run that
-                //    cleanly exited with ≥10% cap headroom proves the true need.
-                //    This lets a low run pull the cap DOWN (Q1) and de-ratchets a
-                //    spurious OOM so it can't inflate every future run (Q2).
-                //  * `Measured`-vs-`Measured` MAX-merges (a higher real peak can
-                //    recur → keep it; variance-safe).
-                //  * `OomCorrected` (rank 2) still wins over `Measured`/`Default`
-                //    and MAX-merges UP — an OOM proved the prior cap insufficient,
-                //    escalate-for-retry (now PROVISIONAL: a later clean `Measured`
-                //    can override it via the first rule).
-                // The "clean run proves the true need" headroom check is enforced
-                // UPSTREAM at classification (record_train_footprint): only a
-                // CleanExit with peak <90% of ITS cap is labelled `Measured`; a
-                // run that rode its cap (≥90%) is `OomCorrected`. So reaching this
-                // branch with `source == Measured` already means a run that fit
-                // with headroom. `ram_bytes > 0` guards a pathological 0-byte
-                // measurement from zeroing a valid bound. (We deliberately heal on
-                // the FIRST clean sample — fast convergence is the goal; genuine
-                // cross-run variance re-OOMs and re-escalates, self-correcting.)
-                let measured_overrides_oom = source == FootprintSource::Measured
-                    && prev.source == FootprintSource::OomCorrected
-                    && ram_bytes > 0;
-                let (winning_source, winning_ram) = if measured_overrides_oom {
-                    (FootprintSource::Measured, ram_bytes)
-                } else if source.rank() >= prev.source.rank() {
-                    (source, ram_bytes.max(prev.ram_bytes))
-                } else {
-                    (prev.source, ram_bytes.max(prev.ram_bytes))
-                };
-                FootprintEntry {
-                    ram_bytes: winning_ram,
-                    // VRAM is MAX-merged regardless of the RAM override: a GPU
-                    // high-water mark is a real hard limit even on a run that
-                    // RAM-OOM'd spuriously, so it never shrinks here.
-                    vram_mib: vram_mib.max(prev.vram_mib),
-                    n_samples: prev.n_samples.saturating_add(1),
-                    source: winning_source,
-                    updated_unix: now,
-                }
+        self.modify(|entries| {
+            let merged = merged_entry(entries.get(flat).copied(), ram_bytes, vram_mib, source, now);
+            entries.insert(flat.to_string(), merged);
+        })
+    }
+
+    /// [`record_flat`](Self::record_flat) of `ram_bytes` under `flat`, and,
+    /// in the same write, `fact` stored under its own key as it is (not
+    /// merged): the host ledger keeps a node's unit memory cap beside its
+    /// footprint (`broker::mem_admit::record_step`).
+    pub(crate) fn record_with_fact(
+        &mut self,
+        flat: &str,
+        ram_bytes: u64,
+        source: FootprintSource,
+        fact: Option<(&str, u64)>,
+    ) -> std::io::Result<()> {
+        let now = now_unix();
+        self.modify(|entries| {
+            let merged = merged_entry(entries.get(flat).copied(), ram_bytes, 0, source, now);
+            entries.insert(flat.to_string(), merged);
+            if let Some((key, bytes)) = fact {
+                entries.insert(
+                    key.to_string(),
+                    FootprintEntry {
+                        ram_bytes: bytes,
+                        vram_mib: 0,
+                        n_samples: 1,
+                        source: FootprintSource::Measured,
+                        updated_unix: now,
+                    },
+                );
             }
-            None => FootprintEntry {
-                ram_bytes,
-                vram_mib,
-                n_samples: 1,
-                source,
-                updated_unix: now,
-            },
-        };
-        self.entries.insert(flat, merged);
-        self.save()
+        })
     }
 
     /// Sorted snapshot of `(flat_key, entry)` pairs for `blut queue footprint list`.
@@ -653,10 +818,8 @@ impl FootprintStore {
     /// back to the conservative `Default` hint and the cgroup cap still
     /// hard-bounds the run, so the next clean exit records a fresh `Measured`.
     pub fn forget(&mut self, key_flat: &str) -> std::io::Result<bool> {
-        let removed = self.entries.remove(key_flat).is_some();
-        if removed {
-            self.save()?;
-        }
+        let mut removed = false;
+        self.modify(|entries| removed = entries.remove(key_flat).is_some())?;
         Ok(removed)
     }
 
@@ -673,35 +836,50 @@ impl FootprintStore {
             ));
         }
         let prefix = format!("{recipe}|");
-        let before = self.entries.len();
-        self.entries.retain(|k, _| !k.starts_with(&prefix));
-        let removed = before - self.entries.len();
-        if removed > 0 {
-            self.save()?;
-        }
+        let mut removed = 0;
+        self.modify(|entries| {
+            let before = entries.len();
+            entries.retain(|k, _| !k.starts_with(&prefix));
+            removed = before - entries.len();
+        })?;
         Ok(removed)
     }
 
     /// Atomic tmp+rename write (mirrors `registry.rs::write_registry`):
-    /// a crash mid-write leaves the old store intact, never a partial.
+    /// a crash mid-write leaves the old store intact, never a partial. The
+    /// temp file is this write's own (pid and a sequence number), and the
+    /// file it replaces is kept first as the last good copy (`.bak`), which
+    /// a later load reads when the file is found corrupt. Only
+    /// [`modify`](Self::modify) calls it, under the store's lock.
     fn save(&self) -> std::io::Result<()> {
         use std::io::Write;
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
         let body = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = self.path.with_extension("json.tmp");
-        // Write+sync+rename in one fallible step; clean up the tmp on ANY
-        // failure (now that sync_all propagates, a sync error must not leave
-        // an orphaned .json.tmp behind, same as a rename error).
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        let backup = backup_path(&self.path);
+        let backup_tmp = backup.with_extension(format!("bak.{}.{seq}.tmp", std::process::id()));
+        // Write+sync+rename in one fallible step; clean up the tmp files on
+        // ANY failure.
         let result = (|| -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(body.as_bytes())?;
             f.sync_all()?;
+            // The file being replaced read (the caller checked), so it is a
+            // good copy: keep it, by copy and rename, so the file itself is
+            // never absent.
+            match std::fs::copy(&self.path, &backup_tmp) {
+                Ok(_) => std::fs::rename(&backup_tmp, &backup)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             std::fs::rename(&tmp, &self.path)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&backup_tmp);
         }
         result
     }
@@ -1048,22 +1226,98 @@ mod tests {
         let mut s = FootprintStore::load_from(path.clone());
         s.record(&key(), 20 * GIB, 0, FootprintSource::Measured)
             .unwrap();
-        // The tmp file is renamed away — no `.json.tmp` left behind.
-        let tmp = path.with_extension("json.tmp");
-        assert!(!tmp.exists(), "atomic rename must leave no partial tmp");
+        s.record(&key(), 21 * GIB, 0, FootprintSource::Measured)
+            .unwrap();
+        // Each write's own tmp file is renamed away: nothing `.tmp` is left.
+        let left: Vec<String> = std::fs::read_dir(td.path())
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "atomic rename must leave no tmp: {left:?}");
         assert!(path.exists(), "final store file must exist");
+        // The file the second write replaced is the last good copy.
+        let backup = FootprintStore::load_from(path.with_extension("json.bak"));
+        assert_eq!(backup.entry(&key().flat()).unwrap().ram_bytes, 20 * GIB);
     }
 
+    /// M5: a store that does not parse is never read as empty (every bound
+    /// forgotten) nor overwritten from that empty map: it is read from its
+    /// last good copy, or reported lost, and every write is refused.
     #[test]
-    fn corrupt_store_degrades_to_empty() {
+    fn a_corrupt_store_fails_closed() {
         let td = tempfile::tempdir().unwrap();
         let path = td.path().join("footprints.json");
+        let mut s = FootprintStore::load_from(path.clone());
+        s.record_flat("step|p|a", 30 * GIB, 0, FootprintSource::OomCorrected)
+            .unwrap();
+        s.record_flat("step|p|b", GIB, 0, FootprintSource::Measured)
+            .unwrap();
         std::fs::write(&path, b"{ this is not json").unwrap();
-        let s = FootprintStore::load_from(path);
-        assert!(
-            s.is_empty(),
-            "corrupt store must degrade to empty, not panic"
+
+        // The last good copy (before the second write) keeps the bound.
+        let mut s = FootprintStore::load_from(path.clone());
+        assert_eq!(s.health(), StoreHealth::FromBackup);
+        assert_eq!(s.entry("step|p|a").unwrap().ram_bytes, 30 * GIB);
+        let err = s
+            .record_flat("step|p|c", GIB, 0, FootprintSource::Measured)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(s.forget("step|p|a").is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{ this is not json",
+            "the corrupt file is left for its owner, never overwritten"
         );
+
+        // No good copy either: lost, and still nothing is written.
+        std::fs::write(path.with_extension("json.bak"), b"also not json").unwrap();
+        let mut s = FootprintStore::load_from(path.clone());
+        assert_eq!(s.health(), StoreHealth::Lost);
+        assert!(s.is_empty());
+        assert!(
+            s.record_flat("step|p|c", GIB, 0, FootprintSource::Measured)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ this is not json");
+    }
+
+    /// M5: two writers that loaded the store before either wrote do not lose
+    /// each other's record: each reads the file again under the lock.
+    #[test]
+    fn writers_keep_each_others_records() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("footprints.json");
+        let mut first = FootprintStore::load_from(path.clone());
+        let mut second = FootprintStore::load_from(path.clone());
+        first
+            .record_flat("step|p|a", 3 * GIB, 0, FootprintSource::Measured)
+            .unwrap();
+        second
+            .record_flat("step|p|b", 5 * GIB, 0, FootprintSource::Measured)
+            .unwrap();
+        let read = FootprintStore::load_from(path.clone());
+        assert_eq!(read.entry("step|p|a").unwrap().ram_bytes, 3 * GIB);
+        assert_eq!(read.entry("step|p|b").unwrap().ram_bytes, 5 * GIB);
+        // Concurrent writers, each with its own temp file, all land.
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    FootprintStore::load_from(path)
+                        .record_flat(&format!("step|p|t{i}"), GIB, 0, FootprintSource::Measured)
+                        .unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let read = FootprintStore::load_from(path);
+        assert_eq!(read.health(), StoreHealth::Read);
+        for i in 0..8 {
+            assert!(read.entry(&format!("step|p|t{i}")).is_some(), "t{i} lost");
+        }
     }
 }
 

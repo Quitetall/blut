@@ -98,7 +98,8 @@ web pages can show it.
 ## Delivery
 
 Per run and sink, each poll opens the MLflow run (the state's id, else the
-recorded link, else a search on the tag `blut.run_uid`, else a new run),
+recorded link for a loopback sink, else a search on the tag `blut.run_uid`,
+else a new run),
 records the link, then sends what is new in batches of at most 1000 metrics,
 100 params and 100 tags. The state's cursor moves only after MLflow accepted a
 batch.
@@ -119,14 +120,49 @@ ones.
 
 ## Custody
 
-A run whose tenant is `clinical` or `restricted` (any case), or whose tenant
-does not parse, or is not written in its canonical form, never reaches a sink
-off this machine: not its tags, not its params, not its link. It may reach a
-sink on a loopback address (`localhost`, `127.0.0.0/8`, `::1`). Any other host,
-including a name that might resolve to loopback, counts as off this machine.
+A run reaches a sink off this machine only when its job's custody, read by
+`JobCustody::of_record` (docs/EXPORT_BOUNDARY.md §9), admits it: the job's v2
+`custody.json` is Open and this job's, its tenant marker agrees with it and
+with the run's tenant, its custody log holds no `Tightened`, `Revoked` or
+restricted `Resumed`, and the sweep's `custody-validated.json` still matches
+the store files it names. A job without a v2 record (every job launched
+before it), a clinical or restricted tenant, and a stale validation all hold
+the run here: not its tags, not its params, not its names, not its link. It
+may reach a sink
+on a loopback address (`localhost`, `127.0.0.0/8`, `::1`), which gets
+everything. Any other host, including a name that might resolve to loopback,
+counts as off this machine.
 
-The refusal is recorded in the state (`blut track status` shows it), and the
-run is not tried again for that sink.
+An off-box sink gets only what a tracker may hold (§8): the run, named by its
+job; parameters whose key matches the `Name` grammar and whose value is a
+number, a boolean or one of the job's recorded tokens (`custody-inputs.json`,
+checked against the record's digest); metrics whose key is a `Name`; and the
+tags `blut.run_uid` (the job), `blut.tenant`, `blut.recipe` when a route
+names the recipe, and the mirror's numbers (`blut.seq`, `blut.attempt`,
+`blut.track.gap_dropped`). A project leaves only when it is a `Name`.
+Nothing drawn from a track record marked `restricted` leaves (a trainer line
+whose `data_class` reads restricted; CONTRACT.md §11), nor from one without
+the field, which an engine before the mark wrote: older jobs stay here. A
+run id `blut exp link --external-id` recorded is not sent off the box; the
+run is found by its `blut.run_uid` tag. The MLflow client follows no
+redirect: one fails the call.
+
+**Names.** Each metric name, parameter key and project leaves only once the
+engine judged it: the sidecar asks `<blut> export names` (`track.blut`),
+which holds a name to the rule every export does (docs/EXPORT_BOUNDARY.md
+§9): a `Name` in which no withheld record's spelling appears as a word, in
+any case. A metric `train/ward7_loss` while a clinical record `ward7` is in
+the registry never reaches MLflow, W&B or Trackio, nor does its value; the
+loopback sink still gets it. If the engine gives no verdict (the CLI is not
+there, fails, takes over 30 s, or is a `blut` without `export names`), the
+run sends nothing off the box at that poll, the error shows in `blut track
+status`, and the run's cursor stays, so the next poll that gets an answer
+sends it.
+
+A held run is recorded in the state (`blut track status` shows it) and judged
+again at the next poll. While a run is held and the validation is stale, the
+sidecar runs `<blut> export sweep --quick` (`track.blut`) with a 30-second
+timeout, at most once per `poll_secs`.
 
 ## Paths
 
@@ -181,8 +217,10 @@ restarted bridge, a new `blut-track`, a resumed attempt) writes its own
 `<dir>/wandb/offline-run-<time>-blut-<job id>` folder; upload them all with
 `wandb sync <dir>/wandb/offline-run-*-blut-<job id>*`, or set
 `sync = "on-finish"` to have `blut-track` run `wandb sync` over every folder of
-the run when it closes it. With `on-finish` the sink counts as off this
-machine.
+the run the off-box bridge wrote when it closes it. With `on-finish` the sink
+counts as off this machine, and keeps its records (and, unless `dir` is set,
+its folders) under `<state>/bridge/<sink>/off-box/`: a folder the sink wrote
+before `on-finish` was set is never uploaded.
 
 **Trackio** runs are named by the job id and opened with `resume = "allow"`,
 so a resumed attempt continues the same run. Each metric line is logged at
@@ -193,13 +231,30 @@ in `track.toml`.
 
 **Credentials** are `SecretRef`s, resolved when the child starts and passed
 only in its environment (`WANDB_API_KEY`, `HF_TOKEN`), never in its arguments,
-the state or a log. The child never inherits `TRACKIO_SPACE_ID`,
-`TRACKIO_SERVER_URL` or `WANDB_MODE` from `blut-track`'s environment, so a
-local sink stays local.
+the state or a log. The child starts with an empty environment and takes from
+`blut-track`'s only `PATH`, `HOME`, the user and locale variables, `TMPDIR`,
+the XDG directories, `HF_HOME`, `TRACKIO_DIR` and wandb's config, cache and
+data directories; an off-box child also takes the proxy and CA variables, and
+a W&B child `WANDB_BASE_URL` (the W&B server is wandb's to find; the sink does
+not name it). So a local sink stays local, and a credential set in the
+sidecar's environment (`WANDB_API_KEY`, `TRACKIO_WRITE_TOKEN`, `HF_TOKEN`)
+is not used: give it in the sink's config.
+
+**What a run holds** is what the sidecar sends. W&B runs are opened with
+settings that leave system metadata, system metrics, console output, git
+state, code and requirements out of the offline folder (`x_disable_meta`,
+`x_disable_stats`, `x_disable_machine_info`, `console = "off"`,
+`disable_git`, `disable_code`, `save_code = False`, `x_save_requirements =
+False`, `disable_job_creation`, `host = "blut-track"`; wandb 0.31.3). Trackio
+runs are opened with `auto_log_gpu`, `auto_log_cpu`, `capture_console` and
+`embed` off (trackio 0.47.0), and Gradio may serve only on `127.0.0.1`,
+never shared. An off-box sink whose library does not take these opens no
+run; a local one opens with the library's defaults.
 
 **Crashes.** A child that exits or stops answering (`timeout_secs`, default
 120) is started again and the request retried once. The bridge records, per
-run, what it has logged (`<state>/bridge/<sink>/<run id>.json`) before it
+run, what it has logged (`<state>/bridge/<sink>/<run id>.json`, or under
+`off-box/` for an off-box sink) before it
 answers, so neither a new child nor a new `blut-track` logs a value twice.
 The libraries' own output goes to `<state>/bridge/<sink>/bridge.log`.
 

@@ -373,17 +373,39 @@ pub struct ScoreProvenance {
     /// The content hashes of its reports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eval_report_hashes: Vec<String>,
+    /// Whether a value of it was drawn from a status line or track record
+    /// marked restricted, or from one whose mark is not known
+    /// ([`crate::trust::line_marked_restricted`]; docs/EXPORT_BOUNDARY.md
+    /// §9): a scorecard of the eval job's final metric values, for a job
+    /// without a scorecard block. Always written. No export shows a
+    /// scorecard that is, nor one whose record has no such field, which an
+    /// engine wrote before it kept the mark (fail closed); a local view
+    /// does.
+    #[serde(default = "not_judged")]
+    pub restricted: bool,
+}
+
+/// What a scorecard record without its mark reads as: restricted.
+fn not_judged() -> bool {
+    true
 }
 
 impl ScoreProvenance {
-    /// Read from the reports `eval_report_hashes` of `eval_job_id`.
+    /// Read from the reports `eval_report_hashes` of `eval_job_id`. It is
+    /// restricted until [`with_restricted`](Self::with_restricted) says
+    /// what it was drawn from was not.
     pub fn new(eval_job_id: impl Into<String>, eval_report_hashes: Vec<String>) -> Self {
         Self {
             eval_job_id: eval_job_id.into(),
             eval_report_hashes,
+            restricted: true,
         }
     }
 }
+
+builders!(ScoreProvenance {
+    with_restricted(restricted: bool),
+});
 
 /// A measurement of one checkpoint on one suite (D13).
 ///

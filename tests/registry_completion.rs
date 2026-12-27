@@ -196,6 +196,7 @@ mod registry {
                 metric: "loss".into(),
                 value: 2.0,
                 wall_unix: Some(10),
+                restricted: false,
             },
             MetricRow {
                 job_id: "run-b".into(),
@@ -204,6 +205,7 @@ mod registry {
                 metric: "loss".into(),
                 value: 1.0,
                 wall_unix: Some(20),
+                restricted: false,
             },
         ])
         .unwrap();

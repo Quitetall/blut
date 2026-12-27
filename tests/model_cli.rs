@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 use blut::exp::champion::{self, Sources};
 use blut::exp::ledger::ExpLedger;
-use blut::lineage_db::{ArtifactRow, LineageDb, RunRow, Visibility};
+use blut::lineage_db::{ArtifactRow, LineageDb, RunRow};
 use blut::model_registry::{self as mr, GateVerdict, ModelOrigin};
 use blut_types::experiment::{
     Aggregate, ArmCreated, Author, AuthorKind, Decision, ExpRecord, ExpVerdict, ExperimentDeclared,
@@ -306,9 +306,9 @@ fn indexed(sb: &Sandbox, hash: &str, job: &str) {
         produced_unix: Some(10),
     })
     .unwrap();
-    // Scanned at ingest, with a known file list: the export boundary judges
-    // the run clean and the checkpoint exportable.
-    db.record_run_scan(job, true, &[]).unwrap();
+    // An Open v2 custody record and a known file list: the export boundary
+    // allows the run and the checkpoint.
+    db.mirror_open_custody(job).unwrap();
     db.record_artifact_digests(hash, &[]).unwrap();
 }
 
@@ -619,12 +619,13 @@ fn model_show_lists_origins_pointers_and_verdicts() {
         blut::export::Found::Shown(card) => card,
         other => panic!("{other:?}"),
     };
-    assert_eq!(shown["card_hash"], card.card.card_hash.as_str());
-    let plain = db
-        .model_card(&w.b, Visibility::Export(&boundary))
+    assert_eq!(shown["card_hash"], card.card_hash.as_str());
+    // Nothing of it is left out: the exported card's hash is the local one.
+    let local = db
+        .model_card(blut::lineage_db::LocalOnly::box_owner(), &w.b)
         .unwrap()
         .unwrap();
-    assert_eq!(plain.card_hash, card.card.card_hash);
+    assert_eq!(local.card_hash, card.card_hash.as_str());
 
     // The champion, by bare hash: the same verdict cites it as the champion.
     let champion = cli_json(&["model", "show", &w.a, "--json"]);
@@ -671,12 +672,12 @@ fn model_show_lists_origins_pointers_and_verdicts() {
     assert!(err.contains("no model"), "{err}");
 }
 
-/// `model show` is a local view: where the export boundary refuses to judge
-/// the card (D6: an indexed run whose job directory resolved a dataset pin,
-/// and no dataset registry), it answers without the card hash instead of
-/// failing with `export refused`.
+/// `model show` is a local view (G19): where the export shows no card (its
+/// run has no v2 custody record, so the allowlist withholds it,
+/// docs/EXPORT_BOUNDARY.md §12), it answers without the card hash instead
+/// of failing.
 #[test]
-fn model_show_answers_without_the_card_hash_the_boundary_refuses() {
+fn model_show_is_local_and_card_hash_is_none_on_refusal() {
     let sb = Sandbox::new();
     let _w = world(&sb);
     let hash = h('9');
@@ -701,21 +702,16 @@ fn model_show_answers_without_the_card_hash_the_boundary_refuses() {
         produced_unix: Some(10),
     })
     .unwrap();
-    // Never scanned: the boundary reads the job directory, whose recipe
-    // resolved a dataset pin no registry can judge.
+    // A legacy job: its directory holds a tenant marker and no v2 record.
     let dir = sb.root().join("jobs").join(job);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("tenant"), T).unwrap();
-    std::fs::write(
-        dir.join("recipe.json"),
-        json!({ "resolved_handles": { "datasets": [{ "manifest_sha256": h('8') }] } }).to_string(),
-    )
-    .unwrap();
     let stores = blut::export::Stores::from_env().unwrap();
-    assert!(!stores.datasets.exists(), "no dataset registry");
     let boundary = blut::export::ExportBoundary::open(&db, &stores).unwrap();
-    let refusal = boundary.card(&hash).expect_err("the export is refused");
-    assert_eq!(refusal.to_string(), blut::export::EXPORT_REFUSED);
+    assert!(matches!(
+        boundary.card(&hash).unwrap(),
+        blut::export::Found::NotFound
+    ));
 
     let shown = cli_json(&["model", "show", &hash, "--json"]);
     assert_eq!(shown["model_hash"], hash.as_str());

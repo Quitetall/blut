@@ -404,6 +404,9 @@ impl<'r> Driver<'r> {
             }
         }
         let deadline = deadline_left(&read, trial);
+        // The trial's jobs before this one, each handed the scratch this
+        // one is (G11): the launch is judged with them.
+        let trial_jobs = crate::run_facts::trial_jobs(&read, trial.exp(), trial.id(), &job_id);
         drop(read);
 
         // Early stopping, for a challenger's training.
@@ -461,6 +464,7 @@ impl<'r> Driver<'r> {
             track: Some(tspec.track.clone()),
             champion: trial.queued.champion.clone(),
             model_node,
+            trial_jobs,
             ..RunFacts::default()
         };
         let launch = trial_launch(spec, &job_id, facts, control, deadline)?;

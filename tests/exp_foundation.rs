@@ -182,7 +182,7 @@ fn scorecard_json() -> Value {
             "perplexity": {"value": 1.5, "status": "measured", "n": 4, "aggregate": "opaque"},
             "loss": {"status": {"non_finite": {"token": "nan"}}, "n": 4, "aggregate": "opaque"},
         },
-        "provenance": {"eval_job_id": "20261210-121000-1", "eval_report_hashes": ["r1"]},
+        "provenance": {"eval_job_id": "20261210-121000-1", "eval_report_hashes": ["r1"], "restricted": false},
     })
 }
 
@@ -988,6 +988,7 @@ fn a_metric_series_can_be_read_per_node() {
         metric: "loss".into(),
         value,
         wall_unix: None,
+        restricted: false,
     };
     db.record_metrics(&[
         row(0, 1, 5.0),

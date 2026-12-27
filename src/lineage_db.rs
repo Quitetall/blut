@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, TrainError};
 
 pub(crate) mod bridge;
+pub(crate) mod custody;
 mod diff;
 mod graph;
 mod ingest;
@@ -41,9 +42,9 @@ mod partition;
 mod record;
 mod rows;
 
-pub use bridge::{FileDigestRow, ReadKind, RunRead};
+pub use bridge::FileDigestRow;
 pub(crate) use diff::*;
-pub use graph::Visibility;
+pub use graph::LocalOnly;
 pub use ingest::*;
 pub use rows::*;
 
@@ -120,14 +121,19 @@ CREATE TABLE IF NOT EXISTS lineage_edges (
 CREATE INDEX IF NOT EXISTS idx_edges_output ON lineage_edges(output_hash);
 -- v2: the queryable metric store (E1). Folded from status.jsonl StageStep
 -- events — a rebuildable INDEX, never the source of truth. `step = -1` is the
--- per-(job,node) FINAL value (the run's headline).
+-- per-(job,node) FINAL value (the run's headline). `restricted` (additive, no
+-- version bump): 1 when the value was drawn from a line marked restricted, or
+-- from a track record without the mark; local views read it, no export does
+-- (docs/EXPORT_BOUNDARY.md §9). A row an older binary writes, which names no
+-- such column, is 1.
 CREATE TABLE IF NOT EXISTS metrics (
-    job_id    TEXT NOT NULL,
-    node_idx  INTEGER NOT NULL,
-    step      INTEGER NOT NULL,
-    metric    TEXT NOT NULL,
-    value     REAL NOT NULL,
-    wall_unix INTEGER,
+    job_id     TEXT NOT NULL,
+    node_idx   INTEGER NOT NULL,
+    step       INTEGER NOT NULL,
+    metric     TEXT NOT NULL,
+    value      REAL NOT NULL,
+    wall_unix  INTEGER,
+    restricted INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (job_id, node_idx, step, metric)
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_metric_val ON metrics(metric, value);
@@ -328,6 +334,30 @@ fn lowercase_hashes(conn: &Connection, path: &Path) -> Result<()> {
         .map_err(|e| TrainError::other(format!("lowercase hashes: commit: {e}")))
 }
 
+/// Switch the index to WAL, retrying for at most 5 s. Launches that start
+/// at once each open the index to record their custody, and each switches a
+/// new file. The switch needs the exclusive lock while the others hold the
+/// shared one, so waiting could deadlock: SQLite then answers SQLITE_BUSY at
+/// once and never calls the busy handler. One opener wins, and the retry
+/// finds the file in WAL already.
+fn set_wal(conn: &Connection) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut pause = std::time::Duration::from_millis(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(TrainError::other(format!("set WAL: {error}"))),
+        }
+    }
+}
+
 /// The embedded lineage index.
 pub struct LineageDb {
     conn: Connection,
@@ -348,10 +378,9 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("open lineage.db: {e}")))?;
         // WAL: concurrent CLI readers while the run loop writes. busy_timeout:
         // briefly block rather than error on a transient writer lock.
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| TrainError::other(format!("set WAL: {e}")))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
+        set_wal(&conn)?;
         // Migration guard: read the stored version BEFORE stamping. A new file
         // reports 0; a NEWER db (written by a future binary) must error loudly,
         // not get silently re-stamped to this (older) version. Older-than-current
@@ -359,6 +388,10 @@ impl LineageDb {
         refuse_newer_schema(&conn)?;
         conn.execute_batch(CREATE_SCHEMA)
             .map_err(|e| TrainError::other(format!("create lineage schema: {e}")))?;
+        // The custody tables (docs/EXPORT_BOUNDARY.md §5.6): additive, so the
+        // schema version is unchanged and an older binary still opens it.
+        conn.execute_batch(crate::custody::schema::LINEAGE)
+            .map_err(|e| TrainError::other(format!("create lineage custody schema: {e}")))?;
         // v2→v3 (ADR 0096): add `runs.tenant` to a pre-existing v2 db. CREATE
         // TABLE IF NOT EXISTS can't alter an extant table, so ADD COLUMN here.
         // Probe `PRAGMA table_info` for the column rather than string-matching the
@@ -405,6 +438,16 @@ impl LineageDb {
                 TrainError::other(format!("migrate artifact_digests_known.scanner: {e}"))
             })?;
         }
+        // Additive (EMIT-S1): a metric indexed before the mark was kept is
+        // restricted (1) until a reindex folds it again; an export reads
+        // only rows that are 0.
+        if !table_has_column(&conn, "metrics", "restricted")? {
+            conn.execute(
+                "ALTER TABLE metrics ADD COLUMN restricted INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(|e| TrainError::other(format!("migrate metrics.restricted: {e}")))?;
+        }
         // Additive: rows indexed before it read as produced (0) until reindexed.
         if !table_has_column(&conn, "artifacts", "reused")? {
             conn.execute(
@@ -417,6 +460,27 @@ impl LineageDb {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| TrainError::other(format!("set user_version: {e}")))?;
         Ok(Self { conn })
+    }
+
+    /// Mirror a job's custody record into the index's custody tables
+    /// (docs/EXPORT_BOUNDARY.md §5.6): [`crate::custody::schema::mirror`].
+    pub fn mirror_custody(
+        &self,
+        record: &crate::custody::CustodyRecordV2,
+        record_digest: &str,
+        effective: crate::custody::VerdictWord,
+    ) -> Result<()> {
+        crate::custody::schema::mirror(&self.conn, record, record_digest, effective)
+    }
+
+    /// The folder the index file lies in: the data directory its stores
+    /// share (`export::Stores` keeps `lineage.db` in it), where the sweep
+    /// writes `custody-validated.json`. `None` in memory.
+    pub(crate) fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| Path::new(path).parent().map(Path::to_path_buf))
     }
 
     /// An empty index in memory: what an export judges against when this host
@@ -542,6 +606,23 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("query run inputs: {e}")))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| TrainError::other(format!("collect run inputs: {e}")))
+    }
+
+    /// The edges `job_id` recorded, each `(input, output)`, sorted: what an
+    /// export's run diff draws its input hashes from, an edge at a time
+    /// (docs/EXPORT_BOUNDARY.md §8).
+    pub(crate) fn edges_of_run(&self, job_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT input_hash, output_hash FROM lineage_edges
+                 WHERE job_id = ?1 ORDER BY input_hash, output_hash",
+            )
+            .map_err(|e| TrainError::other(format!("prepare run edges: {e}")))?;
+        stmt.query_map(params![job_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| TrainError::other(format!("query run edges: {e}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| TrainError::other(format!("collect run edges: {e}")))
     }
 
     /// Number of indexed runs (for `reindex` reporting + tests).

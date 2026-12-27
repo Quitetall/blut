@@ -131,6 +131,7 @@ when a new command is in none of its tables.
 | `dag` | `blut.dag/v1` |
 | `lineage show`, `trace`, `graph`, `card` | `blut.lineage/v1`, `blut.lineage-trace/v1`, `blut.lineage-graph/v1`, `blut.model-card/v1` |
 | `lineage resolve`, `freshness`, `reindex` | `blut.lineage-resolve/v1`, `blut.lineage-freshness/v1`, `blut.lineage-reindex-result/v1` |
+| `export names` | `blut.export-names/v1` |
 | `model list`, `show`, `resolve`, `history` | `blut.models/v1`, `blut.model/v1`, `blut.model-resolve/v1`, `blut.model-history/v1` |
 | `model register`, `promote`, `rollback` | `blut.model-register-result/v1`, `blut.model-promote-result/v1`, `blut.model-rollback-result/v1` |
 | `artifact ls`, `artifact inspect` | `blut.artifacts/v1`, `blut.artifact/v1` |
@@ -165,7 +166,11 @@ runs it), `queue trace export` (it writes a trace file, JSON lines of
 `blut.trace/v1`), `schedule daemon`, `cluster join`, `p2p serve`, `p2p
 connect`, `p2p node` and `cloud worker` (they serve until stopped), `p2p peers
 trust`, `p2p peers remove`, `cloud smoke`, `cloud queue`, `completions` and
-`man`.
+`man`. The box owner's `blut export` commands (`export why`, `export audit`,
+`export rejudge`, `export attest`, `export sweep`, `export migrate` and
+`export open-root add`, `rm` and `list`) are local owner acts, and print
+for the owner alone (docs/EXPORT_BOUNDARY.md §11, §12). `export names`, the
+question the track sidecar asks, is local too, and takes `--json`.
 
 ## Setting up and checking an install
 
@@ -287,7 +292,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 
 | Command | What it does | Flags and arguments |
 |---|---|---|
-| `blut run` | Run a command or a command DAG file as a queued job | `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--dry-run` `--json` `--env-pass` `--env-pass-prefix` `--attach` `--label` `--log-max-bytes` `--shared-cache` `<FILE>` `<COMMAND>` |
+| `blut run` | Run a command or a command DAG file as a queued job | `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--require-open` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--dry-run` `--json` `--env-pass` `--env-pass-prefix` `--attach` `--label` `--log-max-bytes` `--shared-cache` `<FILE>` `<COMMAND>` |
 | `blut jobs` | List jobs, running and finished | `--id` `--json` |
 | `blut logs` | Print a job's output, or follow it as it grows | `<ID>` `--tail` `--json` `--stage` `--follow` |
 | `blut cancel` | Stop a running job: SIGTERM, then SIGKILL after a grace period | `<ID>` `--grace` `--json` |
@@ -299,7 +304,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut recipe list` | List the recipes the loaded cookbooks offer | `--json` |
 | `blut recipe show` | Show one recipe and the JSON schema of its arguments | `<NAME>` `--json` |
 | `blut recipe declare` | Compile a recipe file into a checked plan and draw it; `--run` runs it | `<FILE>` `--args` `--run` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--experiment` `--launcher` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` |
-| `blut recipe run` | Run a recipe, or a sweep over its config | `<NAME>` `--args` `--shared-cache` `--no-cache` `--sync-io` `--config-dir` `--config-name` `--config-key` `--set` `--sweep` `--dry-run` `--launcher` `--tenant` `--experiment` `--intent` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` |
+| `blut recipe run` | Run a recipe, or a sweep over its config | `<NAME>` `--args` `--shared-cache` `--no-cache` `--sync-io` `--config-dir` `--config-name` `--config-key` `--set` `--sweep` `--dry-run` `--launcher` `--tenant` `--experiment` `--intent` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` `--require-open` |
 | `blut recipe partition` | Declare a recipe's partitions and backfill them cell by cell |  |
 | `blut recipe partition define` | Declare a set of partitions of a recipe, one axis per `--dim` | `<RECIPE>` `<NAME>` `--dim` `--spec` `--partitions` `--json` |
 | `blut recipe partition list` | List the declared partition sets | `--json` |
@@ -309,7 +314,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut plan resume` | Re-run a job's plan, starting from the stage that failed or stopped | `<ID>` `--shared-cache` `--sync-io` `--json` |
 | `blut plan inspect` | Compile a recipe into a plan and draw its graph, without running it | `<NAME>` `--args` `--json` |
 | `blut plan check` | Check a `.json` plan spec against the loaded stages, without running it | `<SPEC>` `--json` |
-| `blut plan run` | Check a `.json` plan spec, then run it as a job on this machine | `<SPEC>` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--dry-run` `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--intent` `--json` |
+| `blut plan run` | Check a `.json` plan spec, then run it as a job on this machine | `<SPEC>` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--dry-run` `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--require-open` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--intent` `--json` |
 | `blut plan publish` | Store a checked `.json` plan spec in the plan registry, under its hash | `<SPEC>` `--tenant` `--json` |
 | `blut plan promote` | Point a named alias (`registry://plan@NAME`) at a published plan | `<FINGERPRINT>` `<POINTER>` `--tenant` `--json` |
 | `blut plan rollback` | Move an alias back one step through its history | `<POINTER>` `--tenant` `--json` |
@@ -394,6 +399,18 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut lineage resolve` | Resolve a `run://RECIPE/RUN` handle to its job id | `<URI>` `--tenant` `--json` |
 | `blut lineage reindex` | Rebuild the lineage index from the job directories | `--json` |
 | `blut lineage freshness` | Check whether a job's output is stale: built by other code or data | `<ID>` `--data-version` `--json` |
+| `blut export` | Explain and manage what the export boundary withholds (local only) |  |
+| `blut export why` | Why a job, hash or dataset record is withheld, with reason codes | `<ID>` |
+| `blut export audit` | List every withheld job, artifact hash and dataset record |  |
+| `blut export names` | Which of the names on stdin, one per line, an export may show | `--json` |
+| `blut export rejudge` | Rerun the judge over a job's persisted inputs and record its verdict | `<JOB>` `--all` |
+| `blut export attest` | Open a job on the owner's word, with a note kept in its log | `<JOB>` `--open` `--note` `--before` `--tenant` |
+| `blut export sweep` | Revoke the Open jobs registry changes affect; validate the stores | `--quick` |
+| `blut export migrate` | Install the custody tables and mark every legacy job restricted |  |
+| `blut export open-root` | Manage the folders and URL prefixes a launch may read openly |  |
+| `blut export open-root add` | Declare an open root | `<VALUE>` `--url` `--note` |
+| `blut export open-root rm` | Remove an open root | `<VALUE>` `--url` |
+| `blut export open-root list` | List the open roots, the built-in ones first |  |
 | `blut model` | Name checkpoints and move their aliases, with an audit trail |  |
 | `blut model register` | Register a checkpoint hash under a model name | `<HASH>` `<NAME>` `--tenant` `--source` `--json` |
 | `blut model promote` | Point `model://NAME@ALIAS` at a registered checkpoint | `<HASH>` `<POINTER>` `--tenant` `--change-id` `--gate-cmd` `--gate-timeout` `--json` |

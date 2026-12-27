@@ -98,22 +98,9 @@ fn marker_cli() -> &'static Path {
     static CLI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CLI.get_or_init(|| {
         // The stores the export boundary reads (a run's launch and status
-        // are judged on it): this binary's own, empty, set before any test
-        // builds a GUI.
-        let stores = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("gui-security-stores-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&stores);
-        std::fs::create_dir_all(stores.join("train-jobs")).unwrap();
-        for (key, value) in [
-            ("BLUT_TRAIN_DATA_DIR", stores.clone()),
-            ("BLUT_TRAIN_JOBS_DIR", stores.join("train-jobs")),
-            ("BLUT_REGISTRY_DB", stores.join("registry.db")),
-            ("BLUT_MEMORY_DB", stores.join("conversations.db")),
-        ] {
-            // SAFETY: set once, from the first fixture, before any test of
-            // this binary builds a GUI or reads these.
-            unsafe { std::env::set_var(key, value) };
-        }
+        // are judged on it): this binary's own, set before any test builds
+        // a GUI.
+        clinical_stores();
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gui-security-marker-cli.sh");
@@ -141,6 +128,9 @@ fn marker_cli() -> &'static Path {
 }
 
 fn fixture() -> Fixture {
+    // Every store this binary's routes judge against is a fixture's, never
+    // this host's.
+    clinical_stores();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let workspace = root.join("ws");
@@ -510,7 +500,7 @@ async fn the_launch_token_is_in_no_answer_and_no_audit_row() {
         .await;
         assert_hygiene(&answer, &format!("{method} {uri}"));
         if let Ok(v) = serde_json::from_str::<Value>(&answer.text)
-            && let Some(id) = v["launch_id"].as_str()
+            && let Some(id) = v["launch"].as_str()
         {
             launches.push(id.to_string());
         }
@@ -943,4 +933,491 @@ fn the_binary_hands_its_token_out_only_through_its_private_file() {
     );
     assert!(!stderr.contains(token), "the token is on stderr");
     assert!(!stdout.contains(token), "the token is on stdout");
+}
+
+/// This binary's stores: a registry with one clinical record, and every
+/// store the export boundary reads pointed at them (a run's launch and
+/// status, and a remote GUI's workspace answers, are judged on them). Set
+/// once, from the first fixture, before any test builds a GUI.
+fn clinical_stores() -> &'static Path {
+    static STORES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    STORES.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("gui-security-stores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sources")).unwrap();
+        std::fs::create_dir_all(dir.join("train-jobs")).unwrap();
+        let ward = dir.join("sources").join("ward.edf");
+        std::fs::write(&ward, "0").unwrap();
+        let registry = blut::datasets_db::open_at(&dir.join("conversations.db")).unwrap();
+        blut::datasets_db::add(
+            &registry,
+            &blut::datasets_db::DatasetRecord {
+                id: "id-ward".into(),
+                name: "ward".into(),
+                kind: "edf".into(),
+                source_path: ward,
+                sha256: "f".repeat(64),
+                n_examples: 1,
+                n_tokens: None,
+                created_at: 1,
+                metadata: Some(r#"{"clinical":true}"#.into()),
+            },
+        )
+        .unwrap();
+        // AL-W4: a withheld job's artifact (no custody record), one of
+        // whose files a workspace later holds a copy of: the index knows
+        // the file's digest.
+        let index = blut::lineage_db::LineageDb::open_at(dir.join("lineage.db")).unwrap();
+        index
+            .record_run(&blut::lineage_db::RunRow {
+                job_id: WITHHELD_JOB.into(),
+                recipe: "r".into(),
+                tenant: "research/dev".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let content = "e".repeat(64);
+        index
+            .record_artifact(&blut::lineage_db::ArtifactRow {
+                job_id: WITHHELD_JOB.into(),
+                stage_idx: 0,
+                stage_name: "train".into(),
+                content_hash: content.clone(),
+                kind: "plan".into(),
+                schema_ver: 1,
+                sidecar_path: None,
+                produced_unix: Some(1),
+            })
+            .unwrap();
+        index
+            .record_artifact_digests(
+                &content,
+                &[blut::lineage_db::FileDigestRow::new(
+                    "plan.json",
+                    sha256_hex(COPIED.as_bytes()),
+                )],
+            )
+            .unwrap();
+        drop(index);
+        for (key, value) in [
+            ("BLUT_TRAIN_DATA_DIR", dir.clone()),
+            ("BLUT_TRAIN_JOBS_DIR", dir.join("train-jobs")),
+            ("BLUT_REGISTRY_DB", dir.join("registry.db")),
+            ("BLUT_MEMORY_DB", dir.join("conversations.db")),
+        ] {
+            // SAFETY: set once, from the first fixture, before any test of
+            // this binary builds a GUI or reads these.
+            unsafe { std::env::set_var(key, value) };
+        }
+        dir
+    })
+}
+
+/// How a GUI of the workspace tests is deployed.
+#[derive(Clone, Copy, Debug)]
+enum Deploy {
+    /// A loopback bind without `--allow-remote-gui`: every client is on
+    /// this machine.
+    Local,
+    /// `--allow-remote-gui` on a wildcard bind: a client on another machine
+    /// connects from its own address.
+    Exposed,
+    /// `--allow-remote-gui` on a loopback bind behind a TLS proxy on this
+    /// machine (docs/GUI.md §2, item 7): a client on another machine
+    /// reaches the server as the proxy, a loopback peer (EMIT-1).
+    Proxied,
+}
+
+/// The workspace routes (class `Workspace`, O9) of a GUI deployed as
+/// `deploy`, with a token store whose `store-secret` acts as an operator.
+fn workspace_app(workspace: &Path, audit: &Path, deploy: Deploy) -> axum::Router {
+    let store = blut::rbac::TokenStore::parse(&format!(
+        "[[token]]\nid=\"op\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n",
+        blut::rbac::hash_token("store-secret")
+    ))
+    .unwrap();
+    let (bind, remote, peer) = match deploy {
+        Deploy::Local => (HOST, false, [127, 0, 0, 1]),
+        Deploy::Exposed => ("0.0.0.0:7838", true, [192, 168, 1, 9]),
+        Deploy::Proxied => (HOST, true, [127, 0, 0, 1]),
+    };
+    let state = blut_web::AppState {
+        tokens: Some(std::sync::Arc::new(store)),
+        lineage_path: None,
+        cli: marker_cli().to_path_buf(),
+        audit_path: audit.to_path_buf(),
+        triggers: Default::default(),
+    };
+    let gui = GuiState::new(
+        &state,
+        GuiConfig {
+            workspace: workspace.to_path_buf(),
+            bind: bind.parse().unwrap(),
+            allow_remote: remote,
+            public_origin: remote.then(|| "https://gui.example".to_string()),
+            dsl: PathBuf::from("blut-dsl"),
+        },
+        LaunchToken::from_hex(HEX).unwrap(),
+    )
+    .unwrap();
+    blut_web::build_app(state, Some(gui)).layer(axum::extract::connect_info::MockConnectInfo(
+        std::net::SocketAddr::from((peer, 50000)),
+    ))
+}
+
+/// G3: with `--allow-remote-gui`, every answer of a workspace route is
+/// judged by the launch judge (its request and its content, the workspace
+/// as base) and refused unless Open; on a loopback bind the same answer is
+/// local and served.
+#[tokio::test]
+async fn remote_gui_workspace_answers_are_judged() {
+    let stores = clinical_stores();
+    let ward = stores.join("sources").join("ward.edf");
+    let fx = fixture();
+    // An answer names the workspace's files, which are reads; the owner
+    // declared this workspace an open root, so only what a file names
+    // decides (docs/EXPORT_BOUNDARY.md §5.3, O9).
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
+    )
+    .unwrap();
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    let open = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=plan.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.text);
+    let listed = send(&remote, "GET", "/api/plan/files", None, headers).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    std::fs::write(
+        fx.workspace.join("ward.json"),
+        format!(
+            "{{\"name\":\"p\",\"nodes\":[{{\"stage\":\"s\",\"args\":{{\"data\":\"{}\"}}}}]}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    // A listing names each file, and a named `.json` file is a config the
+    // judge reads (docs/EXPORT_BOUNDARY.md §3.3 item 7): once the workspace
+    // holds one that reads a clinical record, the listing is not Open.
+    let listed = send(&remote, "GET", "/api/plan/files", None, headers).await;
+    assert_eq!(listed.status, StatusCode::FORBIDDEN, "{}", listed.text);
+    assert!(!listed.text.contains("ward"), "{}", listed.text);
+    let clinical = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=ward.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(clinical.status, StatusCode::FORBIDDEN, "{}", clinical.text);
+    assert_eq!(
+        clinical.text,
+        r#"{"error":"this launch reads restricted data; run it on this host's CLI"}"#
+    );
+    assert!(!clinical.text.contains("ward.edf"), "{}", clinical.text);
+
+    // On a loopback bind the same answer is local: served.
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let served = send(&local, "GET", "/api/plan/file?path=ward.json", None, here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
+/// The job whose artifact's file a workspace holds a copy of (AL-W4).
+const WITHHELD_JOB: &str = "20261224-000000-000000901";
+
+/// The bytes of that file: a plan that names nothing.
+const COPIED: &str = "{\"name\":\"copied\",\"nodes\":[],\"edges\":[],\"version\":1}\n";
+
+/// AL-W4: with `--allow-remote-gui`, a workspace file whose bytes are a
+/// file of a withheld job's artifact is refused. Its digest was asked of
+/// the stores as a hash, and the judge's "no authority knows it" (the
+/// index knows it only as an artifact's file) served it. A file digest any
+/// store knows is served only when the boundary allows it. On a loopback
+/// bind the same answer is local and served.
+#[tokio::test]
+async fn remote_gui_workspace_answers_of_a_withheld_artifacts_file_are_refused() {
+    let stores = clinical_stores();
+    let fx = fixture();
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
+    )
+    .unwrap();
+    std::fs::write(fx.workspace.join("copied.json"), COPIED).unwrap();
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    // The control: a file no store knows is served.
+    let open = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=plan.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.text);
+    let copied = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=copied.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(copied.status, StatusCode::FORBIDDEN, "{}", copied.text);
+    assert!(!copied.text.contains("copied"), "{}", copied.text);
+
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let served = send(&local, "GET", "/api/plan/file?path=copied.json", None, here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    let answer: Value = serde_json::from_str(&served.text).unwrap();
+    assert_eq!(
+        answer["version"]["sha256"],
+        sha256_hex(COPIED.as_bytes()),
+        "the digest the index knows"
+    );
+}
+
+/// AL-W3: with `--allow-remote-gui`, a workspace file whose JSON holds a
+/// key twice in one object is refused. The judge's parser keeps the last
+/// value (here a number), but the answer sends the file's bytes, the first
+/// value (a clinical record's path) with them. On a loopback bind the
+/// same answer is local and served.
+#[tokio::test]
+async fn remote_gui_workspace_answers_with_a_key_twice_are_refused() {
+    let stores = clinical_stores();
+    let ward = stores.join("sources").join("ward.edf");
+    let fx = fixture();
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.workspace.join("twice.json"),
+        format!(
+            "{{\"name\":\"p\",\"nodes\":[{{\"stage\":\"s\",\"args\":{{\"data\":\"{}\",\"data\":1}}}}]}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    // The control: a file without the duplicate is served.
+    let open = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=plan.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.text);
+    let twice = send(
+        &remote,
+        "GET",
+        "/api/plan/file?path=twice.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(twice.status, StatusCode::FORBIDDEN, "{}", twice.text);
+    assert_eq!(
+        twice.text,
+        r#"{"error":"this launch reads restricted data; run it on this host's CLI"}"#
+    );
+    assert!(!twice.text.contains("ward.edf"), "{}", twice.text);
+
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let served = send(&local, "GET", "/api/plan/file?path=twice.json", None, here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
+/// G3: `POST /api/comfy/import` reads the workspace file it is named and
+/// answers it converted (an API-format prompt is taken as it is), so it is
+/// a workspace route: with `--allow-remote-gui` an import of a workflow
+/// that names a clinical record is refused, as `GET /api/plan/file` of it
+/// is (and so is any 422 of it, whose diagnostics quote the file: every
+/// answer of the route is judged). On a loopback bind the same import is
+/// local and served.
+#[tokio::test]
+async fn remote_gui_comfy_import_is_judged() {
+    let stores = clinical_stores();
+    let ward = stores.join("sources").join("ward.edf");
+    let fx = fixture();
+    std::fs::write(
+        fx.workspace.join("wf.json"),
+        format!(
+            "{{\"1\":{{\"class_type\":\"LoadEEG\",\"inputs\":{{\"file\":\"{}\"}}}}}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    let remote = workspace_app(&fx.workspace, &fx.audit, Deploy::Exposed);
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    let body = json!({ "path": "wf.json" }).to_string();
+    let refused = send(&remote, "POST", "/api/comfy/import", Some(&body), headers).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+    assert_eq!(
+        refused.text,
+        r#"{"error":"this launch reads restricted data; run it on this host's CLI"}"#
+    );
+    // The control: the judged file route refuses the same file.
+    let file = send(&remote, "GET", "/api/plan/file?path=wf.json", None, headers).await;
+    assert_eq!(file.status, StatusCode::FORBIDDEN, "{}", file.text);
+
+    // On a loopback bind the same import is local: served.
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let body = json!({ "path": "wf.json" }).to_string();
+    let served = send(&local, "POST", "/api/comfy/import", Some(&body), here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
+/// EMIT-1: `--allow-remote-gui` on a loopback bind is the deployment
+/// docs/GUI.md §2 (item 7) recommends: a TLS proxy on this machine, whose
+/// clients on other machines reach the server as a loopback peer. Their
+/// workspace answers are judged as on a bind other machines reach, so a
+/// file that reads a clinical record is refused, and a listing that names
+/// one too. The bind decided before: it was loopback, so every answer was
+/// served unjudged. Without the flag the same bind is local and serves it.
+#[tokio::test]
+async fn a_remote_gui_behind_a_proxy_on_this_machine_judges_workspace_answers() {
+    let stores = clinical_stores();
+    let ward = stores.join("sources").join("ward.edf");
+    let fx = fixture();
+    let registry = blut::datasets_db::open_at(&stores.join("conversations.db")).unwrap();
+    blut::custody::roots::add(
+        &registry,
+        blut::custody::roots::RootKind::Path,
+        fx.workspace.to_str().unwrap(),
+        Some("the GUI workspace"),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.workspace.join("ward.json"),
+        format!(
+            "{{\"name\":\"p\",\"nodes\":[{{\"stage\":\"s\",\"args\":{{\"data\":\"{}\"}}}}]}}\n",
+            ward.display()
+        ),
+    )
+    .unwrap();
+    let proxied = workspace_app(&fx.workspace, &fx.audit, Deploy::Proxied);
+    let headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("origin", "https://gui.example"),
+        ("sec-fetch-site", "same-origin"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    // The control: a file that names nothing is served.
+    let open = send(
+        &proxied,
+        "GET",
+        "/api/plan/file?path=plan.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.text);
+    let clinical = send(
+        &proxied,
+        "GET",
+        "/api/plan/file?path=ward.json",
+        None,
+        headers,
+    )
+    .await;
+    assert_eq!(clinical.status, StatusCode::FORBIDDEN, "{}", clinical.text);
+    assert_eq!(
+        clinical.text,
+        r#"{"error":"this launch reads restricted data; run it on this host's CLI"}"#
+    );
+    assert!(!clinical.text.contains("ward.edf"), "{}", clinical.text);
+    let listed = send(&proxied, "GET", "/api/plan/files", None, headers).await;
+    assert_eq!(listed.status, StatusCode::FORBIDDEN, "{}", listed.text);
+    assert!(!listed.text.contains("ward"), "{}", listed.text);
+
+    // The same bind without the flag: every client is on this machine.
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let served = send(&local, "GET", "/api/plan/file?path=ward.json", None, here).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.text);
+    assert!(served.text.contains("ward.edf"), "{}", served.text);
+}
+
+/// EMIT-4: the session of a GUI that clients on other machines may use
+/// (`NoTenantData`, reading no store) names the principal and its role
+/// only: not the workspace's absolute path, nor the principal's tenant,
+/// which this route cannot ask the boundary about. Behind a proxy on this
+/// machine as on a bind other machines reach. A local GUI's session names
+/// both, for the operator at this machine.
+#[tokio::test]
+async fn a_remote_gui_session_names_no_workspace_and_no_tenant() {
+    let fx = fixture();
+    let remote_headers: &[(&str, &str)] = &[
+        ("host", "gui.example"),
+        ("authorization", "Bearer store-secret"),
+    ];
+    for deploy in [Deploy::Exposed, Deploy::Proxied] {
+        let app = workspace_app(&fx.workspace, &fx.audit, deploy);
+        let answer = send(&app, "GET", "/api/gui/session", None, remote_headers).await;
+        assert_eq!(answer.status, StatusCode::OK, "{deploy:?}: {}", answer.text);
+        let json: Value = serde_json::from_str(&answer.text).unwrap();
+        assert_eq!(
+            json,
+            json!({"principal": "op", "role": "operator"}),
+            "{deploy:?}: {}",
+            answer.text
+        );
+        let path = fx.workspace.display().to_string();
+        assert!(!answer.text.contains(&path), "{deploy:?}: {}", answer.text);
+    }
+    let local = workspace_app(&fx.workspace, &fx.audit, Deploy::Local);
+    let here: &[(&str, &str)] = &[("host", HOST), ("authorization", "Bearer store-secret")];
+    let answer = send(&local, "GET", "/api/gui/session", None, here).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    let json: Value = serde_json::from_str(&answer.text).unwrap();
+    assert_eq!(json["tenant"], "default", "{}", answer.text);
+    assert_eq!(
+        json["workspace"],
+        fx.workspace.display().to_string(),
+        "{}",
+        answer.text
+    );
 }

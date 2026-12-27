@@ -90,6 +90,10 @@ fn log_outcome<T, E: std::error::Error, Q: std::error::Error>(
 /// Watch both CRDs (and the Jobs and StatefulSets they own) and reconcile them
 /// until shutdown.
 async fn run_operator(namespace: Option<String>) -> Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the in-cluster operator's API client, an EGRESS entry (blut::export::surfaces)"
+    )]
     let client = Client::try_default().await?;
     let ns = namespace.as_deref();
     let ctx = Arc::new(Context {

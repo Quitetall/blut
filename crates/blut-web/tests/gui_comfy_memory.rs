@@ -30,7 +30,7 @@ use axum::http::header;
 use axum::routing::any;
 use blut::framework::plan_spec::PlanSpec;
 use blut_web::gui::comfy::cli;
-use blut_web::gui::comfy::client::{self, Limits, RunError, RunRequest, ServerUrl};
+use blut_web::gui::comfy::client::{self, Limits, Reach, RunError, RunRequest, ServerUrl};
 use blut_web::gui::comfy::convert::{self, MAX_DIAGNOSTICS, MAX_PROMPT_BYTES, NAME_BYTES};
 use blut_web::gui::types::{COMFY_STAGE, MAX_FILE_BYTES};
 use serde_json::{Map, Value, json};
@@ -488,6 +488,7 @@ fn run_request(server: ServerUrl, out: std::path::PathBuf, timeout: Duration) ->
         timeout,
         out,
         limits: Limits::default(),
+        reach: Reach::ThisMachine,
     }
 }
 

@@ -73,6 +73,17 @@ pub(super) struct Entry {
     /// The blut that wrote the entry: version and code identity (0.4).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) engine: String,
+    /// The RAM (bytes) memory admission bills the node: its declared `ram=`
+    /// raised to its step's measured peak, else that peak, else the default
+    /// (docs/PARTICIPATION.md P14). `needs` keeps what was declared. Absent
+    /// on an entry an older blut wrote: `needs.ram_bytes` is billed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ram_billed: Option<u64>,
+    /// The footprint-store key the node is billed and learned under
+    /// (`broker::mem_admit::step_key`); absent for a node with no identity
+    /// (it learns nothing) and on an entry an older blut wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ram_step: Option<String>,
 }
 
 /// `<version> <code identity, 12 hex digits>` of this binary, as entries
@@ -113,7 +124,18 @@ impl Entry {
             backfilled: false,
             parent: q.parent.clone(),
             engine: engine_id(),
+            ram_billed: None,
+            ram_step: None,
         }
+    }
+
+    /// The same entry billed as [`HostLedger::ram_bill`](super::HostLedger)
+    /// says: the bytes, and the step they are learned under.
+    pub(super) fn with_ram_bill(mut self, bill: Option<(Option<String>, u64)>) -> Self {
+        let (step, billed) = bill.unzip();
+        self.ram_billed = billed;
+        self.ram_step = step.flatten();
+        self
     }
 
     pub(super) fn waiting(&self, path: &Path) -> Waiting {
@@ -124,13 +146,20 @@ impl Entry {
             .with_cp_ms(self.cp_ms)
             .with_timeout_ms(self.timeout_ms)
             .with_nested(self.parent.is_some())
+            .with_ram_estimated(
+                self.parent.is_none() && self.ram_billed.is_some_and(|b| b > self.needs.ram_bytes),
+            )
     }
 
-    /// The needs this entry holds on the host: all of them, or only its
-    /// pools when it is nested under a parent lease.
+    /// The needs this entry holds on the host: all of them, its RAM as
+    /// billed, or only its pools when it is nested under a parent lease.
     fn held_needs(&self) -> ResourceNeeds {
         if self.parent.is_none() {
-            return self.needs.clone();
+            let mut needs = self.needs.clone();
+            if let Some(billed) = self.ram_billed {
+                needs.ram_bytes = billed;
+            }
+            return needs;
         }
         let mut pools = ResourceNeeds::new();
         pools.pools = self.needs.pools.clone();
@@ -146,6 +175,7 @@ impl Entry {
             admitted_ms: self.admitted_ms,
             p80_ms: p80_of(self.estimate.as_ref()),
             timeout_ms: self.timeout_ms,
+            ..LeaseView::default()
         }
     }
 
