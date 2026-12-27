@@ -5,12 +5,16 @@
 //! processes (general runner, #138; per-class settings, 0.4,
 //! docs/HOST_SCHEDULING.md section S1a).
 //!
-//! Three layers, in order: the launcher's base caps, then the node's class
+//! Three layers, in order: the launcher's base caps, lowered to the host's
+//! RAM ceiling ([`NodeScope::ram_ceiling`]: what BLUT may commit of the RAM
+//! of the host the node runs on, by that host's own `broker.toml`; the
+//! built-in 44G/40G are no cap on a smaller host), then the node's class
 //! settings (`[queue.class.<class>]`, [`NodeScope::class_settings`]), then
 //! the node's declared needs.
 //!
 //! | Node scope | `systemd` | `cgroup2`, `windows-job-object` | `rlimit`, `bare` |
 //! |---|---|---|---|
+//! | host `ram_ceiling` | the launcher's `mem_max`: at most it; `mem_high`: at most seven eighths of it | `mem_max`, as for systemd | no caps |
 //! | class `mem_max`, `mem_high`, `swap_max` | replace the launcher's (a size, or `infinity`) | not applied | no caps |
 //! | class `cpu_weight` | `cpu_weight`, or `cpu_idle` (see below) | not applied | no caps |
 //! | class `io_weight` | `io_weight` | not applied | no caps |
@@ -87,6 +91,8 @@ pub fn apply_node_scope(
         ..base.clone()
     };
     refuse_slice_off_systemd(Some(scope), &wanted, backend_kind)?;
+    let base = under_ceiling(base, scope.ram_ceiling);
+    let wanted = under_ceiling(wanted, scope.ram_ceiling);
     let needs = scope.needs.as_ref();
     let ram = needs.map_or(0, |n| n.ram_bytes);
     Ok(match backend_kind {
@@ -105,6 +111,20 @@ pub fn apply_node_scope(
         // or the class (and was refused a slice above).
         _ => base,
     })
+}
+
+/// `caps` with `mem_max` at most `ceiling` and `mem_high` at most seven
+/// eighths of it (the share `[presence]` gives `MemoryHigh=` too), so
+/// reclaim starts before the hard cap. Never raised; no ceiling changes
+/// nothing.
+fn under_ceiling(mut caps: CapSpec, ceiling: Option<u64>) -> CapSpec {
+    let Some(ceiling) = ceiling.filter(|c| *c > 0) else {
+        return caps;
+    };
+    caps.mem_max = Some(caps.mem_max.map_or(ceiling, |cap| cap.min(ceiling)));
+    let high = ceiling / 8 * 7;
+    caps.mem_high = caps.mem_high.map(|cap| cap.min(high));
+    caps
 }
 
 /// `current` lowered to `need` bytes when the node declares any: never
@@ -280,6 +300,47 @@ mod tests {
     /// [`scope`] in a class that maps `cpu=` to `CPUQuota=`.
     fn quota_scope(needs: &str) -> NodeScope {
         scope(needs).with_class_settings(Some(ClassSettings::new().with_cpu_quota_from_needs(true)))
+    }
+
+    /// Item 3 (2026-12-27): a node on an 11 GB host got MemoryMax=44G and
+    /// MemoryHigh=40G, the launcher's built-in figures for a 62 GB box. The
+    /// host's own RAM ceiling now lowers them; the host's own class settings
+    /// and the node's needs still apply after it.
+    #[test]
+    fn the_launchers_memory_caps_are_lowered_to_the_hosts_ram() {
+        let small = scope("cpu=1").with_ram_ceiling(Some(8 * GIB));
+        let caps = apply_node_scope(launcher_caps(), Some(&small), "systemd").unwrap();
+        assert_eq!(caps.mem_max, Some(8 * GIB));
+        assert_eq!(caps.mem_high, Some(7 * GIB));
+        assert_eq!(caps.swap_max, Some(12 * GIB));
+        let caps = apply_node_scope(launcher_caps(), Some(&small), "cgroup2").unwrap();
+        assert_eq!(caps.mem_max, Some(8 * GIB));
+        // A larger host keeps the launcher's figures; a need lowers further.
+        let big = scope("ram=2G").with_ram_ceiling(Some(60 * GIB));
+        let caps = apply_node_scope(launcher_caps(), Some(&big), "systemd").unwrap();
+        assert_eq!(
+            (caps.mem_max, caps.mem_high),
+            (Some(2 * GIB), Some(40 * GIB))
+        );
+        // The host's class settings are its own limits: they still replace.
+        let classed = batch_node("cpu=1", "mem_max = \"9G\"\n").with_ram_ceiling(Some(8 * GIB));
+        let caps = apply_node_scope(launcher_caps(), Some(&classed), "systemd").unwrap();
+        assert_eq!(
+            (caps.mem_max, caps.mem_high),
+            (Some(9 * GIB), Some(7 * GIB))
+        );
+    }
+
+    #[test]
+    fn the_ram_ceiling_is_the_hosts_admission_capacity() {
+        let cfg = |text: &str| -> BrokerConfig { toml::from_str(text).unwrap() };
+        let ceiling = crate::broker::mem_admit::ram_ceiling;
+        let laptop = cfg("[queue.admission]\nreserve = \"3G\"\n");
+        assert_eq!(ceiling(&laptop, 11 * GIB), Some(8 * GIB));
+        assert_eq!(ceiling(&BrokerConfig::default(), 62 * GIB), Some(60 * GIB));
+        assert_eq!(ceiling(&laptop, 0), None, "no reading bounds nothing");
+        let owned = cfg("[queue.capacity]\nram = \"6G\"\n");
+        assert_eq!(ceiling(&owned, 11 * GIB), Some(6 * GIB));
     }
 
     #[test]

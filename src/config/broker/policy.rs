@@ -325,11 +325,11 @@ impl AdmissionConfig {
 /// A byte size as `broker.toml` writes it (`"2G"`, `"512M"`, a bare number
 /// of bytes), through the needs parser, so it takes exactly what `ram=`
 /// takes.
-mod size_bytes {
+pub(crate) mod size_bytes {
     use blut_types::admission::ResourceNeeds;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub(super) fn serialize<S: Serializer>(bytes: &u64, s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(bytes: &u64, s: S) -> Result<S::Ok, S::Error> {
         const UNITS: [(u64, &str); 4] = [
             (1 << 40, "T"),
             (1 << 30, "G"),
@@ -346,7 +346,7 @@ mod size_bytes {
         s.serialize_str(&text)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
         let value = toml::Value::deserialize(d)?;
         let text = match &value {
             toml::Value::Integer(n) if *n >= 0 => n.to_string(),

@@ -65,6 +65,9 @@ pub(crate) struct ServeConfig {
     /// The judge of this host's own stores and filesystem: what a node names
     /// here is judged here (docs/EXPORT_BOUNDARY.md §4.3).
     pub judge: Arc<dyn crate::custody::gate::LaunchJudge>,
+    /// The index of the trees this host received ([`tree`]), which each
+    /// receive prunes by `[trees]`.
+    pub tree_index: PathBuf,
 }
 
 impl std::fmt::Debug for ServeConfig {
@@ -87,6 +90,9 @@ impl ServeConfig {
             .map_err(|e| anyhow!("host admission: {e}"))?;
         let broker = crate::config::broker::load().map_err(|e| anyhow!("{e}"))?;
         let jobs_root = crate::paths::jobs_dir().map_err(|e| anyhow!("{e}"))?;
+        let tree_index = crate::paths::locate_admission_state_dir()
+            .map_err(|e| anyhow!("{e}"))?
+            .join("received-trees");
         Ok(Self {
             admission: configured.admission,
             broker: Some(broker),
@@ -94,6 +100,7 @@ impl ServeConfig {
             host: crate::host_identity::hostname(),
             code_identity: protocol::identity_hex(crate::framework::code_identity::current_digest()),
             judge: crate::custody::gate::launch_judge(),
+            tree_index,
         })
     }
 }
@@ -509,6 +516,19 @@ where
             Some(ErasedArtifact::from_typed(&()).map_err(|e| format!("graph input: {e}"))?)
         }
     };
+    // The checkout the node was sent with stays at its commit while the
+    // node runs; a node whose tree was replaced since is not run.
+    let _tree_hold = match request.tree.clone() {
+        Some(tree) => {
+            let host = cfg.host.clone();
+            Some(
+                tokio::task::spawn_blocking(move || tree::hold_for_node(&tree, &host))
+                    .await
+                    .map_err(|e| format!("hold the checkout: {e}"))??,
+            )
+        }
+        None => None,
+    };
     let job_dir = create_job_dir(&cfg.jobs_root, &request.job_id, request.node_idx)?;
     // The node's directory points at the origin's custody record
     // (`custody.remote.json`). It has no record of its own, so this host's
@@ -552,6 +572,9 @@ where
         ctx.node_slice = crate::config::broker::pools::slice_for(broker, request.class);
         ctx.node_class_settings =
             crate::config::broker::classes::class_settings_for(broker, request.class);
+        // This host's RAM, not the submitter's or a built-in figure, bounds
+        // the node's units.
+        ctx.node_ram_ceiling = crate::broker::mem_admit::host_ram_ceiling(broker);
         ctx.node_cpu_admission = broker.queue.admission_for(request.class).cpu;
     }
     if stage.resources().contains(&Resource::Gpu) {
@@ -1053,6 +1076,7 @@ mod tests {
                 host: "loopback-host".into(),
                 code_identity: IDENTITY.into(),
                 judge: crate::custody::gate::testing::RuleJudge::new(),
+                tree_index: self.dir.path().join("received-trees"),
             }
         }
     }
@@ -1631,7 +1655,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(sent, tree::TreeResult::Received { .. }),
+            matches!(sent, (tree::TreeResult::Received { .. }, Some(_))),
             "{sent:?}"
         );
         assert_eq!(
@@ -1642,7 +1666,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(again, tree::TreeResult::Present);
+        assert_eq!(again.0, tree::TreeResult::Present);
+        assert!(again.1.is_some(), "a pin for the node");
         assert!(transport.spawned().iter().any(|(_, argv)| argv[1..]
             == [
                 "node-exec",
@@ -1693,6 +1718,140 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(transport.spawned().len(), spawned, "nothing was sent");
+    }
+
+    /// Item 2 (2026-12-27), the submitter's side: a host that keeps
+    /// another commit at the path for a node running there answers Busy;
+    /// the node is held (`stage_held`, host hold `tree_in_use`), the
+    /// checkout is sent again until it goes in, and the node then runs in
+    /// it under its pin (`stage_admitted`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_tree_is_in_use_there_is_held_then_runs() {
+        let sandbox = Sandbox::new();
+        let src = sandbox.dir.path().join("src-repo");
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let judge = crate::custody::gate::testing::RuleJudge::new();
+        let scope = crate::custody::JobScope {
+            job_id: "job-t".into(),
+            job_dir: sandbox.dir.path().join("jobs/job-t"),
+        };
+        let there = sandbox.dir.path().join("there/src-repo");
+        let pack = |text: &str| {
+            std::fs::write(src.join("a.txt"), text).unwrap();
+            git(&["init", "-q"]);
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", text]);
+            let mut tree = tree::prepare(&src).unwrap();
+            tree::judge(&mut tree, judge.clone(), &Default::default(), &scope);
+            tree.path = there.clone();
+            tree
+        };
+        let one = pack("one\n");
+        let two = pack("two\n");
+
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let remote = executor(&transport, IDENTITY);
+        let (result, pin) = remote.ship_tree(&target(), &one).await.unwrap();
+        assert!(matches!(result, tree::TreeResult::Received { .. }));
+        // A node of commit one runs there.
+        let hold = tree::hold_for_node(
+            &tree::TreeUse {
+                path: there.display().to_string(),
+                commit: one.commit.clone(),
+                pin,
+            },
+            "loopback-host",
+        )
+        .unwrap();
+
+        let run = crate::broker::placement::SshRun {
+            target: target(),
+            name: "gpu-box".into(),
+            request: open_request(
+                "job-9",
+                2,
+                "ssh-test.say",
+                serde_json::json!({"text": "ran"}),
+            ),
+            tree: Some(two.clone()),
+        };
+        let (status, _lifecycle) = StatusHub::new();
+        let mut rx = status.subscribe();
+        let stage_dir = sandbox.dir.path().join("stage");
+        let cancel = CancellationToken::new();
+        let attempt = crate::broker::placement::RemoteRun {
+            remote: &remote,
+            run: &run,
+            stage: registry().instantiate_stage("ssh-test.say").unwrap(),
+            stage_dir: &stage_dir,
+            status: &status,
+            cancel: &cancel,
+            deadline: None,
+            tree_poll: std::time::Duration::from_millis(50),
+        };
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert_eq!(
+                std::fs::read_to_string(there.join("a.txt")).unwrap(),
+                "one\n",
+                "kept under the running node"
+            );
+            drop(hold);
+        };
+        let (ran, ()) = tokio::time::timeout(BOUND, async {
+            tokio::join!(crate::broker::placement::run_on_host(attempt), release)
+        })
+        .await
+        .unwrap();
+        assert!(ran.is_ok(), "the node ran");
+        assert_eq!(
+            std::fs::read_to_string(there.join("a.txt")).unwrap(),
+            "two\n"
+        );
+        let events = drain(&mut rx);
+        let held: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StageEvent::StageHeld {
+                    node_idx: 2, hold, ..
+                } => Some(hold.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(held.len(), 1, "held once: {events:?}");
+        assert_eq!(held[0][0].rule, "tree_in_use");
+        assert_eq!(held[0][0].host.as_deref(), Some("gpu-box"));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StageEvent::StageAdmitted { node_idx: 2, .. })),
+            "{events:?}"
+        );
+        // The node named its pin, which it took up: none is left.
+        let pins = sandbox.dir.path().join("there/.src-repo.blut-tree.pins");
+        assert_eq!(std::fs::read_dir(&pins).unwrap().count(), 0);
     }
 
     /// R1.2: the host asked to run a node judged nothing of it by its own

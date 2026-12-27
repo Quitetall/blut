@@ -161,6 +161,7 @@ pub(super) fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, 
         run_env: ctx.run_env,
         ticket_meta: ctx.ticket_meta,
         node_class_settings: ctx.node_class_settings,
+        node_ram_ceiling: ctx.node_ram_ceiling,
         node_cpu_admission: ctx.node_cpu_admission,
         plan_facts: Arc::new(plan_facts),
     });

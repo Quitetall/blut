@@ -241,6 +241,14 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **`[trees]` in `broker.toml`: a host prunes the checkouts sent to it.**
+  Every `node-exec --receive-tree` prunes the host's received trees by its
+  own `max_bytes` (default 4G, all trees together) and `max_age` (default
+  7d), least recently used first, never one a node uses or was just sent,
+  never the tree being received. The trees are listed in
+  `<admission state dir>/received-trees/` (docs/GENERAL_RUNNER.md,
+  Placement). `NodeScope::ram_ceiling` / `with_ram_ceiling` carry the host's
+  RAM ceiling to containment.
 - **`sync = "git"`: a command node placed on an SSH host takes its code
   with it** (docs/GENERAL_RUNNER.md, "Placement"). The submitter sends the
   commit of the git checkout that holds the node's `cwd` (tracked files,
@@ -608,6 +616,23 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
+- **A received tree is never replaced under a node, and trees no longer
+  fill the host.** A second plan that sent another commit to the same path
+  replaced the tree under a node still running there, and received trees
+  were never removed (a laptop keeping them in its 5.9 GB `/dev/shm` filled
+  it). A node now holds its tree (`.<name>.blut-tree.use`, and a pin from
+  send to start); another commit for a path in use is answered `busy`, and
+  the submitter holds the node (`tree_in_use`) and sends again. A node whose
+  tree moved before it started is refused, not run in the other tree. Each
+  receive prunes by the host's `[trees]`.
+- **A remote host's node units get that host's memory caps.** Every command
+  node got `MemoryMax=44G`/`MemoryHigh=40G`, the launcher's built-in figures
+  for a 62 GB box, whatever the RAM of the host it ran on (11 GB on the
+  Surface: no cap at all). The figures are now lowered to what BLUT may
+  commit of the running host's RAM by its own `broker.toml` (probed
+  `MemTotal` less `[queue.admission] reserve`, or `[queue.capacity] ram`;
+  `MemoryHigh` seven eighths of it), on this host and on an SSH host alike;
+  the host's class settings and the node's `ram=` apply after it.
 - **A host whose work lives in `/dev/shm` can run nodes sent to it.** The
   path walker took everything under `/dev` as magic (devices), so an open
   root, a job directory or a node's `cwd` in `/dev/shm`, the POSIX

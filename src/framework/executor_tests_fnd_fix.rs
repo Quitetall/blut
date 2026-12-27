@@ -262,6 +262,7 @@ fn node_env(ctx: ExecCtx) -> NodeEnv {
         run_env: Arc::new(Vec::new()),
         ticket_meta: blut_types::sched::TicketMeta::default(),
         node_class_settings: None,
+        node_ram_ceiling: None,
         node_cpu_admission: false,
         plan_facts: Arc::new(Vec::new()),
     }

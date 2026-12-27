@@ -87,6 +87,8 @@ pub(super) struct NodeEnv {
     pub(super) ticket_meta: blut_types::sched::TicketMeta,
     /// See [`ExecCtx::node_class_settings`].
     pub(super) node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// See [`ExecCtx::node_ram_ceiling`].
+    pub(super) node_ram_ceiling: Option<u64>,
     /// See [`ExecCtx::node_cpu_admission`].
     pub(super) node_cpu_admission: bool,
     /// Each node's estimate and remaining critical path, by node index

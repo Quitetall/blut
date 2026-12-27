@@ -997,6 +997,7 @@ impl Sandbox {
                     crate::framework::code_identity::current_digest(),
                 ),
                 judge: crate::custody::gate::testing::RuleJudge::new(),
+                tree_index: self.remote_jobs().with_extension("trees"),
             },
         )
     }

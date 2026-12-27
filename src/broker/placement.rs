@@ -956,6 +956,9 @@ pub(crate) struct RemoteRun<'a> {
     pub cancel: &'a CancellationToken,
     /// The plan deadline.
     pub deadline: Option<Instant>,
+    /// How long to wait before sending a checkout again that the host keeps
+    /// at another commit for a node ([`TreeResult::Busy`](crate::ssh::tree::TreeResult::Busy)).
+    pub tree_poll: Duration,
 }
 
 /// Run an SSH-placed node and restore its output under the attempt's stage
@@ -972,32 +975,23 @@ pub(crate) async fn run_on_host(
         Deadline,
         Timeout(Duration),
     }
+    let mut request = std::borrow::Cow::Borrowed(&attempt.run.request);
     if let Some(tree) = &attempt.run.tree {
-        let sent = tokio::select! {
-            sent = attempt.remote.ship_tree(&attempt.run.target, tree) => sent,
-            _ = attempt.cancel.cancelled() => return Err(RunStop::Stage(StageError::Cancelled)),
-            _ = sleep_until_opt(attempt.deadline) => return Err(RunStop::Deadline),
-        };
-        match sent {
-            Ok(result) => tracing::info!(
-                "node {}: checkout {} at {} on ssh host {}: {result:?}",
-                attempt.run.request.node_idx,
-                tree.path.display(),
-                tree.commit,
-                attempt.run.name
-            ),
-            Err(error) => return Err(RunStop::Stage(remote_stage_error(error))),
-        }
+        let pin = send_tree(&attempt, tree).await?;
+        request = std::borrow::Cow::Owned(attempt.run.request.clone().with_tree(Some(
+            crate::ssh::tree::TreeUse {
+                path: tree.path.display().to_string(),
+                commit: tree.commit.clone(),
+                pin,
+            },
+        )));
     }
     let started = Instant::now();
     let stop = attempt.cancel.child_token();
     let hard = attempt.run.request.timeout.and_then(|timeout| timeout.hard);
-    let ran = attempt.remote.run(
-        &attempt.run.target,
-        &attempt.run.request,
-        attempt.status,
-        &stop,
-    );
+    let ran = attempt
+        .remote
+        .run(&attempt.run.target, &request, attempt.status, &stop);
     tokio::pin!(ran);
     let first = tokio::select! {
         result = &mut ran => First::Done(result),
@@ -1047,6 +1041,71 @@ pub(crate) async fn run_on_host(
             ExecutionFailure::artifact(format!("restore worker failed: {error}"))
                 .into_stage_error(),
         )),
+    }
+}
+
+/// Send the node's checkout to its host before the node; the pin the host
+/// answered with. While the host keeps another commit at that path for a
+/// node there ([`TreeResult::Busy`](crate::ssh::tree::TreeResult::Busy)),
+/// the node is held (`stage_held`, a host hold `tree_in_use`) and the
+/// checkout is sent again every [`RemoteRun::tree_poll`]; `stage_admitted`
+/// follows once it is in place.
+async fn send_tree(
+    attempt: &RemoteRun<'_>,
+    tree: &crate::ssh::tree::TreeShip,
+) -> Result<Option<String>, RunStop> {
+    use crate::ssh::tree::TreeResult;
+    let node_idx = attempt.run.request.node_idx;
+    let stage_name = attempt.run.request.stage.clone();
+    let mut held_since: Option<(Instant, String)> = None;
+    loop {
+        let sent = tokio::select! {
+            sent = attempt.remote.ship_tree(&attempt.run.target, tree) => sent,
+            _ = attempt.cancel.cancelled() => return Err(RunStop::Stage(StageError::Cancelled)),
+            _ = sleep_until_opt(attempt.deadline) => return Err(RunStop::Deadline),
+        };
+        match sent {
+            Ok((TreeResult::Busy { message }, _)) => {
+                if held_since.as_ref().map(|(_, said)| said) != Some(&message) {
+                    attempt.status.emit(StageEvent::StageHeld {
+                        node_idx,
+                        stage_name: stage_name.clone(),
+                        hold: vec![
+                            HoldReason::new("tree_in_use", HoldKind::Host)
+                                .with_resource("host")
+                                .with_reason(message.clone())
+                                .with_host(&attempt.run.name),
+                        ],
+                    });
+                    let since = held_since.map_or_else(Instant::now, |(since, _)| since);
+                    held_since = Some((since, message));
+                }
+                tokio::select! {
+                    _ = attempt.cancel.cancelled() => return Err(RunStop::Stage(StageError::Cancelled)),
+                    _ = sleep_until_opt(attempt.deadline) => return Err(RunStop::Deadline),
+                    _ = tokio::time::sleep(attempt.tree_poll) => {}
+                }
+            }
+            Ok((result, pin)) => {
+                if let Some((since, _)) = held_since {
+                    attempt.status.emit(StageEvent::StageAdmitted {
+                        node_idx,
+                        stage_name,
+                        waited_ms: u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        grant: None,
+                        profile: None,
+                    });
+                }
+                tracing::info!(
+                    "node {node_idx}: checkout {} at {} on ssh host {}: {result:?}",
+                    tree.path.display(),
+                    tree.commit,
+                    attempt.run.name
+                );
+                return Ok(pin);
+            }
+            Err(error) => return Err(RunStop::Stage(remote_stage_error(error))),
+        }
     }
 }
 

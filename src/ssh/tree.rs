@@ -21,6 +21,19 @@
 //!   there is refused. A tree already at the commit is kept and the archive
 //!   is read and dropped. One receive at a time per path
 //!   (`.<name>.blut-tree.lock`).
+//! - A tree is in use while a node runs in it ([`hold_for_node`]: a shared
+//!   lock on `.<name>.blut-tree.use` for the node's life) and from the
+//!   moment it is sent for a node until that node starts (a pin, in
+//!   `.<name>.blut-tree.pins/`, which the node removes; one older than
+//!   [`PIN_GRACE`] no longer counts). Another commit for a path in use is
+//!   answered [`TreeResult::Busy`] and nothing is replaced: the submitter
+//!   holds the node and sends again. A node whose tree is no longer at its
+//!   commit when it starts is refused, never run in another tree.
+//! - Every tree received is listed in the host's index
+//!   (`<admission state dir>/received-trees/`), and each receive prunes
+//!   ([`prune`]) by the host's own `[trees]` (`broker.toml`): a tree unused
+//!   for `max_age` goes, then the least recently used go until all fit in
+//!   `max_bytes`. A tree in use, and the one just received, are kept.
 //!
 //! The reply is one [`TreeReply`] line, after an empty line, like every
 //! `node-exec` answer. A refusal names only reason codes.
@@ -84,6 +97,26 @@ pub(crate) struct TreeReply {
     /// What it did.
     #[serde(flatten)]
     pub result: TreeResult,
+    /// The pin that keeps the tree for the node it was sent for, which the
+    /// node names when it starts ([`TreeUse::pin`]); `None` unless the tree
+    /// is in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
+/// The tree a node runs in, as its request names it: the path, the commit it
+/// was sent at and the pin the host answered with. The host runs the node
+/// only while the tree there is still at that commit, and keeps it there
+/// while the node runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TreeUse {
+    /// The checkout's top directory.
+    pub path: String,
+    /// The commit sent (hex).
+    pub commit: String,
+    /// The pin the host answered with, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 /// What a host did with a tree.
@@ -96,6 +129,12 @@ pub(crate) enum TreeResult {
     Received {
         /// Archive bytes read.
         bytes: u64,
+    },
+    /// Another commit is in use at that path (a node runs in it, or was
+    /// sent it and has not started): nothing was replaced. Send again later.
+    Busy {
+        /// Why.
+        message: String,
     },
     /// It refused, saying why.
     Refused {
@@ -340,17 +379,24 @@ where
 {
     let mut writer = writer;
     writer.write_all(b"\n").await?;
-    let result = match receive(path, commit, reader, cfg).await {
-        Ok(result) => result,
-        Err(message) => TreeResult::Refused { message },
+    let (result, pin) = match receive(path, commit, reader, cfg).await {
+        Ok(done) => done,
+        Err(message) => (TreeResult::Refused { message }, None),
     };
-    if let TreeResult::Refused { message } = &result {
-        tracing::warn!("node-exec --receive-tree {path}: {message}");
+    match &result {
+        TreeResult::Refused { message } => {
+            tracing::warn!("node-exec --receive-tree {path}: {message}");
+        }
+        TreeResult::Busy { message } => {
+            tracing::info!("node-exec --receive-tree {path}: {message}");
+        }
+        _ => {}
     }
     let reply = TreeReply {
         code_identity: cfg.code_identity.clone(),
         host: cfg.host.clone(),
         result,
+        pin,
     };
     write_line(&mut writer, &reply).await?;
     writer.flush().await?;
@@ -388,13 +434,351 @@ fn codes(verdict: &crate::custody::Verdict) -> String {
         .join(", ")
 }
 
-/// Receive the tree; what was done, or why not.
+/// How long a pin keeps a tree for the node it was sent for, if that node
+/// never starts: long enough for the node's request to follow over ssh.
+pub(crate) const PIN_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The files a received tree at `path` keeps beside it.
+#[derive(Debug, Clone)]
+struct Beside {
+    path: PathBuf,
+    /// `.<name>.blut-tree`: the commit the tree is at.
+    marker: PathBuf,
+    /// `.<name>.blut-tree.lock`: one receive (or prune) at a time.
+    lock: PathBuf,
+    /// `.<name>.blut-tree.use`: shared by every node running in the tree;
+    /// its modification time is when it was last used.
+    usage: PathBuf,
+    /// `.<name>.blut-tree.pins/`: one file per node it was sent for that
+    /// has not started yet.
+    pins: PathBuf,
+    staging: PathBuf,
+    old: PathBuf,
+}
+
+impl Beside {
+    fn of(path: &Path) -> Result<Self, String> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{} has no name", path.display()))?;
+        let parent = path.parent().unwrap_or(Path::new("/"));
+        let at = |suffix: &str| parent.join(format!(".{name}.blut-tree{suffix}"));
+        Ok(Self {
+            path: path.to_path_buf(),
+            marker: at(""),
+            lock: at(".lock"),
+            usage: at(".use"),
+            pins: at(".pins"),
+            staging: at(".new"),
+            old: at(".old"),
+        })
+    }
+
+    /// The commit the tree is at, when this host received one there.
+    fn held(&self) -> Option<String> {
+        std::fs::read_to_string(&self.marker)
+            .ok()
+            .map(|text| text.trim().to_string())
+    }
+
+    fn open(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+    }
+
+    /// Mark the tree used now.
+    fn touch(&self) {
+        if let Ok(file) = Self::open(&self.usage) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    /// When the tree was last used: its `.use` file's time, else its
+    /// marker's.
+    fn used(&self) -> std::time::SystemTime {
+        [&self.usage, &self.marker]
+            .iter()
+            .find_map(|file| std::fs::metadata(file).and_then(|m| m.modified()).ok())
+            .unwrap_or(std::time::UNIX_EPOCH)
+    }
+
+    /// Add a pin for one node; its name.
+    fn pin(&self) -> Option<String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name = format!("{nanos:x}-{:x}-{seq:x}", std::process::id());
+        std::fs::create_dir_all(&self.pins).ok()?;
+        std::fs::write(self.pins.join(&name), b"").ok()?;
+        Some(name)
+    }
+
+    /// How many pins are younger than [`PIN_GRACE`]; older ones are
+    /// removed.
+    fn fresh_pins(&self, now: std::time::SystemTime) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.pins) else {
+            return 0;
+        };
+        let mut fresh = 0;
+        for entry in entries.flatten() {
+            let made = entry.metadata().and_then(|m| m.modified()).ok();
+            match made.and_then(|made| now.duration_since(made).ok()) {
+                Some(age) if age > PIN_GRACE => {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+                // Made now or in the future (a clock step): fresh.
+                _ => fresh += 1,
+            }
+        }
+        fresh
+    }
+
+    /// Why the tree is in use now, if it is, while `usage` is held
+    /// exclusively by the caller (so no node runs in it).
+    fn pinned(&self, now: std::time::SystemTime) -> Option<String> {
+        match self.fresh_pins(now) {
+            0 => None,
+            n => Some(format!(
+                "{} was sent to {n} node(s) that have not started there yet",
+                self.path.display()
+            )),
+        }
+    }
+}
+
+/// The record of one received tree in the host's index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TreeRecord {
+    path: PathBuf,
+    commit: String,
+}
+
+/// The index file of the tree at `path`.
+fn record_path(index: &Path, path: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    index.join(format!("{hex}.json"))
+}
+
+fn write_record(index: &Path, path: &Path, commit: &str) -> Result<(), String> {
+    let record = TreeRecord {
+        path: path.to_path_buf(),
+        commit: commit.to_string(),
+    };
+    let file = record_path(index, path);
+    let text = serde_json::to_vec(&record).map_err(|e| format!("index {}: {e}", path.display()))?;
+    crate::framework::cache::write_atomic(&file, &text)
+        .map_err(|e| format!("write {}: {e}", file.display()))
+}
+
+/// The bytes of the files under `dir`, symlinks not followed.
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// What [`prune`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pruned {
+    /// The trees removed.
+    pub removed: Vec<PathBuf>,
+    /// The trees that would have gone but are in use.
+    pub in_use: Vec<PathBuf>,
+}
+
+/// Prune the trees in `index` by `policy`, keeping `keep` (the tree being
+/// received): first every tree unused for longer than `max_age`, then the
+/// least recently used until all trees together hold at most `max_bytes`.
+/// A tree in use (a node runs in it, a fresh pin, a receive under way) is
+/// kept. A record whose tree is gone, or at another commit than it names,
+/// is dropped. Blocking.
+pub(crate) fn prune(
+    index: &Path,
+    policy: &crate::config::broker::trees::TreesConfig,
+    keep: Option<&Path>,
+    now: std::time::SystemTime,
+) -> Pruned {
+    let mut pruned = Pruned::default();
+    let Ok(entries) = std::fs::read_dir(index) else {
+        return pruned;
+    };
+    let mut total = 0u64;
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.path();
+        if file.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let record = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<TreeRecord>(&bytes).ok());
+        let Some(record) = record else {
+            let _ = std::fs::remove_file(&file);
+            continue;
+        };
+        let Ok(beside) = Beside::of(&record.path) else {
+            let _ = std::fs::remove_file(&file);
+            continue;
+        };
+        let is_dir = std::fs::symlink_metadata(&record.path).is_ok_and(|m| m.is_dir());
+        if !is_dir || beside.held().as_deref() != Some(record.commit.as_str()) {
+            let _ = std::fs::remove_file(&file);
+            continue;
+        }
+        let bytes = dir_bytes(&record.path);
+        total = total.saturating_add(bytes);
+        if keep == Some(record.path.as_path()) {
+            continue;
+        }
+        candidates.push((beside.used(), bytes, beside, record, file));
+    }
+    candidates.sort_by_key(|(used, ..)| *used);
+    let max_age = policy.max_age.get();
+    for (used, bytes, beside, record, file) in candidates {
+        let expired = now.duration_since(used).is_ok_and(|age| age > max_age);
+        if !expired && total <= policy.max_bytes {
+            continue;
+        }
+        if remove_tree(&beside, &record.commit, now) {
+            let _ = std::fs::remove_file(&file);
+            total = total.saturating_sub(bytes);
+            pruned.removed.push(record.path);
+        } else {
+            pruned.in_use.push(record.path);
+        }
+    }
+    pruned
+}
+
+/// Remove the tree `beside` describes, at `commit`, unless it is in use;
+/// whether it was removed. Its `.lock` and `.use` files stay (empty): a
+/// process waiting on one must not find a second file in its place.
+fn remove_tree(beside: &Beside, commit: &str, now: std::time::SystemTime) -> bool {
+    let Ok(Some(_lock)) = Beside::open(&beside.lock).and_then(crate::fslock::try_lock_exclusive)
+    else {
+        return false;
+    };
+    let Ok(Some(_usage)) = Beside::open(&beside.usage).and_then(crate::fslock::try_lock_exclusive)
+    else {
+        return false;
+    };
+    if beside.pinned(now).is_some() || beside.held().as_deref() != Some(commit) {
+        return false;
+    }
+    if std::fs::symlink_metadata(&beside.path).is_ok_and(|m| m.is_dir())
+        && std::fs::remove_dir_all(&beside.path).is_err()
+    {
+        return false;
+    }
+    let _ = std::fs::remove_file(&beside.marker);
+    let _ = std::fs::remove_dir_all(&beside.pins);
+    true
+}
+
+/// Prune off the async runtime, logging what went.
+async fn prune_logged(cfg: &ServeConfig, keep: Option<PathBuf>) {
+    let index = cfg.tree_index.clone();
+    let policy = cfg
+        .broker
+        .as_ref()
+        .map(|broker| broker.trees)
+        .unwrap_or_default();
+    let pruned = tokio::task::spawn_blocking(move || {
+        prune(
+            &index,
+            &policy,
+            keep.as_deref(),
+            std::time::SystemTime::now(),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    for path in &pruned.removed {
+        tracing::info!("node-exec --receive-tree: pruned {}", path.display());
+    }
+    for path in &pruned.in_use {
+        tracing::info!(
+            "node-exec --receive-tree: {} is past [trees] but in use; kept",
+            path.display()
+        );
+    }
+}
+
+/// A node's hold on the tree it runs in ([`hold_for_node`]): while it
+/// lives, the tree is not replaced or pruned.
+pub(crate) struct TreeHold {
+    _usage: crate::fslock::Guard,
+}
+
+impl std::fmt::Debug for TreeHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TreeHold")
+    }
+}
+
+/// Hold the tree a node is about to run in: a shared lock on its `.use`
+/// file, taken before the commit there is read, so no receive replaces it
+/// while the node runs. The node's pin is removed (the hold takes its
+/// place) and the tree is marked used now. Refused when no tree this host
+/// received is at `tree.commit` there: the node is never run in another
+/// tree. Blocking (waits out a receive swapping the tree).
+pub(crate) fn hold_for_node(tree: &TreeUse, host: &str) -> Result<TreeHold, String> {
+    let path = plain_path(&tree.path)?;
+    let beside = Beside::of(&path)?;
+    let usage = Beside::open(&beside.usage)
+        .and_then(crate::fslock::lock_shared)
+        .map_err(|e| format!("hold the checkout {}: {e}", path.display()))?;
+    if let Some(pin) = &tree.pin
+        && !pin.contains('/')
+        && !pin.starts_with('.')
+    {
+        let _ = std::fs::remove_file(beside.pins.join(pin));
+    }
+    let at_commit = beside.held().as_deref() == Some(tree.commit.as_str())
+        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+    if !at_commit {
+        return Err(format!(
+            "the checkout {} on {host} is no longer at commit {}, which the node was sent \
+             with (it was replaced or pruned before the node started); send it again",
+            path.display(),
+            tree.commit
+        ));
+    }
+    beside.touch();
+    Ok(TreeHold { _usage: usage })
+}
+
+/// Receive the tree; what was done and the node's pin, or why not.
 async fn receive<R>(
     path: &str,
     commit: &str,
     mut reader: R,
     cfg: &ServeConfig,
-) -> Result<TreeResult, String>
+) -> Result<(TreeResult, Option<String>), String>
 where
     R: AsyncRead + Unpin + Send,
 {
@@ -403,19 +787,17 @@ where
     {
         return Err(format!("{commit} is not a commit id"));
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no name", path.display()))?
-        .to_string();
+    let beside = Beside::of(&path)?;
     let parent = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let marker = parent.join(format!(".{name}.blut-tree"));
 
     // Only where this host's stores say it may be written: the tree and
     // the file naming its commit (an open root holds both).
     let judged = {
         let judge = cfg.judge.clone();
-        let values = serde_json::json!([path.display().to_string(), marker.display().to_string()]);
+        let values = serde_json::json!([
+            path.display().to_string(),
+            beside.marker.display().to_string()
+        ]);
         let scope = crate::custody::JobScope {
             job_id: "node-exec-tree".into(),
             job_dir: cfg.jobs_root.join("node-exec-tree"),
@@ -444,28 +826,27 @@ where
 
     let lock = {
         let parent = parent.clone();
-        let lock_path = parent.join(format!(".{name}.blut-tree.lock"));
+        let lock_path = beside.lock.clone();
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&parent)?;
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock_path)?;
-            crate::fslock::lock_exclusive(file)
+            crate::fslock::lock_exclusive(Beside::open(&lock_path)?)
         })
         .await
         .map_err(|e| format!("lock {}: {e}", path.display()))?
         .map_err(|e| format!("lock {}: {e}", path.display()))?
     };
 
-    let held = std::fs::read_to_string(&marker).ok();
+    let held = beside.held();
     let exists = std::fs::symlink_metadata(&path).is_ok();
-    if exists && held.as_deref().map(str::trim) == Some(commit) && path.is_dir() {
+    if exists && held.as_deref() == Some(commit) && path.is_dir() {
         let mut sink = tokio::io::sink();
         let _ = tokio::io::copy(&mut (&mut reader).take(MAX_ARCHIVE_BYTES), &mut sink).await;
+        let pin = beside.pin();
+        beside.touch();
+        write_record(&cfg.tree_index, &path, commit)?;
         drop(lock);
-        return Ok(TreeResult::Present);
+        prune_logged(cfg, Some(path)).await;
+        return Ok((TreeResult::Present, pin));
     }
     if exists && held.is_none() {
         return Err(format!(
@@ -473,35 +854,69 @@ where
             path.display()
         ));
     }
+    // Replacing a tree: only while no node runs in it or was just sent it.
+    let usage = if exists {
+        let usage = Beside::open(&beside.usage)
+            .and_then(crate::fslock::try_lock_exclusive)
+            .map_err(|e| format!("lock {}: {e}", beside.usage.display()))?;
+        let Some(usage) = usage else {
+            return Ok((
+                TreeResult::Busy {
+                    message: format!(
+                        "a node runs in {} at another commit; it is kept until that node ends",
+                        path.display()
+                    ),
+                },
+                None,
+            ));
+        };
+        if let Some(why) = beside.pinned(std::time::SystemTime::now()) {
+            return Ok((
+                TreeResult::Busy {
+                    message: format!("{why}; it is kept at its commit until they do"),
+                },
+                None,
+            ));
+        }
+        Some(usage)
+    } else {
+        None
+    };
+    // Room first: what [trees] lets go goes before the new tree comes.
+    prune_logged(cfg, Some(path.clone())).await;
 
-    let staging = parent.join(format!(".{name}.blut-tree.new"));
-    let old = parent.join(format!(".{name}.blut-tree.old"));
-    for leftover in [&staging, &old] {
+    for leftover in [&beside.staging, &beside.old] {
         if std::fs::symlink_metadata(leftover).is_ok() {
             std::fs::remove_dir_all(leftover)
                 .map_err(|e| format!("remove {}: {e}", leftover.display()))?;
         }
     }
-    std::fs::create_dir(&staging).map_err(|e| format!("create {}: {e}", staging.display()))?;
-    let unpacked = unpack(&mut reader, &staging).await;
+    std::fs::create_dir(&beside.staging)
+        .map_err(|e| format!("create {}: {e}", beside.staging.display()))?;
+    let unpacked = unpack(&mut reader, &beside.staging).await;
     let bytes = match unpacked {
         Ok(bytes) => bytes,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&staging);
+            let _ = std::fs::remove_dir_all(&beside.staging);
             return Err(error);
         }
     };
     if exists {
-        std::fs::rename(&path, &old).map_err(|e| format!("move the old tree aside: {e}"))?;
+        std::fs::rename(&path, &beside.old).map_err(|e| format!("move the old tree aside: {e}"))?;
     }
-    std::fs::rename(&staging, &path).map_err(|e| format!("put the tree in place: {e}"))?;
+    std::fs::rename(&beside.staging, &path).map_err(|e| format!("put the tree in place: {e}"))?;
     if exists {
-        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(&beside.old);
     }
-    crate::framework::cache::write_atomic(&marker, format!("{commit}\n").as_bytes())
-        .map_err(|e| format!("write {}: {e}", marker.display()))?;
+    crate::framework::cache::write_atomic(&beside.marker, format!("{commit}\n").as_bytes())
+        .map_err(|e| format!("write {}: {e}", beside.marker.display()))?;
+    let pin = beside.pin();
+    beside.touch();
+    write_record(&cfg.tree_index, &path, commit)?;
+    drop(usage);
     drop(lock);
-    Ok(TreeResult::Received { bytes })
+    prune_logged(cfg, Some(path)).await;
+    Ok((TreeResult::Received { bytes }, pin))
 }
 
 /// Unpack the gzipped tar on `reader` into `dir` with `tar`; the bytes read.
@@ -590,6 +1005,7 @@ mod tests {
             host: "tree-host".into(),
             code_identity: "id".into(),
             judge,
+            tree_index: td.join("received-trees"),
         }
     }
 
@@ -608,6 +1024,189 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with('\n'), "{text:?}");
         super::super::protocol::parse(text.trim().as_bytes()).expect("a reply line")
+    }
+
+    /// The node `reply` sent `tree` to `dest` for starts: its hold.
+    fn start(dest: &Path, tree: &TreeShip, reply: &TreeReply) -> Result<TreeHold, String> {
+        hold_for_node(
+            &TreeUse {
+                path: dest.display().to_string(),
+                commit: tree.commit.clone(),
+                pin: reply.pin.clone(),
+            },
+            "tree-host",
+        )
+    }
+
+    /// The file contents of `dest/src/lib.rs`.
+    fn lib(dest: &Path) -> String {
+        std::fs::read_to_string(dest.join("src/lib.rs")).unwrap()
+    }
+
+    /// Item 2 (2026-12-27): another commit sent to a path replaced the tree
+    /// under a node still running there. Now a tree is kept at its commit
+    /// while a node runs in it or was sent it and has not started (a pin):
+    /// the host answers Busy and replaces nothing. A node whose tree moved
+    /// is refused, never run in another tree. A pin older than PIN_GRACE no
+    /// longer counts.
+    #[tokio::test]
+    async fn another_commit_waits_while_a_node_uses_the_tree() {
+        let td = tempfile::tempdir().unwrap();
+        let src = checkout(&td.path().join("src-repo"));
+        let one = prepare(&src).unwrap();
+        std::fs::write(src.join("src/lib.rs"), "fn b() {}\n").unwrap();
+        commit_all(&src, "two");
+        let two = prepare(&src).unwrap();
+        let cfg = cfg(td.path(), crate::custody::gate::testing::RuleJudge::new());
+        let dest = td.path().join("there/work");
+
+        // Sent for a node that has not started: kept.
+        let sent = send(&cfg, &dest, &one).await;
+        assert!(
+            matches!(sent.result, TreeResult::Received { .. }),
+            "{sent:?}"
+        );
+        assert!(sent.pin.is_some());
+        let busy = send(&cfg, &dest, &two).await;
+        assert!(
+            matches!(&busy.result, TreeResult::Busy { message } if message.contains("not started")),
+            "{busy:?}"
+        );
+        assert_eq!(busy.pin, None);
+        assert_eq!(lib(&dest), "fn a() {}\n");
+
+        // The node runs: still kept, and a node of the other commit is
+        // refused.
+        let hold = start(&dest, &one, &sent).unwrap();
+        let busy = send(&cfg, &dest, &two).await;
+        assert!(
+            matches!(&busy.result, TreeResult::Busy { message } if message.contains("a node runs")),
+            "{busy:?}"
+        );
+        assert_eq!(lib(&dest), "fn a() {}\n");
+        let moved = start(&dest, &two, &busy).unwrap_err();
+        assert!(moved.contains("no longer at commit"), "{moved}");
+
+        // It ends: the other commit replaces it, and a node of the first
+        // commit no longer starts there.
+        drop(hold);
+        let replaced = send(&cfg, &dest, &two).await;
+        assert!(
+            matches!(replaced.result, TreeResult::Received { .. }),
+            "{replaced:?}"
+        );
+        assert_eq!(lib(&dest), "fn b() {}\n");
+        let moved = start(&dest, &one, &sent).unwrap_err();
+        assert!(moved.contains("no longer at commit"), "{moved}");
+
+        // A pin past PIN_GRACE (its node never came) does not keep it.
+        let pins = td.path().join("there/.work.blut-tree.pins");
+        for pin in std::fs::read_dir(&pins).unwrap().flatten() {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(pin.path())
+                .unwrap();
+            file.set_modified(std::time::SystemTime::now() - PIN_GRACE * 2)
+                .unwrap();
+        }
+        let back = send(&cfg, &dest, &one).await;
+        assert!(
+            matches!(back.result, TreeResult::Received { .. }),
+            "{back:?}"
+        );
+        assert_eq!(lib(&dest), "fn a() {}\n");
+    }
+
+    /// Item 1 (2026-12-27): received trees were never pruned, and a host
+    /// keeping them in RAM filled up. Each receive now prunes by the host's
+    /// own `[trees]`: past `max_bytes` the least recently used go, never one
+    /// in use, never the one just received, and never a directory the host
+    /// did not receive.
+    #[tokio::test]
+    async fn receiving_prunes_by_the_hosts_trees_config() {
+        let td = tempfile::tempdir().unwrap();
+        let src = checkout(&td.path().join("src-repo"));
+        let tree = prepare(&src).unwrap();
+        let mut cfg = cfg(td.path(), crate::custody::gate::testing::RuleJudge::new());
+        cfg.broker = Some(crate::config::broker::BrokerConfig {
+            trees: crate::config::broker::trees::TreesConfig::new().with_max_bytes(0),
+            ..Default::default()
+        });
+        let there = td.path().join("there");
+        let mine = there.join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("keep.txt"), b"mine").unwrap();
+
+        // a runs a node; b comes: a is in use and kept.
+        let a = there.join("a");
+        let sent = send(&cfg, &a, &tree).await;
+        let hold = start(&a, &tree, &sent).unwrap();
+        let b = there.join("b");
+        let sent_b = send(&cfg, &b, &tree).await;
+        assert!(matches!(sent_b.result, TreeResult::Received { .. }));
+        drop(start(&b, &tree, &sent_b).unwrap());
+        assert!(a.join("src/lib.rs").exists() && b.join("src/lib.rs").exists());
+
+        // a's node ends; c comes: a and b go (least recently used first),
+        // c stays though it alone is over max_bytes.
+        drop(hold);
+        let c = there.join("c");
+        let sent_c = send(&cfg, &c, &tree).await;
+        assert!(matches!(sent_c.result, TreeResult::Received { .. }));
+        for gone in [&a, &b] {
+            assert!(!gone.exists(), "{} was kept", gone.display());
+            let marker = there.join(format!(
+                ".{}.blut-tree",
+                gone.file_name().unwrap().to_str().unwrap()
+            ));
+            assert!(!marker.exists());
+        }
+        assert!(c.join("src/lib.rs").exists());
+        assert_eq!(std::fs::read(mine.join("keep.txt")).unwrap(), b"mine");
+        // A pruned path is received again from scratch.
+        let again = send(&cfg, &a, &tree).await;
+        assert!(
+            matches!(again.result, TreeResult::Received { .. }),
+            "{again:?}"
+        );
+    }
+
+    /// `[trees] max_age`: a tree unused that long goes even under
+    /// `max_bytes`; a younger one stays; a record whose tree is gone is
+    /// dropped.
+    #[tokio::test]
+    async fn a_tree_unused_past_max_age_is_pruned() {
+        let td = tempfile::tempdir().unwrap();
+        let src = checkout(&td.path().join("src-repo"));
+        let tree = prepare(&src).unwrap();
+        let cfg = cfg(td.path(), crate::custody::gate::testing::RuleJudge::new());
+        let (old, young) = (td.path().join("there/old"), td.path().join("there/young"));
+        for dest in [&old, &young] {
+            let sent = send(&cfg, dest, &tree).await;
+            drop(start(dest, &tree, &sent).unwrap());
+        }
+        let now = std::time::SystemTime::now();
+        let used = Beside::of(&old).unwrap();
+        for file in [&used.usage, &used.marker] {
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(3 * 86_400))
+                .unwrap();
+        }
+        let policy = crate::config::broker::trees::TreesConfig::new()
+            .with_max_age(std::time::Duration::from_secs(86_400));
+        let pruned = prune(&cfg.tree_index, &policy, None, now);
+        assert_eq!(pruned.removed, vec![old.clone()]);
+        assert!(!old.exists() && young.exists());
+        assert_eq!(std::fs::read_dir(&cfg.tree_index).unwrap().count(), 1);
+        std::fs::remove_dir_all(&young).unwrap();
+        assert_eq!(
+            prune(&cfg.tree_index, &policy, None, now),
+            Pruned::default()
+        );
+        assert_eq!(std::fs::read_dir(&cfg.tree_index).unwrap().count(), 0);
     }
 
     /// A checkout is packed at its commit, tracked files only; one whose
@@ -639,6 +1238,8 @@ mod tests {
             matches!(reply.result, TreeResult::Received { bytes } if bytes == tree.archive.len() as u64),
             "{reply:?}"
         );
+        // The node it was sent for starts and ends.
+        drop(start(&dest, &tree, &reply).unwrap());
         assert_eq!(
             std::fs::read_to_string(dest.join("src/lib.rs")).unwrap(),
             "fn a() {}\n"
@@ -654,17 +1255,18 @@ mod tests {
 
         // The same commit again: kept.
         std::fs::write(dest.join("built.txt"), b"from a node").unwrap();
-        assert_eq!(send(&cfg, &dest, &tree).await.result, TreeResult::Present);
+        let present = send(&cfg, &dest, &tree).await;
+        assert_eq!(present.result, TreeResult::Present);
+        drop(start(&dest, &tree, &present).unwrap());
         assert!(dest.join("built.txt").exists());
 
         // Another commit: replaced, and nothing of the old tree is left.
         commit_all(&src, "two");
         let two = prepare(&src).unwrap();
         assert_ne!(two.commit, tree.commit);
-        assert!(matches!(
-            send(&cfg, &dest, &two).await.result,
-            TreeResult::Received { .. }
-        ));
+        let sent_two = send(&cfg, &dest, &two).await;
+        assert!(matches!(sent_two.result, TreeResult::Received { .. }));
+        drop(start(&dest, &two, &sent_two).unwrap());
         assert_eq!(
             std::fs::read_to_string(dest.join("src/lib.rs")).unwrap(),
             "fn b() {}\n"

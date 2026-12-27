@@ -121,6 +121,7 @@ pub(super) async fn prepare_private(
         run_env: canonical_env.run_env.clone(),
         ticket_meta: canonical_env.ticket_meta.clone(),
         node_class_settings: canonical_env.node_class_settings.clone(),
+        node_ram_ceiling: canonical_env.node_ram_ceiling,
         node_cpu_admission: canonical_env.node_cpu_admission,
         plan_facts: canonical_env.plan_facts.clone(),
     });
