@@ -537,6 +537,10 @@ release has had.
   exit by it too; `blut-web comfy` takes its codes from there.
 
 ### Changed
+- **P144-route ran on two real hosts, the remote rule included**
+  (docs/DISTRIBUTED_VALIDATION.md): a `[[rules]]` entry in the laptop's own
+  `broker.toml` held the ssh node (`stage_held`, host hold `dev_gate`) and
+  admitted it 25 s later; the local node after it ran.
 - **`contrib/wrappers/heavy`: the `wd` pool defaults to 4 slots (was 8) and
   `HEAVY_WAIT` to 10800 s (was 3600 s).** The contrib shim, the example
   `[pools.heavy-wd]` and the HOST_SCHEDULING.md pools table now match the
