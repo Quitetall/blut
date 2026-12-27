@@ -764,7 +764,9 @@ pub(crate) struct Pruned {
     pub not_ours: Vec<PathBuf>,
 }
 
-/// [`prune_locked`] under the index lock. Blocking.
+/// [`prune_locked`] under the index lock (tests; a receive prunes with the
+/// lock it holds). Blocking.
+#[cfg(test)]
 pub(crate) fn prune(
     index: &Path,
     policy: &crate::config::broker::trees::TreesConfig,
