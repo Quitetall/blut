@@ -7,8 +7,11 @@
 //! - **Footprint.** A node is billed [`billed_ram`]: its declared `ram=`,
 //!   raised to its step's measured peak; else that peak; else
 //!   `[queue.admission] default_ram`. An estimate is billed at most the RAM
-//!   capacity, so only a declaration can make a node never fit. A step is
-//!   the node's project and workload ([`step_key`]).
+//!   capacity, so only a declaration can make a node never fit; a node
+//!   billed more than fits beside what is in use outside BLUT runs alone
+//!   (`queue_policy::decide`). A step is one node of one plan: its project,
+//!   plan, position, stage and arguments ([`node_identity`], [`step_key`]),
+//!   never display text, so one node's run never bills another.
 //! - **Capacity.** What BLUT may commit is `[queue.capacity] ram` when set,
 //!   else the probed `MemTotal` less `[queue.admission] reserve`
 //!   ([`ram_capacity`]).
@@ -20,7 +23,11 @@
 //!   nothing here decides.
 //! - **Learning.** When a lease is released, the node's last `usage.json`
 //!   ([`last_usage`]) is recorded for its step ([`record_step`]): a clean
-//!   peak as measured, an OOM kill as a bound the next run is billed above.
+//!   peak as measured, an OOM kill of its own as a bound the next run is
+//!   billed above, never above the memory cap of its unit (`MemoryMax=`),
+//!   which no bill can raise. A kill under host pressure, within its bill
+//!   and below its cap, teaches nothing. Library stages write no
+//!   `usage.json`, so they learn nothing (open: docs/PARTICIPATION.md P14).
 
 use std::path::{Path, PathBuf};
 
@@ -52,33 +59,58 @@ pub(crate) fn billed_ram(declared: u64, measured: Option<u64>, default: u64, cap
     declared.max(estimate.min(capacity))
 }
 
-/// The footprint-store key of a step: `step|<project>|<workload>`, where the
-/// workload is the node's label, else its stage name (the key `blut queue
-/// estimate` reads history by). `|` in either part reads as `/`.
-pub(crate) fn step_key(project: Option<&str>, label: Option<&str>, stage: &str) -> String {
-    let clean = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c == '|' || c.is_control() { '/' } else { c })
-            .collect()
-    };
-    let workload = label.filter(|l| !l.trim().is_empty()).unwrap_or(stage);
-    format!(
-        "step|{}|{}",
-        clean(project.unwrap_or_default()),
-        clean(workload)
-    )
+/// What makes `|` and control characters in a key part read as `/`.
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '|' || c.is_control() { '/' } else { c })
+        .collect()
+}
+
+/// A node's identity for its footprint: `<plan>|<idx>-<stage>|<args>`, the
+/// plan (recipe) it is in, its position and stage there, and a digest of
+/// its canonical arguments (the command, for a command node). Two nodes
+/// share it only when they are the same node of the same plan run with the
+/// same arguments; a node's label or command text plays no part (M2).
+pub(crate) fn node_identity(plan: &str, node_idx: u32, stage: &str, args: &[u8]) -> String {
+    let digest: String = blake3::hash(args).as_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{}|{node_idx}-{}|{digest}", clean(plan), clean(stage))
+}
+
+/// The footprint-store key of a step: `step|<project>|<node>`, where `node`
+/// is the node's [`node_identity`].
+pub(crate) fn step_key(project: Option<&str>, node: &str) -> String {
+    format!("step|{}|{node}", clean(project.unwrap_or_default()))
+}
+
+/// Where the memory cap of the unit step `key`'s node last ran under
+/// (`MemoryMax=`) is kept, beside its footprint.
+pub(crate) fn unit_cap_key(key: &str) -> String {
+    format!("{key}|unit-cap")
 }
 
 /// The measured footprint of step `key` in `store`, when there is one: a
 /// clean peak as it is, an OOM bound grown by a quarter (the next run must
-/// get more than the last one died at).
+/// get more than the last one died at), but never above the memory cap of
+/// the unit it runs in: more than that it can never use, and billing it
+/// more only keeps it from fitting (M1).
 pub(crate) fn measured(store: &FootprintStore, key: &str) -> Option<u64> {
     let entry = store.entry(key)?;
+    let unit_cap = store
+        .entry(&unit_cap_key(key))
+        .map(|cap| cap.ram_bytes)
+        .filter(|cap| *cap > 0)
+        .unwrap_or(u64::MAX);
     match entry.source {
         FootprintSource::Measured if entry.ram_bytes > 0 => Some(entry.ram_bytes),
-        FootprintSource::OomCorrected if entry.ram_bytes > 0 => {
-            Some(entry.ram_bytes.saturating_add(entry.ram_bytes / 4))
-        }
+        FootprintSource::OomCorrected if entry.ram_bytes > 0 => Some(
+            entry
+                .ram_bytes
+                .saturating_add(entry.ram_bytes / 4)
+                .min(unit_cap.max(entry.ram_bytes)),
+        ),
         _ => None,
     }
 }
@@ -92,6 +124,8 @@ pub(crate) struct Usage {
     pub(crate) oom_kills: Option<u64>,
     /// The command's exit code, when it wrote one: 0 is a successful run.
     pub(crate) exit_code: Option<i64>,
+    /// The memory cap of the unit it ran in (`MemoryMax=`), when it had one.
+    pub(crate) mem_max: Option<u64>,
 }
 
 /// The `usage.json` of the last attempt of node `node_idx` (`stage`) under
@@ -116,6 +150,7 @@ pub(crate) fn last_usage(job_dir: &Path, node_idx: u32, stage: &str) -> Option<U
         peak: usage.get("peak_ram_bytes").and_then(|v| v.as_u64()),
         oom_kills: usage.get("oom_kills").and_then(|v| v.as_u64()),
         exit_code: usage.get("exit_code").and_then(|v| v.as_i64()),
+        mem_max: usage.get("mem_max_bytes").and_then(|v| v.as_u64()),
     })
 }
 
@@ -131,26 +166,42 @@ pub(crate) enum Learned {
     /// A run that failed, or succeeded at its cap, peaked here: the step
     /// needs at least this, and its next run is billed above it.
     Bound(u64),
-    /// An OOM kill: the bound the next run is billed above.
+    /// An OOM kill of its own: the bound the next run is billed above (at
+    /// most its unit's cap).
     Oom(u64),
+    /// An OOM kill under host pressure (it peaked at this, within its bill
+    /// and below its unit's cap): nothing is recorded.
+    Pressure(u64),
 }
 
-/// The share of its cap (its declared `ram=`, the unit's `MemoryMax=`) a
-/// successful run may peak at and still count as measured: one that rode
-/// its cap was squeezed (the cookbooks' training footprints use the same
-/// 90%).
+/// The share of its cap (the smaller of its declared `ram=` and its unit's
+/// `MemoryMax=`, as `usage.json` records it) a successful run may peak at
+/// and still count as measured: one that rode its cap was squeezed (the
+/// cookbooks' training footprints use the same 90%). An OOM kill at this
+/// share of its unit's cap is the unit's own.
 const RODE_CAP: (u64, u64) = (9, 10);
+
+/// Whether `peak` is within [`RODE_CAP`] of `cap`.
+fn rode(peak: u64, cap: u64) -> bool {
+    peak.saturating_mul(RODE_CAP.1) >= cap.saturating_mul(RODE_CAP.0)
+}
 
 /// Record what a node of step `key`, billed `billed` bytes and declaring
 /// `declared` (0: none), used. Only a successful run (exit 0, no OOM kill)
-/// that peaked below 90% of its declared cap is a measurement: the store
-/// keeps the largest one, and one replaces an OOM bound. Anything else only
-/// raises what the step is billed: an OOM kill as a bound at the larger of
-/// its peak and its footprint; a run that failed, or succeeded at its cap,
-/// as a bound at its peak when that is above what it was billed. So a run
-/// that crashed early, or was killed for another reason, never lowers a
-/// step below the default or an earlier bound. The store at `path` is read
-/// again first, so a record from another process since is kept.
+/// that peaked below 90% of its cap (declared, or its unit's) is a
+/// measurement: the store keeps the largest one, and one replaces an OOM
+/// bound of the same node. Anything else only raises what the step is
+/// billed: an OOM kill of its own (at its unit's cap, or above what it was
+/// billed) as a bound at the larger of its peak and its footprint, never
+/// above its unit's cap; a run that failed, or succeeded at its cap, as a
+/// bound at its peak when that is above what it was billed. An OOM kill
+/// within its bill and below its unit's cap was the host's pressure (the
+/// desktop grew, and the backstop picked the BLUT unit): nothing is
+/// recorded. So a run that crashed early, or was killed for another reason,
+/// never lowers a step below the default or an earlier bound, and never
+/// raises it. The unit's cap is kept beside the footprint
+/// ([`unit_cap_key`]). The store at `path` is read again under its lock
+/// first, so a record from another process since is kept.
 pub(crate) fn record_step(
     path: PathBuf,
     key: &str,
@@ -160,11 +211,20 @@ pub(crate) fn record_step(
 ) -> std::io::Result<Learned> {
     let peak = usage.peak.unwrap_or(0);
     let oom = usage.oom_kills.unwrap_or(0) > 0;
-    let rode_cap =
-        declared > 0 && peak.saturating_mul(RODE_CAP.1) >= declared.saturating_mul(RODE_CAP.0);
+    let unit_cap = usage.mem_max.filter(|cap| *cap > 0 && *cap != u64::MAX);
+    let cap = match (declared, unit_cap) {
+        (0, unit) => unit,
+        (declared, None) => Some(declared),
+        (declared, Some(unit)) => Some(declared.min(unit)),
+    };
+    let rode_cap = peak > 0 && cap.is_some_and(|cap| rode(peak, cap));
     let measured = usage.exit_code == Some(0) && !oom && !rode_cap;
     let (learned, ram, source) = if oom {
-        let bound = peak.max(billed);
+        let at_unit_cap = unit_cap.is_some_and(|cap| rode(peak, cap));
+        if !at_unit_cap && peak <= billed {
+            return Ok(Learned::Pressure(peak));
+        }
+        let bound = peak.max(billed).min(unit_cap.unwrap_or(u64::MAX));
         (Learned::Oom(bound), bound, FootprintSource::OomCorrected)
     } else if measured && peak > 0 {
         (Learned::Peak(peak), peak, FootprintSource::Measured)
@@ -178,8 +238,14 @@ pub(crate) fn record_step(
     if ram == 0 {
         return Ok(Learned::Nothing);
     }
+    let cap_key = unit_cap_key(key);
     let mut store = FootprintStore::load_from(path);
-    store.record_flat(key, ram, 0, source)?;
+    store.record_with_fact(
+        key,
+        ram,
+        source,
+        unit_cap.map(|cap| (cap_key.as_str(), cap)),
+    )?;
     Ok(learned)
 }
 
@@ -248,6 +314,29 @@ pub(crate) fn read_meminfo(dir: &Path) -> Option<MemInfo> {
     {
         let _ = dir;
         parse_meminfo(&super::probe::meminfo_text()?)
+    }
+}
+
+/// What this process uses now that the kernel cannot drop (`RssAnon` of
+/// `/proc/self/status`), bytes; `None` where it cannot be read, and under
+/// `cfg(test)`.
+pub(crate) fn process_anon_bytes() -> Option<u64> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            line.strip_prefix("RssAnon:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|kib| kib.saturating_mul(1024))
+        })
     }
 }
 
@@ -385,22 +474,195 @@ mod tests {
         assert_eq!(billed_ram(70 * G, Some(G), 2 * G, CAP), 70 * G);
     }
 
+    /// M2: a step is one node of one plan with its arguments, never its
+    /// display text: shell nodes whose scripts start alike, argv that
+    /// agree in their first 80 characters, or the same node in another
+    /// plan or position are different steps.
     #[test]
-    fn a_step_is_its_project_and_label_else_stage() {
-        assert_eq!(
-            step_key(Some("github.com/o/r"), Some("build"), "command"),
-            "step|github.com/o/r|build"
+    fn a_step_is_one_node_of_one_plan() {
+        let shell = |script: &str| format!(r#"{{"shell":"{script}"}}"#).into_bytes();
+        let a = node_identity("prep", 0, "command", &shell("set -e\nbig-prep"));
+        let b = node_identity("prep", 1, "command", &shell("set -e\nls"));
+        let b_same_idx = node_identity("prep", 0, "command", &shell("set -e\nls"));
+        assert_ne!(a, b);
+        assert_ne!(a, b_same_idx, "same position, other command");
+        assert_ne!(
+            a,
+            node_identity("other", 0, "command", &shell("set -e\nbig-prep"))
         );
-        assert_eq!(step_key(None, None, "command"), "step||command");
-        assert_eq!(step_key(None, Some("  "), "command"), "step||command");
-        assert_eq!(step_key(Some("a|b"), Some("x|y"), "s"), "step|a/b|x/y");
+        assert_eq!(
+            a,
+            node_identity("prep", 0, "command", &shell("set -e\nbig-prep"))
+        );
+        let long = "x".repeat(79);
+        assert_ne!(
+            node_identity("p", 0, "command", format!("{long}a").as_bytes()),
+            node_identity("p", 0, "command", format!("{long}b").as_bytes()),
+        );
+        assert!(a.starts_with("prep|0-command|"), "{a}");
+        assert_eq!(
+            step_key(Some("github.com/o/r"), &a),
+            format!("step|github.com/o/r|{a}")
+        );
+        assert_eq!(step_key(Some("a|b"), "n"), "step|a/b|n");
+        assert_eq!(
+            node_identity("x|y", 2, "s|t", b""),
+            format!("x/y|2-s/t|{}", &node_identity("", 0, "", b"")[4..])
+        );
+    }
+
+    /// M2: a small clean run of another node never replaces a node's OOM
+    /// bound, so the node is never billed below it.
+    #[test]
+    fn another_nodes_run_never_replaces_an_oom_bound() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("footprints.json");
+        let load = || FootprintStore::load_from(path.clone());
+        let shell = |script: &str| format!(r#"{{"shell":"{script}"}}"#).into_bytes();
+        let a = step_key(
+            Some("p"),
+            &node_identity("plan", 0, "command", &shell("set -e\nprep")),
+        );
+        let b = step_key(
+            Some("p"),
+            &node_identity("plan", 1, "command", &shell("set -e\nls")),
+        );
+        let usage = |peak, oom, exit| Usage {
+            peak: Some(peak),
+            oom_kills: Some(oom),
+            exit_code: Some(exit),
+            mem_max: Some(44 * G),
+        };
+        assert_eq!(
+            record_step(path.clone(), &a, 2 * G, 0, usage(30 * G, 1, 137)).unwrap(),
+            Learned::Oom(30 * G)
+        );
+        assert_eq!(
+            record_step(path.clone(), &b, 2 * G, 0, usage(20 << 20, 0, 0)).unwrap(),
+            Learned::Peak(20 << 20)
+        );
+        let billed = billed_ram(0, measured(&load(), &a), 2 * G, 60 * G);
+        assert!(billed > 30 * G, "A is billed above its bound: {billed}");
+        assert_eq!(measured(&load(), &b), Some(20 << 20));
+    }
+
+    /// M1: an OOM bound is never billed past what the unit's `MemoryMax=`
+    /// lets it use, however often it is killed there.
+    #[test]
+    fn an_oom_bound_is_billed_at_most_its_units_cap() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("footprints.json");
+        let load = || FootprintStore::load_from(path.clone());
+        let key = step_key(None, "plan|0-command|00");
+        let killed_at_cap = Usage {
+            peak: Some(44 * G),
+            oom_kills: Some(1),
+            exit_code: Some(137),
+            mem_max: Some(44 * G),
+        };
+        assert_eq!(
+            record_step(path.clone(), &key, 2 * G, 0, killed_at_cap).unwrap(),
+            Learned::Oom(44 * G)
+        );
+        assert_eq!(measured(&load(), &key), Some(44 * G));
+        // Billed 55G by an older ratchet, killed at its 44G cap again: the
+        // bound stays at the cap.
+        assert_eq!(
+            record_step(path.clone(), &key, 55 * G, 0, killed_at_cap).unwrap(),
+            Learned::Oom(44 * G)
+        );
+        assert_eq!(
+            billed_ram(0, measured(&load(), &key), 2 * G, 60 * G),
+            44 * G
+        );
+        // Without a known cap the bound grows as before.
+        let other = step_key(None, "plan|1-command|00");
+        record_step(
+            path.clone(),
+            &other,
+            2 * G,
+            0,
+            Usage {
+                mem_max: None,
+                ..killed_at_cap
+            },
+        )
+        .unwrap();
+        assert_eq!(measured(&load(), &other), Some(55 * G));
+    }
+
+    /// M1: an OOM kill within the node's bill and below its unit's cap was
+    /// the host's pressure (the backstop picked the BLUT unit over the
+    /// desktop): it does not ratchet the bill.
+    #[test]
+    fn a_kill_under_host_pressure_does_not_ratchet() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("footprints.json");
+        let key = step_key(None, "plan|0-command|00");
+        let pressure = Usage {
+            peak: Some(6 * G),
+            oom_kills: Some(1),
+            exit_code: Some(137),
+            mem_max: Some(44 * G),
+        };
+        assert_eq!(
+            record_step(path.clone(), &key, 8 * G, 0, pressure).unwrap(),
+            Learned::Pressure(6 * G)
+        );
+        assert_eq!(
+            measured(&FootprintStore::load_from(path.clone()), &key),
+            None
+        );
+        // With no cap known, the same: it peaked within its bill.
+        assert_eq!(
+            record_step(
+                path.clone(),
+                &key,
+                8 * G,
+                0,
+                Usage {
+                    mem_max: None,
+                    ..pressure
+                }
+            )
+            .unwrap(),
+            Learned::Pressure(6 * G)
+        );
+        // Above its bill it was its own overrun.
+        assert_eq!(
+            record_step(path.clone(), &key, 4 * G, 0, pressure).unwrap(),
+            Learned::Oom(6 * G)
+        );
+    }
+
+    /// M4: a clean run that rode its unit's `MemoryMax=` (no `ram=`
+    /// declared) was squeezed: a bound, not a measurement.
+    #[test]
+    fn a_run_that_rode_its_units_cap_is_not_a_measurement() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("footprints.json");
+        let key = step_key(None, "plan|0-command|00");
+        let squeezed = Usage {
+            peak: Some(43 * G),
+            oom_kills: Some(0),
+            exit_code: Some(0),
+            mem_max: Some(44 * G),
+        };
+        assert_eq!(
+            record_step(path.clone(), &key, 2 * G, 0, squeezed).unwrap(),
+            Learned::Bound(43 * G)
+        );
+        assert_eq!(
+            FootprintStore::load_from(path).entry(&key).unwrap().source,
+            FootprintSource::OomCorrected
+        );
     }
 
     #[test]
     fn an_overrun_raises_the_footprint_the_next_run_is_billed() {
         let td = tempfile::tempdir().unwrap();
         let path = td.path().join("footprints.json");
-        let key = step_key(None, Some("build"), "command");
+        let key = step_key(None, "plan|0-command|00");
         let load = || FootprintStore::load_from(path.clone());
         assert_eq!(measured(&load(), &key), None);
         // First run, billed the 2G default, peaked at 5G: billed 5G next.
@@ -414,6 +676,7 @@ mod tests {
                     peak: Some(5 * G),
                     oom_kills: Some(0),
                     exit_code: Some(0),
+                    mem_max: None,
                 }
             )
             .unwrap(),
@@ -430,6 +693,7 @@ mod tests {
                 peak: Some(G),
                 oom_kills: Some(0),
                 exit_code: Some(0),
+                mem_max: None,
             },
         )
         .unwrap();
@@ -445,6 +709,7 @@ mod tests {
                     peak: Some(6 * G),
                     oom_kills: Some(1),
                     exit_code: Some(137),
+                    mem_max: None,
                 }
             )
             .unwrap(),
@@ -465,6 +730,7 @@ mod tests {
                     peak: None,
                     oom_kills: None,
                     exit_code: None,
+                    mem_max: None,
                 }
             )
             .unwrap(),
@@ -491,6 +757,7 @@ mod tests {
                 peak: Some(1000),
                 oom_kills: Some(0),
                 exit_code: Some(0),
+                mem_max: None,
             })
         );
         assert_eq!(last_usage(td.path(), 4, "command"), None);
@@ -500,7 +767,7 @@ mod tests {
     fn a_run_that_failed_or_rode_its_cap_only_raises_its_steps_footprint() {
         let td = tempfile::tempdir().unwrap();
         let path = td.path().join("footprints.json");
-        let key = step_key(None, Some("build"), "command");
+        let key = step_key(None, "plan|0-command|00");
         let load = || FootprintStore::load_from(path.clone());
         let run = |billed: u64, declared: u64, peak: u64, exit: Option<i64>| {
             record_step(
@@ -512,6 +779,7 @@ mod tests {
                     peak: Some(peak),
                     oom_kills: Some(0),
                     exit_code: exit,
+                    mem_max: None,
                 },
             )
             .unwrap()

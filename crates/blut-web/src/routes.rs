@@ -25,6 +25,7 @@ use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{MethodRouter, any, get, post};
 use blut::export::surfaces::{Class, WEB_ROUTES};
 
+use crate::gui::security::Site;
 use crate::gui::{self, GuiState};
 use crate::host::{self, Computer};
 use crate::{AppState, Bridge, exp, queue, stamp};
@@ -36,6 +37,15 @@ pub(crate) enum Mount {
     Api(fn() -> MethodRouter<AppState>),
     /// Unauthenticated: liveness and the static shells.
     Open(fn() -> MethodRouter<AppState>),
+    /// The webhook ingress, authenticated by its own HMAC; `token` puts it
+    /// behind the bearer token too. Real senders are not browsers on this
+    /// machine, so it is the one route the loopback site check
+    /// ([`site_guard`]) leaves out: an unsigned request is refused before
+    /// anything is parsed or written.
+    Signed {
+        token: bool,
+        serve: fn() -> MethodRouter<AppState>,
+    },
     /// The GUI (`--workspace`), behind its guard.
     Gui(fn() -> MethodRouter<Arc<GuiState>>),
     /// What the GUI's routes answer when it is off.
@@ -64,6 +74,13 @@ const fn open(path: &'static str, serve: fn() -> MethodRouter<AppState>) -> Rout
     Route {
         path,
         mount: Mount::Open(serve),
+    }
+}
+
+const fn signed(path: &'static str, token: bool, serve: fn() -> MethodRouter<AppState>) -> Route {
+    Route {
+        path,
+        mount: Mount::Signed { token, serve },
     }
 }
 
@@ -101,8 +118,8 @@ pub(crate) static ROUTES: &[Route] = &[
     api("/api/jobs/{id}/status", || get(crate::job_status)),
     api("/api/jobs/{id}/events", || get(crate::job_events)),
     api("/api/jobs/{id}/cancel", || post(crate::cancel_job)),
-    api("/api/events/{trigger}", || post(crate::webhook_event)),
-    open("/events/{trigger}", || post(crate::webhook_event)),
+    signed("/api/events/{trigger}", true, || post(crate::webhook_event)),
+    signed("/events/{trigger}", false, || post(crate::webhook_event)),
     api("/api/cost", || get(crate::cost_report)),
     api("/api/lineage/graph/{hash}", || get(crate::lineage_view)),
     api("/api/lineage/card/{hash}", || get(crate::lineage_view)),
@@ -199,13 +216,25 @@ pub(crate) fn table(
             continue;
         };
         match route.mount {
-            Mount::Api(serve) | Mount::Open(serve) => {
+            Mount::Api(serve) | Mount::Open(serve) | Mount::Signed { serve, .. } => {
                 let method = serve().fallback(stamp::method_not_allowed);
                 let Some(mut method) = stamped(method, class, None) else {
                     continue;
                 };
-                if matches!(route.mount, Mount::Api(_)) {
+                if matches!(
+                    route.mount,
+                    Mount::Api(_) | Mount::Signed { token: true, .. }
+                ) {
                     method = method.layer(from_fn_with_state(state.clone(), crate::require_token));
+                }
+                if !matches!(route.mount, Mount::Signed { .. }) {
+                    let rule = SiteRule {
+                        page: matches!(route.mount, Mount::Open(_)),
+                        gui: gui.as_ref().map(|gui| gui.access.site().clone()),
+                    };
+                    method = method
+                        .layer(from_fn(stamp::reached))
+                        .layer(from_fn_with_state(rule, site_guard));
                 }
                 main = main.route(route.path, method);
             }
@@ -262,10 +291,92 @@ pub(crate) fn finish(routes: Router) -> Router {
         .layer(from_fn(stamp::require))
 }
 
-/// `app` as it is served: the whole-app middleware once more over all of
-/// it, so a route a caller merged after [`app`] finished it is refused too.
-pub(crate) fn served(app: Router) -> Router {
+/// `app` as it is served on `bound`: the whole-app middleware once more
+/// over all of it, so a route a caller merged after [`app`] finished it is
+/// refused too, and the bound address recorded for [`site_guard`].
+pub(crate) fn served(app: Router, bound: std::net::SocketAddr) -> Router {
     app.layer(from_fn(stamp::require))
+        .layer(axum::Extension(LocalBind(bound)))
+}
+
+/// The address the listener [`crate::serve`] runs is bound to: on a
+/// loopback one, every route is held to the site check ([`site_guard`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalBind(pub(crate) std::net::SocketAddr);
+
+/// What [`site_guard`] holds a route of the main table to.
+#[derive(Clone)]
+struct SiteRule {
+    /// A static page or liveness (`Mount::Open`): a top-level navigation
+    /// (`GET`/`HEAD`, `Sec-Fetch-Mode: navigate`) may come from another
+    /// site, a link followed; its host is checked all the same.
+    page: bool,
+    /// The GUI's names (its `--public-origin` too), when it is on.
+    gui: Option<Site>,
+}
+
+/// The site check of every route but the GUI's, the Computer page's
+/// (theirs is in their guard) and the webhook's (`Mount::Signed`), on a
+/// loopback bind (docs/GUI.md §2, item 9): the host name, `Sec-Fetch-Site`
+/// and `Origin`, as the GUI's guard checks them ([`Site::check`]). A page
+/// on another site, or one that rebinds its own name to 127.0.0.1, is
+/// refused before a token is read, a boundary built or an audit row
+/// written. The bind is the listener's, which [`crate::serve`] records; a
+/// router driven without it (a test's `oneshot`) is not checked.
+async fn site_guard(
+    axum::extract::State(rule): axum::extract::State<SiteRule>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    stamp::mint_guarded(request, |request| site_check(rule, request, next)).await
+}
+
+async fn site_check(
+    rule: SiteRule,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::extract::{ConnectInfo, FromRequestParts as _};
+    use axum::http::{HeaderValue, Method, header};
+    use axum::response::IntoResponse as _;
+    let Some(LocalBind(bind)) = request.extensions().get::<LocalBind>().copied() else {
+        return next.run(request).await;
+    };
+    if !bind.ip().is_loopback() {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    let peer = ConnectInfo::<std::net::SocketAddr>::from_request_parts(&mut parts, &())
+        .await
+        .ok()
+        .map(|ConnectInfo(peer)| peer);
+    let request = axum::extract::Request::from_parts(parts, body);
+    let site = rule.gui.unwrap_or_else(|| Site::new(bind, None));
+    let authority = request.uri().authority().map(|a| a.as_str().to_string());
+    let headers = request.headers();
+    let navigation = rule.page && matches!(*request.method(), Method::GET | Method::HEAD) && {
+        let mut modes = headers.get_all("sec-fetch-mode").iter();
+        matches!((modes.next(), modes.next()), (Some(mode), None) if mode == "navigate")
+    };
+    let checked = site
+        .check_host(peer, authority.as_deref(), headers)
+        .and_then(|()| {
+            if navigation {
+                Ok(())
+            } else {
+                site.check_browser(headers)
+            }
+        });
+    match checked {
+        Ok(()) => next.run(request).await,
+        Err(refused) => {
+            let mut response = gui::ApiError::new(refused.status, refused.reason).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+    }
 }
 
 /// The Computer page's guard ([`host::guard`]), whose own refusals hold no

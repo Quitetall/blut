@@ -41,12 +41,25 @@ as possible when you're not online."
   (or its stage's declared envelope), raised to the peak BLUT measured for
   the same step on an earlier run; with neither, the measured peak; with
   nothing, the default, `[queue.admission] default_ram`, 2 GiB. A step is
-  the node's project and workload (its label, else its stage), the key `blut
-  queue estimate` uses. 2 GiB is the compatibility floor the launch gate
-  already billed an undeclared plan: above what most command steps peak at,
-  and corrected after one run. A measured or default footprint is billed at
-  most what BLUT may commit (below), so such a node runs alone on a small
-  box rather than never; only a declared `ram=` can be refused for size.
+  one node of one plan: the project, the plan (recipe), the node's position
+  and stage there, and a digest of its arguments (the command, for a command
+  node), `step|<project>|<plan>|<idx>-<stage>|<digest>`. Its label or
+  command text plays no part, so two nodes whose scripts start alike, or
+  whose argv agree in their first 80 characters, never share a footprint,
+  and one node's small clean run never replaces another's OOM bound. A node
+  whose arguments change (a seed, an output path) starts again at the
+  default; a node with no plan identity (a fused chain) is billed its
+  declaration or the default and learns nothing. 2 GiB is the compatibility
+  floor the launch gate already billed an undeclared plan: above what most
+  command steps peak at, and corrected after one run. A measured or default
+  footprint is billed at most what BLUT may commit (below), and never more
+  than the memory cap of the unit it runs in (`MemoryMax=`, which no bill
+  raises). Such a node runs alone rather than never: when it does not fit
+  beside what is in use outside BLUT, it is admitted as soon as no BLUT
+  lease holds RAM, however much the desktop uses, and until then it keeps
+  its place (the queue behind it waits for the leases running now to end,
+  not forever). Only a declared `ram=` can be refused for size, and what is
+  in use outside BLUT never makes a node "never fit".
 - **Committed memory** is, over BLUT's running nodes (leases), each node at
   the larger of its footprint and what its systemd units use now, plus
   everything else in use: `MemTotal - MemAvailable` less what those units
@@ -57,9 +70,14 @@ as possible when you're not online."
   outside use: twice, never less.
 - **The rule.** A node starts when committed + its footprint fits in the
   box's RAM less the OS reserve (`[queue.admission] reserve`, 2 GiB).
-  Otherwise it waits on `capacity.ram` in the queue: never refused, never
-  started into swap. A declared footprint larger than the box less the
-  reserve is refused at once, saying so. With `[queue.capacity] ram` set, that number
+  Otherwise it waits on `capacity.ram` in the queue: never refused. A node
+  that declares its footprint is never started into swap. One billed by an
+  estimate (measured or default) waits only while a BLUT lease holds RAM:
+  with none, it starts alone, whatever is in use outside BLUT, since that
+  use may never drop; if the desktop then grows, the backstop below kills
+  the BLUT unit, not the desktop, and that kill raises nothing. A declared
+  footprint larger than the box less the reserve is refused at once, saying
+  so. With `[queue.capacity] ram` set, that number
   is what BLUT may commit: no reserve is taken from it and nothing outside
   BLUT is read (the owner who set it has made that room).
 - **Without `broker.toml`** there is no host queue, so nothing waits: a
@@ -67,12 +85,19 @@ as possible when you're not online."
   reserve, and the backstop below is what stands between an overrun and the
   desktop. The launch-wide gates of a local launch never read the free RAM,
   with or without the queue.
-- **A peer's stage on a mesh worker** cannot wait on the worker's host. When
-  the worker's ledger admitted its memory (`HostLease::ram_admitted`), only
-  a footprint the box can never hold is refused, as for a local launch.
-  Otherwise (no `broker.toml`, or its class has `ram = false`) nothing there
-  looked at memory, so the worker checks the stage against what is free now
-  and refuses it (`no_memory`) for its submitter to place elsewhere.
+- **A peer's stage on a mesh worker** cannot wait on the worker's host. It
+  is billed as the ledger bills a node with nothing learned: its envelope's
+  RAM, else `default_ram`. When the worker's ledger admitted its memory
+  (`HostLease::ram_admitted`), only a footprint the box can never hold is
+  refused, as for a local launch. Otherwise (no `broker.toml`, or its class
+  has `ram = false`) nothing there looked at memory, so the worker checks
+  the stage against what is free now and refuses it (`no_memory`) for its
+  submitter to place elsewhere. Each stage it admitted that way counts
+  against what is free only until its memory shows up: the stages run in
+  the worker's process, and what that process has grown by since the first
+  of them started is already out of `MemAvailable`. A `BLUT_MEMINFO` that
+  cannot be read is logged and `/proc/meminfo` is read instead, so RAM is
+  never left ungated by it.
 - **Present.** The same, and, for a class the profile in force caps, the
   footprints of that profile's classes plus the node's must fit the
   profile's `ram` cap (the 2026-12-24 decision): a `presence.ram` hold until
@@ -91,17 +116,37 @@ as possible when you're not online."
 - **The backstop.** If a node exceeds its footprint anyway, it dies, not the
   desktop: every unit BLUT starts gets `OOMScoreAdjust=500` (or the user
   manager's own, if higher) and `OOMPolicy=kill` unless its class sets its
-  own, so the kernel picks a BLUT unit first and takes the whole unit. A
-  node that declares `ram=` is also capped at it (`MemoryMax=`, as before).
+  own, so the kernel picks a BLUT unit first and takes the whole unit. That
+  includes the units BLUT starts with its own `systemd-run` line: a
+  recovered job's runner (`blut recover`) and an experiment's trial driver,
+  which run the engine and every library stage in process. A node that
+  declares `ram=` is also capped at it (`MemoryMax=`, as before).
   When the node's lease is released, the peak its command stage measured
-  (`usage.json`) is recorded for its step, so the next run is admitted with
-  room for it. Only a successful run (exit 0, no OOM kill) that peaked below
-  90% of its declared cap is a measurement, the step's footprint from then
-  on (the largest such peak; it may be below the default). An OOM kill is a
-  bound the next run is billed a quarter above. A run that failed, or rode
-  its cap, is a bound only when it peaked above what it was billed: a crash
-  or an early exit never lowers a step below the default or an earlier
-  bound. The store is `footprints.json` (`blut queue footprint list`).
+  (`usage.json`, with the `MemoryMax=` its unit had) is recorded for its
+  step, so the next run is admitted with room for it. Only a successful run
+  (exit 0, no OOM kill) that peaked below 90% of its cap (its declared
+  `ram=`, or its unit's `MemoryMax=`, the smaller) is a measurement, the
+  step's footprint from then on (the largest such peak; it may be below the
+  default). An OOM kill of its own (at its unit's cap, or above what it was
+  billed) is a bound the next run is billed a quarter above, but never above
+  its unit's `MemoryMax=`: a step killed at its cap is billed the cap, and
+  the log says to give its class a larger `mem_max`. An OOM kill within what
+  it was billed and below its cap was the host's pressure (the desktop grew
+  and the backstop chose the BLUT unit): it is logged and raises nothing. A
+  run that failed, or rode its cap, is a bound only when it peaked above
+  what it was billed: a crash or an early exit never lowers a step below the
+  default or an earlier bound. Library stages write no `usage.json`, so a
+  library-stage node learns nothing and is billed its declaration or the
+  default on every run (open: the engine runs them in its own process, where
+  one node's peak cannot be told from another's). The store is
+  `footprints.json` (`blut queue footprint list`, which also lists each
+  step's `|unit-cap`). Every writer holds its lock (`footprints.json.lock`),
+  reads it again, and writes through a temp file of its own; each write
+  keeps the file it replaces as `footprints.json.bak`. A store that cannot
+  be read is never read as empty: its last good copy is read instead, or,
+  with none, every node with no declared `ram=` is billed the whole capacity
+  (it runs alone); either way nothing is written to it until it is fixed or
+  moved away, and the log says so.
 
 ## 1. The owner's goal
 
@@ -548,15 +593,20 @@ lower the old key on each of them before the new one could rebind.
   outside BLUT (`MemTotal - MemAvailable`, so page cache is not in use) and
   each running node at the larger of its footprint and its units' use.
 - A node that does not fit waits (`capacity.ram`); only a footprint the box
-  could never hold is refused. The launch-wide gates no longer read the free
-  RAM at all, so a launch is never failed because other jobs hold memory.
+  could never hold is refused. A node billed by an estimate (measured or
+  default, not declared) runs alone rather than never: once no BLUT lease
+  holds RAM it starts, whatever is in use outside BLUT. The launch-wide
+  gates no longer read the free RAM at all, so a launch is never failed
+  because other jobs hold memory.
 - While present, the profile's `ram` cap is also an admission cap for the
   classes it names (`presence.ram`): their footprints must fit it.
 - On by default for every class; `ram = false` in `[queue.admission]`, for
   all classes or one, turns it off. CPU stays ungated (P1).
 - An overrun kills the BLUT unit, not the desktop (`OOMScoreAdjust=500`,
-  `OOMPolicy=kill` by default), and raises the step's footprint for its next
-  run.
+  `OOMPolicy=kill` by default, on the recovered runner and the experiment
+  driver too), and raises the step's footprint for its next run, never past
+  its unit's `MemoryMax=`. A kill under host pressure raises nothing. A step
+  is one node of one plan with its arguments, never its display text.
 
 ## 4. Work packages
 
@@ -573,7 +623,7 @@ lower the old key on each of them before the new one could rebind.
 | PT-PROOF2 | Two-machine evidence: CI spread across the desktop and a second machine, each under its own profile, against the same CI on one machine. | PT-PLACE | 0.5 |
 | PT-REL | GPU release modes (P12): `release` on `[presence]`, profiles and triggers, `drain_max_secs`, the `drain = true` node declaration with `BLUT_DRAIN_FILE` and `BLUT_CHECKPOINT_STATUS` (CONTRACT.md §13), library stages (`Stage::drains`, `StageContext::handoff` and `release`, `StageRelease`, `StageError::Preempted`), exit 75 as preempted, the run ledger outcome `preempted`, escalation and drain cancellation by the presence tick, SIGKILL for `now`, `gpu_jobs` in `blut host presence show --json`, and `blut host presence set --profile --release`. | PT-GPU | 0.5 |
 | PT-PIN | Off the desktop's cores while present (P13): `cpuset` in a profile (`"auto"`, a CPU list or `"off"`; `"auto"` by default where the slice is capped) as `AllowedCPUs=` on BLUT's slice, the efficiency cores from `/sys/devices/cpu_atom/cpus`, the cpuset delegation check (`participation.cpuset` in `blut host show`, `presence.cpuset` in `blut doctor`), and the bake-off's `away` arm failing on a pin left in force. | PT-CAP | unreleased |
-| PT-MEM | Memory admission (P14): `[queue.admission] ram` on by default with `reserve` and `default_ram`; footprints billed at filing (declared, measured per step, default) and recorded at release from the node's `usage.json` (a successful run below its cap as measured, an OOM kill or a failed run's higher peak as a bound); committed memory from `/proc/meminfo` and the units' cgroups in the ledger; the `presence.ram` hold; the launch-wide gates without the free-RAM reading, except a mesh worker's for a peer's stage no ledger admitted; `OOMScoreAdjust=500` and `OOMPolicy=kill` on every unit by default; the simulator billing the default footprint. | PT-ADM, PT-CAP | unreleased |
+| PT-MEM | Memory admission (P14): `[queue.admission] ram` on by default with `reserve` and `default_ram`; footprints billed at filing (declared, measured per step, default) and recorded at release from the node's `usage.json` (a successful run below its cap as measured, an OOM kill of its own or a failed run's higher peak as a bound, never above the unit's `MemoryMax=`; a kill under host pressure as nothing), keyed by the node's identity; an estimate-billed node runs alone rather than never; a store that cannot be read fails closed; committed memory from `/proc/meminfo` and the units' cgroups in the ledger; the `presence.ram` hold; the launch-wide gates without the free-RAM reading, except a mesh worker's for a peer's stage no ledger admitted; `OOMScoreAdjust=500` and `OOMPolicy=kill` on every unit by default, the recovered runner and the experiment driver included; library stages still learn no footprint (open); the simulator billing the default footprint. | PT-ADM, PT-CAP | unreleased |
 | PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys that no statement rewrites, refused keys in `cluster status` and `doctor` (a command offered only for a registered key's hand-over that the node's key signed), `blut p2p peers rotate --fingerprint` by hand, and `p2p::peer_text` for every string a peer supplies. | PT-JOIN | 0.5 |
 
 PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF

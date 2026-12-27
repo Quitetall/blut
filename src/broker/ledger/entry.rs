@@ -79,6 +79,11 @@ pub(super) struct Entry {
     /// on an entry an older blut wrote: `needs.ram_bytes` is billed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) ram_billed: Option<u64>,
+    /// The footprint-store key the node is billed and learned under
+    /// (`broker::mem_admit::step_key`); absent for a node with no identity
+    /// (it learns nothing) and on an entry an older blut wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ram_step: Option<String>,
 }
 
 /// `<version> <code identity, 12 hex digits>` of this binary, as entries
@@ -120,18 +125,17 @@ impl Entry {
             parent: q.parent.clone(),
             engine: engine_id(),
             ram_billed: None,
+            ram_step: None,
         }
     }
 
-    /// The same entry billed `bytes` of RAM.
-    pub(super) fn with_ram_billed(mut self, bytes: Option<u64>) -> Self {
-        self.ram_billed = bytes;
+    /// The same entry billed as [`HostLedger::ram_bill`](super::HostLedger)
+    /// says: the bytes, and the step they are learned under.
+    pub(super) fn with_ram_bill(mut self, bill: Option<(Option<String>, u64)>) -> Self {
+        let (step, billed) = bill.unzip();
+        self.ram_billed = billed;
+        self.ram_step = step.flatten();
         self
-    }
-
-    /// The node's label, when its stage gives one.
-    pub(super) fn label(&self) -> Option<&str> {
-        self.label.as_deref()
     }
 
     pub(super) fn waiting(&self, path: &Path) -> Waiting {
@@ -142,6 +146,9 @@ impl Entry {
             .with_cp_ms(self.cp_ms)
             .with_timeout_ms(self.timeout_ms)
             .with_nested(self.parent.is_some())
+            .with_ram_estimated(
+                self.parent.is_none() && self.ram_billed.is_some_and(|b| b > self.needs.ram_bytes),
+            )
     }
 
     /// The needs this entry holds on the host: all of them, its RAM as

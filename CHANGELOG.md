@@ -30,6 +30,13 @@ release has had.
   `DeliverError` gains `Unjudged` (the engine gave no verdict on the names)
   and an off-box delivery needs the engine's CLI
   (`Custody::judging_names_with`).
+- **`AdmissionQuery` gains `step`, and `FootprintStore` writes fail closed.**
+  `AdmissionQuery::step` (`with_step`) is the node's identity memory
+  admission learns its footprint under; code that builds the struct names
+  it. `FootprintStore::record`, `record_flat`, `forget` and `forget_recipe`
+  return an error, writing nothing, when the store file cannot be read
+  (`FootprintStore::health`, `StoreHealth`), where they rewrote it from an
+  empty map.
 - **Memory is admitted by default (docs/PARTICIPATION.md P14, owner decision
   2026-12-26).** `[queue.admission] ram` now defaults to `true`, for every
   class: on the host queue a node is billed a footprint (its declared `ram=`
@@ -562,6 +569,41 @@ release has had.
 
 ### Fixed
 - **Every Slurm spelling of `--chdir` and `--output` in the launcher's `extra` is read (L5).** Only `--chdir=DIR` and `-D=DIR` (not Slurm syntax) were: `-D DIR`, `-DDIR` or `--chdir DIR` got a second `--chdir` (the job's directory) beside the caller's, and the batch log was looked for where the job did not start; an `-o FILE` also got the default `--output` line. A value given apart from its option joins its `#SBATCH` line (docs/SLURM.md).
+- **Memory admission: a node billed near capacity no longer waits forever
+  (P14).** An estimate-billed node (measured or default, not declared) that
+  does not fit beside what is in use outside BLUT, which is never 0, waited
+  on `capacity.ram` for good, and under conservative backfill held every
+  ticket behind it, contrary to "such a node runs alone rather than never".
+  It now starts as soon as no BLUT lease holds RAM. An OOM bound is never
+  billed above the unit's `MemoryMax=` (a step killed at 44G was billed
+  55G, which fits only beside 5G of outside use), and an OOM kill under
+  host pressure no longer raises the bill.
+- **Memory admission: footprints are keyed by the node, not its display
+  text (P14).** The step key was the project and the node's label, else
+  the command's first 80 characters or its script's first line, so every
+  shell node starting `set -e` shared one footprint and a small clean run
+  of one replaced another's OOM bound. A step is now
+  `step|<project>|<plan>|<idx>-<stage>|<digest of its arguments>`
+  (`AdmissionQuery::step`), and a node without one (a fused chain) is
+  billed its declaration or the default and learns nothing. Footprints
+  learned under the old keys are not read.
+- **`footprints.json` fails closed.** A store that did not parse was read as
+  empty (every OOM bound forgotten) and the next record rewrote it from that
+  empty map; writers shared one `footprints.json.tmp` and only the host
+  ledger's took a lock, so two writers could interleave or lose an update.
+  Every writer now holds `footprints.json.lock`, reads the file again,
+  writes through a temp file of its own and keeps the file it replaces as
+  `footprints.json.bak`. A store that cannot be read is read from that copy,
+  or, with none, every bound is treated as unknown (an undeclared node is
+  billed the whole capacity and runs alone); nothing is written until the
+  file is fixed or moved away, and the log says so (`StoreHealth`).
+- **A mesh worker's free-RAM check counts a peer stage once (P14).** A
+  stage reserved against what is free now was subtracted from
+  `MemAvailable` for its whole life, after its memory already showed there;
+  it now counts only until the worker process grows by it. A peer stage
+  with no envelope RAM is billed `default_ram`, not 1 GiB. A `BLUT_MEMINFO`
+  that cannot be read is logged and `/proc/meminfo` read instead, where it
+  left RAM capacity unbounded.
 - **A launch is no longer refused or held for the box's free RAM.** `blut
   run`, `plan run`, `recipe run`, `plan resume`, `hpo run` and a partition
   backfill read the box as a whole: the executor's memory budget is the
@@ -585,14 +627,23 @@ release has had.
   BLUT starts asks for `OOMScoreAdjust=500` (or the user manager's own, if
   higher) and `OOMPolicy=kill` unless its class sets either, so under host
   memory pressure the kernel's OOM killer picks a BLUT unit first and takes
-  the whole unit. When a node's lease is released, the peak its command
-  stage measured (`usage.json`) is recorded for its step in
-  `footprints.json`, so the next run is admitted with room for it: a
-  successful run's peak, when it stayed below 90% of its declared cap, as
-  the step's footprint; an OOM kill as a bound the next run is billed a
-  quarter above; a run that failed, or rode its cap, only as a bound above
-  what it was billed, so a crash or an early exit never lowers a step below
-  the default or an earlier bound.
+  the whole unit. That includes the units started with a `systemd-run` line
+  of their own: a recovered job's runner (`blut recover`) and an
+  experiment's trial driver, which host the engine and its library stages
+  (they had neither property before this was fixed in the same cycle). When
+  a node's lease is released, the peak its command stage measured
+  (`usage.json`, which now records its unit's `MemoryMax=` as
+  `mem_max_bytes`) is recorded for its step in `footprints.json`, so the
+  next run is admitted with room for it: a successful run's peak, when it
+  stayed below 90% of its cap (declared `ram=` or the unit's `MemoryMax=`,
+  the smaller), as the step's footprint; an OOM kill of its own (at its
+  unit's cap, or above what it was billed) as a bound the next run is
+  billed a quarter above, never above the unit's `MemoryMax=`; an OOM kill
+  within what it was billed and below its cap (host pressure) as nothing; a
+  run that failed, or rode its cap, only as a bound above what it was
+  billed, so a crash or an early exit never lowers a step below the default
+  or an earlier bound. Library stages write no `usage.json` and learn
+  nothing (open).
 - **A launch that supersedes others finishes cancelling them before it
   ends.** The cancel ran as a task on the launch's own runtime, so a launch
   whose job ended first (a quick job, or one that failed) took it down: the
@@ -717,6 +768,20 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **blut-web on a loopback bind checks where every request comes from
+  (W1).** The read API (`/api/*`) and the static pages had no host or
+  origin check: with no token store (the shipped
+  `contrib/systemd/blut-web.service`, `--computer --bind 127.0.0.1:7838`),
+  any web page could make the browser post to `/api/jobs/{id}/cancel` in a
+  loop, each request building the export boundary and appending an audit
+  row, and a page that rebound its DNS name to 127.0.0.1 could read the
+  exportable answers. On a loopback bind every route now gets the GUI
+  guard's host, `Sec-Fetch-Site` and `Origin` checks (`gui::security::Site`;
+  a top-level navigation to a page may come from a link elsewhere), except
+  the webhook, which its HMAC authenticates. An anonymous mutation is
+  refused before the boundary is built or an audit row is written (it was
+  denied, and audited, after both). The owner's browser on this machine,
+  `blut-web open` and the Computer page work as before.
 - **An experiment scorecard drawn from marked numbers stays on this
   machine.** A scorecard of an eval job's final metric values (an eval job
   without a scorecard block) included values from trainer lines marked

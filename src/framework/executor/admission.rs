@@ -15,6 +15,9 @@ pub(super) struct AdmissionRequest {
     pub(super) host_needs: blut_types::admission::ResourceNeeds,
     /// The node's label for queue views.
     pub(super) host_label: Option<String>,
+    /// The node's identity for memory admission (P14,
+    /// `broker::mem_admit::node_identity`); `None` outside a plan task.
+    pub(super) host_step: Option<String>,
     /// The node may give its GPU back by checkpointing and exiting
     /// ([`Stage::preemptible`](crate::framework::stage::Stage::preemptible));
     /// its ticket says so.
@@ -69,6 +72,7 @@ impl AdmissionRequest {
                 memory_gib: stage.memory_gib_for(args).min(memory_budget_gib),
                 host_needs,
                 host_label,
+                host_step: None,
                 preemptible: false,
                 drain: false,
             });
@@ -102,6 +106,7 @@ impl AdmissionRequest {
             memory_gib,
             host_needs,
             host_label,
+            host_step: None,
             preemptible: false,
             drain: false,
         })
@@ -182,6 +187,7 @@ impl AdmissionRequest {
             memory_gib,
             host_needs: needs.clone(),
             host_label,
+            host_step: None,
             preemptible: false,
             drain: false,
         })
@@ -197,6 +203,12 @@ impl AdmissionRequest {
             task.control.needs.as_ref(),
             env.node_cpu_admission,
         )?;
+        request.host_step = Some(crate::broker::mem_admit::node_identity(
+            &env.recipe_name,
+            task.node_idx,
+            task.stage.name(),
+            &task.canon_args,
+        ));
         request.preemptible = task.stage.preemptible_erased(&task.args);
         // Only a stage that gets its handoff files can drain: it drains, and
         // it has a checkpoint slot (executor::release::ReleaseWatch).

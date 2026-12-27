@@ -356,7 +356,13 @@ fn enforce_bridge(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let decision = blut::rbac::enforce(principal, action, target, &state.audit_path, now);
+    // Anonymous (no token store: loopback only) is a viewer and may change
+    // nothing: refused here, before an audit row is written, so a request
+    // made on another page's behalf costs no disk (W1).
+    let Some(principal) = principal else {
+        return Err(CloudResponse::error(StatusCode::FORBIDDEN, NOT_PERMITTED));
+    };
+    let decision = blut::rbac::enforce(Some(principal), action, target, &state.audit_path, now);
     if decision.allowed {
         Ok(())
     } else {
@@ -1403,6 +1409,11 @@ pub(crate) async fn cancel_job(
     axum::Extension(bridge): axum::Extension<Bridge>,
     body: Option<Json<CancelRequest>>,
 ) -> Response {
+    if principal.is_none() {
+        // Anonymous changes nothing: refused before the boundary is built
+        // or an audit row written ([`enforce_bridge`]).
+        return CloudResponse::error(StatusCode::FORBIDDEN, NOT_PERMITTED);
+    }
     if !valid_name(&id) {
         return CloudResponse::error(StatusCode::BAD_REQUEST, INVALID_JOB_ID);
     }
@@ -1573,14 +1584,16 @@ pub fn build_app_with(
     }
 }
 
-/// Serve `app` on `listener`, recording each connection's peer address for
-/// the GUI guard, which accepts a loopback host name only from a loopback
+/// Serve `app` on `listener`, recording the bound address for the site
+/// check of every route (`routes::site_guard`) and each connection's peer
+/// address for it and the GUI guard, which accepts a loopback host name only from a loopback
 /// peer (docs/GUI.md §2). An answer without a stamp is refused here too,
 /// whatever was added to `app` after it was built.
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    let local = listener.local_addr()?;
     axum::serve(
         listener,
-        routes::served(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        routes::served(app, local).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
 }
@@ -1928,26 +1941,35 @@ tenant = "shared"
     }
 
     #[tokio::test]
-    async fn anonymous_mutation_is_denied_and_audited() {
+    async fn anonymous_mutation_is_refused_before_the_boundary_or_the_audit() {
         // Loopback dev mode (no token store): reads are open, mutations are
-        // NOT — rbac treats anonymous as viewer, and the deny is on the record.
+        // NOT. Anonymous is a viewer, so the refusal is certain: it is made
+        // before an audit row is written or the export boundary is built,
+        // so a page that makes the browser post here in a loop costs
+        // neither disk nor store reads (W1).
         let td = tempfile::tempdir().unwrap();
         let audit = td.path().join("audit.jsonl");
         let mut st = state(None);
         st.audit_path = audit.clone();
+        // A lineage store that cannot be opened: a cancel that built the
+        // boundary would answer 503, not 403.
+        let blocker = td.path().join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        st.lineage_path = Some(blocker.join("lineage.db"));
         let app = build_router(st);
-        let res = app
-            .oneshot(
-                Request::post("/api/jobs")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"recipe":"anything"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-        let log = std::fs::read_to_string(&audit).expect("deny was audited");
-        assert!(log.contains(r#""allowed":false"#) && log.contains(r#""action":"run""#));
+        for req in [
+            Request::post("/api/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"recipe":"anything"}"#))
+                .unwrap(),
+            Request::post("/api/jobs/j123/cancel")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        assert!(!audit.exists(), "an anonymous refusal writes no audit row");
     }
 
     #[tokio::test]

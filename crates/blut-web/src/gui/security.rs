@@ -149,19 +149,28 @@ impl Refused {
     }
 }
 
-/// The names, origins and credentials the GUI accepts.
-#[derive(Debug)]
-pub struct Access {
-    token: LaunchToken,
+/// The names and origins a server answers to, and the browser signals it
+/// refuses: the guard's checks 1-3 (see the module documentation), without
+/// the token. The GUI's [`Access`] holds one; on a loopback bind every other
+/// route is held to one too (`crate::routes`, docs/GUI.md §2, item 9).
+#[derive(Debug, Clone)]
+pub struct Site {
     hosts: Vec<String>,
     /// The loopback names among `hosts`, accepted only from a loopback peer.
     loopback_hosts: Vec<String>,
     /// The bind address is loopback, so every peer is on this machine.
     loopback_bind: bool,
+    origins: Vec<String>,
+}
+
+/// The names, origins and credentials the GUI accepts.
+#[derive(Debug)]
+pub struct Access {
+    token: LaunchToken,
+    site: Site,
     /// Remote use is on and the bind is not loopback: a client can reach the
     /// GUI over plain HTTP, past the TLS proxy.
     plain_http: Option<SocketAddr>,
-    origins: Vec<String>,
     launch_base: String,
     store: Option<Arc<TokenStore>>,
 }
@@ -182,6 +191,135 @@ fn https_authority(origin: &str) -> Option<String> {
         .then(|| rest.to_ascii_lowercase())
 }
 
+impl Site {
+    /// The names a server bound to `bind` answers to: the loopback names of
+    /// its port on a loopback or wildcard bind, plus `public`, the
+    /// `host[:port]` authority of `--public-origin`, when given.
+    pub fn new(bind: SocketAddr, public: Option<&str>) -> Self {
+        let ip = bind.ip();
+        let port = bind.port();
+        let mut hosts = Vec::new();
+        let with_port = |host: &str| -> Vec<String> {
+            let mut forms = vec![format!("{host}:{port}")];
+            if port == 80 {
+                forms.push(host.to_string());
+            }
+            forms
+        };
+        if ip.is_loopback() || ip.is_unspecified() {
+            let numeric = match ip {
+                std::net::IpAddr::V4(v4) if v4.is_loopback() => v4.to_string(),
+                std::net::IpAddr::V6(v6) if v6.is_loopback() => format!("[{v6}]"),
+                std::net::IpAddr::V6(_) => "[::1]".to_string(),
+                std::net::IpAddr::V4(_) => "127.0.0.1".to_string(),
+            };
+            hosts.extend(with_port(&numeric));
+            hosts.extend(with_port("localhost"));
+        }
+        let loopback_hosts = hosts.clone();
+        let mut origins: Vec<String> = hosts.iter().map(|h| format!("http://{h}")).collect();
+        if let Some(authority) = public {
+            hosts.push(authority.to_string());
+            if !authority.contains(':') {
+                hosts.push(format!("{authority}:443"));
+            }
+            origins.push(format!("https://{authority}"));
+        }
+        Self {
+            hosts,
+            loopback_hosts,
+            loopback_bind: ip.is_loopback(),
+            origins,
+        }
+    }
+
+    /// Whether the server is bound to a loopback address.
+    pub fn loopback_bind(&self) -> bool {
+        self.loopback_bind
+    }
+
+    /// The guard's checks 1-3 for a request from `peer`: the host name (a
+    /// loopback name only from a loopback peer, or on a loopback bind when
+    /// the peer is unknown), `Sec-Fetch-Site` and `Origin`, each header at
+    /// most once.
+    pub fn check(
+        &self,
+        peer: Option<SocketAddr>,
+        authority: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<(), Refused> {
+        self.check_host(peer, authority, headers)?;
+        self.check_browser(headers)
+    }
+
+    /// Check 1 alone: the host name, and a loopback name only from this
+    /// machine.
+    pub fn check_host(
+        &self,
+        peer: Option<SocketAddr>,
+        authority: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<(), Refused> {
+        let wrong_host = || {
+            Refused::new(
+                StatusCode::FORBIDDEN,
+                "this server does not answer to that host name",
+            )
+        };
+        let host = match one(headers, header::HOST).map_err(|()| wrong_host())? {
+            Some(value) => {
+                let host = value.to_str().map_err(|_| wrong_host())?;
+                if authority.is_some_and(|a| !a.eq_ignore_ascii_case(host)) {
+                    return Err(wrong_host());
+                }
+                Some(host)
+            }
+            None => authority,
+        }
+        .map(str::to_ascii_lowercase);
+        let Some(host) = host.filter(|h| self.hosts.contains(h)) else {
+            return Err(wrong_host());
+        };
+        let local_peer = match peer {
+            Some(peer) => is_loopback(peer.ip()),
+            None => self.loopback_bind,
+        };
+        if self.loopback_hosts.contains(&host) && !local_peer {
+            return Err(Refused::new(
+                StatusCode::FORBIDDEN,
+                "this server answers to its loopback names only from this machine",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks 2 and 3: a browser's `Sec-Fetch-Site` is `same-origin` or
+    /// `none`, and an `Origin`, when sent, is one of this server's.
+    pub fn check_browser(&self, headers: &HeaderMap) -> Result<(), Refused> {
+        let cross_site = || Refused::new(StatusCode::FORBIDDEN, "cross-site requests are refused");
+        if let Some(site) = one(headers, "sec-fetch-site").map_err(|()| cross_site())?
+            && !matches!(site.to_str(), Ok("same-origin" | "none"))
+        {
+            return Err(cross_site());
+        }
+        let foreign = || {
+            Refused::new(
+                StatusCode::FORBIDDEN,
+                "requests from another origin are refused",
+            )
+        };
+        if let Some(origin) = one(headers, header::ORIGIN).map_err(|()| foreign())? {
+            let ok = origin
+                .to_str()
+                .is_ok_and(|o| self.origins.contains(&o.to_ascii_lowercase()));
+            if !ok {
+                return Err(foreign());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Access {
     /// The access rules for a server started with `cfg`. Refuses (with the
     /// reason, for the operator) every combination docs/GUI.md §2 (item 7) does not
@@ -197,7 +335,6 @@ impl Access {
         token: LaunchToken,
     ) -> Result<Self, String> {
         let ip = cfg.bind.ip();
-        let port = cfg.bind.port();
         if cfg.public_origin.is_some() && !cfg.allow_remote {
             return Err("--public-origin needs --allow-remote-gui".into());
         }
@@ -225,47 +362,19 @@ impl Access {
             None
         };
 
-        let mut hosts = Vec::new();
-        let with_port = |host: &str| -> Vec<String> {
-            let mut forms = vec![format!("{host}:{port}")];
-            if port == 80 {
-                forms.push(host.to_string());
-            }
-            forms
-        };
-        if ip.is_loopback() || ip.is_unspecified() {
-            let numeric = match ip {
-                std::net::IpAddr::V4(v4) if v4.is_loopback() => v4.to_string(),
-                std::net::IpAddr::V6(v6) if v6.is_loopback() => format!("[{v6}]"),
-                std::net::IpAddr::V6(_) => "[::1]".to_string(),
-                std::net::IpAddr::V4(_) => "127.0.0.1".to_string(),
-            };
-            hosts.extend(with_port(&numeric));
-            hosts.extend(with_port("localhost"));
-        }
-        let loopback_hosts = hosts.clone();
-        let mut origins: Vec<String> = hosts.iter().map(|h| format!("http://{h}")).collect();
+        let site = Site::new(cfg.bind, public.as_deref());
         let launch_base = match &public {
-            Some(authority) => {
-                hosts.push(authority.clone());
-                if !authority.contains(':') {
-                    hosts.push(format!("{authority}:443"));
-                }
-                origins.push(format!("https://{authority}"));
-                format!("https://{authority}")
-            }
-            None => origins
+            Some(authority) => format!("https://{authority}"),
+            None => site
+                .origins
                 .first()
                 .cloned()
                 .ok_or("no loopback name to reach the editor by")?,
         };
         Ok(Self {
             token,
-            hosts,
-            loopback_hosts,
-            loopback_bind: ip.is_loopback(),
+            site,
             plain_http: (cfg.allow_remote && !ip.is_loopback()).then_some(cfg.bind),
-            origins,
             launch_base,
             store,
         })
@@ -306,12 +415,17 @@ impl Access {
 
     /// The `Host` values accepted.
     pub fn hosts(&self) -> &[String] {
-        &self.hosts
+        &self.site.hosts
     }
 
     /// The `Origin` values accepted.
     pub fn origins(&self) -> &[String] {
-        &self.origins
+        &self.site.origins
+    }
+
+    /// The names and origins this server answers to ([`Site`]).
+    pub fn site(&self) -> &Site {
+        &self.site
     }
 
     /// Admit a request whose peer address is unknown: [`Access::admit_from`]
@@ -353,56 +467,7 @@ impl Access {
         authority: Option<&str>,
         headers: &HeaderMap,
     ) -> Result<(Principal, Option<ByLaunchToken>), Refused> {
-        let wrong_host = || {
-            Refused::new(
-                StatusCode::FORBIDDEN,
-                "this server does not answer to that host name",
-            )
-        };
-        let host = match one(headers, header::HOST).map_err(|()| wrong_host())? {
-            Some(value) => {
-                let host = value.to_str().map_err(|_| wrong_host())?;
-                if authority.is_some_and(|a| !a.eq_ignore_ascii_case(host)) {
-                    return Err(wrong_host());
-                }
-                Some(host)
-            }
-            None => authority,
-        }
-        .map(str::to_ascii_lowercase);
-        let Some(host) = host.filter(|h| self.hosts.contains(h)) else {
-            return Err(wrong_host());
-        };
-        let local_peer = match peer {
-            Some(peer) => is_loopback(peer.ip()),
-            None => self.loopback_bind,
-        };
-        if self.loopback_hosts.contains(&host) && !local_peer {
-            return Err(Refused::new(
-                StatusCode::FORBIDDEN,
-                "this server answers to its loopback names only from this machine",
-            ));
-        }
-        let cross_site = || Refused::new(StatusCode::FORBIDDEN, "cross-site requests are refused");
-        if let Some(site) = one(headers, "sec-fetch-site").map_err(|()| cross_site())?
-            && !matches!(site.to_str(), Ok("same-origin" | "none"))
-        {
-            return Err(cross_site());
-        }
-        let foreign = || {
-            Refused::new(
-                StatusCode::FORBIDDEN,
-                "requests from another origin are refused",
-            )
-        };
-        if let Some(origin) = one(headers, header::ORIGIN).map_err(|()| foreign())? {
-            let ok = origin
-                .to_str()
-                .is_ok_and(|o| self.origins.contains(&o.to_ascii_lowercase()));
-            if !ok {
-                return Err(foreign());
-            }
-        }
+        self.site.check(peer, authority, headers)?;
         let presented = one(headers, header::AUTHORIZATION)
             .map_err(|()| {
                 Refused::new(

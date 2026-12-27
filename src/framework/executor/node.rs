@@ -122,6 +122,7 @@ impl NodeEnv {
             .unwrap_or((None, None));
         crate::broker::host_admission::AdmissionQuery::new(self.job_id.clone(), idx, stage_name)
             .with_label(request.host_label.clone())
+            .with_step(request.host_step.clone())
             .with_needs(request.host_needs.clone())
             .with_class(self.class)
             .with_meta(if request.preemptible {

@@ -51,7 +51,7 @@ code in the engine.
 
 The 0.4 pages only read. This page writes files and starts runs, so it gets
 its own guard, `gui::security::guard`, on every GUI route. The 0.4 routes keep
-their own rules unchanged.
+their own rules, and on a loopback bind the guard's site checks too (item 9).
 
 1. **Off unless asked for.** The GUI routes exist only when blut-web is
    started with `--workspace DIR`. Without it they answer 404 with how to turn
@@ -427,6 +427,25 @@ their own rules unchanged.
    looked up each time, in blut-web's own directory and environment, as
    in 0.4, so an upgrade that points a symlink at a new version is
    followed without a restart. One that does not resolve is a warning.
+9. **On a loopback bind, every route checks where a request comes from.**
+   The 0.4 routes (the read API `/api/*`, the static pages, `/healthz`) get
+   the checks of item 4 too, without the token (`gui::security::Site`,
+   applied by `routes::site_guard` from the address `blut_web::serve`
+   bound): the `Host` must be a name of this server, `Sec-Fetch-Site` must
+   be `same-origin` or `none`, and an `Origin` must be this server's. So a
+   page on another site cannot make the browser post to
+   `/api/jobs/{id}/cancel` (a simple request, no preflight), and a page that
+   rebinds its name to 127.0.0.1 cannot read the exportable answers. Two
+   exceptions: a top-level navigation (`GET`, `Sec-Fetch-Mode: navigate`) to
+   a static page may come from a link on another site, its host checked all
+   the same; and the webhook (`/events/{trigger}`, `/api/events/{trigger}`)
+   is not checked, since its HMAC authenticates the sender, who is not a
+   browser on this machine. On another bind a token store is required, and
+   the token decides. With no token store a request is anonymous, a viewer:
+   a launch or a cancel is refused before the export boundary is built or
+   an audit row is written. The shipped `contrib/systemd/blut-web.service`
+   (`--computer --bind 127.0.0.1:7838`) serves the owner's browser on this
+   machine, `blut-web open` and the Computer page as before.
 
 The threat is a web page or a network peer, not a local account. A local user
 who can already write inside the workspace can race a path check. That is out

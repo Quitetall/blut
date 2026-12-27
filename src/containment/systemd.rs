@@ -765,6 +765,27 @@ pub(crate) fn with_oom_backstop(
     caps
 }
 
+/// The OOM backstop ([`with_oom_backstop`] of no caps) as `systemd-run -p`
+/// properties: `OOMScoreAdjust=` and `OOMPolicy=kill`. For the units BLUT
+/// starts with a `systemd-run` line of its own rather than through
+/// [`SystemdCgroup::wrap_in_manager`] (a recovered job's runner, an
+/// experiment's driver), which host the engine and every library stage it
+/// runs in process: the kernel's OOM killer picks them before the desktop
+/// too (P14, M4).
+pub(crate) fn oom_backstop_properties(
+    oom_floor: impl FnOnce() -> std::result::Result<i32, String>,
+) -> Vec<String> {
+    let caps = with_oom_backstop(&CapSpec::default(), oom_floor);
+    let mut properties = Vec::new();
+    if let Some(adjust) = caps.oom_score_adjust {
+        properties.push(format!("OOMScoreAdjust={adjust}"));
+    }
+    if let Some(policy) = caps.oom_policy {
+        properties.push(format!("OOMPolicy={}", oom_policy_name(policy)));
+    }
+    properties
+}
+
 /// Refuse caps that systemd would reject or misread: a slice that is not a
 /// slice unit name ([`valid_slice_name`]), a CPU or IO weight outside
 /// 1..=10000, the idle CPU weight together with a numeric one, an

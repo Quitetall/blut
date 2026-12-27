@@ -243,11 +243,9 @@ impl HostCapacity {
         let probed_total = match (&snapshot, over.ram_bytes) {
             (_, Some(_)) => 0,
             (Some(s), None) => (s.mem_total_gb * (1u64 << 30) as f64) as u64,
-            (None, None) => {
-                super::probe::meminfo_text()
-                    .and_then(|text| super::mem_admit::parse_meminfo(&text))
-                    .map_or(0, |m| m.total)
-            }
+            (None, None) => super::probe::meminfo_text()
+                .and_then(|text| super::mem_admit::parse_meminfo(&text))
+                .map_or(0, |m| m.total),
         };
         let ram_bytes =
             super::mem_admit::ram_capacity(over.ram_bytes, probed_total, queue.admission().reserve);
@@ -353,25 +351,39 @@ impl Ledger {
         self.tickets.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The RAM memory admission bills node `q` (P14): its declared `ram=`
-    /// raised to its step's measured peak, else that peak, else
-    /// `[queue.admission] default_ram`, an estimate at most the host's RAM
-    /// capacity. `None` for a nested node: its parent's lease holds its RAM.
-    fn billed_ram(&self, q: &AdmissionQuery) -> Option<u64> {
+    /// The RAM memory admission bills node `q` (P14), and the step it is
+    /// learned under: its declared `ram=` raised to its step's measured peak,
+    /// else that peak, else `[queue.admission] default_ram`, an estimate at
+    /// most the host's RAM capacity. The step is the node's own identity
+    /// (`AdmissionQuery::step`); a node without one is billed its
+    /// declaration or the default and learns nothing. With the footprint
+    /// store lost (unreadable, no good copy) every bound is unknown, and a
+    /// node is billed the whole capacity: it runs alone (fail closed, M5).
+    /// `None` for a nested node: its parent's lease holds its RAM.
+    fn ram_bill(&self, q: &AdmissionQuery) -> Option<(Option<String>, u64)> {
         if q.parent.is_some() {
             return None;
         }
-        let key = super::mem_admit::step_key(
-            q.meta.project.as_deref(),
-            q.label.as_deref(),
-            &q.stage_name,
-        );
-        let measured = super::mem_admit::measured(&super::footprint::FootprintStore::load(), &key);
-        Some(super::mem_admit::billed_ram(
-            q.needs.ram_bytes,
-            measured,
-            self.queue.admission().default_ram,
-            self.capacity().needs.ram_bytes,
+        let capacity = self.capacity().needs.ram_bytes;
+        let key = q
+            .step
+            .as_deref()
+            .map(|node| super::mem_admit::step_key(q.meta.project.as_deref(), node));
+        let store = super::footprint::FootprintStore::load();
+        let measured = if store.health() == super::footprint::StoreHealth::Lost {
+            Some(capacity)
+        } else {
+            key.as_deref()
+                .and_then(|key| super::mem_admit::measured(&store, key))
+        };
+        Some((
+            key,
+            super::mem_admit::billed_ram(
+                q.needs.ram_bytes,
+                measured,
+                self.queue.admission().default_ram,
+                capacity,
+            ),
         ))
     }
 
@@ -430,7 +442,7 @@ impl Ledger {
                 continue;
             }
             if let Some(guard) = try_lock_file(&lock_file_of(&json))? {
-                let entry = Entry::ticket(q, old.enqueued_ms).with_ram_billed(self.billed_ram(q));
+                let entry = Entry::ticket(q, old.enqueued_ms).with_ram_bill(self.ram_bill(q));
                 write_json_atomic(&json, &entry)?;
                 record_file_event(&dir, &json, &entry, true);
                 self.tickets().insert(
@@ -460,7 +472,7 @@ impl Ledger {
                 at += 1;
                 continue;
             };
-            let entry = Entry::ticket(q, at).with_ram_billed(self.billed_ram(q));
+            let entry = Entry::ticket(q, at).with_ram_bill(self.ram_bill(q));
             write_json_atomic(&json, &entry)?;
             record_file_event(&dir, &json, &entry, false);
             self.tickets().insert(
@@ -715,17 +727,11 @@ impl Ledger {
             parent: ticket.entry.parent.clone(),
             capacity: host.needs.clone(),
             stage: q.stage_name.clone(),
-            step: ticket.entry.ram_billed.map(|billed| {
-                (
-                    super::mem_admit::step_key(
-                        ticket.entry.meta.project.as_deref(),
-                        ticket.entry.label(),
-                        &ticket.entry.stage,
-                    ),
-                    billed,
-                    ticket.entry.needs.ram_bytes,
-                )
-            }),
+            step: ticket
+                .entry
+                .ram_billed
+                .zip(ticket.entry.ram_step.clone())
+                .map(|(billed, key)| (key, billed, ticket.entry.needs.ram_bytes)),
         };
         let mut legacy_slots: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for (pool, n) in legacy {
