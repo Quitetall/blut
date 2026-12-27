@@ -32,6 +32,11 @@ src/export/surfaces.rs         # ADR 0061 — the egress registry names, never c
 # probe — a gauge for the metric store, not discovery.
 src/broker/gpu.rs              # ADR 0087 — consolidated one-shot GPU inventory (by design)
 src/framework/gpu_sampler.rs   # ADR 0087 — one-shot per-stage GPU-sat sample for the metric store
+# Outside jobs (docs/HOST_SCHEDULING.md): a slot wrapper's record is dropped
+# once its pid is gone or reused, read from /proc/<pid>/stat. That is a
+# liveness check on one recorded pid, not host monitoring; nothing delegated
+# answers "is this exact process still the one that wrote the record".
+src/queue/outside.rs           # ADR 0034 — outside-job records drop dead or reused wrapper pids (by design)
 
 # --- pre-existing, scheduled for removal (ADR 0034 migration steps) ---
 src/tui/system.rs              # Step 1 — delete: system/GPU monitoring -> wandb/systemctl
