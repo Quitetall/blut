@@ -15,6 +15,7 @@ use crate::custody::{
 };
 use crate::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, RunRow};
 
+mod epoch;
 mod repair;
 mod repair2;
 mod state;

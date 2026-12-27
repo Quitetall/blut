@@ -53,11 +53,14 @@ pub trait LaunchJudge: Send + Sync + std::fmt::Debug {
     /// values are judged as sources.
     fn judged_env(&self) -> Result<Vec<String>>;
 
-    /// The restriction epoch of the stores the judge reads now: the sum of
-    /// the dataset registry's and the model registry's, so a write to
-    /// either moves it; each counts 0 when unknown. Read it before judging:
-    /// a record names the epoch its judgement saw at most.
-    fn restriction_epoch(&self) -> u64;
+    /// The restriction epoch of the stores the judge reads now: the dataset
+    /// registry's and the model registry's, each with its generation, so a
+    /// write to either, or either replaced, moves it. `None` when it cannot
+    /// be read (a store whose epoch or triggers are missing, or a read
+    /// error): unknown, never the same as any other ([`same_epoch`]). Read
+    /// it before judging: a record names the epoch its judgement saw at
+    /// most.
+    fn restriction_epoch(&self) -> Option<RestrictionEpoch>;
 
     /// A runtime gate tightened job `job` (§4.2, §9): what rests on it is
     /// re-judged, and the sidecars hold until it has been. Nothing by
@@ -65,6 +68,69 @@ pub trait LaunchJudge: Send + Sync + std::fmt::Debug {
     fn tightened(&self, job: &str) {
         let _ = job;
     }
+}
+
+/// One store's part of a [`RestrictionEpoch`] (§5.5, §5.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreEpoch {
+    /// The store does not exist.
+    Absent,
+    /// Its restriction epoch, and the generation nonce its custody tables
+    /// were created with (`None` for one an older binary installed).
+    At {
+        epoch: u64,
+        generation: Option<String>,
+    },
+}
+
+impl StoreEpoch {
+    /// `store`'s part, read from `conn` (`None`: the store does not
+    /// exist). `None` when it cannot be read: its epoch table or a trigger
+    /// is missing, or a read fails.
+    fn read(conn: Option<rusqlite::Connection>, store: super::schema::Store) -> Option<Self> {
+        let Some(conn) = conn else {
+            return Some(Self::Absent);
+        };
+        let epoch = super::schema::restriction_epoch(&conn, store).ok()??;
+        let generation = super::schema::store_generation(&conn).ok()?;
+        Some(Self::At { epoch, generation })
+    }
+
+    fn epoch(&self) -> u64 {
+        match self {
+            Self::Absent => 0,
+            Self::At { epoch, .. } => *epoch,
+        }
+    }
+}
+
+/// The restriction epoch of the stores a judge reads (§4.2, §5.5): each
+/// store's own, compared whole. A judgement holds while it reads the same;
+/// any part that moved (a write, a store replaced or created) judges again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestrictionEpoch {
+    /// The dataset registry's.
+    pub registry: StoreEpoch,
+    /// The model registry's.
+    pub models: StoreEpoch,
+}
+
+impl RestrictionEpoch {
+    /// The number a record or a log line names for people to read: the
+    /// stores' epochs summed, 0 for an unknown epoch. Never compared: two
+    /// epochs are the same only by [`same_epoch`].
+    pub fn recorded(epoch: Option<&Self>) -> u64 {
+        epoch.map_or(0, |epoch| {
+            epoch.registry.epoch().saturating_add(epoch.models.epoch())
+        })
+    }
+}
+
+/// Whether two reads of the restriction epoch are the same: both known and
+/// equal. An unknown epoch is the same as none, itself included, so what
+/// was judged at one is never held.
+pub fn same_epoch(a: Option<&RestrictionEpoch>, b: Option<&RestrictionEpoch>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a == b)
 }
 
 /// The judge over this host's stores, read-only.
@@ -138,30 +204,27 @@ impl LaunchJudge for StoreJudge {
         Ok(names)
     }
 
-    fn restriction_epoch(&self) -> u64 {
-        let registry = self
-            .registry()
-            .ok()
-            .flatten()
-            .and_then(|conn| {
-                super::schema::restriction_epoch(&conn, super::schema::Store::Registry).ok()
-            })
-            .flatten()
-            .unwrap_or(0);
-        let models = crate::model_registry::open_read_only(&self.stores.models)
-            .ok()
-            .flatten()
-            .and_then(|conn| {
-                super::schema::restriction_epoch(&conn, super::schema::Store::Models).ok()
-            })
-            .flatten()
-            .unwrap_or(0);
-        registry.saturating_add(models)
+    fn restriction_epoch(&self) -> Option<RestrictionEpoch> {
+        let registry = StoreEpoch::read(self.registry().ok()?, super::schema::Store::Registry)?;
+        let models = StoreEpoch::read(
+            crate::model_registry::open_read_only(&self.stores.models).ok()?,
+            super::schema::Store::Models,
+        )?;
+        Some(RestrictionEpoch { registry, models })
     }
 
     fn tightened(&self, job: &str) {
         super::sweep::after_tightening(&self.stores, job);
     }
+}
+
+/// Say that the restriction epoch cannot be read, and what puts it back.
+fn warn_unknown_epoch() {
+    tracing::warn!(
+        "custody: the restriction epoch of this host's stores cannot be read (a store whose \
+         epoch table or triggers are missing: run `blut export migrate`); nothing judged holds \
+         until it can, and nothing leaves this machine"
+    );
 }
 
 /// A Restricted judgement with one reason of `code` and nothing else.
@@ -241,8 +304,8 @@ impl LaunchJudge for Unreadable {
     fn judged_env(&self) -> Result<Vec<String>> {
         Err(TrainError::other("custody: no stores"))
     }
-    fn restriction_epoch(&self) -> u64 {
-        0
+    fn restriction_epoch(&self) -> Option<RestrictionEpoch> {
+        None
     }
 }
 
@@ -405,7 +468,7 @@ pub struct JudgedLaunch {
     base: LaunchBase,
     inputs: LaunchInputs,
     judgement: Judgement,
-    restriction_epoch: u64,
+    restriction_epoch: Option<RestrictionEpoch>,
     run: Arc<RunCustody>,
     admitted: Admitted,
 }
@@ -490,6 +553,11 @@ impl JudgedLaunch {
             tracing::warn!("custody: {error}");
             judgement.verdict = with_reason(&judgement.verdict, ReasonCode::Store);
         }
+        if restriction_epoch.is_none() {
+            // No judgement holds at an epoch that cannot be read.
+            warn_unknown_epoch();
+            judgement.verdict = with_reason(&judgement.verdict, ReasonCode::Store);
+        }
         let run = Arc::new(RunCustody::new(
             scope,
             tenant,
@@ -497,7 +565,7 @@ impl JudgedLaunch {
             run_env.to_vec(),
             judge,
             inputs.clone(),
-            restriction_epoch,
+            restriction_epoch.clone(),
         ));
         Self {
             job_id: job_id.to_string(),
@@ -607,7 +675,7 @@ impl JudgedLaunch {
                 base: &self.base,
                 inputs: &self.inputs,
                 judgement: &self.judgement,
-                restriction_epoch: self.restriction_epoch,
+                restriction_epoch: RestrictionEpoch::recorded(self.restriction_epoch.as_ref()),
                 minted_unix: now_unix(),
             },
             index,
@@ -733,9 +801,9 @@ struct GateState {
     /// addition. A registry change judges it all again
     /// ([`RunCustody::settle`]).
     inputs: LaunchInputs,
-    /// The registry's restriction epoch all of `inputs` was judged Open at
-    /// (read before it was judged).
-    judged_epoch: u64,
+    /// The restriction epoch all of `inputs` was judged Open at (read
+    /// before it was judged).
+    judged_epoch: Option<RestrictionEpoch>,
     /// Bumped as `inputs` grows: a judgement of all of it again commits
     /// only while nothing joined it meanwhile.
     generation: u64,
@@ -743,7 +811,8 @@ struct GateState {
 
 /// What [`RunCustody::settle`] found.
 struct Settled {
-    /// The registry's restriction epoch it was all judged at.
+    /// The restriction epoch it was all judged at, as a record names it
+    /// ([`RestrictionEpoch::recorded`]).
     epoch: u64,
     /// The judgement of what was added; `None` when nothing was, or when
     /// what was judged before is no longer Open.
@@ -791,7 +860,7 @@ impl RunCustody {
         run_env: Vec<(String, String)>,
         judge: Arc<dyn LaunchJudge>,
         inputs: LaunchInputs,
-        judged_epoch: u64,
+        judged_epoch: Option<RestrictionEpoch>,
     ) -> Self {
         Self {
             scope,
@@ -901,6 +970,11 @@ impl RunCustody {
                 }
             }
             if listed.is_err() || unread {
+                verdict = with_reason(&verdict, ReasonCode::Store);
+            }
+            if epoch.is_none() {
+                // No judgement holds at an epoch that cannot be read.
+                warn_unknown_epoch();
                 verdict = with_reason(&verdict, ReasonCode::Store);
             }
             if !drifted.is_empty() {
@@ -1171,10 +1245,16 @@ impl RunCustody {
     fn settle(&self, added: &LaunchInputs, env: &StageEnv, keep: bool) -> Settled {
         for _ in 0..SETTLE_ROUNDS {
             let epoch = self.judge.restriction_epoch();
+            if epoch.is_none() {
+                // Nothing judged holds at an epoch that cannot be read.
+                warn_unknown_epoch();
+                break;
+            }
             let (stale, generation) = {
                 let state = self.lock();
                 (
-                    (state.judged_epoch != epoch).then(|| state.inputs.clone()),
+                    (!same_epoch(state.judged_epoch.as_ref(), epoch.as_ref()))
+                        .then(|| state.inputs.clone()),
                     state.generation,
                 )
             };
@@ -1190,22 +1270,25 @@ impl RunCustody {
                 }
                 if let Verdict::Restricted(reasons) = verdict {
                     return Settled {
-                        epoch,
+                        epoch: RestrictionEpoch::recorded(epoch.as_ref()),
                         judgement: None,
                         restricted: Some(reasons),
                     };
                 }
             }
             let judgement = (!added.values.is_empty()).then(|| self.judge_in(added, env));
-            if self.judge.restriction_epoch() != epoch {
+            if !same_epoch(self.judge.restriction_epoch().as_ref(), epoch.as_ref()) {
                 continue;
             }
             let mut state = self.lock();
             // Everything joined so far was judged at this epoch: by an
             // earlier gate, or here, with nothing joining it meanwhile.
-            if state.judged_epoch != epoch && !(rejudged && state.generation == generation) {
+            if !same_epoch(state.judged_epoch.as_ref(), epoch.as_ref())
+                && !(rejudged && state.generation == generation)
+            {
                 continue;
             }
+            let recorded = RestrictionEpoch::recorded(epoch.as_ref());
             state.judged_epoch = epoch;
             let restricted = match judgement.as_ref().map(|judgement| &judgement.verdict) {
                 Some(Verdict::Restricted(reasons)) => Some(reasons.clone()),
@@ -1219,13 +1302,13 @@ impl RunCustody {
                 }
             };
             return Settled {
-                epoch,
+                epoch: recorded,
                 judgement,
                 restricted,
             };
         }
         Settled {
-            epoch: self.judge.restriction_epoch(),
+            epoch: RestrictionEpoch::recorded(self.judge.restriction_epoch().as_ref()),
             judgement: None,
             restricted: Some(vec![reason(ReasonCode::Unjudgeable)]),
         }
@@ -1597,7 +1680,7 @@ pub struct HostJudged {
     judge: Arc<dyn LaunchJudge>,
     rejudge: Rejudge,
     /// The epoch read before the last judgement, and its verdict.
-    state: Mutex<(u64, Verdict)>,
+    state: Mutex<(Option<RestrictionEpoch>, Verdict)>,
 }
 
 impl std::fmt::Debug for HostJudged {
@@ -1619,7 +1702,13 @@ impl HostJudged {
     /// and the next check judges again.
     fn by(judge: Arc<dyn LaunchJudge>, rejudge: Rejudge) -> Self {
         let epoch = judge.restriction_epoch();
-        let verdict = rejudge(judge.as_ref());
+        let verdict = if epoch.is_some() {
+            rejudge(judge.as_ref())
+        } else {
+            // No judgement holds at an epoch that cannot be read.
+            warn_unknown_epoch();
+            Verdict::Restricted(vec![reason(ReasonCode::Store)])
+        };
         Self {
             judge,
             rejudge,
@@ -1687,7 +1776,7 @@ impl HostJudged {
         self.lock().1.clone()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Verdict)> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<RestrictionEpoch>, Verdict)> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1704,11 +1793,16 @@ impl HostJudged {
         }
         for _ in 0..SETTLE_ROUNDS {
             let epoch = self.judge.restriction_epoch();
-            if epoch == state.0 {
+            if epoch.is_none() {
+                // Nothing judged holds at an epoch that cannot be read.
+                warn_unknown_epoch();
+                break;
+            }
+            if same_epoch(epoch.as_ref(), state.0.as_ref()) {
                 return matches!(state.1, Verdict::Open);
             }
             let verdict = (self.rejudge)(self.judge.as_ref());
-            if self.judge.restriction_epoch() == epoch {
+            if same_epoch(self.judge.restriction_epoch().as_ref(), epoch.as_ref()) {
                 *state = (epoch, verdict);
                 return matches!(state.1, Verdict::Open);
             }
@@ -1947,8 +2041,14 @@ pub(crate) mod testing {
             Ok(self.judged_env.lock().unwrap().clone())
         }
 
-        fn restriction_epoch(&self) -> u64 {
-            self.epoch.load(Ordering::SeqCst)
+        fn restriction_epoch(&self) -> Option<RestrictionEpoch> {
+            Some(RestrictionEpoch {
+                registry: StoreEpoch::At {
+                    epoch: self.epoch.load(Ordering::SeqCst),
+                    generation: None,
+                },
+                models: StoreEpoch::Absent,
+            })
         }
     }
 

@@ -123,16 +123,49 @@ impl SlurmLauncher {
     /// a `--chdir` of [`extra`](Self::extra) (against `submit_dir`, as Slurm
     /// resolves a relative one), else [`start_dir`](Self::start_dir).
     fn chdir_for(&self, env: &[(String, String)]) -> Result<(PathBuf, bool)> {
-        let own = self.extra.iter().find_map(|x| {
-            ["--chdir=", "-D="]
-                .iter()
-                .find_map(|n| x.strip_prefix(n).map(PathBuf::from))
-        });
-        match own {
+        match extra_value(&self.extra, "--chdir", 'D').map(PathBuf::from) {
             Some(dir) => Ok((dir, true)),
             None => Self::start_dir(env).map(|dir| (dir, false)),
         }
     }
+}
+
+/// The value `extra` gives the Slurm option `--LONG` / `-S`, in every
+/// spelling Slurm takes (`--LONG=V`, `--LONG V`, `-SV`, `-S V`); the last
+/// one when it is given more than once, as Slurm reads it.
+fn extra_value(extra: &[String], long: &str, short: char) -> Option<String> {
+    let short = format!("-{short}");
+    let long_eq = format!("{long}=");
+    let mut found = None;
+    let mut args = extra.iter();
+    while let Some(arg) = args.next() {
+        if arg == long || *arg == short {
+            found = args.next().cloned();
+        } else if let Some(value) = arg.strip_prefix(&long_eq) {
+            found = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix(&short)
+            && !arg.starts_with("--")
+        {
+            found = Some(value.to_string());
+        }
+    }
+    found
+}
+
+/// `extra` as `#SBATCH` lines: a value given apart from its option
+/// (`-D DIR`) joins the option's line, as `sbatch` reads one option a line.
+fn sbatch_extra_lines(extra: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for x in extra.iter().filter(|x| *x != "--") {
+        match lines.last_mut() {
+            Some(last) if !x.starts_with('-') => {
+                last.push(' ');
+                last.push_str(x);
+            }
+            _ => lines.push(format!("#SBATCH {x}")),
+        }
+    }
+    lines
 }
 
 impl Launcher for SlurmLauncher {
@@ -351,14 +384,12 @@ impl SlurmJob {
             lines.push(format!("#SBATCH --ntasks-per-node={n}"));
         }
         // Only emit default --output if extra doesn't already specify one.
-        let has_output = extra.iter().any(|x| x.starts_with("--output"));
+        let has_output = extra_value(extra, "--output", 'o').is_some();
         if !has_output {
             lines.push("#SBATCH --output=slurm-%j.out".to_string());
         }
         // Append extra flags that are not bare "--".
-        for x in extra.iter().filter(|x| *x != "--") {
-            lines.push(format!("#SBATCH {x}"));
-        }
+        lines.extend(sbatch_extra_lines(extra));
         lines.push(String::new());
         // The inner command — shell-escape each arg to prevent injection.
         let escaped: Vec<String> = inner.iter().map(|a| Self::shell_escape(a)).collect();
@@ -411,18 +442,12 @@ impl SlurmJob {
         job_id: &str,
         submit_dir: &std::path::Path,
     ) -> Option<PathBuf> {
-        let flag_value = |names: &[&str]| -> Option<String> {
-            launcher.extra.iter().find_map(|x| {
-                names
-                    .iter()
-                    .find_map(|n| x.strip_prefix(n).map(str::to_string))
-            })
-        };
-        let base = match flag_value(&["--chdir=", "-D="]) {
+        let base = match extra_value(&launcher.extra, "--chdir", 'D') {
             Some(d) => submit_dir.join(d),
             None => submit_dir.to_path_buf(),
         };
-        let pattern = flag_value(&["--output=", "-o="]).unwrap_or_else(|| "slurm-%j.out".into());
+        let pattern =
+            extra_value(&launcher.extra, "--output", 'o').unwrap_or_else(|| "slurm-%j.out".into());
         let mut out = String::new();
         let mut chars = pattern.chars();
         while let Some(c) = chars.next() {

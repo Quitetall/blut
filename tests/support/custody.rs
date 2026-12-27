@@ -30,8 +30,12 @@ impl LaunchJudge for Open {
         Ok(Vec::new())
     }
 
-    fn restriction_epoch(&self) -> u64 {
-        0
+    fn restriction_epoch(&self) -> Option<blut::custody::gate::RestrictionEpoch> {
+        use blut::custody::gate::{RestrictionEpoch, StoreEpoch};
+        Some(RestrictionEpoch {
+            registry: StoreEpoch::Absent,
+            models: StoreEpoch::Absent,
+        })
     }
 }
 

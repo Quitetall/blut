@@ -62,6 +62,12 @@ its program resolves there. `BLUT_SLURM_PARTITION`, `BLUT_SLURM_MEM` and
 restricted data is refused like any run that is not Open
 ([`EXPORT_BOUNDARY.md`](EXPORT_BOUNDARY.md) §4.4).
 
+A node whose job stops being Open while it runs (tightened by another
+node's gate, revoked by a sweep, or restricted by a registry change) is
+withdrawn: BLUT asks every two seconds, tells the stage to stop, cancels the
+node's Slurm job (`scancel --name`, the name `StageContext::slurm_job_name`
+gives), and fails the node.
+
 ## Multi-node jobs
 
 When a job has more than one task, the command runs as a job step on every task,
@@ -82,8 +88,10 @@ training-side options.
 
 `sbatch` jobs write to `slurm-<jobid>.out` in the directory the job starts
 in: its BLUT job's directory, else `HOME`. BLUT streams that file while the
-job runs. An `--output` or `--chdir` passed through `extra` is honoured (a
-relative `--chdir` against the directory BLUT was started from). If the `--output` pattern names one file per
+job runs. An `--output` or `--chdir` passed through `extra` is honoured, in
+any spelling Slurm takes (`--chdir=DIR`, `--chdir DIR`, `-DDIR`, `-D DIR`;
+`--output` and `-o` alike), the last one given winning (a relative `--chdir`
+against the directory BLUT was started from). If the `--output` pattern names one file per
 node or task (`%N`, `%t`), BLUT says so and does not stream the log.
 
 ## Resuming after a lost node

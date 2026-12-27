@@ -296,172 +296,192 @@ impl SharedCacheRunner {
             )));
         }
 
-        // 3b. The worker host's own admission (#144): its rules and ledger
-        //     decide whether the task starts now. The lease lives until this
-        //     function returns, after the output is published.
-        let query = self.admission.query(&*stage, &task);
-        let needs = query.needs.clone();
-        let refused = |message: String| {
-            tracing::info!(
-                "mesh runner: task {} from {}: {message}",
-                task.task_id,
-                task.coordinator_id.short()
-            );
-            TrainError::other(message)
-        };
-        let host_lease = match self.admission.admit(query).await {
-            WorkerVerdict::Admit(lease) => lease,
-            WorkerVerdict::Held { holds, .. } => {
-                return Err(refused(format!(
-                    "this worker's host admission holds stage '{}': {}",
-                    task.stage_name,
-                    crate::p2p::mesh_exec::hold_list(&holds)
-                )));
-            }
-            WorkerVerdict::Refused(message) => {
-                return Err(refused(format!(
-                    "this worker's host admission refuses stage '{}': {message}",
-                    task.stage_name
-                )));
-            }
-        };
-        let gpu_devices = crate::p2p::mesh_exec::granted_gpu_devices(host_lease.as_ref(), &needs);
-
-        // 4. Per-task work dir (task_id validated safe above).
-        let stage_dir = self.work_root.join(&task.task_id);
-        std::fs::create_dir_all(&stage_dir)
-            .map_err(|e| TrainError::other(format!("create stage dir: {e}")))?;
-
-        // 5. Source the input bundle: from the store, or — when it is not
-        //    there and the node has an object plane — from the peer that
-        //    dispatched the task. Then unbundle (the four fail-closed gates run
-        //    against task.input_content_id inside unbundle). A fetched object
-        //    is written to the store only after unbundle has verified it.
-        let timeout = std::time::Duration::from_secs(task.timeout_secs.max(1));
-        let (shared_in, fetched) = match try_read_bundle(&self.store, task.input_content_id).await?
-        {
-            Some(bundle) => (bundle, false),
-            None => match (origin, &self.objects) {
-                (Some(origin), Some(objects)) => (
-                    objects
-                        .fetch_artifact(&origin.conn, task.input_content_id, timeout)
-                        .await
-                        .map_err(|e| {
-                            TrainError::other(format!(
-                                "fetch input {} from {}: {e}",
-                                task.input_content_id, origin.peer
-                            ))
-                        })?,
-                    true,
-                ),
-                _ => {
-                    return Err(TrainError::other(format!(
-                        "shared store has no artifact for {}",
-                        task.input_content_id
+        // Everything after the judgement, whose failure goes back to the
+        // dispatcher: its text can quote what the stage read, so it is held
+        // to the judgement the output is (§4.3), and one no longer Open goes
+        // back as the refusal alone.
+        let stage_name = task.stage_name.clone();
+        let task_id = task.task_id.clone();
+        let judged_task: Result<TaskResult, TrainError> = async {
+            // 3b. The worker host's own admission (#144): its rules and ledger
+            //     decide whether the task starts now. The lease lives until this
+            //     function returns, after the output is published.
+            let query = self.admission.query(&*stage, &task);
+            let needs = query.needs.clone();
+            let refused = |message: String| {
+                tracing::info!(
+                    "mesh runner: task {} from {}: {message}",
+                    task.task_id,
+                    task.coordinator_id.short()
+                );
+                TrainError::other(message)
+            };
+            let host_lease = match self.admission.admit(query).await {
+                WorkerVerdict::Admit(lease) => lease,
+                WorkerVerdict::Held { holds, .. } => {
+                    return Err(refused(format!(
+                        "this worker's host admission holds stage '{}': {}",
+                        task.stage_name,
+                        crate::p2p::mesh_exec::hold_list(&holds)
                     )));
                 }
-            },
-        };
-        let input = bundle::unbundle(
-            &*stage,
-            &shared_in.manifest,
-            &shared_in.pack,
-            &stage_dir,
-            Some(task.input_content_id),
-            BlobDir::Input,
-        )
-        .map_err(|e| TrainError::other(format!("unbundle input: {e}")))?;
-        if fetched {
-            let bytes = bincode::serialize(&shared_in)
-                .map_err(|e| TrainError::other(format!("serialize fetched input: {e}")))?;
+                WorkerVerdict::Refused(message) => {
+                    return Err(refused(format!(
+                        "this worker's host admission refuses stage '{}': {message}",
+                        task.stage_name
+                    )));
+                }
+            };
+            let gpu_devices =
+                crate::p2p::mesh_exec::granted_gpu_devices(host_lease.as_ref(), &needs);
+
+            // 4. Per-task work dir (task_id validated safe above).
+            let stage_dir = self.work_root.join(&task.task_id);
+            std::fs::create_dir_all(&stage_dir)
+                .map_err(|e| TrainError::other(format!("create stage dir: {e}")))?;
+
+            // 5. Source the input bundle: from the store, or — when it is not
+            //    there and the node has an object plane — from the peer that
+            //    dispatched the task. Then unbundle (the four fail-closed gates run
+            //    against task.input_content_id inside unbundle). A fetched object
+            //    is written to the store only after unbundle has verified it.
+            let timeout = std::time::Duration::from_secs(task.timeout_secs.max(1));
+            let (shared_in, fetched) =
+                match try_read_bundle(&self.store, task.input_content_id).await? {
+                    Some(bundle) => (bundle, false),
+                    None => match (origin, &self.objects) {
+                        (Some(origin), Some(objects)) => (
+                            objects
+                                .fetch_artifact(&origin.conn, task.input_content_id, timeout)
+                                .await
+                                .map_err(|e| {
+                                    TrainError::other(format!(
+                                        "fetch input {} from {}: {e}",
+                                        task.input_content_id, origin.peer
+                                    ))
+                                })?,
+                            true,
+                        ),
+                        _ => {
+                            return Err(TrainError::other(format!(
+                                "shared store has no artifact for {}",
+                                task.input_content_id
+                            )));
+                        }
+                    },
+                };
+            let input = bundle::unbundle(
+                &*stage,
+                &shared_in.manifest,
+                &shared_in.pack,
+                &stage_dir,
+                Some(task.input_content_id),
+                BlobDir::Input,
+            )
+            .map_err(|e| TrainError::other(format!("unbundle input: {e}")))?;
+            if fetched {
+                let bytes = bincode::serialize(&shared_in)
+                    .map_err(|e| TrainError::other(format!("serialize fetched input: {e}")))?;
+                self.store
+                    .put(ObjectKey::Artifact(task.input_content_id), bytes)
+                    .await
+                    .map_err(|e| TrainError::other(format!("store fetched input: {e}")))?;
+            }
+            drop(shared_in);
+
+            // 6. Run the stage under the coordinator's deadline.
+            let cache = Arc::new(CacheHandle::job_local(stage_dir.join(".cache")));
+            let mut ctx = StageContext::for_peer(
+                stage_dir.clone(),
+                stage_dir.clone(),
+                cache,
+                task.invocation_key,
+            );
+            crate::p2p::mesh_exec::place_context(
+                &mut ctx,
+                self.admission.class_for(&task),
+                gpu_devices,
+            );
+            let started = std::time::Instant::now();
+            let output =
+                tokio::time::timeout(timeout, stage.run_erased(&ctx, input, task.args.clone()))
+                    .await
+                    .map_err(|_| {
+                        TrainError::other(format!(
+                            "stage '{}' exceeded timeout_secs {}",
+                            task.stage_name, task.timeout_secs
+                        ))
+                    })?
+                    .map_err(|e| TrainError::other(format!("stage run failed: {e}")))?;
+            let wall_time_ms = started.elapsed().as_millis() as u64;
+
+            // 7. Bundle the output + publish it to the shared store under its hash
+            //    (verified == task.expected_output_hash inside bundle()).
+            let (out_manifest, out_pack) = bundle::bundle(
+                &*stage,
+                output,
+                &stage_dir,
+                BlobDir::Output,
+                task.expected_content_id,
+            )
+            .map_err(|e| TrainError::other(format!("bundle output: {e}")))?;
+            let output_content_id = out_manifest.content_id;
+            let out_bytes = bincode::serialize(&StoredArtifact {
+                manifest: out_manifest,
+                pack: out_pack,
+            })
+            .map_err(|e| TrainError::other(format!("serialize output bundle: {e}")))?;
+            // The store may be shared, off this machine, and the output is
+            // granted to the dispatcher next: the task must still be Open here.
+            if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(TrainError::other(format!(
+                    "the output of stage '{}' is not Open by this worker's own stores ({}), and \
+                     restricted data never leaves the host that holds it",
+                    task.stage_name,
+                    judged.verdict().stderr_line(&task.task_id)
+                )));
+            }
             self.store
-                .put(ObjectKey::Artifact(task.input_content_id), bytes)
+                .put(ObjectKey::Artifact(output_content_id), out_bytes)
                 .await
-                .map_err(|e| TrainError::other(format!("store fetched input: {e}")))?;
-        }
-        drop(shared_in);
+                .map_err(|e| TrainError::other(format!("publish output bundle: {e}")))?;
+            // The dispatcher may read the output from this node only while the
+            // task is still Open here, asked before each read. The node adds no
+            // grant of its own.
+            if let (Some(origin), Some(objects)) = (origin, &self.objects) {
+                objects.grant_checked(&origin.peer, output_content_id, Some(judged.clone()));
+            }
+            // The output is on the store: the task no longer holds the host.
+            drop(host_lease);
 
-        // 6. Run the stage under the coordinator's deadline.
-        let cache = Arc::new(CacheHandle::job_local(stage_dir.join(".cache")));
-        let mut ctx = StageContext::for_peer(
-            stage_dir.clone(),
-            stage_dir.clone(),
-            cache,
-            task.invocation_key,
-        );
-        crate::p2p::mesh_exec::place_context(
-            &mut ctx,
-            self.admission.class_for(&task),
-            gpu_devices,
-        );
-        let started = std::time::Instant::now();
-        let output =
-            tokio::time::timeout(timeout, stage.run_erased(&ctx, input, task.args.clone()))
-                .await
-                .map_err(|_| {
-                    TrainError::other(format!(
-                        "stage '{}' exceeded timeout_secs {}",
-                        task.stage_name, task.timeout_secs
-                    ))
-                })?
-                .map_err(|e| TrainError::other(format!("stage run failed: {e}")))?;
-        let wall_time_ms = started.elapsed().as_millis() as u64;
-
-        // 7. Bundle the output + publish it to the shared store under its hash
-        //    (verified == task.expected_output_hash inside bundle()).
-        let (out_manifest, out_pack) = bundle::bundle(
-            &*stage,
-            output,
-            &stage_dir,
-            BlobDir::Output,
-            task.expected_content_id,
-        )
-        .map_err(|e| TrainError::other(format!("bundle output: {e}")))?;
-        let output_content_id = out_manifest.content_id;
-        let out_bytes = bincode::serialize(&StoredArtifact {
-            manifest: out_manifest,
-            pack: out_pack,
-        })
-        .map_err(|e| TrainError::other(format!("serialize output bundle: {e}")))?;
-        // The store may be shared, off this machine, and the output is
-        // granted to the dispatcher next: the task must still be Open here.
-        if !crate::custody::gate::may_leave_off_thread(judged.clone()).await {
+            // Best-effort cleanup of the work dir (the output is on the store now).
             let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(TrainError::other(format!(
-                "the output of stage '{}' is not Open by this worker's own stores ({}), and \
-                 restricted data never leaves the host that holds it",
-                task.stage_name,
-                judged.verdict().stderr_line(&task.task_id)
-            )));
-        }
-        self.store
-            .put(ObjectKey::Artifact(output_content_id), out_bytes)
-            .await
-            .map_err(|e| TrainError::other(format!("publish output bundle: {e}")))?;
-        // The dispatcher may read the output from this node only while the
-        // task is still Open here, asked before each read (the node's own
-        // grant, which has no check, does not replace this one).
-        if let (Some(origin), Some(objects)) = (origin, &self.objects) {
-            objects.grant_checked(&origin.peer, output_content_id, Some(judged.clone()));
-        }
-        // The output is on the store: the task no longer holds the host.
-        drop(host_lease);
 
-        // Best-effort cleanup of the work dir (the output is on the store now).
-        let _ = std::fs::remove_dir_all(&stage_dir);
-
-        // 8. Sign + return the result (output on the store, not sealed).
-        let mut result = TaskResult {
-            protocol_version: crate::p2p::task::TASK_PROTOCOL_VERSION,
-            task_id: task.task_id,
-            peer_id: PeerId::from_pubkey(&self.keypair.verifying),
-            content_id: output_content_id,
-            encrypted_output: None,
-            wall_time_ms,
-            signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
-        };
-        result.signature = self.keypair.sign(&result.sign_payload());
-        Ok(result)
+            // 8. Sign + return the result (output on the store, not sealed).
+            let mut result = TaskResult {
+                protocol_version: crate::p2p::task::TASK_PROTOCOL_VERSION,
+                task_id: task.task_id.clone(),
+                peer_id: PeerId::from_pubkey(&self.keypair.verifying),
+                content_id: output_content_id,
+                encrypted_output: None,
+                wall_time_ms,
+                signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
+            };
+            result.signature = self.keypair.sign(&result.sign_payload());
+            Ok(result)
+        }
+        .await;
+        match judged_task {
+            Err(_) if !crate::custody::gate::may_leave_off_thread(judged.clone()).await => {
+                Err(TrainError::other(format!(
+                    "the output of stage '{stage_name}' is not Open by this worker's own \
+                     stores ({}), and restricted data never leaves the host that holds it",
+                    judged.verdict().stderr_line(&task_id)
+                )))
+            }
+            outcome => outcome,
+        }
     }
 }
 
@@ -981,6 +1001,23 @@ mod tests {
             "{err}"
         );
         assert_eq!(objects_in_store(), before, "nothing was published");
+
+        // L2: one restricted here as its judgement ends that then fails
+        // sends back the withheld refusal, not its failure text.
+        judge.restrict_while_judging("/r-fails");
+        let mut failing = task(
+            "judged-fails",
+            serde_json::json!({ "data": "/r-fails/rec.edf" }),
+        );
+        failing.expected_content_id = Some(crate::framework::ArtifactContentId::from_digest(
+            ContentHash::of_bytes(b"not what the stage makes"),
+        ));
+        failing.signature = coordinator.sign(&failing.sign_payload());
+        let err = runner.run(failing).await.unwrap_err().to_string();
+        assert!(
+            err.contains("this worker's own stores") && !err.contains("bundle output"),
+            "{err}"
+        );
 
         // One naming nothing restricted here runs.
         runner

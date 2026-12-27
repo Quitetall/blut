@@ -691,8 +691,11 @@ pub mod conformance {
             Ok(Vec::new())
         }
 
-        fn restriction_epoch(&self) -> u64 {
-            0
+        fn restriction_epoch(&self) -> Option<crate::custody::gate::RestrictionEpoch> {
+            Some(crate::custody::gate::RestrictionEpoch {
+                registry: crate::custody::gate::StoreEpoch::Absent,
+                models: crate::custody::gate::StoreEpoch::Absent,
+            })
         }
     }
 

@@ -156,6 +156,65 @@ async fn scheduler_dispatches_to_worker_only_node() {
     );
 }
 
+/// L4: after a runner returned, the node granted the dispatcher its
+/// result's content id with no check. That grant replaced nothing while
+/// the runner's own checked grant lived, but once that one was evicted (a
+/// full per-peer map) or never made, the output was served for hours with
+/// no check, and a runner whose result merely names an id (the smoke and
+/// echo runners echo the task's expected id) opened whatever this node
+/// stores under it. The node grants nothing: a runner that stores its
+/// output grants it, checked.
+#[tokio::test]
+async fn a_task_result_grants_nothing_the_runner_did_not() {
+    let c_keypair = Arc::new(KeyPair::generate());
+    let runner: Arc<dyn MeshTaskRunner> = Arc::new(EchoRunner {
+        keypair: c_keypair.clone(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let peers = PeerRegistry::load(&dir.path().join("peers.json")).unwrap();
+    let c = MeshNode::bind(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        c_keypair.clone(),
+        peers,
+        NodeCapabilities {
+            worker: true,
+            scheduler: false,
+        },
+        Some(runner),
+        false,
+    )
+    .await
+    .unwrap();
+    let objects = Arc::new(crate::p2p::objects::MeshObjects::new(
+        crate::framework::object_store::ObjectStore::filesystem(dir.path().join("objects")),
+        dir.path().join("chunks"),
+    ));
+    c.set_objects(objects.clone());
+    let (a, a_kp, _a_dir) = spawn_node(
+        NodeCapabilities {
+            worker: false,
+            scheduler: true,
+        },
+        None,
+    )
+    .await;
+    let conn = a
+        .connect_to(c.local_addr().unwrap(), c_keypair.verifying.to_bytes())
+        .await
+        .unwrap();
+    let task = echo_task(a.node_id(), &a_kp);
+    let named = task.expected_content_id.unwrap();
+    let result = tokio::time::timeout(crate::TEST_HANG_GUARD, a.dispatch(&conn, task))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.content_id, named);
+    assert!(
+        !objects.is_granted(a.node_id(), named),
+        "the node granted the dispatcher an id its runner never checked"
+    );
+}
+
 /// A scheduler-only node refuses a Task (no worker capability) with a clean
 /// error, not a panic or hang.
 #[tokio::test]

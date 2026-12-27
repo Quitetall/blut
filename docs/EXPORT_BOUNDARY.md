@@ -812,8 +812,8 @@ the launch is Restricted, so it is refused.
   its task begins and again just before each attempt starts: after the cache
   lookup, the pause gate, a host's hold, admission and any retry's wait, any
   of which can last hours. Each time:
-  - the restriction epoch (the dataset and model registries', §5.5) is read
-    before the node is judged.
+  - the restriction epoch (the dataset and model registries', each with its
+    generation, compared whole, §5.5) is read before the node is judged.
     When it moved since the job was last judged, everything judged so far
     is judged again (launch options, the HPO space, marker and environment
     values included, not only node args). When it moved while the node was
@@ -867,7 +867,11 @@ the launch is Restricted, so it is refused.
   - the cloud submitter, before the input upload and before the enqueue;
     the legacy coordinator, after it waits for a peer's gate;
   - the remote cache write-through and the optional replication of a
-    speculative node's output (§10).
+    speculative node's output (§10);
+  - `recipe run --launcher k8s`, right before `kubectl create` and before
+    each status read of the follower (§4.4);
+  - a running node of a launcher that runs the plan off the box (slurm,
+    ray, cloud), every two seconds while it runs (§4.4).
 
   An adapter that refuses to send for this answers a custody refusal
   (`EXECUTION_CUSTODY`): the node is placed again, as a node whose job
@@ -929,7 +933,14 @@ the launch is Restricted, so it is refused.
   and an SSH host as the node's events go back (at most a second apart) and
   before its output does. When the epoch moved since, the work is judged
   again; one no longer Open is stopped, and its output stays on the worker
-  (`EXECUTION_WITHHELD`, not retryable). Carrying the record
+  (`EXECUTION_WITHHELD`, not retryable). A stage's failure goes back off
+  the host too, and its text can quote what the stage read: an SSH host, a
+  mesh worker, the Task-frame runner and a cloud worker ask the same
+  judgement before a failure goes back, and one no longer Open is answered
+  with the withheld refusal alone, none of the failure's text. A runner's
+  output is granted to the dispatching peer only by the runner that stores
+  it, with its check; the node adds no grant of its own for a task's
+  result. Carrying the record
   digest to them needs a field on `ExecutionRequest` and `CloudJob`, so they
   write no `custody.remote.json` yet. A worker's stage directory is not a job directory: no export reads
   it, and it is removed when the stage ends.
@@ -961,8 +972,10 @@ or withheld.
   judged with (a trainer submits from its own folder), and its path goes
   to the controller. A job starts in the BLUT job's directory it is handed
   (`BLUT_JOB_DIR`, absolute), else in the `HOME` it is handed, named with
-  `--chdir`; a `--chdir` of `extra` is the caller's and is honoured. A
-  batch job's default log, `slurm-<id>.out`, is written there.
+  `--chdir`; a `--chdir` of `extra` is the caller's and is honoured, in any
+  spelling Slurm takes (`--chdir=DIR`, `--chdir DIR`, `-DDIR`, `-D DIR`;
+  the last one given wins). A batch job's default log, `slurm-<id>.out`
+  (or the `--output` / `-o` of `extra`), is written there.
 - **Slurm settings.** `BLUT_SLURM_PARTITION`, `BLUT_SLURM_MEM` and
   `BLUT_SLURM_TIME` go to the controller as text, and are judged with the
   launch (`Cluster`, `config::launcher::cluster_launch_inputs`). Numbers
@@ -990,17 +1003,27 @@ or withheld.
   digits) is the registry's address of the image and is left out. An
   `s3://` store is judged whole, as a remote URL: it is Open only under an
   owner-declared open URL prefix (`blut export open-root add --url`).
-- **K8s after submission.** The plan is created only while the job is Open
-  (a sweep may revoke it between its record and `kubectl create`). The
-  follower asks the job's effective custody before each status read, and
-  deletes the plan (its Job and pods go with it) as soon as the job is not
-  Open, tightened or revoked; the job ends `cancelled`.
+- **K8s after submission.** The plan is created only while the job may
+  leave (`check_before_leaving`, §4.2: a sweep may revoke it, or a registry
+  change no sweep has reached restrict it, between its record and `kubectl
+  create`). The follower asks the same before each status read, and
+  deletes the plan (its Job and pods go with it) as soon as the job may not
+  leave, tightened, revoked or restricted in the registry; the job ends
+  `cancelled`.
+- **Slurm and Ray after submission.** A node of such a launch runs here and
+  submits itself to the cluster. While it runs, the executor asks every two
+  seconds whether its job may still leave (`check_before_leaving`); once it
+  may not, the stage is told to stop (its cancel token), given 30 seconds,
+  and the node fails, not to be retried. A Slurm job of the node (named
+  `StageContext::slurm_job_name`) is then cancelled with `scancel`. A Ray
+  job is stopped only by the stage itself (§14).
 - **Where the job goes is not judged.** `RAY_ADDRESS`, the Slurm
   controller, the kubectl context and binary, like `BLUT_CLOUD_QUEUE` and an
   SSH host's name, select the destination and are not sent as data.
 
 What is still open (§14): a k8s plan whose follower is gone runs on after
-its job is revoked; nothing in the sweep deletes it.
+its job is revoked; nothing in the sweep deletes it. A withdrawn Ray node's
+job runs on unless its stage stops it.
 
 ## 5. Records
 
@@ -1189,10 +1212,19 @@ These live in the dataset registry database. They are created with
   missing or changed trigger is put back. A store replaced in place by
   another database carries another nonce, and the sweep that sees it is
   full (§9).
-- **The restriction epoch a launch records** is the sum of the dataset
-  registry's and the model registry's epochs (each 0 when unknown), so a
-  write to either moves it (§4.2) and a record judged before the write
-  settles again.
+- **The restriction epoch a judgement is held against**
+  (`custody::gate::RestrictionEpoch`) is each store's part, compared whole:
+  the dataset registry's epoch and generation, and the model registry's (or
+  that the store does not exist). A write to either, a store replaced or
+  created, moves it (§4.2), and what was judged before settles again. An
+  epoch that cannot be read (a store whose epoch table or a trigger is
+  missing, as an older binary or a table rebuild leaves it, or a read
+  error) is unknown and never the same as any other, so nothing judged at
+  it holds: a launch or a resume judged at one is Restricted (`store`), a
+  running job's next send settles to unjudgeable and is revoked, and a
+  remote host keeps the work (`blut export migrate` puts the triggers
+  back). A record and a `Revoked` line name the stores' epochs summed (0
+  when unknown), for people to read; that number is never compared.
 - **`dataset_stat(sha256, dev, ino, size, mtime_ns)`.** The stat cache for
   file records (§3.4).
 
@@ -2275,6 +2307,13 @@ These risks remain:
   process is gone is not deleted when its job is tightened or revoked: the
   sweep does not reach the cluster. `blut cancel <job>` deletes it (the job
   records the plan in `k8s-plan.json`) (§4.4).
+- **A Ray job its stage does not stop.** A withdrawn Ray node's stage is
+  told to stop (§4.4), but the job it submitted is named by the stage, not
+  recorded with the BLUT job, and stopping the `ray job submit` client does
+  not stop it: it runs on the cluster unless the stage runs `ray job stop`.
+  A Slurm job of a node whose stage names it otherwise than
+  `slurm_job_name`, and a cluster job of a node whose process is gone, run
+  on too.
 - **Slurm's own variables.** Slurm hands a job the submitting process's
   `SLURM_*` variables whatever `--export` names (§4.4).
 - **Other relative files of a Ray runtime environment.** Ray resolves a
