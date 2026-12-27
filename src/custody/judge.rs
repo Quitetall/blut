@@ -37,13 +37,14 @@
 //! nothing, and keeps to [`Bounds`]: past any bound, or when a store cannot
 //! be read, the launch is Restricted.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::config_files::{self, Config, Format};
+use super::engine_fields;
 use super::env::{StageEnv, is_argv, is_command};
 use super::forms::{self, Expansion, Field, Form, FormError};
 use super::resolve::{Judged, Resolver};
@@ -155,6 +156,9 @@ struct Leaf<'v> {
     /// The environment its reader starts with: [`STAGE_ENV`], or a
     /// command node's ([`Judge::envs`]).
     env: usize,
+    /// An engine-owned field's (`super::engine_fields`): no command reads
+    /// it, so it is classed by its text and names nothing.
+    engine: bool,
 }
 
 /// The configs the engine writes directly in a job's own directory: its
@@ -292,7 +296,8 @@ impl<'a> Judge<'a> {
     fn run(&mut self, inputs: &LaunchInputs) -> Result<(), Halt> {
         let mut origins = Vec::with_capacity(inputs.values.len());
         for (index, (origin, value)) in inputs.values.iter().enumerate() {
-            let leaves = self.collect(value, STAGE_ENV)?;
+            let engine = engine_fields::pointers(origin, value);
+            let leaves = self.collect(value, STAGE_ENV, &engine)?;
             let names = self.spelled_names(&leaves);
             self.input_names.extend(names);
             origins.push((index, origin, value, leaves));
@@ -423,11 +428,17 @@ impl<'a> Judge<'a> {
 
     /// Every leaf of `value`, within the string, leaf and depth bounds,
     /// read in the environment `env`; every leaf of a command node in the
-    /// command's own ([`StageEnv::command`]).
-    fn collect<'v>(&mut self, value: &'v Value, env: usize) -> Result<Vec<Leaf<'v>>, Halt> {
+    /// command's own ([`StageEnv::command`]). Each leaf at or under a
+    /// pointer of `engine` is an engine-owned field's.
+    fn collect<'v>(
+        &mut self,
+        value: &'v Value,
+        env: usize,
+        engine: &BTreeSet<String>,
+    ) -> Result<Vec<Leaf<'v>>, Halt> {
         let mut leaves = Vec::new();
-        let mut pending = vec![(value, String::new(), 0usize, Field::Plain, env)];
-        while let Some((value, pointer, depth, field, env)) = pending.pop() {
+        let mut pending = vec![(value, String::new(), 0usize, Field::Plain, env, false)];
+        while let Some((value, pointer, depth, field, env, owned)) = pending.pop() {
             if depth > self.bounds.depth {
                 return Err(Halt);
             }
@@ -444,6 +455,7 @@ impl<'a> Judge<'a> {
                         text,
                         field,
                         env,
+                        engine: owned,
                     });
                 }
                 Value::Object(object) => {
@@ -456,7 +468,9 @@ impl<'a> Judge<'a> {
                             text: key,
                             field: Field::Plain,
                             env,
+                            engine: owned,
                         });
+                        let member_owned = owned || engine.contains(&member_pointer);
                         // A command's `shell` is a script; its `argv` (a node
                         // stage's `run`, AL-E1) is exec'd, or read as a script
                         // when it runs a shell.
@@ -469,13 +483,14 @@ impl<'a> Judge<'a> {
                         } else {
                             Field::Plain
                         };
-                        pending.push((member, member_pointer, depth + 1, field, env));
+                        pending.push((member, member_pointer, depth + 1, field, env, member_owned));
                     }
                 }
                 Value::Array(values) => {
                     // A shell script's or an argv's entries are read as it is.
                     for (i, member) in values.iter().enumerate() {
-                        pending.push((member, format!("{pointer}/{i}"), depth + 1, field, env));
+                        let at = format!("{pointer}/{i}");
+                        pending.push((member, at, depth + 1, field, env, owned));
                     }
                 }
                 Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -631,7 +646,8 @@ impl<'a> Judge<'a> {
     fn grow(&mut self, bases: &mut Vec<At>, leaves: &[&Leaf<'_>]) -> Result<(), Halt> {
         loop {
             let mut added = false;
-            for leaf in leaves {
+            // An engine-owned field names no directory a stage reads from.
+            for leaf in leaves.iter().filter(|leaf| !leaf.engine) {
                 for form in self.forms_of(leaf) {
                     for hit in self.hits(&form.text, bases)? {
                         if let HitKind::Existing {
@@ -703,6 +719,11 @@ impl<'a> Judge<'a> {
         level: u32,
     ) -> Result<LeafClass, Halt> {
         self.budget.check()?;
+        // An engine-owned field is read by the engine alone, never handed
+        // to a command: it names nothing (§3.3, "Engine-owned fields").
+        if leaf.engine {
+            return Ok(class_of_text(leaf.text));
+        }
         let mut codes = Vec::new();
         if holds_control(leaf.text) {
             codes.push(ReasonCode::Unjudgeable);
@@ -796,12 +817,10 @@ impl<'a> Judge<'a> {
                 self.reads.push(read.clone());
             }
         }
-        Ok(if !reads.is_empty() {
-            LeafClass::Reads { reads }
-        } else if leaf.text.split_whitespace().nth(1).is_none() {
-            LeafClass::Token
+        Ok(if reads.is_empty() {
+            class_of_text(leaf.text)
         } else {
-            LeafClass::Text
+            LeafClass::Reads { reads }
         })
     }
 
@@ -833,7 +852,7 @@ impl<'a> Judge<'a> {
                     let origin = Origin::Config {
                         path: pending.path.display().to_string(),
                     };
-                    let leaves = self.collect(&value, pending.env)?;
+                    let leaves = self.collect(&value, pending.env, &BTreeSet::new())?;
                     let names = self.spelled_names(&leaves);
                     self.spelled.extend(names);
                     let folder = pending.path.parent().and_then(At::locate);
@@ -908,7 +927,10 @@ impl<'a> Judge<'a> {
     /// value, which is the one the judge reads (§3.3).
     fn spelled_names(&mut self, leaves: &[Leaf<'_>]) -> HashSet<String> {
         let mut names = HashSet::new();
-        for leaf in leaves.iter().filter(|leaf| !passes_env(&leaf.pointer)) {
+        for leaf in leaves
+            .iter()
+            .filter(|leaf| !leaf.engine && !passes_env(&leaf.pointer))
+        {
             names.extend(
                 shell::names_outside_references(leaf.text)
                     .into_iter()
@@ -1273,6 +1295,16 @@ fn kept(read: Read, from_env: bool) -> Read {
             value: format!("sha256:{}", sha256_hex(value.as_bytes())),
         },
         other => other,
+    }
+}
+
+/// The class of a leaf that names nothing: a token when it is one word,
+/// else text.
+fn class_of_text(text: &str) -> LeafClass {
+    if text.split_whitespace().nth(1).is_none() {
+        LeafClass::Token
+    } else {
+        LeafClass::Text
     }
 }
 

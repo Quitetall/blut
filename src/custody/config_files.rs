@@ -139,11 +139,19 @@ fn is_dag_file(text: &str, folder: &Path) -> bool {
 /// A DAG file's leaves (`value`, parsed) as the judge reads a plan's
 /// command nodes: in each `[[node]]`, `sh` becomes `shell` and `run`
 /// becomes `argv`, and its `env` and `env_pass` are `[defaults]`'s with its
-/// own added (its `env` wins), as `commands::dag_file` lowers them. Every
+/// own added (its `env` wins), as `commands::dag_file` lowers them. The
+/// engine-owned members (`super::engine_fields`: a node's `id`, its `after`
+/// edges, its scheduling keys, and `[defaults]`' scheduling keys) are
+/// dropped: `blut run` reads them and hands none to a command. Every other
 /// leaf of the file is kept, `[defaults]` included, so what a stage that
 /// reads the raw file sees is judged too.
 pub(super) fn dag_view(mut value: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
+    if let Some(Value::Object(defaults)) = value.get_mut("defaults") {
+        for key in super::engine_fields::DAG_DEFAULTS {
+            defaults.remove(key);
+        }
+    }
     let defaults = value.get("defaults");
     let env = defaults
         .and_then(|defaults| defaults.get("env"))
@@ -160,6 +168,9 @@ pub(super) fn dag_view(mut value: serde_json::Value) -> serde_json::Value {
             let Value::Object(node) = node else {
                 continue;
             };
+            for key in super::engine_fields::DAG_NODE {
+                node.remove(key);
+            }
             if let Some(script) = node.remove("sh") {
                 node.insert("shell".into(), script);
             }
@@ -227,13 +238,15 @@ mod tests {
         // The leaf's spelling names the format when its target does not.
         assert_eq!(config_format("cfg/link.json", &e), Some(Format::Json));
         assert_eq!(read(tmp.path(), Format::Json), Config::Directory);
-        // A DAG file is read with the DAG schema; a TOML that is not one
-        // (no version, an unknown key) is read as it is.
+        // A DAG file is read with the DAG schema, without the members only
+        // the engine reads (ids, `after` edges, scheduling keys); a TOML
+        // that is not one (no version, an unknown key) is read as it is.
         let dag = write(
             "dag.toml",
-            "version = 1\n[defaults]\nenv = { A = \"1\" }\nenv_pass = [\"P\"]\n\
-             [[node]]\nid = \"a\"\nsh = \"x > y\"\nenv = { B = \"2\" }\n\
-             [[node]]\nid = \"b\"\nrun = [\"sh\", \"-c\", \"x\"]\nenv_pass = [\"Q\", \"P\"]\n",
+            "version = 1\n[defaults]\nenv = { A = \"1\" }\nenv_pass = [\"P\"]\ntimeout = \"5m\"\n\
+             [[node]]\nid = \"a\"\nsh = \"x > y\"\nenv = { B = \"2\" }\nlaunch = \"local\"\n\
+             [[node]]\nid = \"b\"\nrun = [\"sh\", \"-c\", \"x\"]\nenv_pass = [\"Q\", \"P\"]\n\
+             after = [\"a\"]\nlabel = \"B\"\n",
         );
         assert_eq!(
             read(&dag, named(&dag)),
@@ -241,8 +254,8 @@ mod tests {
                 "version": 1,
                 "defaults": {"env": {"A": "1"}, "env_pass": ["P"]},
                 "node": [
-                    {"id": "a", "shell": "x > y", "env": {"A": "1", "B": "2"}, "env_pass": ["P"]},
-                    {"id": "b", "argv": ["sh", "-c", "x"], "env": {"A": "1"}, "env_pass": ["P", "Q"]},
+                    {"shell": "x > y", "env": {"A": "1", "B": "2"}, "env_pass": ["P"]},
+                    {"argv": ["sh", "-c", "x"], "env": {"A": "1"}, "env_pass": ["P", "Q"], "label": "B"},
                 ],
             }))
         );

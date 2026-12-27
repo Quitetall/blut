@@ -613,6 +613,19 @@ release has had.
   and the error names that directory: `blut export why <job_id>.n0` on the
   host prints each reason with its leaf. Only the reason codes reach the
   submitter.
+- **A command DAG's node ids no longer withhold its launch.** The launch
+  judge read a node's id as a path, so a multi-node `blut run FILE.toml`
+  whose second node was `id = "local"` in a node working in `/usr` was
+  Restricted (`unknown-path` at the DAG file's `/node/1/id`, the node's
+  `/node_id` and the PlanSpec's `/nodes/1/args/node_id`): `local` read
+  `/usr/local`. Fields the engine alone reads are now classed by their text
+  and name nothing: a command node's `node_id` and `effect`, a PlanSpec
+  node's `needs`, `launch`, `cache`, `retry` and `timeout`, and a DAG file's
+  node `id`, `after` edges and scheduling keys (docs/EXPORT_BOUNDARY.md
+  §3.3, "Engine-owned fields"). The shape decides, not the key: a
+  `node_id` in a node stage's `args`, the recipe args, a config a command
+  reads, or an object that is not a command node's args is judged as
+  before, and so is the same text in a node's argv, `env` or `inputs`.
 - **Every Slurm spelling of `--chdir` and `--output` in the launcher's `extra` is read (L5).** Only `--chdir=DIR` and `-D=DIR` (not Slurm syntax) were: `-D DIR`, `-DDIR` or `--chdir DIR` got a second `--chdir` (the job's directory) beside the caller's, and the batch log was looked for where the job did not start; an `-o FILE` also got the default `--output` line. A value given apart from its option joins its `#SBATCH` line (docs/SLURM.md).
 - **Memory admission: a node billed near capacity no longer waits forever
   (P14).** An estimate-billed node (measured or default, not declared) that
