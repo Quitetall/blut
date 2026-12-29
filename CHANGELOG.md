@@ -68,6 +68,11 @@ depend on this crate.
   serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
   every sidecar workspace and `fuzz/`; nothing else changes.
 
+### Tooling
+- A push to `main` no longer cancels the nightly or a dispatched full-tier CI
+  run: the CI concurrency group includes the event. Pushes cancelled the
+  nightly on Dec 19, Dec 20 and Dec 22.
+
 ## [0.4.0-alpha.1] — 2026-12-21
 
 Champion-vs-challenger experiments (docs/EXPERIMENTS.md,
