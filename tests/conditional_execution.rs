@@ -1064,6 +1064,27 @@ async fn unselected_speculation_discards_lifecycle_cache_and_scratch() {
     assert_eq!(signals.target_runs.load(Ordering::SeqCst), 2);
 }
 
+/// Whether a read-only (0o555) directory refuses a new file here. Root, or a
+/// process with `CAP_DAC_OVERRIDE`, writes into it anyway, so a test that
+/// forces a write failure that way cannot set up its failure and returns
+/// early when this is false.
+#[cfg(unix)]
+fn read_only_dirs_are_enforced() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(dir) = tempfile::tempdir() else {
+        return true;
+    };
+    let ro = dir.path().join("ro");
+    if std::fs::create_dir(&ro).is_err()
+        || std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).is_err()
+    {
+        return true;
+    }
+    let refused = std::fs::write(ro.join("probe"), b"").is_err();
+    let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+    refused
+}
+
 #[cfg(unix)]
 fn make_tree_owner_writable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -1085,6 +1106,10 @@ fn make_tree_owner_writable(path: &Path) {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn scratch_cleanup_failure_is_fatal_instead_of_false_success() {
+    if !read_only_dirs_are_enforced() {
+        eprintln!("skipped: read-only directories are writable here (running as root)");
+        return;
+    }
     let _guard = speculation_lock().await;
     let signals = ProbeSignals::new();
     signals.seal_target_scratch.store(true, Ordering::SeqCst);
@@ -1123,6 +1148,10 @@ async fn scratch_cleanup_failure_is_fatal_instead_of_false_success() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn private_panic_with_cleanup_failure_is_fatal_instead_of_hidden() {
+    if !read_only_dirs_are_enforced() {
+        eprintln!("skipped: read-only directories are writable here (running as root)");
+        return;
+    }
     let _guard = speculation_lock().await;
     let signals = ProbeSignals::new();
     signals.seal_target_scratch.store(true, Ordering::SeqCst);
@@ -1162,6 +1191,10 @@ async fn private_panic_with_cleanup_failure_is_fatal_instead_of_hidden() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn unrelated_failure_explicitly_drains_prepared_private_scratch() {
+    if !read_only_dirs_are_enforced() {
+        eprintln!("skipped: read-only directories are writable here (running as root)");
+        return;
+    }
     let _guard = speculation_lock().await;
     let signals = ProbeSignals::new();
     signals.seal_target_scratch.store(true, Ordering::SeqCst);
@@ -1209,6 +1242,10 @@ async fn unrelated_failure_explicitly_drains_prepared_private_scratch() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn unrelated_failure_aggregates_running_private_cleanup_failure() {
+    if !read_only_dirs_are_enforced() {
+        eprintln!("skipped: read-only directories are writable here (running as root)");
+        return;
+    }
     let _guard = speculation_lock().await;
     let signals = ProbeSignals::new();
     signals.seal_target_scratch.store(true, Ordering::SeqCst);
@@ -1513,6 +1550,10 @@ async fn prepared_speculation_does_not_publish_after_plan_deadline() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn prepared_deadline_surfaces_private_scratch_cleanup_failure() {
+    if !read_only_dirs_are_enforced() {
+        eprintln!("skipped: read-only directories are writable here (running as root)");
+        return;
+    }
     let _guard = speculation_lock().await;
     let signals = ProbeSignals::new();
     signals.seal_target_scratch.store(true, Ordering::SeqCst);
@@ -1886,6 +1927,10 @@ async fn selected_publication_panic_rolls_back_canonical_state() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn selected_publication_panic_surfaces_canonical_rollback_failure() {
+    if !read_only_dirs_are_enforced() {
+        eprintln!("skipped: read-only directories are writable here (running as root)");
+        return;
+    }
     let _guard = speculation_lock().await;
     let signals = ProbeSignals::new();
     signals.seal_target_scratch.store(true, Ordering::SeqCst);

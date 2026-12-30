@@ -1787,6 +1787,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn import_cleanup_failure_aborts_restore() {
+        if !crate::read_only_dirs_are_enforced() {
+            eprintln!("skipped: read-only directories are writable here (running as root)");
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let stage = DirStage;

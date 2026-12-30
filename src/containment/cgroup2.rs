@@ -567,6 +567,10 @@ mod tests {
     /// keeps `cgdir` genuinely empty, matching the real-world case.
     #[test]
     fn write_caps_failure_removes_the_leaf_dir() {
+        if !crate::read_only_dirs_are_enforced() {
+            eprintln!("skipped: read-only directories are writable here (running as root)");
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().expect("tempdir");

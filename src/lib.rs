@@ -131,6 +131,27 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 /// latency assertion: generous enough that a debug build on a saturated host
 /// still finishes, so tripping it means a real hang. A test that asserts
 /// promptness keeps its own, tighter bound.
+/// Whether a read-only (0o555) directory refuses a new file here. Root, or a
+/// process with `CAP_DAC_OVERRIDE`, writes into it anyway, so a test that
+/// forces a write failure that way cannot set up its failure and returns
+/// early when this is false.
+#[cfg(all(test, unix))]
+pub(crate) fn read_only_dirs_are_enforced() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(dir) = tempfile::tempdir() else {
+        return true;
+    };
+    let ro = dir.path().join("ro");
+    if std::fs::create_dir(&ro).is_err()
+        || std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).is_err()
+    {
+        return true;
+    }
+    let refused = std::fs::write(ro.join("probe"), b"").is_err();
+    let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+    refused
+}
+
 #[cfg(test)]
 pub(crate) const TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
