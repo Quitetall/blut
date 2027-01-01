@@ -226,7 +226,7 @@ jobs:
           mkdir -p dist
           cp "$BIN" "dist/${{ matrix.crate }}-${{ github.ref_name }}-x86_64-linux"
       - name: Attach to the GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v2
         with:
           files: dist/*
 
