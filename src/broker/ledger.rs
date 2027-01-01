@@ -80,6 +80,12 @@ pub(crate) const BOX_HOLDER: &str = "blut-ledger";
 const PRE_LEDGER: &str = "held by a pre-ledger blut (scheduler.lock)";
 const LAYER: &str = "ledger";
 
+/// The external holds this ledger makes itself, afresh on every poll: the
+/// participation envelope's (`presence.*`) and `--after`'s (`after:<job>`).
+fn is_own_external(kind: HoldKind) -> bool {
+    matches!(kind, HoldKind::Presence | HoldKind::Dependency)
+}
+
 /// The ledger layer for this host: `Some` exactly when `broker.toml` exists.
 pub fn admission(cfg: &BrokerConfig) -> Option<Arc<dyn HostAdmission>> {
     cfg.source.as_ref()?;
@@ -539,16 +545,20 @@ impl Ledger {
         } else {
             self.live_memory(&mut leases, &scan)
         };
-        // Only holds of earlier layers (and presence and dependencies) keep a
-        // ticket in place without reserving; the ledger's own holds from the
-        // last poll do not.
+        // Only external holds keep a ticket in place without reserving: an
+        // earlier layer's (ambient, paused), and this ledger's own presence
+        // and dependency holds. The ledger makes its own afresh each poll and
+        // reports them in its verdict, so they come back in `prior` and are
+        // dropped from it: one never outlives what made it. Its capacity and
+        // queue holds from the last poll do not hold either.
         let mut external: Vec<HoldReason> = prior
             .iter()
-            .filter(|h| queue_policy::is_external_hold(h.kind))
+            .filter(|h| queue_policy::is_external_hold(h.kind) && !is_own_external(h.kind))
             .cloned()
             .collect();
+        let mut own: Vec<HoldReason> = Vec::new();
         match super::after::holds(&filed.meta, now) {
-            Ok(holds) => external.extend(holds),
+            Ok(holds) => own.extend(holds),
             Err(why) => {
                 if let Some(ticket) = tickets.remove(&key) {
                     remove_entry_files(&ticket.json);
@@ -566,10 +576,11 @@ impl Ledger {
             return Ok(HostVerdict::Refuse(format!("host ledger: {why}")));
         }
         if !filed.nested {
-            external.extend(super::presence::envelope_holds(
+            own.extend(super::presence::envelope_holds(
                 &dir, &self.cfg, &filed, &leases, now,
             ));
         }
+        external.extend(own.iter().cloned());
         if ticket.entry.holds != external {
             ticket.entry.holds = external.clone();
             write_json_atomic(&ticket.json, &ticket.entry)?;
@@ -666,10 +677,17 @@ impl Ledger {
                 Grant::Held(holds) => holds,
             },
         };
+        let ledger_holds = holds;
+        // The verdict says everything this ledger holds the node for: its
+        // presence and dependency holds, then its capacity and queue holds.
+        let holds: Vec<HoldReason> = own
+            .into_iter()
+            .chain(ledger_holds.iter().cloned())
+            .collect();
         let rules: Vec<String> = holds.iter().map(|h| h.rule.clone()).collect();
         if rules != ticket.last_rules {
             ticket.last_rules = rules;
-            ticket.entry.ledger_holds = holds.clone();
+            ticket.entry.ledger_holds = ledger_holds;
             let _ = write_json_atomic(&ticket.json, &ticket.entry);
             append_event(
                 &dir,

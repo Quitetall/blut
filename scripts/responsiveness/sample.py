@@ -246,6 +246,28 @@ def effective_limits(root: str, rel: str) -> dict:
     return out
 
 
+def unit_oom_kills(base: str) -> dict:
+    """``oom_kill`` of each child cgroup (unit) of the slice at ``base``.
+
+    bakeoff.py metrics places a slice's OOM kills in the planted hog's unit
+    only when every other unit's kills are read here (docs/BAKEOFF.md,
+    ``oom_outside_jobs``). A child whose count cannot be read is ``None``,
+    which keeps that slice's kills unplaced.
+    """
+    out = {}
+    try:
+        children = sorted(os.listdir(base))
+    except OSError:
+        return out
+    for child in children:
+        path = os.path.join(base, child)
+        if not os.path.isdir(path):
+            continue
+        events = parse_flat_keyed(read_text(os.path.join(path, "memory.events")) or "")
+        out[child] = events.get("oom_kill")
+    return out
+
+
 def slice_path(unit: str) -> str:
     """The cgroup path of a slice, relative to its manager's root.
 
@@ -400,6 +422,7 @@ class Sampler:
         events = parse_flat_keyed(read_text(os.path.join(base, "memory.events")) or "")
         if events:
             out["memory_events"] = {k: events.get(k, 0) for k in MEMEVENT_KEYS}
+            out["unit_oom_kills"] = unit_oom_kills(base)
         mstat = parse_flat_keyed(read_text(os.path.join(base, "memory.stat")) or "")
         if mstat:
             out["memory_stat"] = {k: mstat[k] for k in MEMSTAT_KEYS if k in mstat}

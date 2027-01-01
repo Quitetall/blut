@@ -355,6 +355,66 @@ fn a_lease_names_the_profile_it_was_admitted_under() {
     assert_eq!(lease.profile, None, "no [presence], no profile");
 }
 
+/// A presence hold is the ledger's own, so its verdict carries it: the
+/// node's `stage_held` and the events log say why it waits. The present
+/// bake-off of 2026-12-31 held an 8G node under a 6G `present` profile for
+/// 60 minutes with an empty hold list, so nothing said why the queue stood.
+/// The hold comes back as the next poll's prior holds, and must not outlive
+/// the profile that made it.
+#[cfg(unix)]
+#[test]
+fn a_presence_hold_is_in_the_verdict_and_ends_with_its_profile() {
+    let broker = "[queue]\nlegacy_gpu_lock = false\n\n\
+                  [queue.capacity]\ncpu = 32\nram = \"64G\"\ngpu = 0\n\n\
+                  [presence]\ntick_secs = 10\n\
+                  [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\nram = \"6G\"\n";
+    let sb = Sandbox::new(broker);
+    let ledger = sb.ledger();
+    let rules =
+        |holds: &[HoldReason]| -> Vec<String> { holds.iter().map(|h| h.rule.clone()).collect() };
+    // No presence.json: unknown, which runs the `present` profile.
+    let q = query("big", "cpu=1,ram=8G", QueueClass::Ci);
+    let HostVerdict::Hold(first) = ledger.try_admit(&q, &[]) else {
+        panic!("8G cannot fit a 6G profile");
+    };
+    assert_eq!(rules(&first), ["presence.ram"], "{first:?}");
+    assert_eq!(first[0].kind, HoldKind::Presence);
+    assert!(first[0].to_string().contains("needs 8G"), "{}", first[0]);
+    let events =
+        std::fs::read_to_string(sb.dir.path().join("admission").join(EVENTS)).unwrap_or_default();
+    assert!(
+        events.contains("presence.ram"),
+        "the events log names the hold: {events}"
+    );
+    // The executor passes the last verdict back: still one presence hold.
+    let HostVerdict::Hold(again) = ledger.try_admit(&q, &first) else {
+        panic!("still held while present");
+    };
+    assert_eq!(rules(&again), ["presence.ram"], "{again:?}");
+
+    // The owner leaves: the next poll, given the stale hold, admits.
+    let now = now_ms();
+    std::fs::write(
+        sb.dir
+            .path()
+            .join("admission")
+            .join("presence_override.json"),
+        serde_json::json!({
+            "schema": "blut.presence-override/v1",
+            "state": "away",
+            "set_unix_ms": now,
+            "until_unix_ms": now + 600_000,
+            "by": "test",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    match ledger.try_admit(&q, &again) {
+        HostVerdict::Admit(lease) => drop(lease),
+        other => panic!("admitted once away, not {other:?}"),
+    }
+}
+
 // ── Memory admission (P14) ──────────────────────────────────────────────
 
 #[cfg(unix)]

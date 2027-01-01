@@ -620,6 +620,25 @@ release has had.
   is tested with no lineage index at all.
 
 ### Fixed
+- **A node held by its participation profile or by `--after` says so.**
+  The ledger's `presence.ram`, `presence.gpu` and `after:<job>` holds kept
+  the ticket waiting but were left out of its verdict, so the node's
+  `stage_held` and the admission events log showed an empty hold (or only
+  `queue.order` behind it). The `present` bake-off of 2026-12-31 held an 8G
+  node under the 6G `present` profile for 60 minutes with no reason
+  anywhere. The verdict now carries them; the ledger makes them afresh on
+  each poll and no longer takes them back from the last poll's holds, so
+  one never outlives the profile or dependency that made it.
+- **Bake-off: `oom_outside_jobs` counts only kills outside the planted
+  hog's unit.** The hog's unit has `OOMPolicy=kill`, so one OOM kills every
+  process in it, and `/proc/vmstat` counts each: the ci4s run of 2026-12-31
+  read 5 kills per hog, subtracted 1 and judged arm B WORSE on
+  resource_safety. `bakeoff.py metrics` now writes `oom_kill_planted`, the
+  kernel's count of kills in the hog's slice between the two samples around
+  its death, less every other unit's (`sample.py` records `unit_oom_kills`
+  per slice); a kill it cannot place in the hog's unit stays outside, and
+  `verdict.py` refuses a `metrics.json` without the field
+  (docs/BAKEOFF.md).
 - **A received tree is never replaced under a node, and trees no longer
   fill the host.** A second plan that sent another commit to the same path
   replaced the tree under a node still running there, and received trees

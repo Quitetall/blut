@@ -81,9 +81,9 @@ CHECKS = {
     },
 }
 METRICS = {
-    "W": {"oom_kill_delta": 0, "session_memory_full_avg10_peak": 0.4, "probe_memory_full_avg10_peak": 0.6,
+    "W": {"oom_kill_delta": 0, "oom_kill_planted": 0, "session_memory_full_avg10_peak": 0.4, "probe_memory_full_avg10_peak": 0.6,
           "swap_used_peak_kb": 400000, "wlat_p99_ms": 18.0, "pswpout_delta": 1200},
-    "B": {"oom_kill_delta": 1, "session_memory_full_avg10_peak": 0.1, "probe_memory_full_avg10_peak": 0.2,
+    "B": {"oom_kill_delta": 1, "oom_kill_planted": 1, "session_memory_full_avg10_peak": 0.1, "probe_memory_full_avg10_peak": 0.2,
           "swap_used_peak_kb": 380000, "wlat_p99_ms": 11.0, "pswpout_delta": 900},
 }
 BROKER = """\
@@ -219,7 +219,7 @@ def generate(out, variant="base"):
         times["B"]["a1"] = (0, 130, 143)
         times["B"]["h1"] = (61, 70, 1)
         checks["B"] = checks["W"]
-        metrics["B"] = dict(metrics["W"], oom_kill_delta=1)
+        metrics["B"] = dict(metrics["W"], oom_kill_delta=1, oom_kill_planted=1)
         plan = {("W", 1): (0, 1.0), ("W", 2): (100, 1.0), ("B", 1): (0, 1.0), ("B", 2): (0, 1.0)}
     else:
         raise SystemExit(f"unknown variant {variant}")

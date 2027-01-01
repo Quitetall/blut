@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from typing import Any
 
 try:
     import tomllib
@@ -34,6 +35,7 @@ CRITERIA = os.path.join(BAKEOFF, "criteria.toml")
 
 def load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None, f"cannot load {path}"
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -77,7 +79,7 @@ class Verdict(unittest.TestCase):
         argv = ["--criteria", criteria, "--wrappers", f"{runs}/r1-W", f"{runs}/r2-W"]
         argv += ["--blut", f"{runs}/r1-B", f"{runs}/r2-B", "--out", out, *extra]
         code, stdout, stderr = call(verdict, argv)
-        v = None
+        v: Any = None  # the verdict's JSON; None when none was written
         if os.path.exists(out):
             with open(out, encoding="utf-8") as f:
                 v = json.load(f)
@@ -206,6 +208,45 @@ class Verdict(unittest.TestCase):
         code, v, _, _ = self.judge()
         self.assertEqual(code, 1)
         self.assertEqual(v["criteria"]["resource_safety"]["verdict"], "WORSE")
+
+    def edit_metrics(self, run, **changes):
+        path = os.path.join(self.runs, run, "metrics.json")
+        with open(path, encoding="utf-8") as f:
+            m = json.load(f)
+        for k, val in changes.items():
+            if val is None:
+                m.pop(k, None)
+            else:
+                m[k] = val
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(m, f)
+
+    def test_every_process_of_the_planted_unit_is_the_plants_own(self):
+        # OOMPolicy=kill: one OOM in the hog's unit kills its five processes,
+        # and /proc/vmstat counts each. The kernel counted all five in the
+        # hog's unit (oom_kill_planted), so none is outside the jobs.
+        for run in ("r1-B", "r2-B"):
+            self.edit_metrics(run, oom_kill_delta=5, oom_kill_planted=5)
+        code, v, _, _ = self.judge()
+        row = next(m for m in v["metrics"] if m["id"] == "oom_outside_jobs")
+        self.assertEqual(row["blut"], [0, 0], row)
+        self.assertNotEqual(row["verdict"], "WORSE", row)
+
+    def test_a_kill_beside_the_planted_unit_still_counts(self):
+        self.edit_metrics("r2-B", oom_kill_delta=6, oom_kill_planted=5)
+        code, v, _, _ = self.judge()
+        self.assertEqual(code, 1)
+        row = next(m for m in v["metrics"] if m["id"] == "oom_outside_jobs")
+        self.assertEqual(sorted(row["blut"]), [0, 1], row)
+        self.assertEqual(v["criteria"]["resource_safety"]["verdict"], "WORSE")
+
+    def test_metrics_without_the_planted_kill_count_exit_2(self):
+        # A metrics.json from before the attribution cannot say whose the
+        # kills were: fail closed rather than guess.
+        self.edit_metrics("r1-B", oom_kill_planted=None)
+        code, v, _, stderr = self.judge()
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("oom_kill_planted", stderr)
 
     def test_missing_inputs_exit_2(self):
         for name in ("summary.json", "jobs.jsonl", "metrics.json", "broker.toml"):
@@ -841,6 +882,112 @@ class MetricsReadTheSamplerTest(unittest.TestCase):
             self.assertEqual(m["swap_used_peak_kb"], 300)
 
 
+class PlantedOomKills(unittest.TestCase):
+    """metrics() counts the OOM kills the kernel made in the planted hog's
+    unit (oom_kill_planted), so verdict.py's oom_outside_jobs is every other
+    kill. One OOM in a unit with OOMPolicy=kill kills all its processes and
+    /proc/vmstat counts each (the ci4s run of 2026-12-31: 5 per hog). A kill
+    it cannot place in the hog's unit stays outside (fails closed)."""
+
+    UCG = "/user.slice/user-1000.slice/user@1000.service"
+
+    def job(self, sub, start, end, exit_code=0, expect="same", slice_="ci.slice"):
+        return {
+            "schema": "blut.bakeoff-job/v1", "sub": sub, "job": sub, "project": "p", "arm": "B",
+            "submit_unix_ms": start, "start_unix_ms": start, "end_unix_ms": end, "exit": exit_code,
+            "expect": expect, "unit": f"blut-{sub}.service", "cgroup": f"{self.UCG}/{slice_}/blut-{sub}.service",
+        }
+
+    def hog(self, start=1500, end=2500):
+        return self.job("h1", start, end, exit_code=1, expect="oom_under_blut")
+
+    def sample(self, t, vm, ci, app=0, units=None):
+        cg = {"ci.slice": {"memory_events": {"oom_kill": ci}}, "app.slice": {"memory_events": {"oom_kill": app}}}
+        if units is not None:
+            cg["ci.slice"]["unit_oom_kills"] = units
+        return {"schema": "blut.resp-sample/v1", "seq": t, "t_unix_ms": t, "vmstat": {"oom_kill": vm}, "cgroups": cg}
+
+    def metrics(self, samples, jobs):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "samples.jsonl"), "w") as f:
+                f.writelines(json.dumps(x) + "\n" for x in samples)
+            with open(os.path.join(d, "jobs.jsonl"), "w") as f:
+                f.writelines(json.dumps(x) + "\n" for x in jobs)
+            with open(os.path.join(d, "phases.jsonl"), "w") as f:
+                f.write(json.dumps({"schema": "blut.resp-phase/v1", "phase": "L", "kind": "load", "gate": True,
+                                    "start_unix_ms": 0, "end_unix_ms": 10_000, "flips": [], "aborted": None}) + "\n")
+            code, _, err = call(bakeoff, ["metrics", "--run", d, "--phase", "L"])
+            self.assertEqual(code, 0, err)
+            with open(os.path.join(d, "metrics.json")) as f:
+                return json.load(f)
+
+    def outside(self, m):
+        return m["oom_kill_delta"] - m["oom_kill_planted"]
+
+    def test_a_group_kill_in_the_hogs_unit_is_all_the_hogs(self):
+        s = [self.sample(1000, 19, 0), self.sample(2000, 19, 0), self.sample(3000, 24, 5), self.sample(4000, 24, 5)]
+        m = self.metrics(s, [self.hog(), self.job("a1", 3500, 9000)])
+        self.assertEqual((m["oom_kill_delta"], m["oom_kill_planted"]), (5, 5))
+        self.assertEqual(self.outside(m), 0)
+
+    def test_a_kill_in_another_slice_at_the_same_moment_counts(self):
+        s = [self.sample(2000, 19, 0), self.sample(3000, 25, 5, app=1)]
+        m = self.metrics(s, [self.hog()])
+        self.assertEqual(self.outside(m), 1)
+
+    def test_a_kill_in_the_slice_outside_the_hogs_life_counts(self):
+        s = [self.sample(2000, 0, 0), self.sample(3000, 5, 5), self.sample(5000, 6, 6)]
+        m = self.metrics(s, [self.hog(), self.job("a1", 1000, 9000)])
+        # a1 shares the hog's interval, so nothing there is placed (the
+        # samples name no units); the later kill is not the hog's either.
+        self.assertEqual(self.outside(m), 6)
+        m = self.metrics(s, [self.hog()])
+        self.assertEqual((m["oom_kill_planted"], self.outside(m)), (5, 1))
+
+    def test_a_hog_that_lived_never_has_its_kills_subtracted(self):
+        hog = dict(self.hog(), exit=0)
+        s = [self.sample(2000, 0, 0), self.sample(3000, 5, 5)]
+        self.assertEqual(self.outside(self.metrics(s, [hog])), 5)
+
+    def test_unit_counts_place_a_neighbours_kill_outside(self):
+        # a1 runs beside the hog in ci.slice and loses one process itself.
+        before = {"blut-a1.service": 0, "blut-h1.service": 0}
+        after = {"blut-a1.service": 1}
+        s = [self.sample(2000, 0, 0, units=before), self.sample(3000, 6, 6, units=after)]
+        m = self.metrics(s, [self.hog(), self.job("a1", 1000, 9000)])
+        self.assertEqual((m["oom_kill_planted"], self.outside(m)), (5, 1))
+
+    def test_a_neighbour_that_vanished_with_the_hog_is_not_placed(self):
+        # a1's unit ended inside the same interval: its last kills can no
+        # longer be read, so the slice's kills stay outside.
+        before = {"blut-a1.service": 0, "blut-h1.service": 0}
+        s = [self.sample(2000, 0, 0, units=before), self.sample(3000, 6, 6, units={})]
+        m = self.metrics(s, [self.hog(), self.job("a1", 1000, 2800)])
+        self.assertEqual((m["oom_kill_planted"], self.outside(m)), (0, 6))
+
+    def test_a_unit_not_in_the_run_beside_the_hog_is_not_placed(self):
+        before = {"stranger.service": 0, "blut-h1.service": 0}
+        s = [self.sample(2000, 0, 0, units=before), self.sample(3000, 6, 6, units={})]
+        m = self.metrics(s, [self.hog()])
+        self.assertEqual(self.outside(m), 6)
+
+    def test_an_unsampled_slice_is_not_placed(self):
+        s = [self.sample(2000, 0, 0), self.sample(3000, 5, 5)]
+        hog = self.job("h1", 1500, 2500, exit_code=1, expect="oom_under_blut", slice_="other.slice")
+        self.assertEqual(self.outside(self.metrics(s, [hog])), 5)
+
+    def test_the_sampler_records_each_units_kills(self):
+        with tempfile.TemporaryDirectory() as root:
+            for unit, kills in (("blut-a.service", 0), ("blut-b.service", 3)):
+                os.makedirs(os.path.join(root, unit))
+                with open(os.path.join(root, unit, "memory.events"), "w") as f:
+                    f.write(f"low 0\nhigh 0\nmax 2\noom 1\noom_kill {kills}\noom_group_kill 1\n")
+            with open(os.path.join(root, "memory.events"), "w") as f:
+                f.write("oom_kill 3\n")
+            self.assertEqual(resp_sample.unit_oom_kills(root), {"blut-a.service": 0, "blut-b.service": 3})
+            self.assertEqual(resp_sample.unit_oom_kills(os.path.join(root, "gone")), {})
+
+
 
 # ---------------------------------------------------------------- participation (PT-PROOF)
 
@@ -989,7 +1136,7 @@ class Participation(unittest.TestCase):
     def judge(self, profile, runs, *extra):
         out = os.path.join(self.tmp.name, "verdict.json")
         code, stdout, err = call(participation, ["--schedule", self.sched(profile), "--runs", *runs, "--out", out, *extra])
-        v = None
+        v: Any = None  # the verdict's JSON; None when none was written
         if os.path.exists(out):
             with open(out) as f:
                 v = json.load(f)
@@ -1605,7 +1752,7 @@ class ClusterJudge(unittest.TestCase):
             os.remove(out)
         code, stdout, err = call(cluster, ["--criteria", criteria, "--schedule", schedule or self.schedule,
                                            "--one", *ones, "--two", *twos, "--out", out, *extra])
-        v = None
+        v: Any = None  # the verdict's JSON; None when none was written
         if os.path.exists(out):
             with open(out) as f:
                 v = json.load(f)

@@ -269,8 +269,18 @@ def derived(run: dict, mid: str):
         delta = run["metrics"].get("oom_kill_delta")
         if delta is None:
             raise InputError(f"{run['path']}: metrics.json has no oom_kill_delta")
-        planted = sum(1 for r in jobs if r.get("expect") == "oom_under_blut" and r["exit"] != 0)
-        return max(0, delta - planted)
+        # The kernel's count of the planted hogs' own kills, placed per unit
+        # by bakeoff.py metrics: one OOM in a unit with OOMPolicy=kill kills
+        # every process in it, and /proc/vmstat counts each.
+        planted = run["metrics"].get("oom_kill_planted")
+        if planted is None:
+            raise InputError(
+                f"{run['path']}: metrics.json has no oom_kill_planted (written before the kills were placed "
+                "by unit; re-run `bakeoff.py metrics --run RUN` on it)"
+            )
+        if not isinstance(planted, int) or planted < 0 or planted > delta:
+            raise InputError(f"{run['path']}: metrics.json oom_kill_planted {planted!r} is not 0..{delta}")
+        return delta - planted
     raise InputError(f"unknown derived metric {mid}")
 
 

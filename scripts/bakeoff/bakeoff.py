@@ -1307,6 +1307,101 @@ def pct(values: list, q: float):
     return s[min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))]
 
 
+def planted_oom_kills(samples: list, jobs: list) -> tuple:
+    """The OOM kills the kernel made in the planted hogs' units, and how
+    each was placed: ``(count, [placement, ...])``.
+
+    /proc/vmstat ``oom_kill`` counts processes, and a unit with
+    ``OOMPolicy=kill`` loses all of them to one OOM (the ci4s run of
+    2026-12-31: 5 per hog, where the unit reported one OOM kill). The hog's
+    unit is gone before the next sample, so its own count cannot be read.
+    Between two samples where the counter moved and a hog that died lived,
+    the kills of the hog's slice (its ``memory.events``, which keeps a removed
+    child's count) are the hog's less those of every other unit of that slice
+    (``unit_oom_kills``). They stay unplaced, and so outside the jobs, when
+    the slice was not sampled, when another unit of the slice ended in that
+    interval or a job of the run ran there unseen, or, for samples without
+    unit counts, when any other job of the run shared the slice then. A kill
+    is placed at most once, and never more than the system counter moved.
+    """
+    hogs = [
+        r
+        for r in jobs
+        if r.get("expect") == "oom_under_blut"
+        and r.get("exit") not in (0, None)
+        and r.get("cgroup")
+        and r.get("start_unix_ms") is not None
+        and r.get("end_unix_ms") is not None
+    ]
+    if not hogs:
+        return 0, []
+
+    def slice_of(rec):
+        return os.path.basename(os.path.dirname(rec["cgroup"].rstrip("/")))
+
+    def unit_of(rec):
+        return os.path.basename(rec["cgroup"].rstrip("/"))
+
+    def kills(s, name):
+        return (((s.get("cgroups") or {}).get(name) or {}).get("memory_events") or {}).get("oom_kill")
+
+    def units(s, name):
+        return ((s.get("cgroups") or {}).get(name) or {}).get("unit_oom_kills")
+
+    def overlaps(rec, t0, t1):
+        start = rec.get("start_unix_ms", rec.get("submit_unix_ms"))
+        end = rec.get("end_unix_ms")
+        return start is not None and start < t1 and (end is None or end > t0)
+
+    placed = 0
+    notes = []
+    for a, b in zip(samples, samples[1:]):
+        va, vb = (a.get("vmstat") or {}).get("oom_kill"), (b.get("vmstat") or {}).get("oom_kill")
+        if va is None or vb is None or vb <= va:
+            continue
+        left = vb - va
+        t0, t1 = a["t_unix_ms"], b["t_unix_ms"]
+        for hog in hogs:
+            if left <= 0 or not overlaps(hog, t0, t1):
+                continue
+            name, mine = slice_of(hog), unit_of(hog)
+            note = {"t0_unix_ms": t0, "t1_unix_ms": t1, "sub": hog.get("sub"), "slice": name, "placed": 0}
+            notes.append(note)
+            ka, kb = kills(a, name), kills(b, name)
+            if ka is None or kb is None:
+                note["why"] = "the hog's slice was not sampled"
+                continue
+            moved = kb - ka
+            if moved <= 0:
+                note["why"] = "no kill in the hog's slice"
+                continue
+            others = [r for r in jobs if r is not hog and r.get("cgroup") and slice_of(r) == name and overlaps(r, t0, t1)]
+            ua, ub = units(a, name), units(b, name)
+            if ua is None or ub is None:
+                if others:
+                    note["why"] = f"{len(others)} other job(s) shared the slice and the samples name no units"
+                    continue
+                theirs = 0
+            else:
+                if any(v is None for k, v in {**ua, **ub}.items() if k != mine):
+                    note["why"] = "a unit's count was unreadable"
+                    continue
+                gone = sorted(set(ua) - set(ub) - {mine})
+                if gone:
+                    note["why"] = f"unit(s) {gone} ended in the interval"
+                    continue
+                unseen = sorted(unit_of(r) for r in others if unit_of(r) not in ua and unit_of(r) not in ub)
+                if unseen:
+                    note["why"] = f"job unit(s) {unseen} ran unseen"
+                    continue
+                theirs = sum(max(0, ub[k] - ua.get(k, 0)) for k in ub if k != mine)
+            take = max(0, min(left, moved - theirs))
+            note["placed"] = take
+            placed += take
+            left -= take
+    return placed, notes
+
+
 def metrics(args) -> int:
     run = os.path.abspath(args.run)
     phase = None
@@ -1345,6 +1440,10 @@ def metrics(args) -> int:
                 vals.append(mi["SwapTotal_kb"] - mi["SwapFree_kb"])
         return max(vals) if vals else None
 
+    jobs_path = os.path.join(run, "jobs.jsonl")
+    jobs = jsonl(jobs_path, JOB_RECORD_SCHEMA) if os.path.exists(jobs_path) else []
+    planted, placements = planted_oom_kills(samples, jobs)
+
     wl = []
     wpath = os.path.join(run, "wlat.jsonl")
     if os.path.exists(wpath):
@@ -1354,6 +1453,10 @@ def metrics(args) -> int:
         "phase": args.phase,
         "samples": len(samples),
         "oom_kill_delta": delta("oom_kill"),
+        # The kills of oom_kill_delta the kernel made in the planted hogs'
+        # units (planted_oom_kills); verdict.py's oom_outside_jobs is the rest.
+        "oom_kill_planted": planted,
+        "oom_kill_placements": placements,
         "pswpout_delta": delta("pswpout"),
         "swap_used_peak_kb": swap_used_peak_kb(),
         "session_memory_full_avg10_peak": peak("session.slice", "memory", "full"),

@@ -177,25 +177,30 @@ fn verdict(ledger: &Arc<dyn HostAdmission>, q: &AdmissionQuery) -> HostVerdict {
 }
 
 /// Poll once, expecting a hold, and return the dependency holds the ticket
-/// records (what `queue status` shows). The verdict itself carries only the
-/// ledger's own holds; a dependency hold is an external one the ticket keeps
-/// its place with.
+/// records (what `queue status` shows). A dependency hold is an external one
+/// the ticket keeps its place with, and the ledger's own: the verdict (the
+/// node's `stage_held`) carries the same ones.
 fn holds(ledger: &Arc<dyn HostAdmission>, q: &AdmissionQuery) -> Vec<HoldReason> {
-    match verdict(ledger, q) {
-        HostVerdict::Hold(_) => {}
+    let said: Vec<HoldReason> = match verdict(ledger, q) {
+        HostVerdict::Hold(holds) => holds
+            .into_iter()
+            .filter(|h| h.kind == HoldKind::Dependency)
+            .collect(),
         other => panic!("expected {} held, got {other:?}", q.job_id),
-    }
+    };
     let entries = blut::broker::ledger::queue_entries().unwrap();
     let ticket = entries
         .iter()
         .find(|e| e.job_id == q.job_id)
         .unwrap_or_else(|| panic!("no ticket of {}: {entries:?}", q.job_id));
-    ticket
+    let recorded: Vec<HoldReason> = ticket
         .holds
         .iter()
         .filter(|h| h.kind == HoldKind::Dependency)
         .cloned()
-        .collect()
+        .collect();
+    assert_eq!(said, recorded, "the verdict says what the ticket records");
+    recorded
 }
 
 fn refusal(ledger: &Arc<dyn HostAdmission>, q: &AdmissionQuery) -> String {
@@ -231,7 +236,9 @@ fn held_while_the_dependency_runs_admitted_once_it_is_done_refused_when_it_faile
     assert_eq!(holds(&ledger, &b)[0].rule, "after:A");
 
     sb.job("A", "done", &[]);
-    match ledger.try_admit(&b, &[]) {
+    // The executor hands back the last verdict's holds: the stale
+    // `after:A` must not keep B waiting.
+    match ledger.try_admit(&b, &held) {
         HostVerdict::Admit(lease) => drop(lease),
         other => panic!("B is admitted at the next poll after A is done: {other:?}"),
     }
