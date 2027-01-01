@@ -1279,14 +1279,16 @@ pub(crate) fn envelope_holds(
     );
     if eff.choice.paused {
         // Responsive and paused (P16): nothing new of the capped classes
-        // starts; it keeps its place until the pause ends.
+        // starts; it keeps its place until the pause ends. A hold can go to
+        // a mesh peer (`WorkerVerdict::Held`), so its reason is fixed words
+        // only: the rule's `why` can carry an override's `by` and `reason`
+        // and stays in the local views.
         out.push(
             HoldReason::new("presence.paused", HoldKind::Presence)
                 .with_resource("start")
                 .with_reason(format!(
-                    "{}: nothing new of {} starts until it ends",
-                    eff.choice.why,
-                    classes.join(", ")
+                    "{scope}; paused by the {} rule: nothing new starts until it ends",
+                    eff.choice.rule.as_str()
                 )),
         );
     }
@@ -2340,11 +2342,11 @@ mod tests {
         assert_eq!(rules(&held), ["presence.paused"]);
         assert_eq!(held[0].kind, HoldKind::Presence);
         let why = held[0].reason.as_deref().unwrap();
+        assert!(why.contains("the present profile caps batch"), "{why}");
         assert!(
-            why.contains("mode responsive: the desktop first (present profile, paused)"),
+            why.contains("paused by the mode rule: nothing new starts"),
             "{why}"
         );
-        assert!(why.contains("nothing new of batch starts"), "{why}");
         for class in [QueueClass::Ci, QueueClass::Interactive] {
             assert!(
                 envelope_holds(dir.path(), &cfg, &ticket(class, "cpu=1"), &[], None, NOW)
@@ -2355,6 +2357,40 @@ mod tests {
         let view = view_at(dir.path(), &cfg.presence, NOW).unwrap();
         assert_eq!(view.profile, "present");
         assert_eq!(view.rule.as_deref(), Some("mode"));
+        // Set live with a reason: the hold can go to a mesh peer, so it
+        // carries neither the reason nor who set it; the local view does.
+        store_mode(
+            dir.path(),
+            &ModeSetting {
+                schema: MODE_SCHEMA.to_string(),
+                mode: crate::config::broker::presence::ParticipationMode::Responsive,
+                responsive: Some(crate::config::broker::presence::Responsive::Paused),
+                set_unix_ms: NOW,
+                until_unix_ms: None,
+                by: "me@host".into(),
+                reason: Some("a private call".into()),
+            },
+        )
+        .unwrap();
+        let held = envelope_holds(
+            dir.path(),
+            &cfg,
+            &ticket(QueueClass::Batch, "cpu=1"),
+            &[],
+            None,
+            NOW,
+        );
+        assert_eq!(rules(&held), ["presence.paused"]);
+        let why = held[0].reason.as_deref().unwrap();
+        assert!(
+            !why.contains("me@host") && !why.contains("private"),
+            "{why}"
+        );
+        let local = view_at(dir.path(), &cfg.presence, NOW).unwrap().rule_why;
+        assert!(
+            local.as_deref().is_some_and(|w| w.contains("me@host")),
+            "{local:?}"
+        );
         // Limited: the responsive profile's caps, and starts within them.
         store_mode(
             dir.path(),
