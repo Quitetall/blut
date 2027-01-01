@@ -832,6 +832,45 @@ fn present_keeps_blut_off_the_desktop_cores_and_away_gives_them_back() {
     assert!(blut_drop_ins(&sb, SLICE).is_empty());
 }
 
+/// P15 (owner decision 2027-01-01): the present profile's memory is the
+/// free-memory budget, admission only. Entering present with the slice's
+/// jobs already using 40G sets the CPU caps and the pin and no memory limit
+/// at all, so nothing running is killed or throttled; away lifts the CPU
+/// caps as before.
+#[test]
+fn present_with_free_memory_caps_the_cpu_and_no_memory() {
+    let mut sb = sandbox(&with_caps(
+        "cpu = \"10-40%\"\nram = \"free\"\nram_reserve = \"8G\"\nio = 50\ngpu = false\n",
+    ));
+    hybrid(&mut sb, "cpuset cpu io memory pids");
+    set_memory(&sb, 40 * G);
+    let applied = vec![
+        "blut.slice AllowedCPUs=16-31".to_string(),
+        format!("blut.slice CPUQuota={}%", 40 * cpus()),
+        "blut.slice CPUWeight=26".to_string(),
+        "blut.slice IOWeight=50".to_string(),
+    ];
+    tick();
+    assert_eq!(caps(&sb), applied);
+    assert_eq!(
+        blut_drop_ins(&sb, SLICE),
+        ["AllowedCPUs", "CPUQuota", "CPUWeight", "IOWeight"]
+    );
+    let file = participation(&sb).expect("participation.json");
+    assert!(file.get("pending_memory_max").is_none(), "{file}");
+    sb.away();
+    tick();
+    assert!(blut_drop_ins(&sb, SLICE).is_empty());
+    sb.present();
+    tick();
+    assert_eq!(caps(&sb)[2 * applied.len()..], applied[..]);
+    assert!(
+        caps(&sb).iter().all(|c| !c.contains("Memory")),
+        "{:?}",
+        caps(&sb)
+    );
+}
+
 /// A pin left by a BLUT that stopped ticking (killed while present) is
 /// lifted by the next tick of any BLUT, even with `[presence]` off: the
 /// slice never stays on the E-cores.

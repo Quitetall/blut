@@ -16,7 +16,8 @@ pub(crate) enum HostCommand {
     Show(show::ShowArgs),
     /// Set up the user's systemd manager for the queue classes.
     Setup(setup::SetupArgs),
-    /// Whether the owner is at the machine.
+    /// Whether the owner is at the machine, and how much BLUT takes.
+    #[command(after_help = crate::broker::presence::PRECEDENCE_HELP)]
     Presence {
         #[command(subcommand)]
         cmd: presence::PresenceCommand,

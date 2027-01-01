@@ -1850,6 +1850,9 @@ pub(crate) fn host_view(
     if let Some(pin) = pin {
         view["cpuset"] = json!(pin);
     }
+    if let Some(eff) = &eff {
+        view["rule"] = eff.choice.json();
+    }
     if let Some(t) = eff.as_ref().and_then(|e| e.trigger.as_ref()) {
         view["trigger"] = json!({
             "trigger": t.trigger,
@@ -2276,6 +2279,63 @@ mod tests {
         let c = tick(&mut fake, &b.next, &lower);
         assert_eq!(c.next.properties["MemoryMax"], (6 * G).to_string());
         assert_eq!(c.next.pending_memory_max, Some(4 * G));
+    }
+
+    /// P15 (owner decision of 2027-01-01): a present profile with the
+    /// free-memory budget (`ram = "free"`, the default) puts nothing on the
+    /// slice's memory: admission keeps new work within what is free, and a
+    /// switch never sets a limit that running jobs already exceed. Entering
+    /// it with 40G in use writes no MemoryHigh or MemoryMax; leaving a fixed
+    /// cap for it only lifts that cap. The CPU caps and the pin stay.
+    #[test]
+    fn the_free_memory_budget_puts_no_memory_limit_on_the_slice() {
+        let cfg: crate::config::broker::BrokerConfig = toml::from_str(
+            "[presence]\ntick_secs = 10\n\
+             [presence.profiles.present]\nclasses = [\"ci\"]\ncpu = \"40%\"\n\
+             ram = \"free\"\nram_reserve = \"8G\"\n",
+        )
+        .unwrap();
+        let caps = &cfg.presence.present.slice_caps;
+        let want = wanted(caps, 32);
+        assert_eq!(want["CPUQuota"], "1280%");
+        assert!(
+            !want.contains_key("MemoryMax") && !want.contains_key("MemoryHigh"),
+            "{want:?}"
+        );
+        assert_eq!(
+            caps.cpuset,
+            Some(CpuSet::Auto),
+            "still off the desktop's cores"
+        );
+
+        // Away to present, with running jobs using 40G.
+        let mut fake = Fake::new();
+        fake.memory = 40 * G;
+        let a = tick(&mut fake, &Applied::default(), &want);
+        assert!(
+            fake.calls.iter().all(|c| !c.contains("Memory")),
+            "nothing memory-related is written: {:?}",
+            fake.calls
+        );
+        assert_eq!(a.next.pending_memory_max, None);
+        assert_eq!(fake.in_force("b.slice").get("MemoryMax"), None);
+
+        // From a fixed 6G cap (a trigger's profile) back to present: the
+        // cap is lifted, never lowered, and nothing freezes for memory.
+        let mut fake = Fake::new();
+        fake.memory = 5 * G;
+        let fixed = wanted(&present(), 32);
+        let b = tick(&mut fake, &Applied::default(), &fixed);
+        assert_eq!(fake.in_force("b.slice")["MemoryMax"], (6 * G).to_string());
+        fake.memory = 20 * G;
+        let c = tick(&mut fake, &b.next, &want);
+        let now = fake.in_force("b.slice");
+        assert!(
+            !now.contains_key("MemoryMax") && !now.contains_key("MemoryHigh"),
+            "{now:?}"
+        );
+        assert_eq!(c.next.pending_memory_max, None);
+        assert!(!c.next.properties.contains_key("MemoryMax"));
     }
 
     /// Bug 2 of the 2026-12-20 bake-off: a lifted cap was written as

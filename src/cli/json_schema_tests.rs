@@ -955,6 +955,11 @@ const CASES: &[Case] = &[
         &["host", "presence", "clear", "--json"],
         Expect::Ok("blut.presence-clear-result/v1"),
     ),
+    (
+        "host presence mode",
+        &["host", "presence", "mode", "auto", "--json"],
+        Expect::Fails,
+    ),
     // ── Triggers ──
     (
         "schedule list",

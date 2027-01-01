@@ -65,6 +65,9 @@ struct PresencePart {
     profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     caps: Option<String>,
+    /// The rule that chose the profile and why (P16).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,6 +118,7 @@ fn presence_part() -> anyhow::Result<PresencePart> {
             source: None,
             profile: None,
             caps: None,
+            rule: None,
         });
     }
     let dir = crate::paths::locate_admission_state_dir()?;
@@ -127,6 +131,7 @@ fn presence_part() -> anyhow::Result<PresencePart> {
         source: Some(eff.source.to_string()),
         profile: Some(name.to_string()),
         caps: Some(super::host::presence::describe_profile(profile)),
+        rule: Some(eff.choice.json()),
     })
 }
 
@@ -220,11 +225,20 @@ fn text(s: &Status) -> String {
     });
     line(&mut out, "presence", &s.presence, |p| {
         match (&p.state, &p.profile) {
-            (Some(state), Some(profile)) => format!(
-                "{state} ({}), profile {profile}: {}",
-                p.source.as_deref().unwrap_or("-"),
-                p.caps.as_deref().unwrap_or("-")
-            ),
+            (Some(state), Some(profile)) => {
+                let rule = p.rule.as_ref().map_or_else(String::new, |r| {
+                    format!(
+                        " by {} ({})",
+                        r["by"].as_str().unwrap_or("-"),
+                        r["why"].as_str().unwrap_or("-")
+                    )
+                });
+                format!(
+                    "{state} ({}), profile {profile}{rule}: {}",
+                    p.source.as_deref().unwrap_or("-"),
+                    p.caps.as_deref().unwrap_or("-")
+                )
+            }
             _ => "off (no [presence] in the broker config)".to_string(),
         }
     });
@@ -280,6 +294,10 @@ mod tests {
                 source: Some("live".into()),
                 profile: Some("away".into()),
                 caps: Some("caps batch at cpu 8".into()),
+                rule: Some(serde_json::json!({
+                    "by": "detection",
+                    "why": "idle 900s",
+                })),
             }),
             node: Part::Ok(NodePart {
                 node: "host-0011".into(),
@@ -303,7 +321,7 @@ mod tests {
         assert_eq!(
             text,
             "queue    1 running, 2 queued, 0 paused\n\
-             presence away (live), profile away: caps batch at cpu 8\n\
+             presence away (live), profile away by detection (idle 900s): caps batch at cpu 8\n\
              node     host-0011 on box, speed 1.50\n\
              cluster  unknown (no data dir)\n\
              jobs\n  20261221-000000-abcdef    running  train\n"

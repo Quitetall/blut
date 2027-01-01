@@ -47,6 +47,7 @@ use crate::fslock;
 use crate::scheduler_lock::{self, LockKind};
 
 use super::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
+use super::mem_admit::LiveMemory;
 use super::queue_policy::{self, Decision, LeaseView, OrderCtx, Policy, Waiting};
 
 mod entry;
@@ -393,20 +394,14 @@ impl Ledger {
         ))
     }
 
-    /// What is in use now, for memory admission (P14): each lease of
-    /// `views` (in `scan.leases` order) gets what its systemd units use; the
-    /// RAM capacity of this reading (its `MemTotal` less the reserve) and a
-    /// view of what is in use outside the units (`MemTotal - MemAvailable`
-    /// less their use) come back. `None` when the RAM capacity is the
-    /// owner's number (`[queue.capacity] ram`) or `/proc/meminfo` cannot be
-    /// read: then footprints alone are counted.
-    fn live_memory(&self, views: &mut [LeaseView], scan: &Scan) -> Option<(u64, LeaseView)> {
-        if !self.capacity().ram_probed {
-            return None;
-        }
+    /// What is in use now, for memory admission (P14) and the free-memory
+    /// budget of a presence profile (P15): each lease of `views` (in
+    /// `scan.leases` order) gets what its systemd units use, and the
+    /// reading's `MemTotal` and what is in use outside the units
+    /// (`MemTotal - MemAvailable` less their use) come back. `None` when
+    /// `/proc/meminfo` cannot be read.
+    fn live_memory(&self, views: &mut [LeaseView], scan: &Scan) -> Option<LiveMemory> {
         let info = super::mem_admit::read_meminfo(&scan.dir)?;
-        let capacity =
-            super::mem_admit::ram_capacity(None, info.total, self.queue.admission().reserve);
         let mut units_use = 0u64;
         if let Some(roots) = super::mem_admit::UnitRoots::host() {
             for (view, (_, entry)) in views.iter_mut().zip(&scan.leases) {
@@ -422,10 +417,10 @@ impl Ledger {
                 }
             }
         }
-        Some((
-            capacity,
-            LeaseView::outside_ram(info.used().saturating_sub(units_use)),
-        ))
+        Some(LiveMemory {
+            total: info.total,
+            outside: info.used().saturating_sub(units_use),
+        })
     }
 
     /// File a ticket for `q`, adopting one an earlier boot left for the same
@@ -577,7 +572,12 @@ impl Ledger {
         }
         if !filed.nested {
             own.extend(super::presence::envelope_holds(
-                &dir, &self.cfg, &filed, &leases, now,
+                &dir,
+                &self.cfg,
+                &filed,
+                &leases,
+                live.as_ref(),
+                now,
             ));
         }
         external.extend(own.iter().cloned());
@@ -613,9 +613,24 @@ impl Ledger {
         }
         let fair = super::fair_share::usage(&dir, self.queue.fair_share(), &leases, now);
         let mut used = leases;
-        if let Some((ram, outside)) = live {
-            capacity.ram_bytes = ram;
-            used.push(outside);
+        match live {
+            // The box's rule: what is in use outside BLUT counts against its
+            // probed capacity, at this reading's MemTotal less the reserve.
+            Some(live) if host.ram_probed => {
+                capacity.ram_bytes = super::mem_admit::ram_capacity(
+                    None,
+                    live.total,
+                    self.queue.admission().reserve,
+                );
+                used.push(LeaseView::outside_ram(live.outside));
+            }
+            // The owner's `[queue.capacity] ram`: footprints alone count
+            // against it (the reading was taken for presence only).
+            _ => {
+                for lease in &mut used {
+                    lease.ram_actual = None;
+                }
+            }
         }
         for (name, pool) in self.pools.iter() {
             if let Ok(Some(l)) = LegacyPool::of(name, pool) {

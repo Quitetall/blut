@@ -374,6 +374,10 @@ pub(crate) struct TickReport {
     /// The profile in force after the tick (PT-GAME).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) profile: Option<String>,
+    /// The rule that chose it and why (P16): `by`, `why`, `mode`,
+    /// `mode_source`, `paused` and the `window` in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rule: Option<serde_json::Value>,
     /// The trigger in force, when one is (PT-GAME).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) trigger: Option<TriggerHit>,
@@ -520,21 +524,24 @@ pub(crate) fn tick(
     report.want_freeze = next.want_freeze;
     report.want_thaw = next.want_thaw;
     report.trigger = record.trigger.clone();
-    // The profile in force follows the effective state and the trigger: an
-    // override wins over both.
+    // The profile in force, by the precedence of `presence::choose` (P16):
+    // an override, a time window, the mode, a trigger, the state.
     let ov = presence::load_override(&dir, now);
-    let (in_force, trigger) = presence::in_force(&record, ov.as_ref());
-    let trigger = trigger.map(str::to_string);
-    // The trigger in force says how the GPU is taken back, unless an
-    // override is in force (PT-REL).
-    let trigger_hit = if ov.is_none() {
+    let (in_force, choice) = presence::in_force(&dir, pcfg, &record, ov.as_ref(), now);
+    let trigger = choice.profile.clone();
+    // The trigger in force says how the GPU is taken back, while it is the
+    // rule that chose the profile (PT-REL).
+    let trigger_hit = if choice.rule == presence::Rule::Trigger {
         record.trigger.clone()
     } else {
         None
     };
     let (profile_name, profile) = pcfg.profile_for(in_force, trigger.as_deref());
     report.profile = Some(profile_name.to_string());
-    let trigger_freeze = profile.freeze_batch;
+    report.rule = Some(choice.json());
+    // Responsive and paused freezes the `--freezable` batch work as a
+    // `freeze_batch` profile does (P16).
+    let trigger_freeze = profile.freeze_batch || choice.paused;
     report.participation = super::presence_caps::tick_caps(
         &dir,
         cfg,
@@ -621,7 +628,7 @@ pub(crate) fn tick(
         &record,
         &next,
         &report,
-        trigger_freeze.then_some(profile_name),
+        trigger_freeze.then_some((profile_name, &choice)),
     );
     match cause {
         Some(cause) if !pcfg.freeze.classes.is_empty() && !thawed_now => {
@@ -987,13 +994,14 @@ struct Memory {
 
 /// What a tick freezes for: session CPU pressure (`want_freeze`), else a
 /// lowered `ram` cap the slice is still above, else a trigger profile with
-/// `freeze_batch` in force (`freeze_profile`, its name).
+/// `freeze_batch` in force or responsive and paused (`freeze_profile`, the
+/// profile's name and the rule that chose it).
 fn freeze_cause(
     pcfg: &PresenceConfig,
     record: &PresenceRecord,
     next: &presence::Step,
     report: &TickReport,
-    freeze_profile: Option<&str>,
+    freeze_profile: Option<(&str, &presence::Choice)>,
 ) -> Option<Cause> {
     if next.want_freeze {
         let signal = hot_signal(pcfg, record);
@@ -1008,7 +1016,22 @@ fn freeze_cause(
         .as_ref()
         .and_then(|caps| caps.pending_memory_max.map(|cap| (caps, cap)));
     let Some((caps, cap)) = pending else {
-        let profile = freeze_profile?;
+        let (profile, choice) = freeze_profile?;
+        if choice.paused || matches!(choice.rule, presence::Rule::Mode | presence::Rule::Window) {
+            let reason = if choice.paused {
+                format!("presence: {} freezes batch work", choice.why)
+            } else {
+                format!(
+                    "presence: the {profile} profile ({}) freezes batch work",
+                    choice.why
+                )
+            };
+            return Some(Cause {
+                resource: RESOURCE_TRIGGER,
+                signal: format!("{} {}", choice.rule.as_str(), choice.mode.as_str()),
+                reason,
+            });
+        }
         let trigger = record
             .trigger
             .as_ref()

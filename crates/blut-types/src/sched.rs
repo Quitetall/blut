@@ -162,6 +162,14 @@ pub struct PresenceView {
     /// Where the state came from: [`PRESENCE_SOURCE_LIVE`],
     /// [`PRESENCE_SOURCE_OVERRIDE`] or [`PRESENCE_SOURCE_SEAM`].
     pub source: String,
+    /// The rule that chose the profile: `override`, `window`, `mode`,
+    /// `trigger` or `detection` (docs/PARTICIPATION.md P16). Absent from
+    /// views written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Why that rule is in force, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_why: Option<String>,
 }
 
 impl PresenceView {
@@ -175,7 +183,16 @@ impl PresenceView {
             frozen: 0,
             override_until_unix_ms: None,
             source: source.into(),
+            rule: None,
+            rule_why: None,
         }
+    }
+
+    /// Set the rule that chose the profile and why.
+    pub fn with_rule(mut self, rule: impl Into<String>, why: impl Into<String>) -> Self {
+        self.rule = Some(rule.into());
+        self.rule_why = Some(why.into());
+        self
     }
 
     /// Set the profile.

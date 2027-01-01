@@ -270,15 +270,16 @@ pub(crate) fn takes_gpu(cfg: &PresenceConfig, class: QueueClass, host_gpus: u32)
             shown(away)
         ));
     }
-    // A trigger's profile (PT-GAME) is in force whatever the state.
+    // A trigger's profile (PT-GAME), or a mode's or a window's (P16), is in
+    // force whatever the state.
     let (name, limit) = cfg
         .named
         .iter()
         .map(|(name, p)| (name, effective(p.gpu_limit(class))))
         .find(|(_, limit)| *limit != present)?;
     Some(format!(
-        "[presence] lets {class} work hold {} under the {name} profile a trigger selects and \
-         {} otherwise, so a trigger can take the GPU away",
+        "[presence] lets {class} work hold {} under the {name} profile a trigger selects (or \
+         the mode) and {} otherwise, so a switch to it can take the GPU away",
         shown(limit),
         shown(present)
     ))

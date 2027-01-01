@@ -474,6 +474,14 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("host presence clear", &["blut host presence clear"]),
+    (
+        "host presence mode",
+        &[
+            "blut host presence mode responsive --paused --for 1h",
+            "blut host presence mode background",
+            "blut host presence mode --reset",
+        ],
+    ),
     ("p2p keys generate", &["blut p2p keys generate"]),
     ("p2p keys show", &["blut p2p keys show"]),
     (

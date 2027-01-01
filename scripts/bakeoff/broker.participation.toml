@@ -3,15 +3,18 @@
 # Appended to arm B's copy of broker.candidate.toml by a participation
 # schedule (broker_extra). The profiles the owner described
 # (docs/PARTICIPATION.md section 1, P5): `present` gives blut at most 40% of
-# the CPU (CPUQuota 1280% on this desktop's 32 cores), 6 GB of RAM and no
-# GPU; `away` caps nothing. run.sh forces the schedule's profile with
+# the CPU (CPUQuota 1280% on this desktop's 32 cores) and no GPU, and its
+# jobs use what memory is free less 8 GB kept for the desktop (P15, owner
+# decision 2027-01-01, in place of the 6 GB cap of 2026-12-19, under which
+# the 2026-12-31 run held 8 of its 14 jobs all hour); `away` caps nothing. run.sh forces the schedule's profile with
 # `blut host presence set` in scratch state, so presence readings of the
 # owner's session do not decide it.
 #
-# PT-CAP syntax: `cpu` and `ram` are caps on blut's slice (P2), applied by
-# the presence tick as blut's own runtime drop-ins on the common slice of
-# the capped classes (ci.slice, from broker.candidate.toml's
-# [queue.slices]); `gpu = false` stays an admission cap. `cpuset = "auto"`
+# PT-CAP syntax: `cpu` is a cap on blut's slice (P2), applied by the
+# presence tick as blut's own runtime drop-ins on the common slice of the
+# capped classes (ci.slice, from broker.candidate.toml's [queue.slices]);
+# `ram = "free"` is admission only (nothing on the slice), as is
+# `gpu = false`. `cpuset = "auto"`
 # (PT-PIN, the default of a profile that caps a slice, written here to be
 # seen) keeps that slice on the efficiency cores, off the desktop's (owner
 # decision 2026-12-24, docs/PARTICIPATION.md P13); `away` lifts it. run.sh
@@ -23,7 +26,8 @@ tick_secs = 10
 [presence.profiles.present]
 classes = ["ci", "batch"]
 cpu = "40%"
-ram = "6G"
+ram = "free"
+ram_reserve = "8G"
 cpuset = "auto"
 gpu = false
 

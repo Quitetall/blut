@@ -213,11 +213,22 @@ pub(crate) fn status_line(h: &HostStatus, gpu: Option<Span<'static>>) -> Line<'s
     }
     spans.push(Span::styled(" · profile ", theme::label()));
     spans.push(Span::styled(text(&p["profile"]), theme::highlight()));
-    if let Some(trigger) = p["trigger"]["trigger"].as_str() {
+    if let Some(trigger) = p["trigger"]["trigger"].as_str()
+        && p["rule"]["by"].as_str().is_none_or(|by| by == "trigger")
+    {
         spans.push(Span::styled(
             format!(" (trigger {trigger})"),
             theme::warning(),
         ));
+    }
+    // Which rule chose the profile (P16), unless it is presence detection,
+    // the trigger or the override named above.
+    match (p["rule"]["by"].as_str(), p["rule"]["why"].as_str()) {
+        (Some("detection" | "trigger" | "override") | None, _) => {}
+        (Some(by), why) => spans.push(Span::styled(
+            format!(" (by {by}: {})", why.unwrap_or("-")),
+            theme::warning(),
+        )),
     }
     if let Some(gpu) = gpu {
         spans.push(Span::styled(" · ", theme::label()));
@@ -411,6 +422,24 @@ mod tests {
             " presence present · profile game (trigger steam) · CPUQuota=200% \
              MemoryHigh=6G MemoryMax=8G · pending MemoryMax=8G (batch frozen until it fits) \
              · 2 frozen"
+        );
+    }
+
+    #[test]
+    fn the_status_bar_names_a_window_or_mode_that_chose_the_profile() {
+        let h = HostStatus {
+            participation: Some(json!({
+                "profile": "present", "state": "away", "source": "live",
+                "wanted": {}, "frozen": 0, "errors": [],
+                "trigger": {"trigger": "steam", "since_unix_ms": 1, "why": "x"},
+                "rule": {"by": "window", "why": "window work (mon-fri 09:00-17:00): the desktop first (present profile, paused)"}
+            })),
+            ..none()
+        };
+        assert_eq!(
+            text(&status_line(&h, None)),
+            " presence away · profile present (by window: window work (mon-fri 09:00-17:00): \
+             the desktop first (present profile, paused)) · no caps"
         );
     }
 

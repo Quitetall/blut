@@ -880,7 +880,8 @@ fn presence_set_refuses_a_profile_that_does_not_exist() {
     .expect_err("refused");
     let text = format!("{err:#}");
     assert!(
-        text.contains("--profile gamez") && text.contains("present, away, game"),
+        // With BLUT's own `background` (docs/PARTICIPATION.md P16).
+        text.contains("--profile gamez") && text.contains("present, away, background, game"),
         "{text}"
     );
     assert!(
@@ -938,6 +939,6 @@ fn presence_set_refuses_a_profile_that_does_not_exist() {
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["present", "away", "game"], "{view:#}");
+    assert_eq!(names, ["present", "away", "background", "game"], "{view:#}");
     assert_eq!(view["gpu_jobs"], serde_json::json!([]), "{view:#}");
 }

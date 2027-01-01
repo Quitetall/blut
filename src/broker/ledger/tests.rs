@@ -416,6 +416,127 @@ fn a_presence_hold_is_in_the_verdict_and_ends_with_its_profile() {
 }
 
 // ── Memory admission (P14) ──────────────────────────────────────────────
+/// P15 (owner decision of 2027-01-01): the 2026-12-31 present bake-off held
+/// its 8-12G nodes under a 6G present cap for the whole window. Present now
+/// budgets what is free less the desktop's reserve, read at each admission:
+/// big nodes start while the desktop leaves room, wait when it grows, and
+/// start once the owner leaves; the leases already running are untouched.
+/// With `[queue.capacity] ram` set, presence still reads the host.
+#[cfg(unix)]
+#[test]
+fn present_admits_by_free_memory_less_the_desktop_reserve() {
+    let probed = "[queue]\nlegacy_gpu_lock = false\n\n[queue.capacity]\ncpu = 64\ngpu = 0\n";
+    let present = "\n[presence]\ntick_secs = 10\n\
+                   [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"40%\"\n";
+    let sb = Sandbox::new(&format!("{probed}{present}"));
+    let admission = sb.dir.path().join("admission");
+    let ledger = sb.ledger();
+    let reading = |available: u64| {
+        crate::broker::mem_admit::set_meminfo_for_test(
+            &admission,
+            crate::broker::mem_admit::MemInfo {
+                total: 64 * GIB,
+                available: available * GIB,
+            },
+        )
+    };
+    let presence_ram = |v: &HostVerdict| -> Vec<HoldReason> {
+        match v {
+            HostVerdict::Hold(holds) => holds
+                .iter()
+                .filter(|h| h.rule == "presence.ram")
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    // No presence.json: unknown, which runs the present profile. The
+    // desktop uses 20G: two 12G nodes start (20 + 24 fits 64 - 8).
+    let first = {
+        let _r = reading(44);
+        let a = match ledger.try_admit(&query("a", "cpu=1,ram=12G", QueueClass::Ci), &[]) {
+            HostVerdict::Admit(lease) => lease,
+            other => panic!("a 12G node starts while present: {other:?}"),
+        };
+        let b = match ledger.try_admit(&query("b", "cpu=1,ram=12G", QueueClass::Ci), &[]) {
+            HostVerdict::Admit(lease) => lease,
+            other => panic!("a second 12G node starts beside it: {other:?}"),
+        };
+        (a, b)
+    };
+    // The desktop grows to 30G: 30 + 24 + 8 = 62 fits the box (64 - 2) but
+    // not the desktop's reserve (64 - 8): the node waits on presence.ram,
+    // and the two running leases are not touched.
+    let q = query("c", "cpu=1,ram=8G", QueueClass::Ci);
+    {
+        let _r = reading(34);
+        let held = ledger.try_admit(&q, &[]);
+        let ram = presence_ram(&held);
+        assert_eq!(ram.len(), 1, "{held:?}");
+        assert_eq!((ram[0].current, ram[0].limit), (Some(54.0), Some(56.0)));
+        assert!(
+            matches!(&held, HostVerdict::Hold(h) if h.iter().all(|h| h.rule != "capacity.ram")),
+            "the box itself has room: {held:?}"
+        );
+        assert_eq!(
+            queue_entries()
+                .unwrap()
+                .iter()
+                .filter(|e| e.state == QueueEntryState::Leased)
+                .count(),
+            2,
+            "nothing running is revoked"
+        );
+        // The owner leaves: the box's rule alone admits it.
+        let now = now_ms();
+        std::fs::write(
+            admission.join("presence_override.json"),
+            serde_json::json!({
+                "schema": "blut.presence-override/v1",
+                "state": "away",
+                "set_unix_ms": now,
+                "until_unix_ms": now + 600_000,
+                "by": "test",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        match ledger.try_admit(&q, &held_holds(&held)) {
+            HostVerdict::Admit(lease) => drop(lease),
+            other => panic!("admitted once away, not {other:?}"),
+        }
+    }
+    drop(first);
+    drop(ledger);
+    drop(sb);
+
+    // The owner's `[queue.capacity] ram`: the box reads nothing outside
+    // BLUT, but the present budget does.
+    let fixed = Sandbox::new(&format!("{probed}ram = \"60G\"\n{present}"));
+    let ledger = fixed.ledger();
+    let _r = crate::broker::mem_admit::set_meminfo_for_test(
+        &fixed.dir.path().join("admission"),
+        crate::broker::mem_admit::MemInfo {
+            total: 64 * GIB,
+            available: 10 * GIB,
+        },
+    );
+    let held = ledger.try_admit(&query("d", "cpu=1,ram=4G", QueueClass::Ci), &[]);
+    assert_eq!(presence_ram(&held).len(), 1, "54 + 4 > 56: {held:?}");
+    // Interactive work is never held for it.
+    assert!(matches!(
+        ledger.try_admit(&query("e", "cpu=1,ram=4G", QueueClass::Interactive), &[]),
+        HostVerdict::Admit(_)
+    ));
+}
+
+#[cfg(unix)]
+fn held_holds(v: &HostVerdict) -> Vec<HoldReason> {
+    match v {
+        HostVerdict::Hold(holds) => holds.clone(),
+        _ => Vec::new(),
+    }
+}
 
 #[cfg(unix)]
 const GIB: u64 = 1 << 30;

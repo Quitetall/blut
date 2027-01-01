@@ -483,7 +483,9 @@ fn states() -> Vec<(&'static str, Value)> {
                     "profile": "game",
                     "trigger": {"trigger": "gamemode", "profile": "game",
                                 "since_unix_ms": NOW - 30_000, "seen_unix_ms": NOW,
-                                "why": "gamemoded reports a game"}
+                                "why": "gamemoded reports a game"},
+                    "rule": {"by": "trigger", "why": "trigger gamemode: gamemoded reports a game",
+                             "mode": "auto", "mode_source": "set", "paused": false}
                 }),
                 vec![job(OPEN_A, "stopping", json!({"release": "now"}))],
             ),
@@ -685,6 +687,11 @@ async fn the_page_renders_every_state_from_fixture_json() {
     let facts = text(&game["facts"]);
     assert!(facts.contains("gamemode selects game"), "{facts}");
     assert!(!facts.contains("gamemoded reports"), "{facts}");
+    // The rule in force (P16) leaves as words; its why does not leave.
+    assert!(
+        facts.contains("[\"rule\",\"by trigger (mode auto, set live)\"]"),
+        "{facts}"
+    );
     assert_eq!(
         game["gpu"],
         "Training is stopping: the GPU is nearly yours."
@@ -2147,4 +2154,39 @@ fn the_page_lists_outside_jobs_from_the_local_view() {
     // The page asks for them only in the owner's local view.
     let page = blut_web::host::page::template();
     assert!(page.contains("if (!local) { section.hidden = true; return; }"));
+}
+
+/// The rule in force (docs/PARTICIPATION.md P16) leaves as words and the
+/// window's name; its why is free text and only the local view has it; a
+/// rule the page does not know is left out.
+#[tokio::test]
+async fn the_rule_in_force_leaves_as_words_and_its_why_only_locally() {
+    let mut shown = states()[2].1.clone();
+    shown["rule"] = json!({
+        "by": "window", "why": "window work (mon 09:00-17:00): the desktop first",
+        "mode": "auto", "mode_source": "broker.toml", "paused": true, "window": "work"
+    });
+    let fx = fixture_with(Mode::AloneBesideRemote, Some(Duration::from_millis(500)));
+    let back = served(&fx, &shown).await;
+    assert_eq!(
+        back["rule"],
+        json!({"by": "window", "mode": "auto", "mode_source": "broker.toml",
+               "paused": true, "window": "work"}),
+        "{back}"
+    );
+    let local = fixture(Mode::Alone);
+    local.put("show.json", &shown.to_string());
+    let (status, text) = local
+        .call("GET", "/api/host/presence", None, Some(HEX))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let back: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        back["rule"]["why"], "window work (mon 09:00-17:00): the desktop first",
+        "{back}"
+    );
+    shown["rule"]["by"] = json!("magic");
+    shown["rule"]["window"] = json!("a window/with a path");
+    let back = served(&fx, &shown).await;
+    assert!(back.get("rule").is_none(), "{back}");
 }

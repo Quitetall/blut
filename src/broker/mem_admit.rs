@@ -288,6 +288,15 @@ impl MemInfo {
     }
 }
 
+/// What the ledger read of the host's memory at one admission: `MemTotal`,
+/// and what is in use outside BLUT's units (`MemTotal - MemAvailable` less
+/// what the units of the live leases use), bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveMemory {
+    pub(crate) total: u64,
+    pub(crate) outside: u64,
+}
+
 /// Parse `/proc/meminfo` text.
 pub(crate) fn parse_meminfo(text: &str) -> Option<MemInfo> {
     let kib = |key: &str| -> Option<u64> {

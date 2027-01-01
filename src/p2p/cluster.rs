@@ -461,9 +461,9 @@ pub fn remove_membership(data_dir: &Path) -> Result<bool, TrainError> {
     }
 }
 
-/// The participation profiles `cfg` configures: `present`, `away` and the
-/// named profiles its triggers select (PT-GAME) with `[presence]`, none
-/// without.
+/// The participation profiles `cfg` configures: `present`, `away`,
+/// `background` (P16) and the named profiles its triggers and modes select
+/// (PT-GAME) with `[presence]`, none without.
 pub fn profile_names(cfg: &crate::config::broker::BrokerConfig) -> Vec<String> {
     if cfg.presence.is_enabled() {
         cfg.presence
@@ -1043,6 +1043,8 @@ mod tests {
         faster_hex::hex_string(&b)
     }
 
+    /// With `background` (P16), which `mode = "background"` runs and BLUT
+    /// defines when the config does not.
     #[test]
     fn the_advert_names_every_profile_a_trigger_selects() {
         let cfg =
@@ -1050,13 +1052,16 @@ mod tests {
         assert!(profile_names(&cfg("")).is_empty());
         assert_eq!(
             profile_names(&cfg("[presence]\ntick_secs = 10\n")),
-            ["present", "away"]
+            ["present", "away", "background"]
         );
         let game = cfg(
             "[presence.profiles.game]\nclasses = [\"batch\"]\ngpu = false\n\
              [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
         );
-        assert_eq!(profile_names(&game), ["present", "away", "game"]);
+        assert_eq!(
+            profile_names(&game),
+            ["present", "away", "background", "game"]
+        );
     }
 
     #[test]

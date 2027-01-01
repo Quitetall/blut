@@ -274,6 +274,7 @@ pub const CLI_COMMANDS: &[(&str, Class)] = &[
     ("host presence show", ENGINE),
     ("host presence set", WRITE),
     ("host presence clear", WRITE),
+    ("host presence mode", WRITE),
     ("p2p keys generate", WRITE),
     ("p2p keys show", ENGINE),
     ("p2p keys rotate", WRITE),
