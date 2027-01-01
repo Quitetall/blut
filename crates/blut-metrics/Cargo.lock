@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "blut-export-derive"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "blut-types"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "blut-export-derive",
  "faster-hex",

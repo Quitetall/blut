@@ -311,13 +311,24 @@ def exempted(result: subprocess.CompletedProcess[str], crate: str) -> set[tuple[
 
 
 def unreleased_breaking() -> list[str]:
-    """The entries of CHANGELOG.md's Unreleased Breaking section, each with
-    its whitespace collapsed."""
+    """The Breaking entries CHANGELOG.md records since BASELINE, each with
+    its whitespace collapsed: those of Unreleased and of every release cut
+    after BASELINE, which the gate still compares against until it moves."""
     text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    unreleased = text.split("\n## [Unreleased]", 1)[1].split("\n## [", 1)[0]
-    breaking = unreleased.split("\n### Breaking\n", 1)[1].split("\n### ", 1)[0]
-    # The section's text begins with its first entry's "- ".
-    return [" ".join(entry.split()) for entry in ("\n" + breaking).split("\n- ")[1:]]
+    heading = f"\n## [{BASELINE}]"
+    if heading not in text:
+        raise AssertionError(f"CHANGELOG.md has no {heading.strip()} section")
+    since = text.split("\n## [Unreleased]", 1)[1].split(heading, 1)[0]
+    entries = []
+    for section in since.split("\n## ["):
+        if "\n### Breaking\n" not in section:
+            continue
+        breaking = section.split("\n### Breaking\n", 1)[1].split("\n### ", 1)[0]
+        # The section's text begins with its first entry's "- ".
+        entries += [" ".join(entry.split()) for entry in ("\n" + breaking).split("\n- ")[1:]]
+    if not entries:
+        raise AssertionError(f"CHANGELOG.md records no Breaking entry since {BASELINE}")
+    return entries
 
 
 class SemverExemptTest(unittest.TestCase):

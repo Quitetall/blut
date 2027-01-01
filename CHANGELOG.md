@@ -10,10 +10,130 @@ depend on this crate.
 
 ## [Unreleased]
 
+`blut-graph-core` 0.4.0 is in the source and not published: crates.io keeps
+0.3.0 (owner decision 2027-01-01), and no crate of 0.4.0-alpha.2 depends on
+it. Its entries wait here until it is released.
+
+### Breaking
+- **`blut-graph-core` 0.4.0 closes three compiler gaps.** An input
+  port bound at invocation was never checked: its proof and policy
+  requirements now must be in the graph's contract, judged by the predicate
+  edges use, or the compile fails with `CompileError::InvocationContractMismatch`.
+  The same holds for a feedback edge's `Zeroed` or `ContentId` initial value
+  (`InvalidFeedback`), and a subgraph's reference graph now assumes only the
+  requirements every outer input port shares, not their union.
+  The semantic pass dropped the graph's contract at a node mixing edge and
+  invocation inputs or fed a feedback initial value, and ignored feedback
+  edges, so a proof or fidelity the value had lost could still satisfy a
+  requirement; both are now exact. A plan's `propagated_proofs` now covers
+  every output it returns, not only those of nodes without an edge successor.
+  `max_conversion_states` was reset for every candidate lowering and region
+  candidates were held all at once, so a large graph could exhaust memory at
+  compile time; both budgets, and the new `max_region_states`, are now spent
+  across the whole compile. Graphs that compiled before can be refused; see
+  the crate README's "Upgrading from 0.3.0". `blut-semantic` already refused
+  invocation and feedback bindings and is unaffected beyond the version bump.
+
+### Security
+- **`blut-graph-core` 0.4.0 charges a search candidate for what lowering it
+  walks, and checks a plan's contract labels by bisection.**
+  `max_region_states` charged a candidate one per semantic region, but
+  lowering it copied every port of its regions' node types and bound every
+  edge, feedback edge and invocation input of the graph, and each edge's
+  ports were found by scanning its node type's port list, there and in
+  `verify_edges` and the feedback passes. Node types with many ports, bound by
+  many edges, cost far more than they were charged: 12 nodes of 256 inputs
+  and 256 outputs with two kernels each were charged 4.7% of the default
+  budget and compiled in 24 s, and 16 passed every default limit. Each
+  candidate after the compile's first is now charged one per region plus one
+  per port of the graph's nodes and one per edge, feedback edge and
+  invocation input, and ports are found through an index of each node type's
+  port names built once per compile: the 12 nodes are refused with
+  `SearchLimitExceeded` in 0.52 s, and a fan-in of 4,096 ports compiles in
+  27 ms, where it took 84 ms. The first candidate, which a compile with
+  nothing to search lowers alone, is charged its regions only, so any graph
+  within `max_semantic_nodes` still fits the default budget. A search that
+  fitted the old budget may now exhaust it; raise `max_region_states` for
+  such a graph. The fused kernels that may start a region at each node are
+  found once per compile, among the registered fused kernels whose first node
+  type is that node's, and each node's kernels among those for its type:
+  they were found for every kernel assignment by examining every registered
+  kernel at every node, so kernels for node types the graph does not use
+  multiplied the time per region state charged (4,000 of them made the 1,024
+  assignments of a 10-node chain 47 times slower in an unoptimized build).
+  `CompiledPlan::from_aot_bytes` checked each consumer
+  port's required proof and policy labels by scanning its producer's, on
+  untrusted bytes before comparing the `PlanId`: 32,000 required against
+  32,000 provided, within the default `PlanLimits`, took 1.39 s per decode
+  attempt. Labels are now found by bisection in the producer's list, which
+  decode already requires sorted (8.7 ms), and `from_authorized_aot_bytes`,
+  and so `decode_authorized_plan`, compares the realm and `PlanId` the bytes
+  claim with the trusted ones before any other check (1.8 ms for those bytes
+  under a wrong `PlanId`, where it took 1.70 s); bytes both malformed and
+  unauthorized now get `RealmMismatch` or `UnauthorizedPlan`. The tests that
+  run by default now catch conversion steps placed by matching every route
+  against every region (unit tests count a region number's uses as they
+  count identifier comparisons), a port found by scanning its node type's
+  ports (unit tests count the port index's lookups, one per binding, and
+  time a node type of 65,536 ports in every build), and kernels examined
+  for every assignment. Times are release builds unless marked. Plans and
+  `PlanId`s are unchanged.
+- **`blut-graph-core` 0.4.0 no longer lowers a candidate in quadratic time,
+  and a subgraph's reference graph no longer assumes the outer node's own
+  policy requirement.** The semantic pass meets a node's policy requirement
+  when any one input carries the label, so `materialize_subgraph` no longer
+  puts that requirement into the contract of a node with inputs; an interface
+  port that requires the label of another input is now refused
+  (`InvocationContractMismatch`). Lowering a candidate was quadratic in the
+  graph (conversion steps were placed once per region per route, buffers
+  aliased by scanning every slot, fusion windows and feedback ports found by
+  scanning every edge or step), so `max_region_states` did not bound the work
+  it charged for; each is now linear up to a logarithmic factor, and a
+  candidate is charged for the ports and edges it walks as well as its regions
+  (the entry on ports and contract labels above).
+  `max_subgraph_entries` was reset for every node instance, and
+  `decode_authorized_plan`'s `max_contract_entries` for every plan step: both
+  are now spent across the whole compile or decode, and a lowering used by
+  many instances is validated once. `max_feedback_edges` was checked only
+  after the assignment search had aligned every feedback edge for every
+  assignment; it is now checked first. Wire and `PlanId`s are unchanged.
+- **`blut-graph-core` 0.4.0 bounds the graph's contract.** The semantic pass
+  copied the graph's required proofs and policy labels into the state at
+  every node's input and output, and nothing bounded their number or length,
+  so a graph of a few megabytes with one long label could make a compile
+  hold gigabytes (twice the node count times the label's bytes, measured),
+  and a feedback cycle with many proofs was solved over every label held as
+  a string at every member. Labels are now held once and a node's state is
+  one bit per label, and the new `CompileLimits::max_contract_labels` (1,024)
+  and `max_contract_bytes` (64 KiB) refuse a larger contract with
+  `CompileLimitExceeded` before any other pass.
+- **`blut-graph-core` 0.4.0 no longer copies node configuration into every
+  candidate.** `max_region_states` charges one per semantic region the search
+  builds, but each region copied its nodes' configurations twice, and a
+  configuration may be as large as its schema allows (a `Bytes` or `Text`
+  field up to 4 GiB), so the budget bounded regions, not the bytes copied: 8
+  fusible pairs with 4 KiB configurations made a compile allocate 39 MB more
+  than with none (`tests/compile_bounds.rs` against the old code).
+  Candidates now carry no configuration, regions are moved into the plan
+  rather than cloned, and the selected plan's steps receive their nodes'
+  configurations once. Plans and `PlanId`s are unchanged.
+- **`blut-graph-core`'s plan decoder no longer takes time quadratic in a
+  step's fan-in or fan-out.** `CompiledPlan::from_aot_bytes`, which
+  `from_authorized_aot_bytes` and `decode_authorized_plan` run on untrusted
+  bytes before they compare the `PlanId`, checked each buffer by scanning its
+  producer's output bindings and each consumer's input bindings, and each
+  input binding by scanning its buffer's consumers, so a forged plan in which
+  one step binds, or one buffer feeds, tens of thousands of others cost the
+  square of that count per decode attempt. Bindings are now indexed once per
+  decode, and a buffer's consumers, already checked sorted, are searched by
+  bisection.
+
+## [0.4.0-alpha.2] — 2027-01-01
+
 Since 0.4.0-alpha.1. Seeded stages, semantic graphs on the executor, gossip
 of adverts, key rotation and the GUI (`blut-web --workspace`) are new in this
 cycle; a Fixed or Security entry that names one of them hardens code that no
-release has had.
+earlier release had.
 
 ### Breaking
 - **A present profile that names classes and sets no `ram` now budgets
@@ -30,6 +150,15 @@ release has had.
   P16). A literal of either names them (or `..Default::default()`); a
   config that names `background` as a profile no trigger selects now
   parses, as BLUT's own `background_profile` when it defines none.
+- **A `broker.toml` that uses a key new in this release does not load in
+  0.4.0-alpha.1 or older.** Every table of the file refuses a key it does
+  not know, so an older `blut` refuses the whole file when it holds the new
+  top-level `[trees]` table, one of the new `[presence]` keys (`mode`,
+  `responsive`, `responsive_profile`, `background_profile`,
+  `idle_takes_over`, `release`, `drain_max_secs`, `[[presence.windows]]`),
+  a profile's `ram_reserve`, `cpuset` or `release`, a trigger's `release`,
+  or `[queue.admission]`'s `reserve` or `default_ram`. Upgrade every host
+  that reads the file before adding them.
 - **`custody::LaunchInputs` gains `stages`, `LeafClass` gains `Engine`,
   `record::InputEntry` gains `stage`.** A `LaunchInputs { values }` literal
   needs `..Default::default()` (or `push_staged`); a `match` on
@@ -236,26 +365,14 @@ release has had.
 - **`rbac::Action` gains `HostPresence`** (the Computer page's changes, see
   Added), audited as `host_presence`, operator. An exhaustive `match` on
   `Action` needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
-- **`blut-graph-core` 0.4.0 closes three compiler gaps.** An input
-  port bound at invocation was never checked: its proof and policy
-  requirements now must be in the graph's contract, judged by the predicate
-  edges use, or the compile fails with `CompileError::InvocationContractMismatch`.
-  The same holds for a feedback edge's `Zeroed` or `ContentId` initial value
-  (`InvalidFeedback`), and a subgraph's reference graph now assumes only the
-  requirements every outer input port shares, not their union.
-  The semantic pass dropped the graph's contract at a node mixing edge and
-  invocation inputs or fed a feedback initial value, and ignored feedback
-  edges, so a proof or fidelity the value had lost could still satisfy a
-  requirement; both are now exact. A plan's `propagated_proofs` now covers
-  every output it returns, not only those of nodes without an edge successor.
-  `max_conversion_states` was reset for every candidate lowering and region
-  candidates were held all at once, so a large graph could exhaust memory at
-  compile time; both budgets, and the new `max_region_states`, are now spent
-  across the whole compile. Graphs that compiled before can be refused; see
-  the crate README's "Upgrading from 0.3.0". `blut-semantic` already refused
-  invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **`blut-export-derive` 0.4.0-alpha.2, a new crate:** `#[derive(Classified)]`
+  for the export boundary's typed emission (docs/EXPORT_BOUNDARY.md §7.1). A
+  struct or enum derives `blut_types::cloud::Classified` only when every field
+  it serializes is itself `Classified`, so a field without a class does not
+  compile. `blut-types` depends on it at the exact version and re-exports it
+  as `blut_types::cloud::Classified`; depend on `blut-types`, not on it.
 - **Participation modes: how much BLUT takes while the owner is there is a
   setting** (docs/PARTICIPATION.md P16, PT-MODE, owner decision
   2027-01-01). `[presence] mode` is `auto` (the default, as before:
@@ -1375,49 +1492,6 @@ release has had.
   key `keys show` then reads from the key file, and the new key's whole
   peer id (the fingerprint before) and its 16-hex short form are each
   refused as the fingerprint.
-- **`blut-graph-core` 0.4.0 charges a search candidate for what lowering it
-  walks, and checks a plan's contract labels by bisection.**
-  `max_region_states` charged a candidate one per semantic region, but
-  lowering it copied every port of its regions' node types and bound every
-  edge, feedback edge and invocation input of the graph, and each edge's
-  ports were found by scanning its node type's port list, there and in
-  `verify_edges` and the feedback passes. Node types with many ports, bound by
-  many edges, cost far more than they were charged: 12 nodes of 256 inputs
-  and 256 outputs with two kernels each were charged 4.7% of the default
-  budget and compiled in 24 s, and 16 passed every default limit. Each
-  candidate after the compile's first is now charged one per region plus one
-  per port of the graph's nodes and one per edge, feedback edge and
-  invocation input, and ports are found through an index of each node type's
-  port names built once per compile: the 12 nodes are refused with
-  `SearchLimitExceeded` in 0.52 s, and a fan-in of 4,096 ports compiles in
-  27 ms, where it took 84 ms. The first candidate, which a compile with
-  nothing to search lowers alone, is charged its regions only, so any graph
-  within `max_semantic_nodes` still fits the default budget. A search that
-  fitted the old budget may now exhaust it; raise `max_region_states` for
-  such a graph. The fused kernels that may start a region at each node are
-  found once per compile, among the registered fused kernels whose first node
-  type is that node's, and each node's kernels among those for its type:
-  they were found for every kernel assignment by examining every registered
-  kernel at every node, so kernels for node types the graph does not use
-  multiplied the time per region state charged (4,000 of them made the 1,024
-  assignments of a 10-node chain 47 times slower in an unoptimized build).
-  `CompiledPlan::from_aot_bytes` checked each consumer
-  port's required proof and policy labels by scanning its producer's, on
-  untrusted bytes before comparing the `PlanId`: 32,000 required against
-  32,000 provided, within the default `PlanLimits`, took 1.39 s per decode
-  attempt. Labels are now found by bisection in the producer's list, which
-  decode already requires sorted (8.7 ms), and `from_authorized_aot_bytes`,
-  and so `decode_authorized_plan`, compares the realm and `PlanId` the bytes
-  claim with the trusted ones before any other check (1.8 ms for those bytes
-  under a wrong `PlanId`, where it took 1.70 s); bytes both malformed and
-  unauthorized now get `RealmMismatch` or `UnauthorizedPlan`. The tests that
-  run by default now catch conversion steps placed by matching every route
-  against every region (unit tests count a region number's uses as they
-  count identifier comparisons), a port found by scanning its node type's
-  ports (unit tests count the port index's lookups, one per binding, and
-  time a node type of 65,536 ports in every build), and kernels examined
-  for every assignment. Times are release builds unless marked. Plans and
-  `PlanId`s are unchanged.
 - **A ComfyUI import or export renders through a budget and works in the
   editor's slots, and a server's output names are checked for spaces,
   Windows and look-alikes (blut-web GUI).** `POST /api/comfy/export`
@@ -2087,55 +2161,6 @@ release has had.
   deleting from the queue are not read at all. The same answers now hold
   5.1 to 5.4 MB (`tests/gui_comfy_memory.rs`, debug build, counting
   allocations).
-- **`blut-graph-core` 0.4.0 no longer lowers a candidate in quadratic time,
-  and a subgraph's reference graph no longer assumes the outer node's own
-  policy requirement.** The semantic pass meets a node's policy requirement
-  when any one input carries the label, so `materialize_subgraph` no longer
-  puts that requirement into the contract of a node with inputs; an interface
-  port that requires the label of another input is now refused
-  (`InvocationContractMismatch`). Lowering a candidate was quadratic in the
-  graph (conversion steps were placed once per region per route, buffers
-  aliased by scanning every slot, fusion windows and feedback ports found by
-  scanning every edge or step), so `max_region_states` did not bound the work
-  it charged for; each is now linear up to a logarithmic factor, and a
-  candidate is charged for the ports and edges it walks as well as its regions
-  (the entry on ports and contract labels above).
-  `max_subgraph_entries` was reset for every node instance, and
-  `decode_authorized_plan`'s `max_contract_entries` for every plan step: both
-  are now spent across the whole compile or decode, and a lowering used by
-  many instances is validated once. `max_feedback_edges` was checked only
-  after the assignment search had aligned every feedback edge for every
-  assignment; it is now checked first. Wire and `PlanId`s are unchanged.
-- **`blut-graph-core` 0.4.0 bounds the graph's contract.** The semantic pass
-  copied the graph's required proofs and policy labels into the state at
-  every node's input and output, and nothing bounded their number or length,
-  so a graph of a few megabytes with one long label could make a compile
-  hold gigabytes (twice the node count times the label's bytes, measured),
-  and a feedback cycle with many proofs was solved over every label held as
-  a string at every member. Labels are now held once and a node's state is
-  one bit per label, and the new `CompileLimits::max_contract_labels` (1,024)
-  and `max_contract_bytes` (64 KiB) refuse a larger contract with
-  `CompileLimitExceeded` before any other pass.
-- **`blut-graph-core` 0.4.0 no longer copies node configuration into every
-  candidate.** `max_region_states` charges one per semantic region the search
-  builds, but each region copied its nodes' configurations twice, and a
-  configuration may be as large as its schema allows (a `Bytes` or `Text`
-  field up to 4 GiB), so the budget bounded regions, not the bytes copied: 8
-  fusible pairs with 4 KiB configurations made a compile allocate 39 MB more
-  than with none (`tests/compile_bounds.rs` against the old code).
-  Candidates now carry no configuration, regions are moved into the plan
-  rather than cloned, and the selected plan's steps receive their nodes'
-  configurations once. Plans and `PlanId`s are unchanged.
-- **`blut-graph-core`'s plan decoder no longer takes time quadratic in a
-  step's fan-in or fan-out.** `CompiledPlan::from_aot_bytes`, which
-  `from_authorized_aot_bytes` and `decode_authorized_plan` run on untrusted
-  bytes before they compare the `PlanId`, checked each buffer by scanning its
-  producer's output bindings and each consumer's input bindings, and each
-  input binding by scanning its buffer's consumers, so a forged plan in which
-  one step binds, or one buffer feeds, tens of thousands of others cost the
-  square of that count per decode attempt. Bindings are now indexed once per
-  decode, and a buffer's consumers, already checked sorted, are searched by
-  bisection.
 - **The sidecars, SLA breaches and every dispatch off the box obey the launch
   custody (docs/EXPORT_BOUNDARY.md, "Launch custody").** hpo and k8s
   launches wrote no custody marker, and notify, track and metrics read a

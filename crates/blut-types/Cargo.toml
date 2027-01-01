@@ -7,7 +7,7 @@
 # keeps this invariant green (the Leptos+WASM UI depends on it).
 [package]
 name = "blut-types"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 edition = "2024"
 # Keep one tested MSRV across the public 0.2 preview crates.
 rust-version = "1.100"
@@ -36,4 +36,4 @@ schemars = "0.8"
 # `#[derive(Classified)]` (docs/EXPORT_BOUNDARY.md §7.1), re-exported as
 # `blut_types::cloud::Classified`. A proc macro: it builds for the host, so
 # the wasm32 check is unaffected.
-blut-export-derive = { path = "../blut-export-derive", version = "=0.4.0-alpha.1" }
+blut-export-derive = { path = "../blut-export-derive", version = "=0.4.0-alpha.2" }

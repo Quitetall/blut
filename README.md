@@ -37,14 +37,14 @@ Use it as a dependency:
 
 ```toml
 [dependencies]
-blut = "=0.4.0-alpha.1"
+blut = "=0.4.0-alpha.2"
 ```
 
 Two binaries do install directly, both published:
 
 ```bash
-cargo install blut-dsl --version =0.4.0-alpha.1   # .star → PlanSpec front-end
-cargo install blut-tui --version =0.4.0-alpha.1   # the terminal cockpit
+cargo install blut-dsl --version =0.4.0-alpha.2   # .star → PlanSpec front-end
+cargo install blut-tui --version =0.4.0-alpha.2   # the terminal cockpit
 ```
 
 ## Quickstart
@@ -97,7 +97,7 @@ checkpointing and exiting, then resumes when the GPU is free again.
 `blut cluster join ADDR@PUBKEY` joins another machine's cluster over the
 encrypted p2p mesh. Each node advertises its profile, measured speed and load,
 and a stage goes to the node that should finish it first. `blut cluster status`
-shows every node. In the source since 0.4.0-alpha.1, not yet released, members
+shows every node. Since 0.4.0-alpha.2, members
 also gossip signed adverts, so `blut cluster status` lists nodes the seed is
 not connected to, and `blut p2p keys rotate` hands a node's identity to a new
 key that its peers accept on connect. Joins, gossip and rotation are tested
@@ -152,7 +152,7 @@ reason = "a training process holds the GPU"
 `blut queue status` shows every job and node with the reason it waits, `blut
 queue estimate` when it should finish, and `blut pause` / `blut resume` freeze
 and thaw a running job (Linux with systemd). Rules, slices, recovery after a reboot, remote hosts and
-every limit: [General runner](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/GENERAL_RUNNER.md).
+every limit: [General runner](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.2/docs/GENERAL_RUNNER.md).
 
 ## What BLUT is
 
@@ -269,7 +269,7 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 
 ## Key features
 
-### v0.4.0-alpha.1 — the latest release ([CHANGELOG](CHANGELOG.md))
+### v0.4.0-alpha.2 — the latest release ([CHANGELOG](CHANGELOG.md))
 
 | Feature | What |
 |---------|------|
@@ -292,10 +292,9 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 | **Clusters** | `blut cluster join` over the p2p mesh; placement by earliest estimated finish |
 | **Command line** | one standard ([CLI_STANDARD.md](docs/CLI_STANDARD.md)): task-grouped help with examples, `--json` with a schema everywhere, one exit-code table, `status`, `init`, `doctor`, completions and man pages |
 
-### In the source, not yet released
+### New in 0.4.0-alpha.2
 
-Landed since 0.4.0-alpha.1; the crates still say `0.4.0-alpha.1` until the
-next release ([CHANGELOG](CHANGELOG.md), Unreleased; [ROADMAP.md](ROADMAP.md)):
+Since 0.4.0-alpha.1 ([CHANGELOG](CHANGELOG.md); [ROADMAP.md](ROADMAP.md)):
 
 | Feature | What |
 |---------|------|
@@ -314,7 +313,7 @@ former default.
 
 In the tree, but still under validation. Validation status per capability is
 tracked in the
-[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md):
+[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md):
 
 | Feature | What |
 |---------|------|
@@ -431,11 +430,10 @@ as an optional fallback.
 
 ## Status
 
-**Version: 0.4.0-alpha.1**, a development preview: experiments, host
+**Version: 0.4.0-alpha.2**, a development preview: experiments, host
 scheduling, participation and the rebuilt command line ([CHANGELOG](CHANGELOG.md),
-[ROADMAP.md](ROADMAP.md)). The source also carries the unreleased work listed
-[above](#in-the-source-not-yet-released) under the same version until the next
-release. Releases go to crates.io and are tagged here. Each
+[ROADMAP.md](ROADMAP.md)). 0.4.0-alpha.2 adds the work listed
+[above](#new-in-040-alpha2). Releases go to crates.io and are tagged here. Each
 published crate has a `<crate>-v<version>` tag and a GitHub release pointing at
 the exact commit it was built from, recovered from the published tarball's own
 `.cargo_vcs_info.json`.
@@ -446,7 +444,7 @@ records what they were.
 
 **Experimental:** P2P module, DDP launch wiring, and DAG optimizer remain under
 active validation; per-rung status lives in the
-[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md).
+[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md).
 
 Engine integration and property tests run in CI; exact counts live in CI, not
 this README. The standalone fuzz workspace is not yet CI-gated. The deprecated
@@ -489,7 +487,7 @@ A **commercial license** is available from the maintainer on request.
 - [Glossary](docs/GLOSSARY.md)
 - [API reference](API.md)
 - [Roadmap](ROADMAP.md) — what 1.0 needs, stated as missing evidence
-- [Validation status](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md)
+- [Validation status](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Release procedure](RELEASING.md)

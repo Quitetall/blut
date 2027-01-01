@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "blut"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "blut-export-derive"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "blut-types",
  "proc-macro2",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "blut-notify"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "anyhow",
  "blut-types",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "blut-stats"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "blut-types",
  "libm",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "blut-types"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "blut-export-derive",
  "faster-hex",
