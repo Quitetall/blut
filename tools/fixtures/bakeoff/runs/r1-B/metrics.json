@@ -1,5 +1,6 @@
 {
   "oom_kill_delta": 1,
+  "oom_kill_planted": 1,
   "phase": "L",
   "probe_memory_full_avg10_peak": 0.2,
   "pswpout_delta": 900,
