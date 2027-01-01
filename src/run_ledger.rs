@@ -1009,7 +1009,7 @@ pub fn compare(metric: &str, baseline: &Arm, candidate: &Arm, alpha: f64) -> Com
     } else {
         None
     };
-    let effect_size = within_sd.and_then(|sd| (sd > 0.0).then(|| delta / sd));
+    let effect_size = within_sd.and_then(|sd| (sd > 0.0).then_some(delta / sd));
 
     let total = binomial(n + m, n);
     let min_achievable_p = if total > 0.0 {

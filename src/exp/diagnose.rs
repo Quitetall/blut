@@ -447,7 +447,7 @@ fn step_ms_p50(reports: &[Report]) -> Option<f64> {
         .filter_map(|w| {
             let steps = w[1].step - w[0].step;
             let ms = w[1].at_ms?.checked_sub(w[0].at_ms?)?;
-            (steps > 0).then(|| ms as f64 / steps as f64)
+            (steps > 0).then_some(ms as f64 / steps as f64)
         })
         .collect();
     if times.is_empty() {
