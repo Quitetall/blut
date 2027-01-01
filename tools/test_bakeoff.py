@@ -1091,8 +1091,8 @@ class Participation(unittest.TestCase):
         return os.path.join(BAKEOFF, f"schedule-{name}.toml")
 
     def make_run(self, name, rep, profile, *, idle_ms=6.9, load_ms=6.9, idle_missed=0, load_missed=0,
-                 busy=0.97, cores=12.0, mem=6442450944, state=None, smoke=False, sched_sha=None, cpus=None,
-                 pinned=None):
+                 busy=0.97, cores=12.0, mem=None, state=None, smoke=False, sched_sha=None, cpus=None,
+                 pinned=None, avail_kb=20 * 1024 * 1024):
         cpus = cpus or self.CPUS
         d = os.path.join(self.tmp.name, f"{name}-r{rep}")
         os.makedirs(d)
@@ -1120,10 +1120,13 @@ class Participation(unittest.TestCase):
             for i, t in enumerate(range(a0, l1, 1000)):
                 lim = {"cpu_max_cores": cores, "memory_high_bytes": mem, "memory_max_bytes": None,
                        "cpus_allowed": pinned}
-                f.write(json.dumps({"schema": "blut.resp-sample/v1", "seq": i, "t_unix_ms": t,
-                                    "stat": {"busy": b, "total": tot},
-                                    "presence": {"override": {"state": state}},
-                                    "cgroups": {"ci.slice": {"limits": lim}}}) + "\n")
+                line = {"schema": "blut.resp-sample/v1", "seq": i, "t_unix_ms": t,
+                        "stat": {"busy": b, "total": tot},
+                        "presence": {"override": {"state": state}},
+                        "cgroups": {"ci.slice": {"limits": lim}}}
+                if avail_kb is not None:
+                    line["meminfo"] = {"MemTotal_kb": 64 * 1024 * 1024, "MemAvailable_kb": avail_kb}
+                f.write(json.dumps(line) + "\n")
                 b += int(busy * 100 * cpus)
                 tot += 100 * cpus
         with open(os.path.join(d, "jobs.jsonl"), "w") as f:
@@ -1149,7 +1152,7 @@ class Participation(unittest.TestCase):
     def test_the_committed_criteria_have_a_participation_section(self):
         crit = participation.load_criteria(CRITERIA)
         self.assertEqual(crit["min_reps"], 2)
-        self.assertEqual(crit["present"]["memory_cap_max_bytes"], 6 * 1024**3)
+        self.assertEqual(crit["present"]["memory_available_min_bytes"], 4 * 1024**3)
         verdict.load_criteria(CRITERIA)  # verdict.py still accepts the file
 
     def test_an_unknown_participation_key_is_refused(self):
@@ -1185,9 +1188,21 @@ class Participation(unittest.TestCase):
     def test_a_cap_looser_than_the_profile_fails(self):
         code, v, _ = self.judge("present", self.present(cores=16.0))
         self.assertEqual(code, 1)
-        code, v, _ = self.judge("present", [self.make_run("m", r, "present", mem=12 * 1024**3) for r in (1, 2)])
+
+    def test_present_needs_no_memory_cap_but_keeps_memory_free(self):
+        # P15: present admits by what is free less its ram_reserve, so the
+        # owner's own MemoryHigh (40G on ci.slice) or none at all passes...
+        for mem in (None, 40 * 1024**3):
+            code, v, err = self.judge("present", [self.make_run(f"m{mem}", r, "present", mem=mem) for r in (1, 2)])
+            self.assertEqual(code, 0, err)
+        # ...but the desktop must have kept its free memory.
+        code, v, _ = self.judge("present", [self.make_run("low", r, "present", avail_kb=3 * 1024 * 1024) for r in (1, 2)])
         self.assertEqual(code, 1)
-        self.assertTrue(any("memory cap" in p for p in v["runs"][0]["problems"]))
+        self.assertTrue(any("free memory below 4G" in p for p in v["runs"][0]["problems"]), v["runs"][0]["problems"])
+        # A sample that did not read it proves nothing (fails closed).
+        code, v, _ = self.judge("present", [self.make_run("none", r, "present", avail_kb=None) for r in (1, 2)])
+        self.assertEqual(code, 1)
+        self.assertTrue(any("no MemAvailable" in p for p in v["runs"][0]["problems"]))
 
     def test_presence_not_forced_fails(self):
         code, v, _ = self.judge("present", self.present(state="away"))
@@ -1301,7 +1316,8 @@ class ParticipationSchedules(unittest.TestCase):
     def test_the_overlay_keeps_the_candidate_valid_toml(self):
         with open(os.path.join(BAKEOFF, "broker.candidate.toml")) as a, open(os.path.join(BAKEOFF, "broker.participation.toml")) as b:
             data = tomllib.loads(a.read() + b.read())
-        self.assertEqual(data["presence"]["profiles"]["present"]["ram"], "6G")
+        self.assertEqual(data["presence"]["profiles"]["present"]["ram"], "free")
+        self.assertEqual(data["presence"]["profiles"]["present"]["ram_reserve"], "8G")
         self.assertIn("away", data["presence"]["profiles"])
 
     def test_run_sh_gives_the_tick_every_scratch_state_variable(self):

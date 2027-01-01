@@ -16,6 +16,14 @@ cycle; a Fixed or Security entry that names one of them hardens code that no
 release has had.
 
 ### Breaking
+- **A present profile that names classes and sets no `ram` now budgets
+  free memory (docs/PARTICIPATION.md P15, owner decision 2027-01-01).**
+  Its classes' nodes start only while what is in use plus their footprint
+  leaves its new `ram_reserve` (8 GiB by default) free, where before only
+  the box's 2 GiB reserve applied. `ram_reserve = 0` keeps only
+  `[queue.admission] reserve`; a fixed `ram` is unchanged.
+  `PresenceProfile` gains `free_ram_reserve`;
+  `presence::envelope_holds` takes the admission's memory reading.
 - **`custody::LaunchInputs` gains `stages`, `LeafClass` gains `Engine`,
   `record::InputEntry` gains `stage`.** A `LaunchInputs { values }` literal
   needs `..Default::default()` (or `push_staged`); a `match` on
@@ -55,7 +63,8 @@ release has had.
   (2 GiB), or `[queue.capacity] ram` as it is. A measured or default
   footprint is billed at most that, and only a declared `ram=` above it is
   refused. While present, a profile's `ram` is also an admission cap for
-  its classes (`presence.ram`). `ram = false` (globally or per class) turns
+  its classes (`presence.ram`; the free-memory budget since 2027-01-01,
+  under Changed). `ram = false` (globally or per class) turns
   it off. CPU stays ungated. `blut queue simulate` bills the default
   footprint too, except for a trace recorded before `[queue.admission]`
   existed. `AdmissionConfig` gains `reserve` and `default_ram`.
@@ -537,6 +546,24 @@ release has had.
   exit by it too; `blut-web comfy` takes its codes from there.
 
 ### Changed
+- **While the owner is there, BLUT uses what memory is free, less a reserve
+  for the desktop (docs/PARTICIPATION.md P15, PT-FREE, owner decision
+  2027-01-01), not a fixed share.** A profile's `ram = "free"` (the default
+  of every profile but `away` that names classes) admits a node of its
+  classes only when every BLUT lease (at the larger of its footprint and
+  its units' use), what is in use outside BLUT and its footprint leave
+  `ram_reserve` (new, 8 GiB by default, at least `[queue.admission]
+  reserve`) of the box free, read at each admission (also with
+  `[queue.capacity] ram` set); otherwise it waits on `presence.ram`, which
+  names the reserve and the use outside BLUT. It puts nothing on the
+  slice: a switch to it writes no `MemoryHigh`/`MemoryMax` and lifts a
+  fixed cap's, so no running job is killed or throttled by it. A fixed
+  `ram = "6G"` works as before; `away` refuses `ram = "free"` and
+  `ram_reserve`. `blut host presence show` says the budget. The bake-off's
+  `present` runs at `ram = "free"`, `ram_reserve = "8G"` (the 2026-12-31 run
+  held 8 of 14 jobs all hour under `ram = "6G"`), and `participation.py`
+  judges the host's free memory in phase L (`memory_available_min = "4G"`)
+  instead of a memory cap of at most 6 GB.
 - **P144-route ran on two real hosts, the remote rule included**
   (docs/DISTRIBUTED_VALIDATION.md): a `[[rules]]` entry in the laptop's own
   `broker.toml` held the ssh node (`stage_held`, host hold `dev_gate`) and

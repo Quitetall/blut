@@ -1950,9 +1950,9 @@ adds to its own block.
 | Item | Role |
 |---|---|
 | `config::broker::presence::PresenceConfig` | The typed `[presence]`: `tick_secs`, `away_idle_secs`, `busy_idle_secs`, `lock_away_secs`, `confirm_ticks`, `no_session`, `remote_is_present`, `present_if`, `pressure`, `present`, `away`, `freeze`; `is_enabled` (any key), `profile(state)` (away, else present), `from_toml` |
-| `config::broker::presence::{PresenceProfile, PressureConfig, PressureSignal, PresentIf, GpuHold, FreezeConfig, NoSession}` | `[presence.profiles.present\|away]` (`classes`, `cpu`, `ram`, `io`, `gpu`, `gpu_hold`, per-class GPU sub-caps), `[presence.pressure]` (session CPU PSI only), `[presence.freeze]` (`batch` only, no `on_overdue`) |
+| `config::broker::presence::{PresenceProfile, PressureConfig, PressureSignal, PresentIf, GpuHold, FreezeConfig, NoSession}` | `[presence.profiles.present\|away]` (`classes`, `cpu`, `ram` (a size, or `"free"`: `PresenceProfile.free_ram_reserve`, P15), `ram_reserve`, `io`, `gpu`, `gpu_hold`, per-class GPU sub-caps), `[presence.pressure]` (session CPU PSI only), `[presence.freeze]` (`batch` only, no `on_overdue`) |
 | `QueueSnapshot.presence` | Filled from `presence.json` and `presence_override.json` when `[presence]` is configured, read-only |
-| `HoldKind::Presence` holds `presence.gpu` | The ledger's envelope: classes over the profile's GPU cap wait, keeping their place and reserving nothing. `presence.cpu` and `presence.ram` are no longer written (PT-CAP) |
+| `HoldKind::Presence` holds `presence.gpu` | The ledger's envelope: classes over the profile's GPU cap wait, keeping their place and reserving nothing. `presence.cpu` is no longer written (PT-CAP); `presence.ram` holds a capped class at a fixed `ram` or, with `ram = "free"`, at what is free less `ram_reserve` (P14, P15) |
 | `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
 <!-- S2b-presence-state:end -->
 

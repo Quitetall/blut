@@ -241,11 +241,17 @@ p99_ratio_max = 1.50
 ratio_floor_ms = 1.0
 # At most one more frame in a hundred missed under load than idle.
 missed_fraction_delta_max = 0.01
-# The caps the kernel enforces on blut's queue slices during phase L
+# The CPU cap the kernel enforces on blut's queue slices during phase L
 # (sample.py `limits`, the tightest on each slice's path): the profile's
-# 40% of the host's cores and 6 GB (docs/PARTICIPATION.md section 1).
+# 40% of the host's cores (docs/PARTICIPATION.md section 1).
 cpu_cap_max_fraction = 0.40
-memory_cap_max = "6G"
+# Memory (P15, owner decision 2027-01-01, replacing `memory_cap_max = "6G"`,
+# under which the 2026-12-31 run held 8 of its 14 jobs all hour): present
+# admits by what is free less its 8 GB ram_reserve and caps no slice, so
+# the check is the desktop's: the host's MemAvailable in every phase-L
+# sample at least this (half the reserve, for jobs that outgrow their
+# footprint before the backstop).
+memory_available_min = "4G"
 
 # `away` (schedule-away.toml): no cap, and the host's CPU busy while the
 # trace's declared demand is at or above its cores (P1).

@@ -859,7 +859,8 @@ calm_ticks = 6
 [presence.profiles.present]   # also used while unknown
 classes = ["ci", "batch"]
 cpu = "10-40%"          # participation caps on BLUT's slice (PT-CAP, below)
-ram = "6G"
+ram = "free"            # the default: what is free less ram_reserve (P15); or a fixed cap, "6G"
+ram_reserve = "8G"      # the default: kept free for the desktop while present
 gpu = 1                 # admission cap; true, false or a device count
 gpu_hold = { metric = "gpu_used_mib", above = 2048 }
 
@@ -940,12 +941,19 @@ capped classes plus the ticket exceed `gpu`, or the leases of the ticket's
 class plus the ticket exceed its sub-cap, the ticket is held with
 `presence.gpu` (`HoldKind::Presence`). Since PT-CAP, `cpu` is no admission
 cap: it is an operating-system limit on BLUT's slice (PT-CAP, below), and
-`presence.cpu` holds are no longer written. `ram` is both: the slice's
-`MemoryMax=`, and since 2026-12-26 (docs/PARTICIPATION.md P14) an admission
-cap again, so a node of a capped class whose footprint, beside the capped
-classes' leases (each at the larger of its footprint and its units' use),
-would not fit it is held with `presence.ram` instead of being started into
-the slice's limit. While
+`presence.cpu` holds are no longer written. A fixed `ram` (`"6G"`) is
+both: the slice's `MemoryMax=`, and since 2026-12-26
+(docs/PARTICIPATION.md P14) an admission cap again, so a node of a capped
+class whose footprint, beside the capped classes' leases (each at the
+larger of its footprint and its units' use), would not fit it is held with
+`presence.ram` instead of being started into the slice's limit. `ram =
+"free"` (P15, the default of every profile but `away` that names classes)
+is admission only: a node of a capped class is held with `presence.ram`
+when every BLUT lease (at the larger of its footprint and its units' use),
+what is in use outside BLUT (`MemTotal - MemAvailable` less the units' use)
+and its footprint would leave less than the profile's `ram_reserve` (8G by
+default, at least `[queue.admission] reserve`) of `MemTotal` free, read at
+each poll; nothing is set on the slice. While
 the state is present (not unknown) and the last `gpu_hold` reading is above
 its threshold, GPU work of those classes is held with `presence.gpu` too.
 Presence holds are external: the ticket keeps its place and reserves nothing,
@@ -1131,7 +1139,7 @@ slice = "blut.slice"        # optional; default: the common parent of the capped
 [presence.profiles.present]
 classes = ["ci", "batch"]
 cpu = "10-40%"              # or "40%", or a number of CPUs (cpu = 4)
-ram = "6G"
+ram = "6G"                  # a fixed cap; "free" (the default) caps no slice (P15)
 io = 50                     # IOWeight, 1 to 10000
 cpuset = "auto"             # PT-PIN: the efficiency cores (the default here), "off", or "16-31"
 gpu = false                 # admission: no GPU work while present (true: no cap)
@@ -1145,6 +1153,7 @@ gpu = false                 # admission: no GPU work while present (true: no cap
 | `cpu = "10-40%"` | the same ceiling, and `CPUWeight=` for the floor |
 | `cpu = 4` | `CPUQuota=400%` |
 | `ram = "6G"` | `MemoryHigh=` seven eighths of it, then `MemoryMax=6G` |
+| `ram = "free"`, `ram_reserve = "8G"` | none: admission by what is free less the reserve (the envelope above, P15); a switch to it lifts BLUT's `MemoryHigh`/`MemoryMax`, never lowers them |
 | `io = 50` | `IOWeight=50` |
 | `cpuset = "auto"`, `"16-31"`, `"off"` | `AllowedCPUs=` the efficiency cores, the list, or none (PT-PIN, below) |
 | `gpu = false`, `true`, `N` | none: an admission cap of 0, none, or N devices |
@@ -1159,7 +1168,9 @@ share what the slice gets.
 
 **Refused at parse**, naming this file's S2b section: a ceiling of 0% or
 above 100%, a floor above the ceiling, a string without `%`, a number of CPUs
-of 0 or less, a `ram` that is not a size above 0, an `io` outside 1 to 10000,
+of 0 or less, a `ram` that is not `"free"` or a size above 0, a
+`ram_reserve` that is not a size or goes with a fixed `ram`, `ram = "free"`
+or `ram_reserve` in `away`, an `io` outside 1 to 10000,
 a `gpu` that is not a boolean or a count, `cpu` or `ram` in a per-class
 sub-cap (only `gpu` is per class), a `slice` that is not a slice name, and a
 `cpuset` that is not `"auto"`, `"off"` or a CPU list, names a CPU above 8191,

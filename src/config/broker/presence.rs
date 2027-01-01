@@ -332,6 +332,17 @@ pub struct PresenceProfile {
     pub gpu_hold: Option<GpuHold>,
     /// GPU caps of one class alone (`[presence.profiles.present.batch]`).
     pub class_caps: BTreeMap<QueueClass, CapacityConfig>,
+    /// The free-memory budget of the capped classes while the profile is in
+    /// force (owner decision of 2027-01-01, docs/PARTICIPATION.md P15):
+    /// `ram = "free"`, the default of every profile but `away` that names
+    /// classes and sets no fixed `ram`. A node of a capped class starts only
+    /// when what is in use (BLUT's jobs at the larger of footprint and use,
+    /// and everything outside BLUT) plus its footprint leaves this many
+    /// bytes of the host's memory free (`ram_reserve`, at least
+    /// `[queue.admission] reserve`). Read live at every admission; nothing
+    /// is put on the slice. `None`: no such budget (`away`, a fixed `ram`,
+    /// or no classes).
+    pub free_ram_reserve: Option<u64>,
     /// `freeze_batch = true` (a trigger's profile only, PT-GAME): while the
     /// profile is in force the presence tick freezes the `--freezable` batch
     /// nodes, one per tick under the `[presence.freeze]` rules, and thaws
@@ -838,6 +849,7 @@ struct RawProfile {
     classes: Vec<QueueClass>,
     cpu: Option<toml::Value>,
     ram: Option<toml::Value>,
+    ram_reserve: Option<toml::Value>,
     io: Option<toml::Value>,
     cpuset: Option<toml::Value>,
     gpu: Option<toml::Value>,
@@ -1139,9 +1151,46 @@ impl RawProfile {
         let mut classes = self.classes;
         classes.sort();
         classes.dedup();
+        let ram = self.ram.as_ref().map(|v| parse_ram(t, v)).transpose()?;
+        let reserve = self
+            .ram_reserve
+            .as_ref()
+            .map(|v| parse_ram_reserve(t, v))
+            .transpose()?;
+        let free_ram_reserve = match ram {
+            Some(Ram::Fixed(_)) if reserve.is_some() => {
+                return Err(refusal(
+                    t,
+                    "ram_reserve goes with ram = \"free\": a fixed ram cap is what BLUT may use, \
+                     and reserves nothing beside it",
+                ));
+            }
+            Some(Ram::Free) | None if name == "away" && (ram.is_some() || reserve.is_some()) => {
+                return Err(refusal(
+                    t,
+                    "away reserves nothing for a desktop that is not there: ram = \"free\" and \
+                     ram_reserve belong to present and the named profiles",
+                ));
+            }
+            Some(Ram::Fixed(_)) => None,
+            Some(Ram::Free) => Some(reserve.unwrap_or(DEFAULT_DESKTOP_RESERVE)),
+            None if name != "away" && !classes.is_empty() => {
+                Some(reserve.unwrap_or(DEFAULT_DESKTOP_RESERVE))
+            }
+            None if reserve.is_some() => {
+                return Err(refusal(
+                    t,
+                    "ram_reserve without classes reserves nothing: name the classes (ci, batch)",
+                ));
+            }
+            None => None,
+        };
         let mut slice_caps = SliceCaps {
             cpu: self.cpu.as_ref().map(|v| parse_cpu(t, v)).transpose()?,
-            ram_bytes: self.ram.as_ref().map(|v| parse_ram(t, v)).transpose()?,
+            ram_bytes: match ram {
+                Some(Ram::Fixed(bytes)) => Some(bytes),
+                _ => None,
+            },
             io_weight: self.io.as_ref().map(|v| parse_io(t, v)).transpose()?,
             cpuset: None,
         };
@@ -1162,7 +1211,7 @@ impl RawProfile {
                 .flatten(),
             ..CapacityConfig::default()
         };
-        let capped = !slice_caps.is_empty() || self.gpu.is_some();
+        let capped = !slice_caps.is_empty() || self.gpu.is_some() || ram == Some(Ram::Free);
         let mut class_caps = BTreeMap::new();
         for (class, sub) in [(QueueClass::Ci, self.ci), (QueueClass::Batch, self.batch)] {
             let Some(sub) = sub else { continue };
@@ -1235,6 +1284,7 @@ impl RawProfile {
             class_caps,
             freeze_batch: self.freeze_batch,
             release,
+            free_ram_reserve,
         })
     }
 }
@@ -1403,20 +1453,61 @@ fn parse_cpu(t: &str, v: &toml::Value) -> Result<CpuShare, String> {
     }
 }
 
-/// `ram`: a size (`"6G"`) or bytes, above 0.
-fn parse_ram(t: &str, v: &toml::Value) -> Result<u64, String> {
+/// The default `ram_reserve` of a profile with the free-memory budget: what
+/// stays free for the desktop while it is in force, the 8 GB the owner's own
+/// `batch_free_ram` rule keeps free for it.
+pub const DEFAULT_DESKTOP_RESERVE: u64 = 8 << 30;
+
+/// A profile's `ram` as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ram {
+    /// A size: the slice's `MemoryMax=`, and the capped classes' footprints
+    /// fit it.
+    Fixed(u64),
+    /// `"free"`: what is free now less `ram_reserve`.
+    Free,
+}
+
+/// `ram`: `"free"`, a size (`"6G"`) or bytes, above 0.
+fn parse_ram(t: &str, v: &toml::Value) -> Result<Ram, String> {
+    if v.as_str().is_some_and(|s| s.trim() == "free") {
+        return Ok(Ram::Free);
+    }
     let bytes = match v {
         toml::Value::Integer(n) => u64::try_from(*n).ok(),
         toml::Value::String(s) => crate::containment::memsize::parse_memsize(s),
         _ => None,
     };
     match bytes {
-        Some(b) if b > 0 => Ok(b),
+        Some(b) if b > 0 => Ok(Ram::Fixed(b)),
         _ => Err(refusal(
             t,
-            format!("ram = {v}: write a size above 0, such as \"6G\" or \"512M\""),
+            format!(
+                "ram = {v}: write a size above 0, such as \"6G\" or \"512M\", or \"free\" \
+                 (what is free less ram_reserve)"
+            ),
         )),
     }
+}
+
+/// `ram_reserve`: a size (`"8G"`) or bytes, 0 or more (0 keeps only
+/// `[queue.admission] reserve` free).
+fn parse_ram_reserve(t: &str, v: &toml::Value) -> Result<u64, String> {
+    let bytes = match v {
+        toml::Value::Integer(n) => u64::try_from(*n).ok(),
+        toml::Value::String(s) if s.trim() == "0" => Some(0),
+        toml::Value::String(s) => crate::containment::memsize::parse_memsize(s),
+        _ => None,
+    };
+    bytes.ok_or_else(|| {
+        refusal(
+            t,
+            format!(
+                "ram_reserve = {v}: write a size, such as \"8G\": what stays free for the \
+                 desktop while the profile is in force"
+            ),
+        )
+    })
 }
 
 /// `io`: an `IOWeight=`, 1 to 10000.
@@ -1869,6 +1960,77 @@ max_freeze_secs = 600
         assert!(p.slice_caps.is_empty());
         let cfg = parse("[presence]\nslice = \"blut.slice\"\n").unwrap();
         assert_eq!(cfg.slice.as_deref(), Some("blut.slice"));
+    }
+
+    /// Owner decision of 2027-01-01 (docs/PARTICIPATION.md P15): while the
+    /// owner is there, BLUT uses what is free less a reserve for the
+    /// desktop, not a fixed share. It is the default of every profile but
+    /// `away` that names classes; a fixed `ram` stays the owner's choice.
+    #[test]
+    fn present_budgets_free_memory_unless_a_fixed_ram_is_set() {
+        const G: u64 = 1 << 30;
+        // The default: classes and no ram.
+        let p = profile("cpu = \"40%\"").unwrap();
+        assert_eq!(p.free_ram_reserve, Some(DEFAULT_DESKTOP_RESERVE));
+        assert_eq!(DEFAULT_DESKTOP_RESERVE, 8 * G);
+        assert_eq!(p.slice_caps.ram_bytes, None, "free memory is no slice cap");
+        // Written out, with its own reserve (0 is the OS reserve alone).
+        let p = profile("ram = \"free\"\nram_reserve = \"12G\"").unwrap();
+        assert_eq!(p.free_ram_reserve, Some(12 * G));
+        assert_eq!(p.slice_caps.ram_bytes, None);
+        assert_eq!(
+            profile("ram_reserve = 0").unwrap().free_ram_reserve,
+            Some(0)
+        );
+        // A fixed ram is honoured as before: the slice's cap, no budget.
+        let p = profile("ram = \"6G\"").unwrap();
+        assert_eq!(p.slice_caps.ram_bytes, Some(6 * G));
+        assert_eq!(p.free_ram_reserve, None);
+        // Nothing named, nothing budgeted.
+        let cfg = parse("[presence]\ntick_secs = 10\n").unwrap();
+        assert_eq!(cfg.present.free_ram_reserve, None);
+        // Away reserves nothing for a desktop that is not there.
+        let cfg = parse("[presence.profiles.away]\nclasses = [\"ci\"]\ncpu = \"50%\"\n").unwrap();
+        assert_eq!(cfg.away.free_ram_reserve, None);
+        // A named profile budgets like present.
+        let cfg = parse(
+            "[presence.profiles.game]\nclasses = [\"batch\"]\ngpu = false\n\n\
+             [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.named["game"].free_ram_reserve,
+            Some(DEFAULT_DESKTOP_RESERVE)
+        );
+        for (text, want) in [
+            (
+                "[presence.profiles.present]\nclasses = [\"ci\"]\nram = \"6G\"\nram_reserve = \"4G\"\n",
+                "ram_reserve goes with ram = \"free\"",
+            ),
+            (
+                "[presence.profiles.away]\nclasses = [\"ci\"]\nram = \"free\"\n",
+                "away reserves nothing",
+            ),
+            (
+                "[presence.profiles.away]\nclasses = [\"ci\"]\nram_reserve = \"4G\"\n",
+                "away reserves nothing",
+            ),
+            (
+                "[presence.profiles.present]\nram = \"free\"\n",
+                "caps without classes cap nothing",
+            ),
+            (
+                "[presence.profiles.present]\nram_reserve = \"4G\"\n",
+                "ram_reserve without classes",
+            ),
+            (
+                "[presence.profiles.present]\nclasses = [\"ci\"]\nram_reserve = \"lots\"\n",
+                "ram_reserve = \"lots\": write a size",
+            ),
+        ] {
+            let err = parse(text).expect_err(text);
+            assert!(err.contains(want), "{text}: {err}");
+        }
     }
 
     #[test]

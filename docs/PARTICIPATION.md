@@ -21,8 +21,10 @@ went out without the recorded proof. The `present`, `away` and `trace13` runs
 recorded on 2026-12-20 failed (docs/DISTRIBUTED_VALIDATION.md); their reruns,
 after the owner decides the `present` profile's policy (its CPUs decided
 2026-12-24, P13, PT-PIN, unreleased; fitting work to its memory cap decided
-2026-12-26, P14), and the two-machine run are still owed. Memory admission
-(P14, PT-MEM, decided 2026-12-26, design below) is unreleased.
+2026-12-26, P14; its memory made the free-memory budget 2027-01-01, P15),
+and the two-machine run are still owed. Memory admission (P14, PT-MEM,
+decided 2026-12-26, design below) and the present free-memory budget (P15,
+PT-FREE) are unreleased.
 
 ## Memory admission: design (P14, 2026-12-26)
 
@@ -108,10 +110,13 @@ as possible when you're not online."
   cannot be read is logged and `/proc/meminfo` is read instead, so RAM is
   never left ungated by it.
 - **Present.** The same, and, for a class the profile in force caps, the
-  footprints of that profile's classes plus the node's must fit the
-  profile's `ram` cap (the 2026-12-24 decision): a `presence.ram` hold until
-  they do, or until the owner is away. PT-PIN keeps the work off the
-  desktop's cores as before.
+  free-memory budget (P15, owner decision 2027-01-01, below): what is in
+  use plus the node's footprint must leave the profile's `ram_reserve`
+  (8 GiB by default) of the box free, read at each admission, or it waits
+  on `presence.ram` until it does or the owner is away. A profile with a
+  fixed `ram` instead fits its classes' footprints to that cap, as the
+  2026-12-24 decision had it. PT-PIN keeps the work off the desktop's
+  cores as before.
 - **Why this is not the admission that lost the 2026-12-19 bake-off.** That
   run gated CPU: declared `cpu=` reserved against 32 cores made CI wait 2 to
   8 minutes behind a batch trial while the kernel had idle cores. CPU stays
@@ -239,8 +244,8 @@ while starting it could run the box out of memory.
 
 **P5. Presence switches profiles.**
 - The presence tick (S2b, S2c) moves a node between profiles: `away` (no cap),
-  `present` (for example `cpu = "10-40%"`, `ram = "6G"`, `gpu = false`), and
-  any named profile a trigger selects (P6).
+  `present` (for example `cpu = "10-40%"`, `ram = "free"`, `gpu = false`),
+  and any named profile a trigger selects (P6).
 - A switch never kills work:
   - Lowering the CPU cap throttles it.
   - Lowering the memory cap sets `MemoryHigh` first, so the kernel reclaims and
@@ -607,8 +612,9 @@ lower the old key on each of them before the new one could rebind.
   holds RAM it starts, whatever is in use outside BLUT. The launch-wide
   gates no longer read the free RAM at all, so a launch is never failed
   because other jobs hold memory.
-- While present, the profile's `ram` cap is also an admission cap for the
-  classes it names (`presence.ram`): their footprints must fit it.
+- While present, the classes the profile names are admitted by the
+  free-memory budget (P15), or, with a fixed `ram`, their footprints must
+  fit that cap (`presence.ram` either way).
 - On by default for every class; `ram = false` in `[queue.admission]`, for
   all classes or one, turns it off. CPU stays ungated (P1).
 - An overrun kills the BLUT unit, not the desktop (`OOMScoreAdjust=500`,
@@ -616,6 +622,71 @@ lower the old key on each of them before the new one could rebind.
   driver too), and raises the step's footprint for its next run, never past
   its unit's `MemoryMax=`. A kill under host pressure raises nothing. A step
   is one node of one plan with its arguments, never its display text.
+
+**P15. While the owner is there, BLUT uses what memory is free, less a
+reserve for the desktop.** (decided 2027-01-01)
+- Why: the `present` bake-off of 2026-12-31 (trace13 under `ram = "6G"`)
+  held 8 of its 14 jobs, whose nodes declare 8 to 12 GiB, the whole 60
+  minutes on `presence.ram`: a fixed cap below the jobs' size never lets
+  them start while the owner is there. Asked what `present` should do with
+  big jobs, the owner chose "Use free RAM", on the grounds of P14: "As long
+  as nothing OOMs, then you can use 100% resources. The issue is OOMing and
+  linux killing things. BLUT should not remove or get rid of performance...
+  the PC should be usable while jobs are running and you're on, and be as
+  fast as possible when you're not online."
+- **The budget.** `ram = "free"` in a profile, the default of every profile
+  but `away` that names classes and sets no fixed `ram`. A node of a capped
+  class starts only when what is in use plus its footprint leaves
+  `ram_reserve` of the box's memory free (`ram_reserve` in the profile,
+  8 GiB by default, the 8 GB the owner's own `batch_free_ram` rule keeps
+  for the desktop; never less than `[queue.admission] reserve`). In use is
+  what P14 counts: every BLUT lease at the larger of its footprint and what
+  its units use now, and `MemTotal - MemAvailable` less those units' use
+  for everything outside BLUT. Otherwise it waits on `presence.ram`, which
+  names the budget, the reserve and the use outside BLUT, and keeps its
+  place; it starts as soon as the desktop shrinks, a lease ends or the
+  owner leaves.
+- **Why this reading.** `MemTotal` less what is in use outside BLUT, rather
+  than `MemAvailable` alone: the two agree on what the desktop uses (page
+  cache counts as free in both), but a node admitted a moment ago has not
+  allocated yet, so `MemAvailable` would let the next admissions spend the
+  same free memory again. Each lease counts at least its footprint, so a
+  burst of admissions cannot overcommit, and a lease that outgrew its
+  footprint counts what it uses. Both come from `/proc/meminfo` and the
+  units' cgroups (`memory.current` less file pages), which BLUT already
+  reads for P14.
+- **Live.** The budget is read at every admission, not fixed at the switch
+  to `present`: a desktop that grows stops new starts at once, and one that
+  shrinks gives the room back. A reading that cannot be taken bounds
+  nothing here, as for the box (P14), and the box's own rule still applies.
+  With `[queue.capacity] ram` set, the box's rule reads nothing outside
+  BLUT, but the present budget still does.
+- **Nothing running is touched.** The budget is admission only: no
+  `MemoryHigh=` or `MemoryMax=` goes on BLUT's slice for it. A switch from
+  `away` to `present` writes no memory property, so jobs already over the
+  budget run on; a switch from a profile with a fixed `ram` lifts that cap
+  (a raise, never a lowering). If the desktop then outgrows the reserve,
+  nothing new starts, and if the box does run out, the P14 backstop kills
+  a BLUT unit (`OOMScoreAdjust=500`), not the desktop. A soft `MemoryHigh`
+  that follows the budget was considered and not taken: it would move with
+  the desktop at every tick (a drop-in and a reload each time), and set
+  below what the jobs use it throttles them into reclaim, the lost
+  performance P14 rules out.
+- **Unchanged.** `away` budgets nothing for a desktop that is not there
+  (`ram = "free"` and `ram_reserve` are refused there), so away is as fast
+  as before. A fixed `ram = "6G"` is still honoured for an owner who wants
+  one: `MemoryHigh=`/`MemoryMax=` on the slice and a `presence.ram` hold at
+  the cap (P5, P14). The CPU caps and the pin to the efficiency cores
+  (P13) are as before: the bake-off's `present` is still `cpu = "40%"` and
+  `cpuset = "auto"`.
+- **On this desktop.** What BLUT's jobs may commit while present is
+  `MemTotal` less what is in use outside them less `ram_reserve`; away, less
+  the 2 GiB OS reserve instead, so present gives up 6 GiB against away and
+  nothing more. Read on 2027-01-01 (`/proc/meminfo`, the owner's usual
+  session with other work running): `MemTotal` 62.55 GiB, `MemAvailable`
+  35.77 GiB, so 26.77 GiB in use outside BLUT, a present budget of 27.8 GiB
+  and an away one of 33.8 GiB. trace13's 8 to 12 GiB nodes fit it two or
+  three at a time, where the 6 GiB cap admitted none of them.
 
 ## 4. Work packages
 
@@ -633,6 +704,7 @@ lower the old key on each of them before the new one could rebind.
 | PT-REL | GPU release modes (P12): `release` on `[presence]`, profiles and triggers, `drain_max_secs`, the `drain = true` node declaration with `BLUT_DRAIN_FILE` and `BLUT_CHECKPOINT_STATUS` (CONTRACT.md §13), library stages (`Stage::drains`, `StageContext::handoff` and `release`, `StageRelease`, `StageError::Preempted`), exit 75 as preempted, the run ledger outcome `preempted`, escalation and drain cancellation by the presence tick, SIGKILL for `now`, `gpu_jobs` in `blut host presence show --json`, and `blut host presence set --profile --release`. | PT-GPU | 0.5 |
 | PT-PIN | Off the desktop's cores while present (P13): `cpuset` in a profile (`"auto"`, a CPU list or `"off"`; `"auto"` by default where the slice is capped) as `AllowedCPUs=` on BLUT's slice, the efficiency cores from `/sys/devices/cpu_atom/cpus`, the cpuset delegation check (`participation.cpuset` in `blut host show`, `presence.cpuset` in `blut doctor`), and the bake-off's `away` arm failing on a pin left in force. | PT-CAP | unreleased |
 | PT-MEM | Memory admission (P14): `[queue.admission] ram` on by default with `reserve` and `default_ram`; footprints billed at filing (declared, measured per step, default) and recorded at release from the node's `usage.json` (a successful run below its cap as measured, an OOM kill of its own or a failed run's higher peak as a bound, never above the unit's `MemoryMax=`; a kill under host pressure as nothing), keyed by the node's identity; an estimate-billed node runs alone rather than never; a store that cannot be read fails closed; committed memory from `/proc/meminfo` and the units' cgroups in the ledger; the `presence.ram` hold; the launch-wide gates without the free-RAM reading, except a mesh worker's for a peer's stage no ledger admitted; `OOMScoreAdjust=500` and `OOMPolicy=kill` on every unit by default, the recovered runner and the experiment driver included; library stages still learn no footprint (open); the simulator billing the default footprint. | PT-ADM, PT-CAP | unreleased |
+| PT-FREE | The present free-memory budget (P15): `ram = "free"` (the default of every profile but `away` that names classes) and `ram_reserve` (8 GiB by default, at least `[queue.admission] reserve`) in a profile; the `presence.ram` hold against `MemTotal` less what is in use (BLUT's leases at the larger of footprint and use, and everything outside BLUT) less the reserve, read at each admission, also with `[queue.capacity] ram`; nothing on the slice's memory; a fixed `ram` as before; the bake-off's `present` at `ram = "free"`, judged on the host's free memory (`memory_available_min`) instead of a memory cap. | PT-MEM | unreleased |
 | PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys that no statement rewrites, refused keys in `cluster status` and `doctor` (a command offered only for a registered key's hand-over that the node's key signed), `blut p2p peers rotate --fingerprint` by hand, and `p2p::peer_text` for every string a peer supplies. | PT-JOIN | 0.5 |
 
 PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF

@@ -179,7 +179,7 @@ A recorded rerun that passes is still owed.
 
 | Schedule | Profile | What it proves |
 |---|---|---|
-| `schedule-present.toml` | `present`: 40% of the cores, 6 GB, no GPU | A scripted 144 Hz renderer keeps its frame times under full CI load: phase L's frame-time p50, p95 and p99 and missed-frame fraction against the same run's idle phase A. |
+| `schedule-present.toml` | `present`: 40% of the cores, what memory is free less 8 GB (P15; 6 GB until 2027-01-01), no GPU | A scripted 144 Hz renderer keeps its frame times under full CI load: phase L's frame-time p50, p95 and p99 and missed-frame fraction against the same run's idle phase A. |
 | `schedule-away.toml` | `away`: no cap | The host's CPU is busy (at least 90%) whenever the trace's declared demand is at or above its cores (P1). |
 
 The load is trace13's shape (13 CI projects and a trial-like batch job,
@@ -240,11 +240,17 @@ in both arms. `--dry-run` prints both.
   the profile, and the caps the kernel enforces on blut's queue slices (the
   tightest `cpu.max`, `memory.high` and `memory.max` on each slice's cgroup
   path, which `sample.py` now records as `limits`) are at most 40% of the
-  host's cores and 6 GB under `present`, and absent under `away`; under
+  host's cores under `present`, and absent under `away`; under
   `away` no slice may be pinned either (`limits.cpus_allowed`: the CPUs in
   the slice's `cpuset.cpus.effective` when fewer than the user manager's,
   PT-PIN). `present` records the pin but does not require it (a host
   without efficiency cores or the cpuset controller has none);
+- `present`: the host kept memory for the desktop: `MemAvailable` in every
+  phase-L sample at least `memory_available_min` (4 GB, half the profile's
+  8 GB `ram_reserve`). Its `ram = "free"` admits by what is free and caps no
+  slice (docs/PARTICIPATION.md P15), so no memory cap is required; until
+  2027-01-01 the check was a cap of at most 6 GB, under which the
+  2026-12-31 run held 8 of its 14 jobs all hour;
 - `present`: each of p50, p95 and p99 under load at most 1.10, 1.25 and 1.50
   times idle (a rise under 1 ms is no difference), and at most 1 more missed
   frame in 100 than idle;
@@ -282,8 +288,9 @@ RUN/frametime.jsonl --phases RUN/phases.jsonl` folds it. The verdict is
 results go in docs/DISTRIBUTED_VALIDATION.md when recorded.
 
 `broker.participation.toml` uses PT-CAP's profile syntax (`cpu = "40%"`,
-`ram = "6G"`, `gpu = false`): the presence tick puts the caps on `ci.slice`,
-the common slice of arm B's ci and batch classes. The proof reads the caps the
+`ram = "free"` with `ram_reserve = "8G"`, `gpu = false`): the presence tick
+puts the CPU cap and pin on `ci.slice`, the common slice of arm B's ci and
+batch classes, and the ledger admits its jobs by what memory is free. The proof reads the caps the
 kernel enforces, not the configuration that asks for them.
 
 ## Two nodes
@@ -316,7 +323,7 @@ profile = "away"
 
 | Schedule | What it runs |
 |---|---|
-| `schedule-cluster.toml` | trace13 at half time scale: `desk` under `present` (40% of the cores, 6 GB) alone, against `desk` and `spare` (`away`, no cap). |
+| `schedule-cluster.toml` | trace13 at half time scale: `desk` under `present` (40% of the cores, free memory less 8 GB) alone, against `desk` and `spare` (`away`, no cap). |
 | `schedule-cluster-smoke.toml` | The plumbing check: the two participation smoke jobs, one per node in arm C. |
 
 **Nodes.** Each node has its own scratch state (`BLUT_BROKER_CONFIG`,

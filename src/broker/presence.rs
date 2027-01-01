@@ -876,19 +876,66 @@ fn ram_cap_hold(
     );
 }
 
-/// The presence holds of `t` at `now_ms`, given the live `leases`: for a
+/// A `presence.ram` hold when what is in use plus `need` would leave less
+/// than `reserve` of the host's memory free (owner decision of 2027-01-01,
+/// docs/PARTICIPATION.md P15): the free-memory budget of a profile with
+/// `ram = "free"`. In use is every BLUT lease at the larger of its
+/// footprint and what its units use now, and everything outside BLUT (the
+/// `memory` reading of this admission). Read afresh at every poll, so a
+/// desktop that grows shrinks the budget at once, and one that shrinks
+/// gives it back; it never touches a running job.
+fn free_ram_hold(
+    out: &mut Vec<HoldReason>,
+    memory: &super::mem_admit::LiveMemory,
+    reserve: u64,
+    leases: &[LeaseView],
+    need: u64,
+    scope: &str,
+) {
+    let jobs = leases.iter().filter(|l| !l.outside).fold(0u64, |acc, l| {
+        acc.saturating_add(l.needs.ram_bytes.max(l.ram_actual.unwrap_or(0)))
+    });
+    let in_use = jobs.saturating_add(memory.outside);
+    let budget = memory.total.saturating_sub(reserve);
+    if need == 0 || in_use.saturating_add(need) <= budget {
+        return;
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let round = |v: f64| (v * 100.0).round() / 100.0;
+    out.push(
+        HoldReason::new("presence.ram", HoldKind::Presence)
+            .with_resource("ram")
+            .with_current(round(gib(in_use)))
+            .with_limit("<=", round(gib(budget)))
+            .with_unit("G")
+            .with_numbers(HoldNumbers::Cap)
+            .with_reason(format!(
+                "needs {}G; {scope}, and its jobs use only what is free less its {}G \
+                 ram_reserve; {}G of it is in use outside BLUT's jobs",
+                fmt_amount(round(gib(need))),
+                fmt_amount(round(gib(reserve))),
+                fmt_amount(round(gib(memory.outside)))
+            )),
+    );
+}
+
+/// The presence holds of `t` at `now_ms`, given the live `leases` and the
+/// `memory` reading of this admission (`None`: none could be taken): for a
 /// ticket of a class the profile in force caps, `presence.gpu` where the
 /// leases of those classes plus the ticket exceed the profile's GPU cap (or
 /// the class's own sub-cap), `presence.ram` where their RAM would not fit
-/// the profile's `ram` (P14), or for GPU work while present and `gpu_hold`
-/// reads high. CPU is never held here (PT-CAP). Nested tickets and
-/// interactive work are never held. A presence hold is external: the ticket
-/// keeps its place and reserves nothing.
+/// the profile's fixed `ram` (P14) or its free-memory budget (`ram =
+/// "free"`, P15; a missing reading bounds nothing, as for the box), or for
+/// GPU work while present and `gpu_hold` reads high. CPU is never held here
+/// (PT-CAP). Nested tickets and interactive work are never held. A
+/// presence hold is external: the ticket keeps its place and reserves
+/// nothing.
 pub(crate) fn envelope_holds(
     dir: &Path,
     cfg: &BrokerConfig,
     t: &Waiting,
     leases: &[LeaseView],
+    memory: Option<&super::mem_admit::LiveMemory>,
     now_ms: u64,
 ) -> Vec<HoldReason> {
     let presence = &cfg.presence;
@@ -921,6 +968,10 @@ pub(crate) fn envelope_holds(
             .filter(|l| !l.outside && l.class.is_some_and(|c| profile.caps_class(c)))
             .collect();
         ram_cap_hold(&mut out, cap, &capped, t.needs.ram_bytes, &scope);
+    }
+    if let (Some(reserve), Some(memory)) = (profile.free_ram_reserve, memory) {
+        let reserve = reserve.max(cfg.queue.admission().reserve);
+        free_ram_hold(&mut out, memory, reserve, leases, t.needs.ram_bytes, &scope);
     }
     if let Some(sub) = profile.class_caps.get(&t.class) {
         let mine: Vec<&ResourceNeeds> = leases
@@ -1618,6 +1669,7 @@ mod tests {
             &cfg,
             &ticket(QueueClass::Ci, "gpu=2"),
             &leases,
+            None,
             NOW,
         );
         assert_eq!(rules(&held), ["presence.gpu"]);
@@ -1631,6 +1683,7 @@ mod tests {
             &cfg,
             &ticket(QueueClass::Batch, "gpu=2"),
             &[],
+            None,
             NOW,
         );
         assert_eq!(rules(&held), ["presence.gpu"]);
@@ -1643,6 +1696,7 @@ mod tests {
                 &cfg,
                 &ticket(QueueClass::Ci, "cpu=64"),
                 &leases,
+                None,
                 NOW
             )
             .is_empty()
@@ -1653,6 +1707,7 @@ mod tests {
             &cfg,
             &ticket(QueueClass::Ci, "ram=64G"),
             &leases,
+            None,
             NOW,
         );
         assert_eq!(rules(&held), ["presence.ram"]);
@@ -1665,12 +1720,13 @@ mod tests {
                 &cfg,
                 &ticket(QueueClass::Interactive, "gpu=64"),
                 &leases,
+                None,
                 NOW
             )
             .is_empty()
         );
         let nested = ticket(QueueClass::Ci, "gpu=64").with_nested(true);
-        assert!(envelope_holds(dir.path(), &cfg, &nested, &leases, NOW).is_empty());
+        assert!(envelope_holds(dir.path(), &cfg, &nested, &leases, None, NOW).is_empty());
         // Away: the away profile caps nothing here.
         store_record(dir.path(), &record(Away, NOW)).unwrap();
         assert!(
@@ -1679,6 +1735,7 @@ mod tests {
                 &cfg,
                 &ticket(QueueClass::Ci, "gpu=64"),
                 &leases,
+                None,
                 NOW
             )
             .is_empty()
@@ -1690,10 +1747,143 @@ mod tests {
                 &BrokerConfig::default(),
                 &ticket(QueueClass::Ci, "gpu=64"),
                 &leases,
+                None,
                 NOW
             )
             .is_empty()
         );
+    }
+
+    /// P15 (owner decision of 2027-01-01): while present, the capped
+    /// classes use what is free less the profile's `ram_reserve`, read from
+    /// this admission's reading. A desktop that grows shrinks the budget, so
+    /// a node that fitted waits; one that shrinks gives it back. Away, and a
+    /// missing reading, hold nothing; a fixed `ram` is still its own cap.
+    #[test]
+    fn present_jobs_use_free_memory_less_the_desktop_reserve() {
+        use crate::broker::mem_admit::LiveMemory;
+        let _env = Env::without_seams();
+        let dir = tempfile::tempdir().unwrap();
+        const G: u64 = 1 << 30;
+        let cfg = broker(
+            "[presence]\ntick_secs = 10\n\
+             [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"40%\"\n\
+             ram_reserve = \"8G\"\n",
+        );
+        let leases = [
+            // Billed 8G, using 10G now: counts 10G.
+            lease(QueueClass::Ci, "ram=8G").with_ram_actual(Some(10 * G)),
+            // Interactive work is BLUT's too, and uses memory.
+            lease(QueueClass::Interactive, "ram=2G"),
+        ];
+        let ram = |held: &[HoldReason]| -> Vec<HoldReason> {
+            held.iter()
+                .filter(|h| h.rule == "presence.ram")
+                .cloned()
+                .collect()
+        };
+        let hold = |outside: u64, need: &str| {
+            let memory = LiveMemory {
+                total: 64 * G,
+                outside: outside * G,
+            };
+            ram(&envelope_holds(
+                dir.path(),
+                &cfg,
+                &ticket(QueueClass::Ci, need),
+                &leases,
+                Some(&memory),
+                NOW,
+            ))
+        };
+        // Desktop at 20G: 10 + 2 + 20 + 12 = 44 fits 64 - 8 = 56. A 12G
+        // node (what a 6G cap never let start) runs while present.
+        assert!(hold(20, "ram=12G").is_empty());
+        // The desktop grows to 40G: 10 + 2 + 40 + 12 = 64 > 56, it waits.
+        let held = hold(40, "ram=12G");
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].kind, HoldKind::Presence);
+        assert_eq!((held[0].current, held[0].limit), (Some(52.0), Some(56.0)));
+        let why = held[0].reason.as_deref().unwrap();
+        assert!(why.contains("needs 12G"), "{why}");
+        assert!(why.contains("8G ram_reserve"), "{why}");
+        assert!(why.contains("40G of it is in use outside BLUT"), "{why}");
+        // A smaller node still fits beside it: 52 + 4 = 56.
+        assert!(hold(40, "ram=4G").is_empty());
+        // The desktop shrinks again: the 12G node fits once more.
+        assert!(hold(30, "ram=12G").is_empty());
+        // The box's own reserve is the floor of ram_reserve.
+        let small = broker(
+            "[queue.admission]\nreserve = \"10G\"\n\n[presence]\ntick_secs = 10\n\
+             [presence.profiles.present]\nclasses = [\"ci\"]\nram_reserve = \"1G\"\n",
+        );
+        let memory = LiveMemory {
+            total: 64 * G,
+            outside: 40 * G,
+        };
+        let held = ram(&envelope_holds(
+            dir.path(),
+            &small,
+            &ticket(QueueClass::Ci, "ram=16G"),
+            &[],
+            Some(&memory),
+            NOW,
+        ));
+        assert_eq!(held[0].limit, Some(54.0), "64 - the 10G box reserve");
+        // No reading: nothing bounds it here (the box's rule still does).
+        assert!(
+            ram(&envelope_holds(
+                dir.path(),
+                &cfg,
+                &ticket(QueueClass::Ci, "ram=60G"),
+                &leases,
+                None,
+                NOW
+            ))
+            .is_empty()
+        );
+        // Interactive work is never held.
+        assert!(
+            ram(&envelope_holds(
+                dir.path(),
+                &cfg,
+                &ticket(QueueClass::Interactive, "ram=60G"),
+                &leases,
+                Some(&memory),
+                NOW
+            ))
+            .is_empty()
+        );
+        // A fixed ram is its own cap, and no free budget besides.
+        let fixed = broker(
+            "[presence]\ntick_secs = 10\n\
+             [presence.profiles.present]\nclasses = [\"ci\"]\nram = \"6G\"\n",
+        );
+        let huge_desktop = LiveMemory {
+            total: 64 * G,
+            outside: 60 * G,
+        };
+        let fits_cap = ram(&envelope_holds(
+            dir.path(),
+            &fixed,
+            &ticket(QueueClass::Ci, "ram=5G"),
+            &[],
+            Some(&huge_desktop),
+            NOW,
+        ));
+        assert!(fits_cap.is_empty(), "{fits_cap:?}");
+        let over_cap = ram(&envelope_holds(
+            dir.path(),
+            &fixed,
+            &ticket(QueueClass::Ci, "ram=8G"),
+            &[],
+            Some(&memory),
+            NOW,
+        ));
+        assert_eq!(over_cap[0].limit, Some(6.0));
+        // Away: only the host bounds it.
+        store_record(dir.path(), &record(Away, NOW)).unwrap();
+        assert!(hold(60, "ram=12G").is_empty());
     }
 
     #[test]
@@ -1721,6 +1911,7 @@ mod tests {
             &cfg,
             &ticket(QueueClass::Ci, "ram=3G"),
             &leases,
+            None,
             NOW,
         );
         assert!(ram(&fits).is_empty(), "{fits:?}");
@@ -1729,6 +1920,7 @@ mod tests {
             &cfg,
             &ticket(QueueClass::Ci, "ram=4G"),
             &leases,
+            None,
             NOW,
         );
         assert_eq!(ram(&held), ["presence.ram"]);
@@ -1741,6 +1933,7 @@ mod tests {
                 &cfg,
                 &ticket(QueueClass::Interactive, "ram=64G"),
                 &leases,
+                None,
                 NOW
             )
             .is_empty()
@@ -1753,6 +1946,7 @@ mod tests {
                 &cfg,
                 &ticket(QueueClass::Ci, "ram=40G"),
                 &leases,
+                None,
                 NOW
             )
             .is_empty()
@@ -1768,7 +1962,7 @@ mod tests {
         let mut busy = record(Present, NOW);
         busy.gpu_reading = Some(4096.0);
         store_record(dir.path(), &busy).unwrap();
-        let held = envelope_holds(dir.path(), &cfg, &gpu, &[], NOW);
+        let held = envelope_holds(dir.path(), &cfg, &gpu, &[], None, NOW);
         assert_eq!(rules(&held), ["presence.gpu"]);
         assert!(
             held[0].reason.as_deref().unwrap().contains("4096MiB"),
@@ -1783,6 +1977,7 @@ mod tests {
                 &cfg,
                 &ticket(QueueClass::Batch, "cpu=1"),
                 &[],
+                None,
                 NOW
             )
             .is_empty()
@@ -1790,14 +1985,14 @@ mod tests {
         // A quiet GPU, unknown, or away: not held.
         busy.gpu_reading = Some(100.0);
         store_record(dir.path(), &busy).unwrap();
-        assert!(envelope_holds(dir.path(), &cfg, &gpu, &[], NOW).is_empty());
+        assert!(envelope_holds(dir.path(), &cfg, &gpu, &[], None, NOW).is_empty());
         let mut unknown = record(Unknown, NOW);
         unknown.gpu_reading = Some(4096.0);
         store_record(dir.path(), &unknown).unwrap();
-        assert!(envelope_holds(dir.path(), &cfg, &gpu, &[], NOW).is_empty());
+        assert!(envelope_holds(dir.path(), &cfg, &gpu, &[], None, NOW).is_empty());
         let mut away = record(Away, NOW);
         away.gpu_reading = Some(4096.0);
         store_record(dir.path(), &away).unwrap();
-        assert!(envelope_holds(dir.path(), &cfg, &gpu, &[], NOW).is_empty());
+        assert!(envelope_holds(dir.path(), &cfg, &gpu, &[], None, NOW).is_empty());
     }
 }

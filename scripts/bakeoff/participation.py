@@ -11,9 +11,13 @@ repetition from run.sh. This reads ``[participation]`` of criteria.toml and
 the schedule's profile, and for each run checks:
 
 - the profile was in force: every sample of phase L shows the forced presence
-  state, and the caps the kernel enforces on blut's queue slices
+  state, and the CPU caps the kernel enforces on blut's queue slices
   (sample.py ``limits``) are within the profile's (``present``) or absent
   (``away``);
+- ``present``: the host kept memory free for the desktop: ``MemAvailable``
+  in every phase-L sample is at least ``memory_available_min`` (the profile
+  admits by what is free less its ``ram_reserve`` and caps no slice's
+  memory, docs/PARTICIPATION.md P15);
 - ``present``: the frame-time probe's phase L against its idle phase A of the
   same run: p50, p95 and p99 frame time within the allowed ratios (a rise
   under the floor is no difference), and the missed-frame fraction at most
@@ -64,7 +68,7 @@ SECTION_KEYS = {
         "ratio_floor_ms",
         "missed_fraction_delta_max",
         "cpu_cap_max_fraction",
-        "memory_cap_max",
+        "memory_available_min",
     },
     "away": {"busy_fraction_min", "saturated_s_min", "ramp_s"},
 }
@@ -121,14 +125,14 @@ def load_criteria(path: str) -> dict:
         missing = sorted(keys - set(t))
         if missing:
             raise InputError(f"{where}: missing {missing}")
-        for k in keys - {"present", "away", "memory_cap_max"}:
+        for k in keys - {"present", "away", "memory_available_min"}:
             v = t[k]
             if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
                 raise InputError(f"{where}: {k} must be a number >= 0")
     if not isinstance(table["min_reps"], int) or table["min_reps"] < 1:
         raise InputError(f"{path}: [participation] min_reps must be a whole number >= 1")
     crit = {"min_reps": table["min_reps"], "present": dict(table["present"]), "away": dict(table["away"])}
-    crit["present"]["memory_cap_max_bytes"] = parse_size(table["present"]["memory_cap_max"])
+    crit["present"]["memory_available_min_bytes"] = parse_size(table["present"]["memory_available_min"])
     with open(path, "rb") as f:
         crit["sha256"] = hashlib.sha256(f.read()).hexdigest()
     return crit
@@ -215,14 +219,11 @@ def queue_slices(broker: dict) -> list:
 
 def cap_problem(lim: dict, profile: str, host_cpus: int, crit: dict):
     """What is wrong with one sample's caps on one slice, or None."""
-    cores, high, mmax = lim.get("cpu_max_cores"), lim.get("memory_high_bytes"), lim.get("memory_max_bytes")
-    mem = min((v for v in (high, mmax) if v is not None), default=None)
+    cores = lim.get("cpu_max_cores")
     if profile == "present":
         cap = crit["present"]["cpu_cap_max_fraction"] * host_cpus
         if cores is None or cores > cap + 1e-9:
             return f"CPU cap {cores} cores, want at most {cap:g}"
-        if mem is None or mem > crit["present"]["memory_cap_max_bytes"]:
-            return f"memory cap {mem}, want at most {crit['present']['memory_cap_max']}"
         return None
     if cores is not None and cores < host_cpus:
         return f"CPU capped at {cores:g} cores under away"
@@ -259,6 +260,31 @@ def profile_in_force(run: dict, profile: str, crit: dict) -> list:
         probs.append(f"{name}: the {profile} cap was not in force in {n} phase-L sample(s); first: {first}")
     if not seen:
         probs.append(f"none of {slices} existed with limits during phase L")
+    if profile == "present":
+        probs += memory_problems(samples, crit)
+    return probs
+
+
+def memory_problems(samples: list, crit: dict) -> list:
+    """``present``: phase-L samples whose host ``MemAvailable`` fell below
+    ``memory_available_min``, or that did not read it (fails closed)."""
+    floor = crit["present"]["memory_available_min_bytes"]
+    low, unread = [], 0
+    for s in samples:
+        kb = (s.get("meminfo") or {}).get("MemAvailable_kb")
+        if not isinstance(kb, int):
+            unread += 1
+        elif kb * 1024 < floor:
+            low.append((s.get("t_unix_ms"), kb * 1024))
+    probs = []
+    if unread:
+        probs.append(f"{unread} of {len(samples)} phase-L samples have no MemAvailable")
+    if low:
+        t, b = min(low, key=lambda x: x[1])
+        probs.append(
+            f"free memory below {crit['present']['memory_available_min']} in {len(low)} phase-L "
+            f"sample(s); lowest {b} bytes at {t}"
+        )
     return probs
 
 

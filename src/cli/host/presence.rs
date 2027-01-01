@@ -466,6 +466,18 @@ pub(crate) fn describe_profile(profile: &PresenceProfile) -> String {
             describe_caps(sub).join(", ")
         ));
     }
+    if let Some(ram) = profile.slice_caps.ram_bytes {
+        out.push_str(&format!(
+            "; their slice at ram {}G",
+            ram as f64 / (1u64 << 30) as f64
+        ));
+    }
+    if let Some(reserve) = profile.free_ram_reserve {
+        out.push_str(&format!(
+            "; their jobs use what memory is free less {}G for the desktop",
+            reserve as f64 / (1u64 << 30) as f64
+        ));
+    }
     if let Some(release) = profile.release {
         out.push_str(&format!("; takes the GPU back with {release}"));
     }
