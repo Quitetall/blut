@@ -387,6 +387,27 @@ pub struct OverrideView {
     pub reason: Option<Text>,
 }
 
+/// The rule that chose the profile in force and why (docs/PARTICIPATION.md
+/// P16): `override`, `window`, `mode`, `trigger` or `detection`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleView {
+    pub by: Text,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<Text>,
+    /// `auto`, `responsive` or `background`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Text>,
+    /// `set` (live) or `broker.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_source: Option<Text>,
+    /// Nothing new of the profile's classes starts.
+    #[serde(default)]
+    pub paused: bool,
+    /// The time window in force, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Text>,
+}
+
 /// One profile of the config: its name, whether it caps the GPU, a summary
 /// of its caps, and the release it asks for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -532,6 +553,9 @@ pub struct PresenceView {
     pub override_until_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<Trigger>,
+    /// Which rule chose the profile, and why (P16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<RuleView>,
     #[serde(rename = "override", default, skip_serializing_if = "Option::is_none")]
     pub overridden: Option<OverrideView>,
     /// The release mode in force when nothing else names one.

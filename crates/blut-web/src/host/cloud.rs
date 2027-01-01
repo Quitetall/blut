@@ -22,9 +22,9 @@
 //!   profile, trigger, class, node or cap name only as a [`Name`] of the
 //!   [`Ident`] grammar (no space, no path, no id-shaped part), else not at
 //!   all.
-//! - Free text never leaves: the presence's and a trigger's `why`, the
-//!   override's `by` and `reason`, a profile's `summary`, and a cap whose
-//!   value is text that is not such a name. A job's release fallback leaves
+//! - Free text never leaves: the presence's, a trigger's and the rule's
+//!   `why`, the override's `by` and `reason`, a profile's `summary`, and a
+//!   cap whose value is text that is not such a name. A job's release fallback leaves
 //!   as the engine's one fixed reason, or as fixed text.
 
 use std::collections::BTreeMap;
@@ -37,7 +37,7 @@ use serde::Serialize;
 
 use super::view::{
     Action, CapValue, Changed, Checkpoint, GpuJob, GpuJobState, Gpus, InForce, Node, OverrideView,
-    Presence, PresenceView, ProfileView, Release, Scalar, Trigger,
+    Presence, PresenceView, ProfileView, Release, RuleView, Scalar, Trigger,
 };
 
 /// The tenant every change of the Computer page acts in.
@@ -158,6 +158,67 @@ fn schema(text: &str) -> Word {
         // `view::ShowSchema` reads no other.
         _ => word!("blut.presence-show/v1"),
     }
+}
+
+/// The rule that chose the profile in force (docs/PARTICIPATION.md P16):
+/// which rule, the mode and where it came from, whether new starts are
+/// paused, and the window's name when it is one. Its `why` is free text
+/// and stays.
+#[derive(Serialize, blut_types::cloud::Classified)]
+pub struct RuleCloud {
+    by: Word,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<Word>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode_source: Option<Word>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused: Option<Measure<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<Name<Ident>>,
+}
+
+/// Which rule chose the profile.
+fn rule_by(text: &str) -> Option<Word> {
+    Some(match text {
+        "override" => word!("override"),
+        "window" => word!("window"),
+        "mode" => word!("mode"),
+        "trigger" => word!("trigger"),
+        "detection" => word!("detection"),
+        _ => return None,
+    })
+}
+
+/// The participation mode in force.
+fn mode_word(text: &str) -> Option<Word> {
+    Some(match text {
+        "auto" => word!("auto"),
+        "responsive" => word!("responsive"),
+        "background" => word!("background"),
+        _ => return None,
+    })
+}
+
+/// Where the mode in force came from.
+fn mode_source(text: &str) -> Option<Word> {
+    Some(match text {
+        "set" => word!("set"),
+        "broker.toml" => word!("broker.toml"),
+        _ => return None,
+    })
+}
+
+fn rule(b: &ExportBoundary<'_>, r: RuleView) -> R<Option<RuleCloud>> {
+    let Some(by) = rule_by(r.by.as_str()) else {
+        return Ok(None);
+    };
+    Ok(Some(RuleCloud {
+        by,
+        mode: r.mode.as_ref().and_then(|m| mode_word(m.as_str())),
+        mode_source: r.mode_source.as_ref().and_then(|m| mode_source(m.as_str())),
+        paused: host(b, r.paused)?,
+        window: r.window.as_ref().and_then(|w| name(w.as_str())),
+    }))
 }
 
 /// The trigger in force: its name and the profile it selects, when both
@@ -305,6 +366,8 @@ pub struct PresenceCloud {
     override_until_unix_ms: Option<Measure<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trigger: Option<TriggerCloud>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<RuleCloud>,
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     overridden: Option<OverrideCloud>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,6 +432,10 @@ impl PresenceCloud {
             override_until_unix_ms: host_opt(b, view.override_until_unix_ms)?,
             trigger: match view.trigger {
                 Some(t) => trigger(b, t)?,
+                None => None,
+            },
+            rule: match view.rule {
+                Some(r) => rule(b, r)?,
                 None => None,
             },
             overridden: match view.overridden {

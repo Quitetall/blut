@@ -850,6 +850,17 @@ no_session = "unknown"  # or "away"; unknown admits as present, so SSH use never
 remote_is_present = true
 remote_idle_secs = 900  # default away_idle_secs: a remote session idle this long is not presence
 present_if = [{ metric = { command = { argv = ["/usr/local/bin/sunshine-clients"] } }, above = 0 }]
+mode = "auto"           # or "responsive" (the desktop first) or "background" (finish jobs); P16
+responsive = "limited"  # or "paused": no new start of the responsive profile's classes
+responsive_profile = "present"      # what responsive and windows run; any profile but away
+background_profile = "background"   # BLUT's own unless defined: present's classes and GPU caps, free memory, no slice cap
+idle_takes_over = true  # false: idle or locked never gives BLUT the away profile
+
+[[presence.windows]]    # local times when the desktop comes first, whatever the mode
+name = "work"
+days = ["mon", "tue", "wed", "thu", "fri"]   # every day when left out
+hours = "09:00-17:30"   # "22:00-06:00" ends the next day; all day when left out
+responsive = "paused"   # else [presence] responsive
 
 [presence.pressure]     # read by S2c; resource = "cpu" only
 signals = [{ psi = { cgroup = "session.slice/*", resource = "cpu" }, above = 10 }]
@@ -970,13 +981,24 @@ host's readings, and the output of `--explain --json` is itself a readings
 file. `set present|away --for DUR [--profile NAME] [--release MODE]
 [--reason TEXT]` writes the override: `--for` is required and at most 24h,
 `--profile` must name a profile of the config (PT-REL), and `set` refuses
-while `[presence]` is off. `clear` removes it.
+while `[presence]` is off. `clear` removes it. `mode auto|responsive|background
+[--paused|--limited] [--for DUR] [--reason TEXT]` sets the participation mode
+live instead of `[presence] mode` (`presence_mode.json`; without `--for` it
+lasts until `mode --reset`). What decides the profile in force, first match
+first (docs/PARTICIPATION.md P16): an override (`blut host presence set`) > a
+time window (`[[presence.windows]]`) > the mode (`blut host presence mode`,
+else `[presence] mode`) > presence detection (triggers, idle and the lock).
+`show` prints the rule in force and why (`rule` in `--json`); so do `blut
+status` and the queue views' presence (`rule`, `rule_why`). Responsive and
+paused holds new starts of the responsive profile's classes on
+`presence.paused` and freezes their `--freezable` batch nodes under
+`[presence.freeze]`.
 
 **HTCondor mapping.**
 
 | HTCondor | Here |
 |---|---|
-| `START` | the profile envelope: `presence.gpu` and `presence.ram` holds; CPU and RAM are slice caps (PT-CAP) |
+| `START` | the profile envelope: `presence.gpu`, `presence.ram` and `presence.paused` holds; CPU and RAM are slice caps (PT-CAP) |
 | `KeyboardBusy` (`KeyboardIdle < 60`) | `busy_idle_secs` |
 | `StartIdleTime` | `away_idle_secs`; a lock counts after `lock_away_secs` |
 | Owner state | present (or unknown) uses `profiles.present` |

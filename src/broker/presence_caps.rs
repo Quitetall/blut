@@ -1850,6 +1850,9 @@ pub(crate) fn host_view(
     if let Some(pin) = pin {
         view["cpuset"] = json!(pin);
     }
+    if let Some(eff) = &eff {
+        view["rule"] = eff.choice.json();
+    }
     if let Some(t) = eff.as_ref().and_then(|e| e.trigger.as_ref()) {
         view["trigger"] = json!({
             "trigger": t.trigger,

@@ -322,6 +322,12 @@ function model(view) {
     if (view.trigger.why) t += ": " + view.trigger.why;
     facts.push(["trigger", t]);
   }
+  if (view.rule && view.rule.by) {
+    let r = "by " + view.rule.by;
+    if (view.rule.why) r += ": " + view.rule.why;
+    if (view.rule.mode) r += " (mode " + view.rule.mode + (view.rule.mode_source === "set" ? ", set live" : "") + ")";
+    facts.push(["rule", r]);
+  }
   if (view.release && view.release.mode) {
     facts.push(["sitting down", "training stops " + (RELEASE[view.release.mode] || RELEASE.other)
       + (view.release.source ? " (" + view.release.source + ")" : "")]);

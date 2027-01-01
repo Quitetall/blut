@@ -40,7 +40,9 @@ use super::queue_policy::{LeaseView, Waiting};
 use super::rules::{Metric, Reading, Readings};
 use crate::config::broker::BrokerConfig;
 use crate::config::broker::pools::CapacityConfig;
-use crate::config::broker::presence::{NoSession, PresenceConfig};
+use crate::config::broker::presence::{
+    NoSession, ParticipationMode, PresenceConfig, Responsive, Window,
+};
 use crate::error::{Result, TrainError};
 
 /// The state file, in the admission state directory.
@@ -656,6 +658,295 @@ fn decide(
     )
 }
 
+// ── presence_mode.json and the rule in force (P16) ─────────────────────
+
+/// The live mode setting, in the admission state directory.
+pub(crate) const MODE_FILE: &str = "presence_mode.json";
+/// `schema` of `presence_mode.json`.
+pub(crate) const MODE_SCHEMA: &str = "blut.presence-mode/v1";
+
+/// What decides the profile in force, first match first (P16). Printed by
+/// `blut host presence --help` and the docs.
+pub(crate) const PRECEDENCE: &str = "an override (`blut host presence set`) > a time window \
+     ([[presence.windows]]) > the mode (`blut host presence mode`, else [presence] mode) > \
+     presence detection (triggers, idle and the lock)";
+
+/// [`PRECEDENCE`] as `blut host presence --help` prints it.
+pub(crate) const PRECEDENCE_HELP: &str = "What decides the profile in force, first match first: \
+     an override (`blut host presence set`) > a time window ([[presence.windows]]) > the mode \
+     (`blut host presence mode`, else [presence] mode) > presence detection (triggers, idle and \
+     the lock).";
+
+/// `presence_mode.json`, written by `blut host presence mode`: the mode in
+/// force instead of `[presence] mode`, until it is reset (or ends, with
+/// `--for`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ModeSetting {
+    #[serde(default)]
+    pub(crate) schema: String,
+    pub(crate) mode: ParticipationMode,
+    /// Limited or paused, for `responsive`; `None` is `[presence]
+    /// responsive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) responsive: Option<Responsive>,
+    #[serde(default)]
+    pub(crate) set_unix_ms: u64,
+    /// When it ends; `None` lasts until it is reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) until_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+impl ModeSetting {
+    /// Whether it is in force at `now_ms`: this schema, and not ended.
+    pub(crate) fn valid_at(&self, now_ms: u64) -> bool {
+        self.schema == MODE_SCHEMA && self.until_unix_ms.is_none_or(|until| until > now_ms)
+    }
+}
+
+/// The live mode setting in force at `now_ms`. An ended, unreadable or
+/// malformed one is ignored. Creates nothing.
+pub(crate) fn load_mode(dir: &Path, now_ms: u64) -> Option<ModeSetting> {
+    let bytes = std::fs::read(dir.join(MODE_FILE)).ok()?;
+    let setting: ModeSetting = serde_json::from_slice(&bytes).ok()?;
+    setting.valid_at(now_ms).then_some(setting)
+}
+
+/// Write `presence_mode.json` atomically, creating the directory.
+pub(crate) fn store_mode(dir: &Path, setting: &ModeSetting) -> Result<()> {
+    write_json_atomic(dir, MODE_FILE, setting)
+}
+
+/// Remove `presence_mode.json`. `true` when there was one.
+pub(crate) fn clear_mode(dir: &Path) -> Result<bool> {
+    let path = dir.join(MODE_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(TrainError::Io { path, source }),
+    }
+}
+
+/// The mode in force: the live setting, else `[presence] mode`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModeInForce {
+    pub(crate) mode: ParticipationMode,
+    pub(crate) responsive: Responsive,
+    /// `set` (the live setting) or `broker.toml`.
+    pub(crate) source: &'static str,
+    /// The live setting, when it is in force.
+    pub(crate) setting: Option<ModeSetting>,
+}
+
+impl ModeInForce {
+    /// `[presence] mode`, with no live setting.
+    pub(crate) fn configured(cfg: &PresenceConfig) -> Self {
+        Self {
+            mode: cfg.mode,
+            responsive: cfg.responsive,
+            source: "broker.toml",
+            setting: None,
+        }
+    }
+}
+
+/// The mode in force at `now_ms`. Reads one file and creates nothing.
+pub(crate) fn mode_in_force(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> ModeInForce {
+    match load_mode(dir, now_ms) {
+        Some(setting) => ModeInForce {
+            mode: setting.mode,
+            responsive: setting.responsive.unwrap_or(cfg.responsive),
+            source: "set",
+            setting: Some(setting),
+        },
+        None => ModeInForce::configured(cfg),
+    }
+}
+
+/// The day (0 is Monday) and the minute after midnight of `now_ms` in the
+/// host's local time zone; `None` when it cannot be told.
+pub(crate) fn local_minute(now_ms: u64) -> Option<(usize, u32)> {
+    let at = jiff::Timestamp::from_millisecond(i64::try_from(now_ms).ok()?).ok()?;
+    let local = at.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let day = usize::try_from(local.weekday().to_monday_zero_offset()).ok()?;
+    let minute = u32::try_from(i32::from(local.hour()) * 60 + i32::from(local.minute())).ok()?;
+    Some((day, minute))
+}
+
+/// The first window of `cfg` covering the local `(day, minute)`.
+pub(crate) fn window_covering(cfg: &PresenceConfig, at: Option<(usize, u32)>) -> Option<&Window> {
+    let (day, minute) = at?;
+    cfg.windows.iter().find(|w| w.covers(day, minute))
+}
+
+/// Which rule chose the profile in force (P16), in precedence order.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Rule {
+    /// `blut host presence set`.
+    Override,
+    /// A `[[presence.windows]]` entry.
+    Window,
+    /// The mode: `blut host presence mode`, else `[presence] mode`.
+    Mode,
+    /// A `[[presence.triggers]]` entry (mode `auto`).
+    Trigger,
+    /// Presence detection: idle, the lock, the session (mode `auto`).
+    #[default]
+    Detection,
+}
+
+impl Rule {
+    /// The name the reports print.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Rule::Override => "override",
+            Rule::Window => "window",
+            Rule::Mode => "mode",
+            Rule::Trigger => "trigger",
+            Rule::Detection => "detection",
+        }
+    }
+}
+
+/// The profile in force and why (P16): what [`choose`] picked.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Choice {
+    /// The profile it selects; `None` is the state's (present, or away).
+    pub(crate) profile: Option<String>,
+    /// Responsive and paused: nothing new of the profile's classes starts.
+    pub(crate) paused: bool,
+    pub(crate) rule: Rule,
+    pub(crate) why: String,
+    /// The mode in force and where it came from.
+    pub(crate) mode: ParticipationMode,
+    pub(crate) mode_source: &'static str,
+    /// The window in force, by name.
+    pub(crate) window: Option<String>,
+}
+
+impl Choice {
+    /// What the reports print under `rule`.
+    pub(crate) fn json(&self) -> serde_json::Value {
+        let mut out = serde_json::json!({
+            "by": self.rule,
+            "why": self.why,
+            "mode": self.mode,
+            "mode_source": self.mode_source,
+            "paused": self.paused,
+        });
+        if let Some(window) = &self.window {
+            out["window"] = serde_json::json!(window);
+        }
+        out
+    }
+}
+
+/// The profile in force (P16), first match first: an override (its
+/// `--profile`, else its state's), a time window (the responsive
+/// profile), the mode (`responsive`: the responsive profile, limited or
+/// paused; `background`: the background profile while present, away once
+/// away and `idle_takes_over`), then presence detection (mode `auto`: a
+/// trigger's profile, else the state's; with `idle_takes_over = false`,
+/// away keeps the present profile). `state_why` is why the state is what
+/// it is.
+pub(crate) fn choose(
+    cfg: &PresenceConfig,
+    state: PresenceState,
+    state_why: &str,
+    ov: Option<&PresenceOverride>,
+    trigger: Option<&TriggerHit>,
+    mode: &ModeInForce,
+    window: Option<&Window>,
+) -> Choice {
+    let base = Choice {
+        mode: mode.mode,
+        mode_source: mode.source,
+        ..Choice::default()
+    };
+    let responsive = |flavour: Responsive, rule: Rule, why: String| Choice {
+        profile: Some(cfg.responsive_profile.clone()),
+        paused: flavour == Responsive::Paused,
+        rule,
+        why: format!(
+            "{why}: the desktop first ({} profile, {})",
+            cfg.responsive_profile,
+            flavour.as_str()
+        ),
+        window: window.map(|w| w.name.clone()),
+        ..base.clone()
+    };
+    if let Some(ov) = ov {
+        return Choice {
+            profile: ov.profile.clone(),
+            rule: Rule::Override,
+            why: state_why.to_string(),
+            ..base
+        };
+    }
+    if let Some(w) = window {
+        return responsive(
+            w.responsive.unwrap_or(mode.responsive),
+            Rule::Window,
+            format!("window {} ({})", w.name, w.describe()),
+        );
+    }
+    let set_by = match &mode.setting {
+        Some(setting) if setting.by.is_empty() => " (set)".to_string(),
+        Some(setting) => format!(" (set by {})", setting.by),
+        None => String::new(),
+    };
+    match mode.mode {
+        ParticipationMode::Responsive => {
+            return responsive(
+                mode.responsive,
+                Rule::Mode,
+                format!("mode responsive{set_by}"),
+            );
+        }
+        ParticipationMode::Background if !(state == PresenceState::Away && cfg.idle_takes_over) => {
+            return Choice {
+                profile: Some(cfg.background_profile.clone()),
+                rule: Rule::Mode,
+                why: format!(
+                    "mode background{set_by}: jobs finish in the background ({} profile)",
+                    cfg.background_profile
+                ),
+                ..base
+            };
+        }
+        _ => {}
+    }
+    if let Some(t) = trigger
+        && mode.mode == ParticipationMode::Auto
+    {
+        return Choice {
+            profile: Some(t.profile.clone()),
+            rule: Rule::Trigger,
+            why: format!("trigger {}: {}", t.trigger, t.why),
+            ..base
+        };
+    }
+    if state == PresenceState::Away && !cfg.idle_takes_over {
+        return Choice {
+            profile: Some("present".to_string()),
+            rule: Rule::Detection,
+            why: format!(
+                "{state_why}; idle_takes_over = false keeps the present profile while away"
+            ),
+            ..base
+        };
+    }
+    Choice {
+        why: state_why.to_string(),
+        ..base
+    }
+}
+
 // ── What admission uses ─────────────────────────────────────────────────
 
 /// The state admission uses at one moment, and where it came from.
@@ -675,11 +966,14 @@ pub(crate) struct Effective {
     pub(crate) trigger: Option<TriggerHit>,
     /// The override in force, when one is.
     pub(crate) overridden: Option<PresenceOverride>,
+    /// The profile in force and the rule that chose it (P16).
+    pub(crate) choice: Choice,
 }
 
 impl Effective {
-    /// The profile in force and its name: the override's `--profile`, else
-    /// the trigger's, else the state's.
+    /// The profile in force and its name, as [`choose`] picked it: an
+    /// override's `--profile`, a window's or the mode's, a trigger's, else
+    /// the state's.
     pub(crate) fn profile<'a>(
         &'a self,
         cfg: &'a PresenceConfig,
@@ -687,11 +981,7 @@ impl Effective {
         &'a str,
         &'a crate::config::broker::presence::PresenceProfile,
     ) {
-        let selected = match &self.overridden {
-            Some(ov) => ov.profile.as_deref(),
-            None => self.trigger.as_ref().map(|t| t.profile.as_str()),
-        };
-        cfg.profile_for(self.state, selected)
+        cfg.profile_for(self.state, self.choice.profile.as_deref())
     }
 
     /// The release mode in force and where it came from (P12).
@@ -704,26 +994,39 @@ impl Effective {
             self.overridden.as_ref().and_then(|ov| ov.release),
             self.trigger
                 .as_ref()
+                .filter(|_| self.choice.rule == Rule::Trigger)
                 .map(|t| (t.trigger.as_str(), t.profile.as_str())),
             profile,
         )
     }
 }
 
-/// The state and the profile a selection names after a tick that wrote
-/// `record`: a valid override wins and ends any trigger's say (its
-/// `--profile`, else its state's), else the record's state and trigger.
-pub(crate) fn in_force<'a>(
-    record: &'a PresenceRecord,
-    ov: Option<&'a PresenceOverride>,
-) -> (PresenceState, Option<&'a str>) {
-    match ov {
-        Some(ov) => (ov.state, ov.profile.as_deref()),
-        None => (
-            record.state,
-            record.trigger.as_ref().map(|t| t.profile.as_str()),
-        ),
-    }
+/// The state and the profile in force after a tick that wrote `record`,
+/// by the precedence of [`choose`] (P16): a valid override wins and ends
+/// any trigger's say (its `--profile`, else its state's), then a window,
+/// the mode, the record's trigger and its state.
+pub(crate) fn in_force(
+    dir: &Path,
+    cfg: &PresenceConfig,
+    record: &PresenceRecord,
+    ov: Option<&PresenceOverride>,
+    now_ms: u64,
+) -> (PresenceState, Choice) {
+    let state = ov.map_or(record.state, |ov| ov.state);
+    let why = match ov {
+        Some(ov) => format!("override by {}", ov.by),
+        None => record.why.clone(),
+    };
+    let choice = choose(
+        cfg,
+        state,
+        &why,
+        ov,
+        record.trigger.as_ref(),
+        &mode_in_force(dir, cfg, now_ms),
+        window_covering(cfg, local_minute(now_ms)),
+    );
+    (state, choice)
 }
 
 /// The state in force at `now_ms`: a valid override, else a `presence.json`
@@ -743,6 +1046,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             why: "no presence.json yet".into(),
             trigger: None,
             overridden: None,
+            choice: Choice::default(),
         },
         Some(r) if !r.trusted(&seams) => Effective {
             state: PresenceState::Unknown,
@@ -754,6 +1058,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             why: "presence.json was written under test seams this process does not have".into(),
             trigger: None,
             overridden: None,
+            choice: Choice::default(),
         },
         Some(r) if !r.fresh(cfg, now_ms) => Effective {
             state: PresenceState::Unknown,
@@ -768,6 +1073,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             ),
             trigger: None,
             overridden: None,
+            choice: Choice::default(),
         },
         Some(r) => Effective {
             state: r.state,
@@ -779,6 +1085,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             why: r.why.clone(),
             trigger: r.trigger.clone(),
             overridden: None,
+            choice: Choice::default(),
         },
     };
     if let Some(ov) = load_override(dir, now_ms) {
@@ -793,6 +1100,15 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
         };
         out.overridden = Some(ov);
     }
+    out.choice = choose(
+        cfg,
+        out.state,
+        &out.why,
+        out.overridden.as_ref(),
+        out.trigger.as_ref(),
+        &mode_in_force(dir, cfg, now_ms),
+        window_covering(cfg, local_minute(now_ms)),
+    );
     out
 }
 
@@ -961,6 +1277,19 @@ pub(crate) fn envelope_holds(
         eff.source,
         classes.join(", ")
     );
+    if eff.choice.paused {
+        // Responsive and paused (P16): nothing new of the capped classes
+        // starts; it keeps its place until the pause ends.
+        out.push(
+            HoldReason::new("presence.paused", HoldKind::Presence)
+                .with_resource("start")
+                .with_reason(format!(
+                    "{}: nothing new of {} starts until it ends",
+                    eff.choice.why,
+                    classes.join(", ")
+                )),
+        );
+    }
     cap_holds(&mut out, &mut held, &profile.caps, &group, &t.needs, &scope);
     if let Some(cap) = profile.slice_caps.ram_bytes {
         let capped: Vec<&LeaseView> = leases
@@ -1038,7 +1367,8 @@ pub(crate) fn view_at(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Option<P
     let profile = eff.profile(cfg).0.to_string();
     let view = PresenceView::new(eff.state, eff.since_unix_ms, eff.source)
         .with_profile(profile)
-        .with_frozen(eff.frozen);
+        .with_frozen(eff.frozen)
+        .with_rule(eff.choice.rule.as_str(), eff.choice.why.clone());
     Some(match eff.override_until_unix_ms {
         Some(until) => view.with_override_until_unix_ms(until),
         None => view,
@@ -1544,7 +1874,11 @@ mod tests {
             eff.release(&c),
             (ReleaseMode::Graceful, ReleaseSource::Trigger)
         );
-        assert_eq!(in_force(&rec, None), (Present, Some("game")));
+        let picked = |ov: Option<&PresenceOverride>| {
+            let (state, choice) = in_force(dir.path(), &c, &rec, ov, NOW);
+            (state, choice.profile)
+        };
+        assert_eq!(picked(None), (Present, Some("game".to_string())));
         // An override without a profile ends the trigger's say: the state's
         // profile, and `[presence] release`.
         let ov = PresenceOverride::new(Present, NOW, 60_000, "me@host", None);
@@ -1555,14 +1889,14 @@ mod tests {
             eff.release(&c),
             (ReleaseMode::NextCheckpoint, ReleaseSource::Default)
         );
-        assert_eq!(in_force(&rec, Some(&ov)), (Present, None));
+        assert_eq!(picked(Some(&ov)), (Present, None));
         // `--profile game`: the profile's release.
         let ov = ov.with_profile(Some("game".into()));
         store_override(dir.path(), &ov).unwrap();
         let eff = effective(dir.path(), &c, NOW);
         assert_eq!(eff.profile(&c).0, "game");
         assert_eq!(eff.release(&c), (ReleaseMode::Now, ReleaseSource::Profile));
-        assert_eq!(in_force(&rec, Some(&ov)), (Present, Some("game")));
+        assert_eq!(picked(Some(&ov)), (Present, Some("game".to_string())));
         // `--release graceful`: the request wins.
         let ov = ov.with_release(Some(ReleaseMode::Graceful));
         store_override(dir.path(), &ov).unwrap();
@@ -1751,6 +2085,307 @@ mod tests {
                 NOW
             )
             .is_empty()
+        );
+    }
+
+    /// Owner decision of 2027-01-01 (docs/PARTICIPATION.md P16): an
+    /// override > a time window > the mode > presence detection.
+    #[test]
+    fn choose_follows_override_then_window_then_mode_then_detection() {
+        use crate::config::broker::presence::{
+            BACKGROUND_PROFILE as BACKGROUND, ParticipationMode as M, Responsive as R,
+        };
+        let c = broker(
+            "[presence]\ntick_secs = 10\n\
+             [[presence.windows]]\nname = \"work\"\nhours = \"09:00-17:00\"\n\
+             [[presence.windows]]\nname = \"calls\"\nhours = \"18:00-19:00\"\n\
+             responsive = \"paused\"\n\
+             [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"40%\"\n\
+             [presence.profiles.game]\nclasses = [\"ci\", \"batch\"]\ngpu = false\n\
+             [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
+        )
+        .presence;
+        let hit = TriggerHit {
+            trigger: "gamemode".into(),
+            profile: "game".into(),
+            since_unix_ms: NOW,
+            seen_unix_ms: NOW,
+            why: "a game".into(),
+        };
+        let mode = |mode: M, responsive: R| ModeInForce {
+            mode,
+            responsive,
+            source: "broker.toml",
+            setting: None,
+        };
+        let auto = mode(M::Auto, R::Limited);
+        let pick = |c: &PresenceConfig,
+                    state: PresenceState,
+                    ov: Option<&PresenceOverride>,
+                    trigger: Option<&TriggerHit>,
+                    m: &ModeInForce,
+                    at: Option<(usize, u32)>| {
+            let ch = choose(c, state, "why", ov, trigger, m, window_covering(c, at));
+            (ch.profile.clone(), ch.rule, ch.paused)
+        };
+        use PresenceState::{Away, Present};
+        let evening = Some((2, 20 * 60));
+        // Mode auto: presence detection, as before modes.
+        assert_eq!(
+            pick(&c, Present, None, None, &auto, evening),
+            (None, Rule::Detection, false)
+        );
+        assert_eq!(
+            pick(&c, Away, None, None, &auto, evening),
+            (None, Rule::Detection, false)
+        );
+        assert_eq!(
+            pick(&c, Present, None, Some(&hit), &auto, evening),
+            (Some("game".into()), Rule::Trigger, false)
+        );
+        // Responsive: the desktop first, whatever the readings.
+        let limited = mode(M::Responsive, R::Limited);
+        let paused = mode(M::Responsive, R::Paused);
+        for state in [Present, Away] {
+            assert_eq!(
+                pick(&c, state, None, Some(&hit), &limited, evening),
+                (Some("present".into()), Rule::Mode, false)
+            );
+            assert_eq!(
+                pick(&c, state, None, None, &paused, evening),
+                (Some("present".into()), Rule::Mode, true)
+            );
+        }
+        // Background: finish jobs while present; away still runs away.
+        let background = mode(M::Background, R::Limited);
+        assert_eq!(
+            pick(&c, Present, None, Some(&hit), &background, evening),
+            (Some(BACKGROUND.into()), Rule::Mode, false)
+        );
+        assert_eq!(
+            pick(&c, Away, None, None, &background, evening),
+            (None, Rule::Detection, false)
+        );
+        // A window beats the mode, and its own responsive beats the mode's.
+        let work = Some((2, 10 * 60));
+        let calls = Some((6, 18 * 60 + 30));
+        assert_eq!(
+            pick(&c, Away, None, Some(&hit), &background, work),
+            (Some("present".into()), Rule::Window, false)
+        );
+        assert_eq!(
+            pick(&c, Present, None, None, &paused, work),
+            (Some("present".into()), Rule::Window, true),
+            "the mode's paused when the window names none"
+        );
+        assert_eq!(
+            pick(&c, Away, None, None, &auto, calls),
+            (Some("present".into()), Rule::Window, true)
+        );
+        let ch = choose(
+            &c,
+            Away,
+            "idle",
+            None,
+            None,
+            &auto,
+            window_covering(&c, work),
+        );
+        assert_eq!(ch.window.as_deref(), Some("work"));
+        assert!(
+            ch.why.contains("window work (every day 09:00-17:00)"),
+            "{}",
+            ch.why
+        );
+        // Local time unknown: no window is in force.
+        assert_eq!(
+            pick(&c, Away, None, None, &auto, None),
+            (None, Rule::Detection, false)
+        );
+        // An override beats everything: its --profile, else its state's.
+        let ov = PresenceOverride::new(Away, NOW, 60_000, "me@host", None);
+        assert_eq!(
+            pick(&c, Away, Some(&ov), Some(&hit), &paused, calls),
+            (None, Rule::Override, false)
+        );
+        let ov = ov.with_profile(Some("game".into()));
+        assert_eq!(
+            pick(&c, Away, Some(&ov), None, &auto, work),
+            (Some("game".into()), Rule::Override, false)
+        );
+        // idle_takes_over = false: idleness keeps the present profile, in
+        // auto and in background; only an override gives BLUT away.
+        let kept = broker(
+            "[presence]\nidle_takes_over = false\n\
+             [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"40%\"\n",
+        )
+        .presence;
+        let ch = choose(&kept, Away, "idle 900s", None, None, &auto, None);
+        assert_eq!(
+            (ch.profile.as_deref(), ch.rule),
+            (Some("present"), Rule::Detection)
+        );
+        assert!(ch.why.contains("idle_takes_over = false"), "{}", ch.why);
+        assert_eq!(
+            pick(&kept, Away, None, None, &background, None),
+            (Some(BACKGROUND.into()), Rule::Mode, false)
+        );
+        let ov = PresenceOverride::new(Away, NOW, 60_000, "me@host", None);
+        assert_eq!(
+            pick(&kept, Away, Some(&ov), None, &auto, None),
+            (None, Rule::Override, false)
+        );
+        assert_eq!(kept.profile_for(Away, None).0, "away");
+    }
+
+    /// `blut host presence mode` writes `presence_mode.json`: it is the
+    /// mode in force until it ends or is reset, then `[presence] mode`.
+    #[test]
+    fn a_live_mode_wins_over_broker_toml_until_it_ends_or_is_reset() {
+        use crate::config::broker::presence::{ParticipationMode as M, Responsive as R};
+        let dir = tempfile::tempdir().unwrap();
+        let c = broker("[presence]\nmode = \"background\"\nresponsive = \"paused\"\n").presence;
+        let m = mode_in_force(dir.path(), &c, NOW);
+        assert_eq!(
+            (m.mode, m.responsive, m.source),
+            (M::Background, R::Paused, "broker.toml")
+        );
+        let setting = ModeSetting {
+            schema: MODE_SCHEMA.to_string(),
+            mode: M::Responsive,
+            responsive: Some(R::Limited),
+            set_unix_ms: NOW,
+            until_unix_ms: Some(NOW + 60_000),
+            by: "me@host".into(),
+            reason: Some("a call".into()),
+        };
+        store_mode(dir.path(), &setting).unwrap();
+        let m = mode_in_force(dir.path(), &c, NOW);
+        assert_eq!(
+            (m.mode, m.responsive, m.source),
+            (M::Responsive, R::Limited, "set")
+        );
+        let ch = choose(&c, PresenceState::Present, "", None, None, &m, None);
+        assert!(
+            ch.why.starts_with("mode responsive (set by me@host)"),
+            "{}",
+            ch.why
+        );
+        assert_eq!(ch.mode_source, "set");
+        // Without its own flavour, [presence] responsive.
+        store_mode(
+            dir.path(),
+            &ModeSetting {
+                responsive: None,
+                ..setting.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(mode_in_force(dir.path(), &c, NOW).responsive, R::Paused);
+        // Ended, or another schema: broker.toml again.
+        assert_eq!(
+            mode_in_force(dir.path(), &c, NOW + 60_000).source,
+            "broker.toml"
+        );
+        store_mode(
+            dir.path(),
+            &ModeSetting {
+                schema: "x/v0".into(),
+                ..setting.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(mode_in_force(dir.path(), &c, NOW).source, "broker.toml");
+        std::fs::write(dir.path().join(MODE_FILE), "not json").unwrap();
+        assert_eq!(mode_in_force(dir.path(), &c, NOW).source, "broker.toml");
+        // Without --for it lasts; reset removes it.
+        store_mode(
+            dir.path(),
+            &ModeSetting {
+                until_unix_ms: None,
+                ..setting
+            },
+        )
+        .unwrap();
+        assert_eq!(mode_in_force(dir.path(), &c, u64::MAX / 2).source, "set");
+        assert!(clear_mode(dir.path()).unwrap());
+        assert!(!clear_mode(dir.path()).unwrap());
+        assert_eq!(mode_in_force(dir.path(), &c, NOW).source, "broker.toml");
+    }
+
+    /// Responsive and paused: nothing new of the capped classes starts,
+    /// whatever the state; interactive work and uncapped classes do. The
+    /// effective state and the queue view name the rule.
+    #[test]
+    fn responsive_and_paused_holds_new_starts_of_the_capped_classes() {
+        let _env = Env::without_seams();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = broker(
+            "[presence]\ntick_secs = 10\nmode = \"responsive\"\nresponsive = \"paused\"\n\
+             [presence.profiles.present]\nclasses = [\"batch\"]\ncpu = \"40%\"\n",
+        );
+        store_record(dir.path(), &record(PresenceState::Away, NOW)).unwrap();
+        let eff = effective(dir.path(), &cfg.presence, NOW);
+        assert_eq!(eff.state, PresenceState::Away);
+        assert_eq!(eff.profile(&cfg.presence).0, "present");
+        assert_eq!((eff.choice.rule, eff.choice.paused), (Rule::Mode, true));
+        let held = envelope_holds(
+            dir.path(),
+            &cfg,
+            &ticket(QueueClass::Batch, "cpu=1"),
+            &[],
+            None,
+            NOW,
+        );
+        assert_eq!(rules(&held), ["presence.paused"]);
+        assert_eq!(held[0].kind, HoldKind::Presence);
+        let why = held[0].reason.as_deref().unwrap();
+        assert!(
+            why.contains("mode responsive: the desktop first (present profile, paused)"),
+            "{why}"
+        );
+        assert!(why.contains("nothing new of batch starts"), "{why}");
+        for class in [QueueClass::Ci, QueueClass::Interactive] {
+            assert!(
+                envelope_holds(dir.path(), &cfg, &ticket(class, "cpu=1"), &[], None, NOW)
+                    .is_empty(),
+                "{class}"
+            );
+        }
+        let view = view_at(dir.path(), &cfg.presence, NOW).unwrap();
+        assert_eq!(view.profile, "present");
+        assert_eq!(view.rule.as_deref(), Some("mode"));
+        // Limited: the responsive profile's caps, and starts within them.
+        store_mode(
+            dir.path(),
+            &ModeSetting {
+                schema: MODE_SCHEMA.to_string(),
+                mode: crate::config::broker::presence::ParticipationMode::Responsive,
+                responsive: Some(crate::config::broker::presence::Responsive::Limited),
+                set_unix_ms: NOW,
+                until_unix_ms: None,
+                by: String::new(),
+                reason: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            envelope_holds(
+                dir.path(),
+                &cfg,
+                &ticket(QueueClass::Batch, "cpu=1"),
+                &[],
+                None,
+                NOW
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            view_at(dir.path(), &cfg.presence, NOW)
+                .unwrap()
+                .rule_why
+                .as_deref(),
+            Some("mode responsive (set): the desktop first (present profile, limited)")
         );
     }
 

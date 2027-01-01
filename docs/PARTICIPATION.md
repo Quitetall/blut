@@ -23,8 +23,9 @@ after the owner decides the `present` profile's policy (its CPUs decided
 2026-12-24, P13, PT-PIN, unreleased; fitting work to its memory cap decided
 2026-12-26, P14; its memory made the free-memory budget 2027-01-01, P15),
 and the two-machine run are still owed. Memory admission (P14, PT-MEM,
-decided 2026-12-26, design below) and the present free-memory budget (P15,
-PT-FREE) are unreleased.
+decided 2026-12-26, design below), the present free-memory budget (P15,
+PT-FREE) and participation modes (P16, PT-MODE, decided 2027-01-01) are
+unreleased.
 
 ## Memory admission: design (P14, 2026-12-26)
 
@@ -688,6 +689,68 @@ reserve for the desktop.** (decided 2027-01-01)
   and an away one of 33.8 GiB. trace13's 8 to 12 GiB nodes fit it two or
   three at a time, where the 6 GiB cap admitted none of them.
 
+**P16. How much BLUT takes while the owner is there is a setting.**
+(decided 2027-01-01)
+- Why: the owner, the same day: "Make it a setting. Certain times, desktop
+  responsiveness and experience is prioritized, so blut is paused or
+  limited. Otherwise, if idle for a while or if set to finish jobs in
+  background, it will do so. There is a setting to not let idling let blut
+  jobs start at the cost of responsiveness." It uses what is there:
+  presence, profiles, triggers and overrides. Nothing new runs beside the
+  presence tick.
+- **Precedence**, first match first: an override (`blut host presence
+  set`) > a time window (`[[presence.windows]]`) > the mode (`blut host
+  presence mode`, else `[presence] mode`) > presence detection (triggers,
+  idle and the lock). `blut host presence --help` prints this line.
+- **The mode**, `[presence] mode`, also set live with `blut host presence
+  mode MODE [--paused|--limited] [--for DUR] [--reason TEXT]` (it writes
+  `presence_mode.json` in the admission state directory and lasts until
+  `--for` ends or `blut host presence mode --reset`):
+  - `auto` (the default): what BLUT did before modes. Present runs the
+    present profile, with P15's free-memory budget; idle or locked for
+    `away_idle_secs` runs `away`, full speed; a trigger runs its profile.
+  - `responsive`: the desktop first, whatever the readings, idle or not.
+    BLUT runs `responsive_profile` (default `present`; any profile but
+    `away`), `limited` (the default of `[presence] responsive`) or
+    `paused`. Triggers say nothing while it is in force.
+  - `background`: finish jobs in the background. While present BLUT runs
+    `background_profile`: BLUT's own `background` unless the owner writes
+    one, which caps the present profile's classes by the free-memory
+    budget (P15, with the present profile's `ram_reserve`) and the present
+    profile's GPU caps (a switch to it takes no GPU away and gives none
+    back), and puts nothing on the slice: no CPU or I/O cap, no pin. Away
+    still runs `away`.
+- **Paused** starts nothing new of the responsive profile's classes: each
+  waits on a `presence.paused` hold, keeps its place and starts when the
+  pause ends. What runs is left running under the profile's caps, except
+  the batch nodes declared `--freezable`: the presence tick freezes them
+  one per tick under the `[presence.freeze]` rules, as a `freeze_batch`
+  profile does (P6), and thaws them when the pause ends. So does work on
+  the GPU: the responsive profile's `gpu` cap takes it back by its release
+  mode (P12), `next-checkpoint` included, so training stops at its next
+  checkpoint and loses nothing. Freezing rather than stopping the rest: a
+  stop loses the work since the last checkpoint, and only a node that
+  declares one can resume.
+- **Time windows**, `[[presence.windows]]` with `days` (`mon` to `sun`,
+  every day when left out), `hours` (`"09:00-17:30"` local time; a window
+  that ends before it starts ends the next day; all day when left out), an
+  optional `name` and an optional `responsive` (else `[presence]
+  responsive`). While one covers the host's local time BLUT runs the
+  responsive profile, whatever the mode. An override still comes first.
+- **`idle_takes_over`** (default `true`). `false`: idleness and the lock never
+  give BLUT the away profile. While away, `auto` keeps the present profile
+  and `background` its own; only an override (`blut host presence set away`)
+  gives BLUT full speed.
+- **What is shown.** `blut host presence show` (a `rule` line; `rule` and
+  `precedence` in `--json`), `blut status` (the presence line: `by RULE
+  (why)`), `blut host show`'s participation object and the TUI status bar,
+  the queue views' presence (`rule`, `rule_why`) and the web Computer page
+  (a `rule` fact) all name the rule in force and why. The tick's report
+  carries it too.
+- **Unchanged.** With no `mode`, windows or `idle_takes_over` set, the
+  profile in force is what it was: no existing configuration changes. The
+  profile names a mode runs need no trigger to select them.
+
 ## 4. Work packages
 
 | Package | What | Depends on | Release |
@@ -705,6 +768,7 @@ reserve for the desktop.** (decided 2027-01-01)
 | PT-PIN | Off the desktop's cores while present (P13): `cpuset` in a profile (`"auto"`, a CPU list or `"off"`; `"auto"` by default where the slice is capped) as `AllowedCPUs=` on BLUT's slice, the efficiency cores from `/sys/devices/cpu_atom/cpus`, the cpuset delegation check (`participation.cpuset` in `blut host show`, `presence.cpuset` in `blut doctor`), and the bake-off's `away` arm failing on a pin left in force. | PT-CAP | unreleased |
 | PT-MEM | Memory admission (P14): `[queue.admission] ram` on by default with `reserve` and `default_ram`; footprints billed at filing (declared, measured per step, default) and recorded at release from the node's `usage.json` (a successful run below its cap as measured, an OOM kill of its own or a failed run's higher peak as a bound, never above the unit's `MemoryMax=`; a kill under host pressure as nothing), keyed by the node's identity; an estimate-billed node runs alone rather than never; a store that cannot be read fails closed; committed memory from `/proc/meminfo` and the units' cgroups in the ledger; the `presence.ram` hold; the launch-wide gates without the free-RAM reading, except a mesh worker's for a peer's stage no ledger admitted; `OOMScoreAdjust=500` and `OOMPolicy=kill` on every unit by default, the recovered runner and the experiment driver included; library stages still learn no footprint (open); the simulator billing the default footprint. | PT-ADM, PT-CAP | unreleased |
 | PT-FREE | The present free-memory budget (P15): `ram = "free"` (the default of every profile but `away` that names classes) and `ram_reserve` (8 GiB by default, at least `[queue.admission] reserve`) in a profile; the `presence.ram` hold against `MemTotal` less what is in use (BLUT's leases at the larger of footprint and use, and everything outside BLUT) less the reserve, read at each admission, also with `[queue.capacity] ram`; nothing on the slice's memory; a fixed `ram` as before; the bake-off's `present` at `ram = "free"`, judged on the host's free memory (`memory_available_min`) instead of a memory cap. | PT-MEM | unreleased |
+| PT-MODE | Participation modes (P16): `[presence] mode` (`auto`, `responsive`, `background`), `responsive` (`limited`, `paused`), `responsive_profile`, `background_profile` (BLUT's own `background` by default), `idle_takes_over` and `[[presence.windows]]`; `blut host presence mode` and `presence_mode.json`; the precedence override > window > mode > detection in the admission envelope, the slice caps, preemption and the presence tick; the `presence.paused` hold and the freeze of freezable batch work while paused; the rule in force in `presence show`, `blut status`, `host show`, the queue views, the TUI status bar and the web Computer page. | PT-FREE, PT-GAME | unreleased |
 | PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys that no statement rewrites, refused keys in `cluster status` and `doctor` (a command offered only for a registered key's hand-over that the node's key signed), `blut p2p peers rotate --fingerprint` by hand, and `p2p::peer_text` for every string a peer supplies. | PT-JOIN | 0.5 |
 
 PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF

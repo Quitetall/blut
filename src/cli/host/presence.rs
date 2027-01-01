@@ -14,6 +14,13 @@
 //!   `presence_override.json`; `--for` is mandatory and at most 24h, so an
 //!   override always ends. `--profile` must name a profile of the config.
 //! - `clear` removes the override.
+//! - `mode auto|responsive|background [--paused|--limited] [--for DUR]`
+//!   writes `presence_mode.json`, the participation mode in force instead
+//!   of `[presence] mode` (docs/PARTICIPATION.md P16); `mode --reset`
+//!   removes it.
+//!
+//! What decides the profile in force, first match first:
+//! [`presence::PRECEDENCE`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,11 +29,15 @@ use anyhow::{Context as _, anyhow};
 use blut_types::sched::{PresenceState, ReleaseMode};
 use serde_json::json;
 
-use crate::broker::presence::{self, Effective, MAX_OVERRIDE_MS, PresenceOverride, Step};
+use crate::broker::presence::{
+    self, Effective, MAX_OVERRIDE_MS, ModeSetting, PresenceOverride, Step,
+};
 use crate::broker::rules::{self, FixedReadings, LiveReadings, Readings};
 use crate::cli::exit::{CliExit, EXIT_USAGE};
 use crate::config::broker::pools::CapacityConfig;
-use crate::config::broker::presence::{PresenceConfig, PresenceProfile};
+use crate::config::broker::presence::{
+    ParticipationMode, PresenceConfig, PresenceProfile, Responsive,
+};
 
 /// `blut host presence` subcommands.
 #[derive(clap::Subcommand, Debug)]
@@ -37,6 +48,44 @@ pub(crate) enum PresenceCommand {
     Set(SetArgs),
     /// Drop the override.
     Clear(ClearArgs),
+    /// Set how much BLUT takes: auto, responsive or background.
+    ///
+    /// Live, instead of `[presence] mode`: `auto` (presence decides),
+    /// `responsive` (the desktop first) or `background` (finish jobs while
+    /// present).
+    Mode(ModeArgs),
+}
+
+/// Arguments of `blut host presence mode`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct ModeArgs {
+    /// `auto`, `responsive` or `background`.
+    #[arg(
+        value_parser = ["auto", "responsive", "background"],
+        required_unless_present = "reset",
+        conflicts_with = "reset"
+    )]
+    mode: Option<String>,
+    /// `responsive`: run the responsive profile and start nothing new of
+    /// its classes (freezable batch work is frozen).
+    #[arg(long, conflicts_with = "limited")]
+    paused: bool,
+    /// `responsive`: run the responsive profile; work starts within its
+    /// caps.
+    #[arg(long)]
+    limited: bool,
+    /// For how long; without it the mode lasts until it is reset.
+    #[arg(long = "for", value_name = "DURATION")]
+    for_: Option<String>,
+    /// Why, for the record.
+    #[arg(long)]
+    reason: Option<String>,
+    /// Drop the live mode: `[presence] mode` of the broker config applies.
+    #[arg(long)]
+    reset: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments of `blut host presence clear`.
@@ -95,6 +144,7 @@ pub(crate) async fn run(
         PresenceCommand::Show(args) => show(args).await,
         PresenceCommand::Set(args) => set(args),
         PresenceCommand::Clear(args) => clear(args),
+        PresenceCommand::Mode(args) => mode(args),
     }
 }
 
@@ -237,6 +287,8 @@ impl Report<'_> {
         if let Some(t) = &self.eff.trigger {
             out["trigger"] = json!(t);
         }
+        out["rule"] = self.eff.choice.json();
+        out["precedence"] = json!(presence::PRECEDENCE);
         // What a control panel needs (P12): the override as a whole, the
         // release mode in force, every profile, the caps applied and the
         // GPU jobs a switch would stop.
@@ -321,6 +373,7 @@ impl Report<'_> {
             self.profile_name(),
             describe_profile(eff.profile(self.cfg).1)
         ));
+        out.push_str(&format!("rule       {}\n", describe_rule(&eff.choice)));
         if let Some(t) = &eff.trigger {
             out.push_str(&format!(
                 "trigger    {} selects {}: {}\n",
@@ -607,5 +660,129 @@ fn clear(args: ClearArgs) -> anyhow::Result<()> {
     } else {
         println!("no presence override");
     }
+    Ok(())
+}
+
+/// `by mode: mode responsive (set by me@host): the desktop first (present
+/// profile, paused) (mode responsive, set live)` as `show` prints it.
+pub(crate) fn describe_rule(choice: &presence::Choice) -> String {
+    let mode = choice.mode.as_str();
+    let source = if choice.mode_source == "set" {
+        "set live"
+    } else {
+        "broker.toml"
+    };
+    format!(
+        "by {}: {} (mode {mode}, {source})",
+        choice.rule.as_str(),
+        choice.why
+    )
+}
+
+/// `blut host presence mode --json`.
+const MODE_RESULT_SCHEMA: &str = "blut.presence-mode-result/v1";
+
+fn mode(args: ModeArgs) -> anyhow::Result<()> {
+    let cfg = crate::config::broker::load()?;
+    if !cfg.presence.is_enabled() {
+        anyhow::bail!(
+            "presence is off (no [presence] in {}): a mode would change nothing",
+            config_name(cfg.source.as_deref())
+        );
+    }
+    let configured = cfg.presence.mode.as_str();
+    if args.reset {
+        let dir = crate::paths::locate_admission_state_dir()?;
+        let cleared = presence::clear_mode(&dir)?;
+        if args.json {
+            return crate::cli::json_out::emit(
+                MODE_RESULT_SCHEMA,
+                json!({ "reset": cleared, "mode": configured, "source": "broker.toml" }),
+            );
+        }
+        println!(
+            "presence mode: {configured} (broker.toml){}",
+            if cleared {
+                ""
+            } else {
+                "; no live mode was set"
+            }
+        );
+        return Ok(());
+    }
+    let mode: ParticipationMode = args
+        .mode
+        .as_deref()
+        .unwrap_or("auto")
+        .parse()
+        .map_err(|e: String| CliExit::new(EXIT_USAGE, e))?;
+    let responsive = match (args.paused, args.limited) {
+        (true, _) => Some(Responsive::Paused),
+        (_, true) => Some(Responsive::Limited),
+        _ => None,
+    };
+    if responsive.is_some() && mode != ParticipationMode::Responsive {
+        return Err(CliExit::new(
+            EXIT_USAGE,
+            "--paused and --limited go with responsive",
+        ));
+    }
+    let now = presence::now_unix_ms();
+    let until = match &args.for_ {
+        None => None,
+        Some(text) => {
+            let duration = crate::human_duration::parse(text)
+                .map_err(|e| CliExit::new(EXIT_USAGE, format!("--for {text}: {e}")))?;
+            let for_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            if for_ms == 0 {
+                return Err(CliExit::new(EXIT_USAGE, "--for must be longer than 0s"));
+            }
+            Some(now.saturating_add(for_ms))
+        }
+    };
+    let setting = ModeSetting {
+        schema: presence::MODE_SCHEMA.to_string(),
+        mode,
+        responsive,
+        set_unix_ms: now,
+        until_unix_ms: until,
+        by: who(),
+        reason: args.reason,
+    };
+    let dir = crate::paths::admission_state_dir()?;
+    presence::store_mode(&dir, &setting)?;
+    let flavour = (mode == ParticipationMode::Responsive)
+        .then(|| responsive.unwrap_or(cfg.presence.responsive).as_str());
+    if args.json {
+        let mut result = json!({
+            "mode": mode,
+            "source": "set",
+            "since_unix_ms": now,
+            "by": setting.by,
+        });
+        if let Some(flavour) = flavour {
+            result["responsive"] = json!(flavour);
+        }
+        if let Some(until) = until {
+            result["until_unix_ms"] = json!(until);
+        }
+        if let Some(reason) = &setting.reason {
+            result["reason"] = json!(reason);
+        }
+        return crate::cli::json_out::emit(MODE_RESULT_SCHEMA, result);
+    }
+    let flavour = flavour.map(|f| format!(" ({f})")).unwrap_or_default();
+    let lasts = match until {
+        Some(until) => format!(
+            "for {}",
+            crate::human_duration::format_secs(until.saturating_sub(now) / 1000)
+        ),
+        None => "until it is reset".to_string(),
+    };
+    println!(
+        "presence mode: {}{flavour} {lasts}; `blut host presence mode --reset` returns to \
+         broker.toml's mode ({configured}). An override or a time window still comes first.",
+        mode.as_str()
+    );
     Ok(())
 }

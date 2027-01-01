@@ -461,3 +461,155 @@ fn preemption_follows_the_profile_the_caps_follow() {
     assert_eq!(preempts[0]["profile"], "game", "{preempts:?}");
     drop(lease);
 }
+
+/// Owner decision of 2027-01-01 (docs/PARTICIPATION.md P16): a mode set
+/// live comes before presence detection. `responsive --paused` runs the
+/// responsive profile, holds new starts of its classes and freezes the
+/// freezable batch work as a `freeze_batch` profile does; `--reset` returns
+/// to broker.toml's mode and thaws them; `background` lifts the caps while
+/// present; an override still comes first. `show` says which rule is in
+/// force and why.
+#[test]
+fn a_live_mode_chooses_the_profile_pauses_and_resets() {
+    let mut sb = sandbox(&broker(
+        &[],
+        "[queue.slices]\nci = \"blut-ci.slice\"\nbatch = \"blut-batch.slice\"\n\n\
+         [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"10%\"\n",
+    ));
+    // Plenty free: the free-memory budget of present and background holds
+    // nothing here, whatever the test host has free.
+    let meminfo = sb.path().join("meminfo");
+    std::fs::write(
+        &meminfo,
+        "MemTotal:       67108864 kB\nMemAvailable:   60000000 kB\n",
+    )
+    .unwrap();
+    sb.set("BLUT_MEMINFO", Some(meminfo.into()));
+    sb.present();
+    let show = || -> serde_json::Value {
+        let out = harness::child_output("cli_child", &["host", "presence", "show", "--json"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_str(&harness::cli_text(&out)).unwrap()
+    };
+    let ledger = sb.ledger();
+    let leases = [
+        sb.lease(&ledger, "b1", QueueClass::Batch, "cpu=1", true, 10),
+        sb.lease(&ledger, "b2", QueueClass::Batch, "cpu=1", true, 20),
+        sb.lease(&ledger, "c1", QueueClass::Ci, "cpu=1", true, 30),
+    ];
+    tick();
+    assert_eq!(sets(&sb), [quota(&sb)], "present caps the CPU");
+    let view = show();
+    assert_eq!(view["rule"]["by"], "detection", "{view:#}");
+    assert_eq!(view["rule"]["mode"], "auto", "{view:#}");
+    assert_eq!(view["rule"]["mode_source"], "broker.toml", "{view:#}");
+    assert!(
+        view["precedence"]
+            .as_str()
+            .unwrap()
+            .starts_with("an override (`blut host presence set`) > a time window"),
+        "{view:#}"
+    );
+
+    blut(&[
+        "host",
+        "presence",
+        "mode",
+        "responsive",
+        "--paused",
+        "--reason",
+        "a call",
+    ])
+    .unwrap();
+    let view = show();
+    assert_eq!(view["profile"], "present", "{view:#}");
+    assert_eq!(view["rule"]["by"], "mode", "{view:#}");
+    assert_eq!(view["rule"]["paused"], true, "{view:#}");
+    assert_eq!(view["rule"]["mode_source"], "set", "{view:#}");
+    tick();
+    tick();
+    assert!(
+        sb.frozen("b1") && sb.frozen("b2"),
+        "one batch node per tick"
+    );
+    assert!(!sb.frozen("c1"), "ci work is never frozen");
+    let record = sb.pause_record("b2").unwrap();
+    assert_eq!(record["origin"]["resource"], "trigger", "{record}");
+    assert!(
+        record["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("mode responsive")),
+        "{record}"
+    );
+    // Nothing new of the responsive profile's classes starts.
+    let q = harness::query("b3", QueueClass::Batch, "cpu=1", true);
+    assert!(
+        harness::poll(&ledger, &q).is_err(),
+        "a new batch start waits"
+    );
+    let entries = blut::broker::ledger::queue_entries().unwrap();
+    let b3 = entries.iter().find(|e| e.job_id == "b3").unwrap();
+    assert!(
+        b3.holds.iter().any(|h| h.rule == "presence.paused"),
+        "{:?}",
+        b3.holds
+    );
+    let i1 = harness::query("i1", QueueClass::Interactive, "cpu=1", false);
+    drop(harness::admit(&ledger, &i1));
+
+    blut(&["host", "presence", "mode", "--reset"]).unwrap();
+    tick();
+    assert!(!sb.frozen("b1") && !sb.frozen("b2"), "thawed on reset");
+    let thaws = sb.events("presence_thaw");
+    assert!(
+        thaws.iter().all(|t| t["reason"] == "trigger_ended"),
+        "{thaws:?}"
+    );
+    drop(harness::admit(&ledger, &q));
+
+    // Background while present: no CPU cap; an override still wins.
+    blut(&["host", "presence", "mode", "background"]).unwrap();
+    tick();
+    assert_eq!(
+        sets(&sb).last().map(String::as_str),
+        Some("blut.slice CPUQuota="),
+        "background lifts present's cap: {:?}",
+        sets(&sb)
+    );
+    assert_eq!(show()["profile"], "background");
+    blut(&["host", "presence", "set", "present", "--for", "5m"]).unwrap();
+    let view = show();
+    assert_eq!(
+        (view["profile"].as_str(), view["rule"]["by"].as_str()),
+        (Some("present"), Some("override"))
+    );
+    drop(leases);
+}
+
+/// `--paused` and `--limited` belong to responsive; `mode` needs a mode or
+/// `--reset`; presence off changes nothing.
+#[test]
+fn the_mode_command_refuses_what_means_nothing() {
+    let _sb = sandbox(&broker(&[], ""));
+    for args in [
+        &["host", "presence", "mode", "background", "--paused"][..],
+        &["host", "presence", "mode"][..],
+        &["host", "presence", "mode", "turbo"][..],
+        &["host", "presence", "mode", "auto", "--reset"][..],
+    ] {
+        assert!(blut(args).is_err(), "{args:?}");
+    }
+    let out = harness::child_output("cli_child", &["host", "presence", "--help"]);
+    let help = harness::cli_text(&out);
+    assert!(
+        help.contains(
+            "an override (`blut host presence set`) > a time window ([[presence.windows]]) > the \
+             mode"
+        ),
+        "{help}"
+    );
+}

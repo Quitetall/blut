@@ -438,6 +438,143 @@ impl TriggerSource {
     }
 }
 
+/// `[presence] mode` (docs/PARTICIPATION.md P16, owner decision of
+/// 2027-01-01): how much BLUT may take while the owner is there. Set in
+/// `broker.toml`, or live with `blut host presence mode`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParticipationMode {
+    /// Presence detection decides: present runs the present profile, idle
+    /// (or locked) for `away_idle_secs` runs `away`, a trigger its profile
+    /// (the default: the behaviour before modes).
+    #[default]
+    Auto,
+    /// The desktop first, whatever the readings: the responsive profile
+    /// (`responsive_profile`), limited or paused (`responsive`).
+    Responsive,
+    /// Finish jobs in the background: the background profile
+    /// (`background_profile`) while present, `away` once away.
+    Background,
+}
+
+impl ParticipationMode {
+    /// The name `broker.toml` and the CLI use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParticipationMode::Auto => "auto",
+            ParticipationMode::Responsive => "responsive",
+            ParticipationMode::Background => "background",
+        }
+    }
+}
+
+impl std::str::FromStr for ParticipationMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(ParticipationMode::Auto),
+            "responsive" => Ok(ParticipationMode::Responsive),
+            "background" => Ok(ParticipationMode::Background),
+            other => Err(format!(
+                "mode = {other:?}: write auto (presence decides), responsive (the desktop \
+                 first) or background (finish jobs while present)"
+            )),
+        }
+    }
+}
+
+/// What `responsive` does (P16): run the responsive profile (`limited`, the
+/// default), or run it and start nothing new of its classes (`paused`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Responsive {
+    /// The responsive profile's caps; work starts within them.
+    #[default]
+    Limited,
+    /// The responsive profile's caps, and no new node of its classes
+    /// starts; `--freezable` batch work is frozen where `[presence.freeze]`
+    /// allows it.
+    Paused,
+}
+
+impl Responsive {
+    /// The name `broker.toml` and the CLI use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Responsive::Limited => "limited",
+            Responsive::Paused => "paused",
+        }
+    }
+}
+
+impl std::str::FromStr for Responsive {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "limited" => Ok(Responsive::Limited),
+            "paused" => Ok(Responsive::Paused),
+            other => Err(format!(
+                "responsive = {other:?}: write limited (the responsive profile's caps) or \
+                 paused (and no new start)"
+            )),
+        }
+    }
+}
+
+/// The day names a window takes, Monday first.
+const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// One `[[presence.windows]]` entry (P16): local times when the desktop
+/// comes first, whatever the mode.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    /// `name`, else `window <n>`: how reports name it.
+    pub name: String,
+    /// The days it starts on, Monday first.
+    pub days: [bool; 7],
+    /// Its start, minutes after local midnight.
+    pub start_min: u32,
+    /// Its end, minutes after local midnight (1440 is midnight at the end
+    /// of the day). Before `start_min`, it ends the next day.
+    pub end_min: u32,
+    /// Limited or paused; `None` is `[presence] responsive`.
+    pub responsive: Option<Responsive>,
+}
+
+impl Window {
+    /// Whether the window covers `minute` (after local midnight) of the day
+    /// `weekday` (0 is Monday). A window that ends past midnight covers the
+    /// start of the next day too.
+    pub fn covers(&self, weekday: usize, minute: u32) -> bool {
+        let day = weekday % 7;
+        if self.start_min < self.end_min {
+            return self.days[day] && (self.start_min..self.end_min).contains(&minute);
+        }
+        let yesterday = (day + 6) % 7;
+        (self.days[day] && minute >= self.start_min)
+            || (self.days[yesterday] && minute < self.end_min)
+    }
+
+    /// `mon,tue 09:00-17:00` as the reports print it.
+    pub fn describe(&self) -> String {
+        let days: Vec<&str> = (0..7).filter(|d| self.days[*d]).map(|d| DAYS[d]).collect();
+        let days = if days.len() == 7 {
+            "every day".to_string()
+        } else {
+            days.join(",")
+        };
+        let hm = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+        format!("{days} {}-{}", hm(self.start_min), hm(self.end_min))
+    }
+}
+
+/// The name of the profile `background` runs unless `background_profile`
+/// says otherwise; BLUT defines it when the configuration does not.
+pub const BACKGROUND_PROFILE: &str = "background";
+
 /// The default `above_mib` of a `gpu_foreign` trigger: above what a desktop
 /// compositor and a browser hold.
 pub const DEFAULT_GPU_FOREIGN_MIB: f64 = 1024.0;
@@ -576,8 +713,9 @@ pub struct PresenceConfig {
     pub present: PresenceProfile,
     /// `[presence.profiles.away]`.
     pub away: PresenceProfile,
-    /// The named profiles a trigger selects (`[presence.profiles.<name>]`,
-    /// PT-GAME), by name.
+    /// The named profiles a trigger or the mode selects
+    /// (`[presence.profiles.<name>]`, PT-GAME, P16), by name, with BLUT's
+    /// own [`BACKGROUND_PROFILE`] when the configuration defines none.
     pub named: BTreeMap<String, PresenceProfile>,
     /// `[[presence.triggers]]` in priority order: the first active one picks
     /// the profile (PT-GAME).
@@ -597,6 +735,27 @@ pub struct PresenceConfig {
     /// A drain (`next-checkpoint`) still pending after this long becomes
     /// `graceful` (default 1800, 60 to 86400).
     pub drain_max_secs: u64,
+    /// `mode` (P16): `auto` (the default), `responsive` or `background`.
+    /// `blut host presence mode` sets it live, over this one.
+    pub mode: ParticipationMode,
+    /// `responsive`: limited (the default) or paused.
+    pub responsive: Responsive,
+    /// `responsive_profile`: the profile `responsive` runs (default
+    /// `present`).
+    pub responsive_profile: String,
+    /// `background_profile`: the profile `background` runs while present
+    /// (default `background`, which BLUT defines when the configuration
+    /// does not: the present profile's classes at what memory is free less
+    /// its reserve, with its GPU caps, and no CPU, I/O or memory cap or pin
+    /// on the slice).
+    pub background_profile: String,
+    /// `idle_takes_over` (default true): idleness or the lock (away) moves
+    /// BLUT to the away profile. `false` keeps the present profile's
+    /// limits while away; only an override (`blut host presence set away`)
+    /// gives BLUT the away profile then.
+    pub idle_takes_over: bool,
+    /// `[[presence.windows]]`: local times when the desktop comes first.
+    pub windows: Vec<Window>,
 }
 
 impl Default for PresenceConfig {
@@ -622,6 +781,12 @@ impl Default for PresenceConfig {
             preempt_grace_secs: DEFAULT_PREEMPT_GRACE_SECS,
             release: ReleaseMode::Graceful,
             drain_max_secs: DEFAULT_DRAIN_MAX_SECS,
+            mode: ParticipationMode::Auto,
+            responsive: Responsive::Limited,
+            responsive_profile: "present".to_string(),
+            background_profile: BACKGROUND_PROFILE.to_string(),
+            idle_takes_over: true,
+            windows: Vec::new(),
         }
     }
 }
@@ -753,6 +918,108 @@ struct Raw {
     preempt_grace_secs: u64,
     release: Option<String>,
     drain_max_secs: u64,
+    mode: Option<String>,
+    responsive: Option<String>,
+    responsive_profile: Option<String>,
+    background_profile: Option<String>,
+    idle_takes_over: bool,
+    windows: Vec<RawWindow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWindow {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    days: Option<Vec<String>>,
+    #[serde(default)]
+    hours: Option<String>,
+    #[serde(default)]
+    responsive: Option<String>,
+}
+
+impl RawWindow {
+    fn check(self, i: usize) -> Result<Window, String> {
+        let t = format!("[[presence.windows]] {i}");
+        let mut days = [false; 7];
+        match &self.days {
+            None => days = [true; 7],
+            Some(list) if list.is_empty() => {
+                return Err(refusal(
+                    &t,
+                    "days = []: name at least one day, or leave days out",
+                ));
+            }
+            Some(list) => {
+                for day in list {
+                    let key = day.trim().to_ascii_lowercase();
+                    let at = DAYS
+                        .iter()
+                        .position(|d| key == *d || (key.len() > 3 && key.starts_with(d)));
+                    match at {
+                        Some(at) => days[at] = true,
+                        None => {
+                            return Err(refusal(
+                                &t,
+                                format!("days: {day:?} is not a day: write mon, tue, ... sun"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let (start_min, end_min) = match self.hours.as_deref() {
+            None => (0, 24 * 60),
+            Some(text) => parse_hours(text).ok_or_else(|| {
+                refusal(
+                    &t,
+                    format!(
+                        "hours = {text:?}: write local times HH:MM-HH:MM, such as \"09:00-17:30\" \
+                         (\"22:00-06:00\" ends the next day; \"00:00-24:00\" is all day)"
+                    ),
+                )
+            })?,
+        };
+        let responsive = self
+            .responsive
+            .as_deref()
+            .map(|r| r.parse::<Responsive>().map_err(|e| refusal(&t, e)))
+            .transpose()?;
+        let name = match self.name {
+            Some(name) if name.trim().is_empty() || name.chars().any(char::is_control) => {
+                return Err(refusal(
+                    &t,
+                    "name: write some text without control characters",
+                ));
+            }
+            Some(name) => name,
+            None => format!("window {i}"),
+        };
+        Ok(Window {
+            name,
+            days,
+            start_min,
+            end_min,
+            responsive,
+        })
+    }
+}
+
+/// `HH:MM-HH:MM`: the minutes after midnight of both ends. `24:00` only
+/// ends a window; a window of no length is refused.
+fn parse_hours(text: &str) -> Option<(u32, u32)> {
+    let minute = |part: &str, end: bool| -> Option<u32> {
+        let (h, m) = part.trim().split_once(':')?;
+        let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+        if m > 59 || h > 24 || (h == 24 && (m != 0 || !end)) {
+            return None;
+        }
+        Some(h * 60 + m)
+    };
+    let (a, b) = text.split_once('-')?;
+    let (start, end) = (minute(a, false)?, minute(b, true)?);
+    (start != end).then_some((start, end))
 }
 
 impl Default for Raw {
@@ -776,6 +1043,12 @@ impl Default for Raw {
             preempt_grace_secs: d.preempt_grace_secs,
             release: None,
             drain_max_secs: d.drain_max_secs,
+            mode: None,
+            responsive: None,
+            responsive_profile: None,
+            background_profile: None,
+            idle_takes_over: d.idle_takes_over,
+            windows: Vec::new(),
         }
     }
 }
@@ -1034,12 +1307,19 @@ impl Raw {
                      under no known profile under it",
                 ));
             }
-            if !triggers.iter().any(|tr: &Trigger| tr.profile == name) {
+            let by_mode = self.responsive_profile.as_deref() == Some(name.as_str())
+                || self
+                    .background_profile
+                    .as_deref()
+                    .unwrap_or(BACKGROUND_PROFILE)
+                    == name;
+            if !by_mode && !triggers.iter().any(|tr: &Trigger| tr.profile == name) {
                 return Err(refusal(
                     &t,
                     format!(
-                        "no trigger selects the profile `{name}`: only present, away and the \
-                         profiles of [[presence.triggers]] are profiles"
+                        "no trigger selects the profile `{name}`: only present, away, the \
+                         profiles of [[presence.triggers]], responsive_profile and \
+                         background_profile are profiles"
                     ),
                 ));
             }
@@ -1061,6 +1341,69 @@ impl Raw {
                     ),
                 ));
             }
+        }
+        let mode = self
+            .mode
+            .as_deref()
+            .map(|m| m.parse::<ParticipationMode>().map_err(|e| refusal(T, e)))
+            .transpose()?
+            .unwrap_or_default();
+        let responsive = self
+            .responsive
+            .as_deref()
+            .map(|r| r.parse::<Responsive>().map_err(|e| refusal(T, e)))
+            .transpose()?
+            .unwrap_or_default();
+        // The profile `background` runs: the owner's, else BLUT's own, the
+        // present profile's classes at what memory is free less its
+        // reserve, with its GPU caps (so a switch to it takes no GPU away
+        // and gives none the present profile withholds) and no cap on the
+        // slice: no CPU, I/O or memory cap, no pin.
+        if !named.contains_key(BACKGROUND_PROFILE) {
+            let classes = present.classes.clone();
+            let free_ram_reserve = (!classes.is_empty())
+                .then(|| present.free_ram_reserve.unwrap_or(DEFAULT_DESKTOP_RESERVE));
+            named.insert(
+                BACKGROUND_PROFILE.to_string(),
+                PresenceProfile {
+                    classes,
+                    free_ram_reserve,
+                    caps: present.caps.clone(),
+                    class_caps: present.class_caps.clone(),
+                    gpu_hold: present.gpu_hold.clone(),
+                    release: present.release,
+                    ..PresenceProfile::default()
+                },
+            );
+        }
+        let known = |name: &str| matches!(name, "present" | "away") || named.contains_key(name);
+        let responsive_profile = self
+            .responsive_profile
+            .unwrap_or_else(|| "present".to_string());
+        if responsive_profile == "away" || !known(&responsive_profile) {
+            return Err(refusal(
+                T,
+                format!(
+                    "responsive_profile = {responsive_profile:?}: name present or a profile of \
+                     [presence.profiles] other than away, whose caps keep the desktop first"
+                ),
+            ));
+        }
+        let background_profile = self
+            .background_profile
+            .unwrap_or_else(|| BACKGROUND_PROFILE.to_string());
+        if !known(&background_profile) {
+            return Err(refusal(
+                T,
+                format!(
+                    "background_profile = {background_profile:?} names no profile: define \
+                     [presence.profiles.{background_profile}], or leave it out for BLUT's own"
+                ),
+            ));
+        }
+        let mut windows = Vec::new();
+        for (i, raw) in self.windows.into_iter().enumerate() {
+            windows.push(raw.check(i + 1)?);
         }
         let freezes = named.values().any(|p: &PresenceProfile| p.freeze_batch);
         let mut present_if = Vec::new();
@@ -1099,6 +1442,12 @@ impl Raw {
             preempt_grace_secs: self.preempt_grace_secs,
             release,
             drain_max_secs: self.drain_max_secs,
+            mode,
+            responsive,
+            responsive_profile,
+            background_profile,
+            idle_takes_over: self.idle_takes_over,
+            windows,
         })
     }
 }
@@ -1962,6 +2311,171 @@ max_freeze_secs = 600
         assert_eq!(cfg.slice.as_deref(), Some("blut.slice"));
     }
 
+    /// Owner decision of 2027-01-01 (docs/PARTICIPATION.md P16): a mode,
+    /// time windows when the desktop comes first, and whether idleness
+    /// takes over, all in `[presence]`.
+    #[test]
+    fn modes_windows_and_idle_takes_over_parse_and_nonsense_is_refused() {
+        // The defaults keep the behaviour before modes.
+        let cfg = parse("[presence]\ntick_secs = 10\n").unwrap();
+        assert_eq!(cfg.mode, ParticipationMode::Auto);
+        assert_eq!(cfg.responsive, Responsive::Limited);
+        assert_eq!(cfg.responsive_profile, "present");
+        assert_eq!(cfg.background_profile, BACKGROUND_PROFILE);
+        assert!(cfg.idle_takes_over);
+        assert!(cfg.windows.is_empty());
+        let cfg = parse(
+            r#"
+[presence]
+mode = "responsive"
+responsive = "paused"
+idle_takes_over = false
+
+[[presence.windows]]
+name = "work"
+days = ["mon", "Tuesday", "wed", "thu", "fri"]
+hours = "09:00-17:30"
+
+[[presence.windows]]
+days = ["fri"]
+hours = "22:00-06:00"
+responsive = "limited"
+
+[presence.profiles.present]
+classes = ["ci", "batch"]
+cpu = "40%"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.mode, ParticipationMode::Responsive);
+        assert_eq!(cfg.responsive, Responsive::Paused);
+        assert!(!cfg.idle_takes_over);
+        let [work, night] = &cfg.windows[..] else {
+            panic!("{:?}", cfg.windows)
+        };
+        assert_eq!(work.name, "work");
+        assert_eq!(work.describe(), "mon,tue,wed,thu,fri 09:00-17:30");
+        assert_eq!(work.responsive, None);
+        // Days count from Monday (0); minutes from local midnight.
+        assert!(work.covers(0, 9 * 60));
+        assert!(work.covers(4, 17 * 60 + 29));
+        assert!(!work.covers(4, 17 * 60 + 30), "the end is not covered");
+        assert!(!work.covers(5, 12 * 60), "saturday");
+        assert_eq!(night.name, "window 2", "counted from 1");
+        assert_eq!(night.responsive, Some(Responsive::Limited));
+        // Past midnight it covers the start of the next day.
+        assert!(night.covers(4, 23 * 60));
+        assert!(night.covers(5, 5 * 60 + 59));
+        assert!(!night.covers(5, 6 * 60));
+        assert!(!night.covers(3, 23 * 60), "thursday");
+        assert!(!night.covers(4, 3 * 60), "friday early is thursday's night");
+        // Every day and all day when left out.
+        let cfg = parse("[[presence.windows]]\n").unwrap();
+        assert!((0..7).all(|d| cfg.windows[0].covers(d, 0) && cfg.windows[0].covers(d, 1439)));
+        assert_eq!(cfg.windows[0].describe(), "every day 00:00-24:00");
+        for (text, want) in [
+            (
+                "[presence]\nmode = \"turbo\"\n",
+                "mode = \"turbo\": write auto",
+            ),
+            (
+                "[presence]\nresponsive = \"off\"\n",
+                "responsive = \"off\": write limited",
+            ),
+            (
+                "[[presence.windows]]\nhours = \"9-17\"\n",
+                "hours = \"9-17\": write local times HH:MM-HH:MM",
+            ),
+            (
+                "[[presence.windows]]\nhours = \"25:00-01:00\"\n",
+                "write local times",
+            ),
+            (
+                "[[presence.windows]]\nhours = \"24:00-06:00\"\n",
+                "write local times",
+            ),
+            (
+                "[[presence.windows]]\nhours = \"08:00-08:00\"\n",
+                "write local times",
+            ),
+            (
+                "[[presence.windows]]\ndays = [\"funday\"]\n",
+                "\"funday\" is not a day",
+            ),
+            ("[[presence.windows]]\ndays = []\n", "name at least one day"),
+            (
+                "[[presence.windows]]\nfrom = \"09:00\"\n",
+                "unknown field `from`",
+            ),
+            (
+                "[presence]\nresponsive_profile = \"away\"\n",
+                "responsive_profile = \"away\": name present or a profile",
+            ),
+            (
+                "[presence]\nresponsive_profile = \"quiet\"\n",
+                "responsive_profile = \"quiet\"",
+            ),
+            (
+                "[presence]\nbackground_profile = \"night\"\n",
+                "background_profile = \"night\" names no profile",
+            ),
+        ] {
+            let err = parse(text).expect_err(text);
+            assert!(err.contains(want), "{text}: {err}");
+            assert!(err.contains(DOCS), "{text}: {err}");
+        }
+        // A profile the mode runs needs no trigger to select it.
+        let cfg = parse(
+            "[presence]\nresponsive_profile = \"quiet\"\n\
+             [presence.profiles.quiet]\nclasses = [\"ci\", \"batch\"]\ncpu = \"10%\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.responsive_profile, "quiet");
+        assert!(cfg.named["quiet"].slice_caps.cpu.is_some());
+    }
+
+    /// `background` runs BLUT's own profile unless the owner writes one:
+    /// the present profile's classes at what memory is free less its
+    /// reserve, with its GPU caps, and nothing on the slice.
+    #[test]
+    fn the_background_profile_is_present_classes_at_free_memory_uncapped() {
+        const G: u64 = 1 << 30;
+        let cfg = parse(
+            "[presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"40%\"\n\
+             ram_reserve = \"12G\"\ngpu = false\n",
+        )
+        .unwrap();
+        let (name, bg) = cfg.profile_for(PresenceState::Present, Some(BACKGROUND_PROFILE));
+        assert_eq!(name, BACKGROUND_PROFILE);
+        assert_eq!(bg.classes, [QueueClass::Ci, QueueClass::Batch]);
+        assert_eq!(bg.free_ram_reserve, Some(12 * G));
+        assert!(bg.slice_caps.is_empty(), "{:?}", bg.slice_caps);
+        assert_eq!(
+            bg.caps.gpu,
+            Some(0),
+            "present's GPU cap: a switch takes none"
+        );
+        assert_eq!(
+            bg.gpu_limit(QueueClass::Batch),
+            cfg.present.gpu_limit(QueueClass::Batch)
+        );
+        assert!(!bg.freeze_batch);
+        // The owner's own is kept.
+        let cfg = parse(
+            "[presence]\nbackground_profile = \"night\"\n\
+             [presence.profiles.present]\nclasses = [\"batch\"]\n\
+             [presence.profiles.night]\nclasses = [\"batch\"]\nio = 50\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.background_profile, "night");
+        assert_eq!(cfg.named["night"].slice_caps.io_weight, Some(50));
+        // Nothing capped while present: background caps nothing either.
+        let cfg = parse("[presence]\ntick_secs = 10\n").unwrap();
+        let (_, bg) = cfg.profile_for(PresenceState::Present, Some(BACKGROUND_PROFILE));
+        assert!(bg.classes.is_empty());
+        assert_eq!(bg.free_ram_reserve, None);
+    }
+
     /// Owner decision of 2027-01-01 (docs/PARTICIPATION.md P15): while the
     /// owner is there, BLUT uses what is free less a reserve for the
     /// desktop, not a fixed share. It is the default of every profile but
@@ -2235,8 +2749,9 @@ profile = "game"
             "present",
             "a profile the config no longer has falls back to the state's"
         );
+        // With BLUT's own `background` (P16).
         let names: Vec<&str> = cfg.profiles().map(|(n, _)| n).collect();
-        assert_eq!(names, ["present", "away", "game"]);
+        assert_eq!(names, ["present", "away", "background", "game"]);
     }
 
     #[test]

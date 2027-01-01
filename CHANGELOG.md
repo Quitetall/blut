@@ -24,6 +24,12 @@ release has had.
   `[queue.admission] reserve`; a fixed `ram` is unchanged.
   `PresenceProfile` gains `free_ram_reserve`;
   `presence::envelope_holds` takes the admission's memory reading.
+- **`PresenceConfig` gains `mode`, `responsive`, `responsive_profile`,
+  `background_profile`, `idle_takes_over` and `windows`, and
+  `sched::PresenceView` gains `rule` and `rule_why`** (docs/PARTICIPATION.md
+  P16). A literal of either names them (or `..Default::default()`); a
+  config that names `background` as a profile no trigger selects now
+  parses, as BLUT's own `background_profile` when it defines none.
 - **`custody::LaunchInputs` gains `stages`, `LeafClass` gains `Engine`,
   `record::InputEntry` gains `stage`.** A `LaunchInputs { values }` literal
   needs `..Default::default()` (or `push_staged`); a `match` on
@@ -250,6 +256,28 @@ release has had.
   invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
+- **Participation modes: how much BLUT takes while the owner is there is a
+  setting** (docs/PARTICIPATION.md P16, PT-MODE, owner decision
+  2027-01-01). `[presence] mode` is `auto` (the default, as before:
+  presence decides), `responsive` (the desktop first, whatever the
+  readings: `responsive_profile`, default `present`, `limited` or
+  `paused`) or `background` (finish jobs while present: BLUT's own
+  `background` profile, the present classes at what memory is free less
+  the reserve with the present GPU caps, no CPU cap or pin; away still
+  runs `away`). `blut host
+  presence mode MODE [--paused|--limited] [--for DUR]` sets it live and
+  `--reset` returns to the config. `[[presence.windows]]` (`days`, local
+  `hours`, `responsive`) put the desktop first at set times whatever the
+  mode; `idle_takes_over = false` keeps idleness from ever giving BLUT
+  the away profile. First match wins: an override > a time window > the
+  mode > presence detection, printed by `blut host presence --help`.
+  Paused holds new starts of the responsive profile's classes on
+  `presence.paused` and freezes their `--freezable` batch nodes under
+  `[presence.freeze]`, thawed when it ends; other running work runs on
+  under the profile's caps, and GPU work is taken back by the profile's
+  release mode. `blut host presence show`, `blut status`, `blut host show`,
+  the queue views, the TUI status bar and the web Computer page name the
+  rule in force and why.
 - **`[trees]` in `broker.toml`: a host prunes the checkouts sent to it.**
   Every `node-exec --receive-tree` prunes the host's received trees by its
   own `max_bytes` (default 4G, all trees together) and `max_age` (default
