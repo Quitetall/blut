@@ -87,13 +87,13 @@ UNRELEASED_BREAKS = [
     ("enum_variant_added", "variant Action:HostPresence in /src/blut/src/rbac.rs:72"),
     (
         "method_parameter_count_changed",
-        "blut::lineage_db::LineageDb::trace takes 2 parameters in /src/blut/src/lineage_db/graph.rs:63, "
-        "but now takes 3 parameters in /src/blut/src/lineage_db/graph.rs:134",
+        "blut::lineage_db::LineageDb::trace takes 1 parameters in /src/blut/src/lineage_db.rs:1454, "
+        "but now takes 2 parameters in /src/blut/src/lineage_db/graph.rs:36",
     ),
     (
         "method_parameter_count_changed",
-        "blut::lineage_db::LineageDb::run_diff takes 3 parameters in /src/blut/src/lineage_db/diff.rs:13, "
-        "but now takes 4 parameters in /src/blut/src/lineage_db/diff.rs:15",
+        "blut::lineage_db::LineageDb::run_diff takes 2 parameters in /src/blut/src/lineage_db.rs:1691, "
+        "but now takes 3 parameters in /src/blut/src/lineage_db/diff.rs:15",
     ),
     (
         "constructible_struct_adds_field",
@@ -156,15 +156,15 @@ PUBLIC_CHANGES = [
     (
         "blut",
         "method_parameter_count_changed",
-        "blut::lineage_db::LineageDb::trace takes 2 parameters in /src/blut/src/lineage_db/graph.rs:68, "
-        "but now takes 3 parameters in /src/blut/src/lineage_db/graph.rs:134",
+        "blut::lineage_db::LineageDb::trace takes 1 parameters in /src/blut/src/lineage_db.rs:1454, "
+        "but now takes 2 parameters in /src/blut/src/lineage_db/graph.rs:36",
         "`LineageDb::trace(local",
     ),
     (
         "blut",
         "method_parameter_count_changed",
-        "blut::lineage_db::LineageDb::run_diff takes 3 parameters in /src/blut/src/lineage_db/diff.rs:13, "
-        "but now takes 4 parameters in /src/blut/src/lineage_db/diff.rs:15",
+        "blut::lineage_db::LineageDb::run_diff takes 2 parameters in /src/blut/src/lineage_db.rs:1691, "
+        "but now takes 3 parameters in /src/blut/src/lineage_db/diff.rs:15",
         "`run_diff(local, a, b)`",
     ),
     (
@@ -283,6 +283,171 @@ PUBLIC_CHANGES = [
         "blut_notify::notify_breaches now takes 4 parameters instead of 2, in /src/blut-notify/src/lib.rs:246",
         "`notify_breaches(sink, breaches, jobs_dir, custodian)`",
     ),
+    # Found by CI at the 0.4.0-alpha.2 candidate (run 53209446495), as its
+    # cargo-semver-checks 0.50.0 printed them; files and lines are CI's.
+    (
+        "blut",
+        "constructible_struct_adds_field",
+        "field ExecutionRequest.leave_check in /src/blut/src/framework/execution.rs:217",
+        "`ExecutionRequest` gains `leave_check`",
+    ),
+    (
+        "blut",
+        "auto_trait_impl_removed",
+        "type ExecutionRequest is no longer UnwindSafe, in /src/blut/src/framework/execution.rs:185",
+        "no longer `UnwindSafe` or `RefUnwindSafe`",
+    ),
+    (
+        "blut",
+        "auto_trait_impl_removed",
+        "type ExecutionRequest is no longer RefUnwindSafe, in /src/blut/src/framework/execution.rs:185",
+        "no longer `UnwindSafe` or `RefUnwindSafe`",
+    ),
+    (
+        "blut",
+        "function_parameter_count_changed",
+        "blut::p2p::mesh_runner::dispatch_stage now takes 13 parameters instead of 12, in /src/blut/src/p2p/mesh_runner.rs:541",
+        "`p2p::mesh_runner::dispatch_stage` takes a `LeaveCheck`",
+    ),
+    (
+        "blut",
+        "function_parameter_count_changed",
+        "blut::p2p::dispatch_stage now takes 13 parameters instead of 12, in /src/blut/src/p2p/mesh_runner.rs:541",
+        "(also `p2p::dispatch_stage`)",
+    ),
+    (
+        "blut",
+        "constructible_struct_adds_field",
+        "field CacheRecord.seal in /src/blut/src/framework/cache.rs:115",
+        "`CacheRecord` gains `writer` and `seal`",
+    ),
+    (
+        "blut",
+        "constructible_struct_adds_private_field",
+        "field CacheHandle.custody in /src/blut/src/framework/cache.rs:218",
+        "`framework::CacheHandle` gains a private `custody`",
+    ),
+    (
+        "blut",
+        "constructible_struct_adds_field",
+        "field MetricRow.restricted in /src/blut/src/lineage_db/rows.rs:134",
+        "`lineage_db::MetricRow` gain `restricted`",
+    ),
+    (
+        "blut",
+        "enum_struct_variant_field_added",
+        "field profile of variant StageEvent::StageAdmitted in /src/blut/src/framework/status.rs:203",
+        "`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a `profile` field",
+    ),
+    (
+        "blut",
+        "enum_struct_variant_field_added",
+        "field profile of variant StageEvent::StagePlaced in /src/blut/src/framework/status.rs:242",
+        "`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a `profile` field",
+    ),
+    (
+        "blut",
+        "method_parameter_count_changed",
+        "blut::broker::tenant_quota::TenantAdmission::executor_budget_gib takes 1 parameters in "
+        "/src/blut/src/broker/tenant_quota.rs:69, but now takes 0 parameters in "
+        "/src/blut/src/broker/tenant_quota.rs:98",
+        "`TenantAdmission::executor_budget_gib()` and `TenantAdmission::reserve(fp)` lose their `floor_gib` argument",
+    ),
+    (
+        "blut",
+        "method_parameter_count_changed",
+        "blut::broker::tenant_quota::TenantAdmission::reserve takes 2 parameters in "
+        "/src/blut/src/broker/tenant_quota.rs:97, but now takes 1 parameters in "
+        "/src/blut/src/broker/tenant_quota.rs:124",
+        "`TenantAdmission::executor_budget_gib()` and `TenantAdmission::reserve(fp)` lose their `floor_gib` argument",
+    ),
+    (
+        "blut",
+        "function_missing",
+        "function blut::broker::tenant_quota::live_headroom_hold, previously in file "
+        "/src/blut/src/broker/tenant_quota.rs:116",
+        "`live_headroom_hold` and `wait_for_live_headroom` are removed",
+    ),
+    (
+        "blut",
+        "function_missing",
+        "function blut::broker::tenant_quota::wait_for_live_headroom, previously in file "
+        "/src/blut/src/broker/tenant_quota.rs:153",
+        "`live_headroom_hold` and `wait_for_live_headroom` are removed",
+    ),
+    (
+        "blut",
+        "inherent_method_missing",
+        "MeshNode::forward_status, previously in file /src/blut/src/p2p/node.rs:694",
+        "`p2p::MeshNode::forward_status` is removed",
+    ),
+    *(
+        (
+            "blut",
+            "enum_no_repr_variant_discriminant_changed",
+            f"variant Action::{variant} {was} -> {now} in /src/blut/src/rbac.rs:{line}",
+            "cast (`as`) to numbers two higher",
+        )
+        for variant, was, now, line in [
+            ("PlanPromote", 5, 7, 74),
+            ("PlanRollback", 6, 8, 75),
+            ("SecretSet", 7, 9, 76),
+            ("TokenAdmin", 8, 10, 77),
+            ("TenantAdmin", 9, 11, 78),
+        ]
+    ),
+    (
+        "blut-types",
+        "enum_no_repr_variant_discriminant_changed",
+        "variant Determinism::Nondeterministic 1 -> 2 in /src/blut-types/src/semantics.rs:40",
+        "`Determinism::Nondeterministic` 1 → 2",
+    ),
+    (
+        "blut-types",
+        "enum_no_repr_variant_discriminant_changed",
+        "variant EstimateBasis::Calibrated 1 -> 3 in /src/blut-types/src/history.rs:227",
+        "`EstimateBasis::Calibrated` 1 → 3",
+    ),
+    (
+        "blut-types",
+        "enum_no_repr_variant_discriminant_changed",
+        "variant EstimateBasis::AllNodes 2 -> 4 in /src/blut-types/src/history.rs:230",
+        "`EstimateBasis::AllNodes` 2 → 4",
+    ),
+    *(
+        (
+            "blut-types",
+            "enum_tuple_variant_changed_kind",
+            f"variant TrainerLine::{variant} in /src/blut-types/src/track.rs:{line}",
+            "`TrainerLine::Params`, `Summary` and `Identity` are struct variants",
+        )
+        for variant, line in [("Params", 582), ("Summary", 591), ("Identity", 598)]
+    ),
+]
+
+# blut-graph-core is not published in 0.4.0-alpha.2 (owner decision
+# 2027-01-01): the gate compares its source against 0.3.0, crates.io's
+# newest, and CHANGELOG.md's Unreleased Breaking entry names its breaks.
+GRAPH_CORE_BASELINE = "0.3.0"
+GRAPH_CORE_CHANGES = [
+    (
+        "blut-graph-core",
+        "constructible_struct_adds_field",
+        f"field CompileLimits.{field} in /src/blut-graph-core/src/compile/compiler.rs:{line}",
+        "`CompileLimits` gains `max_region_states`, `max_contract_labels` and `max_contract_bytes`",
+    )
+    for field, line in [
+        ("max_region_states", 72),
+        ("max_contract_labels", 78),
+        ("max_contract_bytes", 81),
+    ]
+] + [
+    (
+        "blut-graph-core",
+        "enum_variant_added",
+        "variant CompileError:InvocationContractMismatch in /src/blut-graph-core/src/compile/error.rs:52",
+        "`CompileError` gains `InvocationContractMismatch`",
+    )
 ]
 
 
@@ -366,17 +531,23 @@ class SemverExemptTest(unittest.TestCase):
         is one of them, so neither a break nor a stale row hides."""
         entries = unreleased_breaking()
         read: set[tuple[str, str, str]] = set()
-        for crate in ("blut", "blut-types", "blut-notify"):
-            findings = [(lint, line) for c, lint, line, _ in PUBLIC_CHANGES if c == crate]
+        for crate, baseline, changes in (
+            ("blut", RELEASE, PUBLIC_CHANGES),
+            ("blut-types", RELEASE, PUBLIC_CHANGES),
+            ("blut-notify", RELEASE, PUBLIC_CHANGES),
+            ("blut-graph-core", GRAPH_CORE_BASELINE, GRAPH_CORE_CHANGES),
+        ):
+            findings = [(lint, line) for c, lint, line, _ in changes if c == crate]
             with self.subTest(crate=crate):
-                result = check(findings, crate=crate, baseline=RELEASE)
+                result = check(findings, crate=crate, baseline=baseline)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertNotIn("NOT EXEMPT", result.stdout)
                 found = exempted(result, crate)
                 self.assertEqual(len(found), len(findings), result.stdout)
                 read |= found
         self.assertEqual(recorded(RELEASE) - read, set(), "rows of no public change")
-        for crate, lint, line, named in PUBLIC_CHANGES:
+        self.assertEqual(recorded(GRAPH_CORE_BASELINE) - read, set(), "rows of no public change")
+        for crate, lint, line, named in PUBLIC_CHANGES + GRAPH_CORE_CHANGES:
             with self.subTest(finding=line):
                 self.assertTrue(
                     any(named in entry for entry in entries),
