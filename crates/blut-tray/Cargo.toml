@@ -39,7 +39,7 @@ serde_json = "1"
 jiff = "1"
 # The StatusNotifierItem over D-Bus (zbus, pure Rust: no libdbus). The
 # blocking API runs the D-Bus service on its own thread.
-ksni = { version = "0.3", features = ["blocking"] }
+ksni = { version = "0.4", features = ["blocking"] }
 
 [dev-dependencies]
 tempfile = "3"

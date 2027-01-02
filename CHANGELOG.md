@@ -1093,6 +1093,13 @@ earlier release had.
   written and the others are stale (409).
 
 ### Security
+- **blut-tray is on ksni 0.4 and zbus 6.12.** Its lockfile held zbus 5.19.0
+  (RUSTSEC-2026-0724, -0740 and -0752: one message, or a deadlock, can cut
+  a program off from D-Bus or use up its memory) and zvariant 5.15.1
+  (RUSTSEC-2026-0741), and zvariant, zbus_names and zvariant_derive are
+  unmaintained since zbus 6 took them in (RUSTSEC-2026-0370 to -0372, no
+  fix on zbus 5). ksni 0.4 is on zbus 6, which has none of them. blut-tray
+  is unpublished; its tray menu and tooltip are unchanged.
 - **A host refuses a node another host sent it, Open by the sender, when
   the node names a relative path its `cwd` holds restricted.** The host
   judged a node's relative text against `node-exec`'s own folder and the
