@@ -482,6 +482,31 @@ fn token_of(dir: &Path) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// Remove the tree at `dir`, its [`TOKEN_FILE`] last: everything else, then
+/// the token, then the directory. A removal that stops part way (an entry
+/// it cannot remove) leaves the token, so what is left is still a tree this
+/// host made, and the next prune or receive removes the rest. Removed in
+/// readdir order, the token could go before the entry that stops it.
+fn remove_tree_dir(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == TOKEN_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    if let Err(e) = std::fs::remove_file(dir.join(TOKEN_FILE))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    std::fs::remove_dir(dir)
+}
+
 /// The reason codes of `verdict`, as words.
 fn codes(verdict: &crate::custody::Verdict) -> String {
     verdict
@@ -598,8 +623,7 @@ impl Beside {
                     leftover.display()
                 ));
             }
-            std::fs::remove_dir_all(leftover)
-                .map_err(|e| format!("remove {}: {e}", leftover.display()))?;
+            remove_tree_dir(leftover).map_err(|e| format!("remove {}: {e}", leftover.display()))?;
         }
         Ok(())
     }
@@ -878,7 +902,7 @@ fn remove_tree(beside: &Beside, now: std::time::SystemTime) -> Removal {
     if ours {
         // The marker stops naming the commit first; then the tree goes.
         let token = token_of(&beside.path).unwrap_or_default();
-        if beside.unsettle(&[token]).is_err() || std::fs::remove_dir_all(&beside.path).is_err() {
+        if beside.unsettle(&[token]).is_err() || remove_tree_dir(&beside.path).is_err() {
             return Removal::InUse;
         }
     }
@@ -1106,7 +1130,7 @@ where
     let bytes = match unpacked {
         Ok(bytes) => bytes,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&beside.staging);
+            let _ = remove_tree_dir(&beside.staging);
             return Err(error);
         }
     };
@@ -1118,7 +1142,7 @@ where
     if let Err(error) =
         write_record(&cfg.tree_index, &path, commit).and_then(|()| beside.unsettle(&tokens))
     {
-        let _ = std::fs::remove_dir_all(&beside.staging);
+        let _ = remove_tree_dir(&beside.staging);
         return Err(error);
     }
     install(&beside, exists)?;
@@ -1144,7 +1168,7 @@ fn install(beside: &Beside, exists: bool) -> Result<(), String> {
     std::fs::rename(&beside.staging, &beside.path)
         .map_err(|e| format!("put the tree in place: {e}"))?;
     if exists {
-        let _ = std::fs::remove_dir_all(&beside.old);
+        let _ = remove_tree_dir(&beside.old);
     }
     sync_dir(beside.path.parent().unwrap_or(Path::new("/")))
         .map_err(|e| format!("sync {}: {e}", beside.path.display()))
@@ -1459,9 +1483,18 @@ mod tests {
         std::fs::create_dir(&stuck).unwrap();
         std::fs::write(stuck.join("f"), b"x").unwrap();
         std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // The token written again is the newest entry, so a filesystem that
+        // lists newest first (tmpfs) reaches it before `stuck`, as one that
+        // lists by name hash (ext4) may: a removal in readdir order would
+        // drop the token and leave a tree no longer ours.
+        let token = std::fs::read(dest.join(TOKEN_FILE)).unwrap();
+        std::fs::remove_file(dest.join(TOKEN_FILE)).unwrap();
+        std::fs::write(dest.join(TOKEN_FILE), &token).unwrap();
         let all = crate::config::broker::trees::TreesConfig::new().with_max_bytes(0);
         let pruned = prune(&cfg.tree_index, &all, None, std::time::SystemTime::now());
         assert!(pruned.removed.is_empty(), "{pruned:?}");
+        assert!(pruned.not_ours.is_empty(), "{pruned:?}");
+        assert!(dest.join(TOKEN_FILE).exists(), "the token goes last");
         assert!(
             std::fs::read_to_string(&marker)
                 .unwrap()
@@ -1478,7 +1511,8 @@ mod tests {
             None,
             std::time::SystemTime::now(),
         );
-        assert_eq!(pruned.removed, vec![dest.clone()]);
+        assert_eq!(pruned.removed, vec![dest.clone()], "{pruned:?}");
+        assert!(pruned.not_ours.is_empty(), "{pruned:?}");
         assert!(!dest.exists() && !marker.exists());
     }
 

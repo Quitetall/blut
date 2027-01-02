@@ -825,7 +825,11 @@ earlier release had.
   index-wide lock covers each whole receive and prune; paths are
   resolved). A folder is replaced or deleted only when its `.blut-tree-id`
   token is the one the marker names; a tree received by an earlier build
-  has none and is left alone.
+  has none and is left alone. A tree is removed with its token last, so a
+  prune that stops part way (an entry it cannot remove) leaves a tree that
+  is still ours, which the next prune removes; removed in directory order,
+  the token could go first, and the rest stayed on disk, dropped from the
+  index as not ours, and refused by the next receive to that path.
 - **A remote host's node units get that host's memory caps.** Every command
   node got `MemoryMax=44G`/`MemoryHigh=40G`, the launcher's built-in figures
   for a 62 GB box, whatever the RAM of the host it ran on (11 GB on the
