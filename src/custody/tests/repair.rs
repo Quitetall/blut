@@ -19,7 +19,6 @@ fn judge(w: &World, value: &Value) -> crate::custody::Judgement {
 /// to a name the text spells (`m` read as `m<suffix>`), include it; before
 /// the fix the listing dropped it and called itself complete, so a link to
 /// a restricted folder hid behind a glob in an open root.
-#[cfg(unix)]
 #[test]
 fn an_entry_whose_name_is_not_utf8_is_matched_by_a_glob_and_by_a_prefix() {
     use std::os::unix::ffi::OsStrExt as _;

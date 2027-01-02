@@ -23,6 +23,8 @@ mod final_round;
 mod findings;
 mod fix_resolver;
 mod properties;
+// R1's one test names files by bytes that are not UTF-8: Unix only.
+#[cfg(unix)]
 mod repair;
 mod repair2;
 mod review;

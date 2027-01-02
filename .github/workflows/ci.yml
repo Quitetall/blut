@@ -402,6 +402,20 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
+      # blut-web's export matrix (G14, egress_allowlist_matches_cargo_metadata_both_ways)
+      # reads `cargo metadata --offline --all-features` of every workspace, so
+      # each one's dependencies must be on disk first, including those this
+      # job builds only later or never (the engine's all-features set). On
+      # 2027-01-01 it failed here with "failed to download `aead v0.5.2`".
+      # Fetched, not skipped: the test stays offline and strict.
+      - name: Fetch every workspace's dependencies (for blut-web's egress test)
+        run: |
+          git ls-files '*Cargo.lock' | while read -r lock; do
+            dir=$(dirname "$lock")
+            echo "=== cargo fetch: $dir"
+            cargo fetch --locked --manifest-path "$dir/Cargo.toml"
+          done
+
       # ADR 0083 M2: the web sidecar is a STANDALONE workspace (path-deps on
       # the engine; the engine never links it). Gate it or the read-API +
       # fail-closed custody tests (401, loopback-only, restricted-export
@@ -921,8 +935,43 @@ jobs:
           # and on planted `ghp_` + `sk_live_` tokens 8.30.1 still fails both.
           GITLEAKS_VERSION: 8.30.1
 
+  # The long property run and the plants were one job with a 120-minute
+  # limit. On 2027-01-01 (run 53209446495) the property run alone took
+  # 6615 s after a 6-minute build, and the job was cancelled at its limit
+  # while the plants ran, two of fifteen done. They are two jobs now, so each
+  # finishes; neither runs fewer cases or fewer plants.
+  export-property:
+    name: export boundary · the long property run
+    # Slow tier. docs/EXPORT_BOUNDARY.md §15.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') # slow tier
+    runs-on: ubuntu-latest
+    # ~6 min to build, ~110 min to run (2027-01-01), and room to spare.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+        with:
+          toolchain: stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-export-property-${{ hashFiles('**/Cargo.lock') }}
+      # The fast tier runs 10,000 cases per surface; this run, 200,000,
+      # optimized but with debug assertions, which keep the boundary's
+      # approval log and the emitters' Gatekeeper check.
+      - name: Export property test, long run
+        env:
+          PROPTEST_CASES: "200000"
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+        run: cargo test --locked --release --test export_property
+
   export-plants:
-    name: export boundary · plants and the long property run
+    name: export boundary · plants
     # Slow tier: each plant rebuilds what it touched. docs/EXPORT_BOUNDARY.md §15.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') # slow tier
     runs-on: ubuntu-latest
@@ -942,14 +991,6 @@ jobs:
             target
             crates/blut-web/target
           key: ${{ runner.os }}-export-plants-${{ hashFiles('**/Cargo.lock') }}
-      # The fast tier runs 10,000 cases per surface; this run, 200,000,
-      # optimized but with debug assertions, which keep the boundary's
-      # approval log and the emitters' Gatekeeper check.
-      - name: Export property test, long run
-        env:
-          PROPTEST_CASES: "200000"
-          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
-        run: cargo test --locked --release --test export_property
       # A plant may leave an unused item behind: warnings are not errors here.
       - name: Plants
         env:

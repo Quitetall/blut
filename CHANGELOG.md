@@ -33,6 +33,12 @@ it. Its entries wait here until it is released.
   across the whole compile. Graphs that compiled before can be refused; see
   the crate README's "Upgrading from 0.3.0". `blut-semantic` already refused
   invocation and feedback bindings and is unaffected beyond the version bump.
+  `CompileLimits` gains `max_region_states`, `max_contract_labels` and
+  `max_contract_bytes`, and `CompileError` gains `InvocationContractMismatch`;
+  neither is `#[non_exhaustive]`, so a `CompileLimits { .. }` literal needs
+  the fields (or `..CompileLimits::default()`) and an exhaustive `match` on
+  `CompileError` the arm (recorded in `scripts/semver_exemptions.tsv` against
+  0.3.0).
 
 ### Security
 - **`blut-graph-core` 0.4.0 charges a search candidate for what lowering it
@@ -165,7 +171,7 @@ earlier release had.
   `LeafClass` needs the `Engine` arm; an `InputEntry` literal names
   `stage`. Records without `stage` still read, their values judged leaf by
   leaf (docs/EXPORT_BOUNDARY.md §3.3, §5.2).
-- **`P2pNode::forward_status` is removed.** It sent any stage event to a peer with no leave check, and nothing called it. A worker's status reaches its submitter through the gated paths only.
+- **`p2p::MeshNode::forward_status` is removed.** It sent any stage event to a peer with no leave check, and nothing called it. A worker's status reaches its submitter through the gated paths only.
 - **`LaunchJudge::restriction_epoch` returns `Option<custody::gate::RestrictionEpoch>`**,
   not a `u64` (Security, L3): each store's epoch and generation, compared
   with `custody::gate::same_epoch`; `None` is unknown and never the same.
@@ -226,8 +232,10 @@ earlier release had.
   adapter asks right before each send (`ExecutionRequest::may_leave_now`);
   it is not serialized. Code that builds a request names it, usually
   `leave_check: None` (a request with none is judged by its class alone).
-  A caller of `dispatch_stage` passes the check its input is sent under
-  (docs/EXPORT_BOUNDARY.md §4.2).
+  A caller of `dispatch_stage` (also `p2p::dispatch_stage`) passes the check
+  its input is sent under (docs/EXPORT_BOUNDARY.md §4.2). The check is an
+  `Arc<dyn LeaveCheck>`, so `ExecutionRequest` is no longer `UnwindSafe` or
+  `RefUnwindSafe` (recorded in `scripts/semver_exemptions.tsv`).
 - **`StageContext` gains `handoff` and `release`.** It is
   `#[non_exhaustive]`; code that builds one uses `StageContext::for_test`.
 - **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
@@ -298,10 +306,14 @@ earlier release had.
   only by an Open launch, and the global cache under
   `<global>/<tenant>/custody-v2/{open,restricted}/`; entries written before
   are never read, so the first runs after the upgrade miss. An invocation
-  record is version 2 and names its writer (`CacheRecord` gains `writer`,
-  recorded in `scripts/semver_exemptions.tsv`): the host, job id and
-  SHA-256 of `custody.json`, and a lookup takes an `open` entry only on the
-  writer's host while that job is Open (docs/EXPORT_BOUNDARY.md §10).
+  record that names its writer is version 3 (`CacheRecord` gains `writer`
+  and `seal`, recorded in `scripts/semver_exemptions.tsv`): the host, job id
+  and SHA-256 of `custody.json`, sealed by the writer's host (see Security),
+  and a lookup takes an `open` entry only on the writer's host while that
+  job is Open (docs/EXPORT_BOUNDARY.md §10). `framework::CacheHandle` gains
+  a private `custody`, so a `CacheHandle { .. }` literal no longer builds:
+  `CacheHandle::job_local` and its `with_*` methods do (recorded in
+  `scripts/semver_exemptions.tsv`).
 - **`TrainError` gains `NotOpen`**: a launch let through by `--require-open`
   that is not Open once recorded. `TrainError` is not `#[non_exhaustive]`,
   so an exhaustive `match` needs the arm (recorded in
@@ -365,6 +377,20 @@ earlier release had.
 - **`rbac::Action` gains `HostPresence`** (the Computer page's changes, see
   Added), audited as `host_presence`, operator. An exhaustive `match` on
   `Action` needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
+  `PlanEdit` and `HostPresence` are declared with the operator's actions,
+  before the admin's, so `PlanPromote`, `PlanRollback`, `SecretSet`,
+  `TokenAdmin` and `TenantAdmin` cast (`as`) to numbers two higher than in
+  0.4.0-alpha.1 (5 → 7 through 9 → 11; recorded in
+  `scripts/semver_exemptions.tsv`). Their serialized names are unchanged.
+- **`blut_types::semantics::Determinism` and `history::EstimateBasis`
+  number their variants differently.** `Seeded` is declared before
+  `Nondeterministic`, and `UnknownProfile` and `AnyProfile` before
+  `Calibrated`, in the order each list reads (see Added), so three variants
+  cast (`as`) to other numbers: `Determinism::Nondeterministic` 1 → 2,
+  `EstimateBasis::Calibrated` 1 → 3 and `EstimateBasis::AllNodes` 2 → 4
+  (recorded in `scripts/semver_exemptions.tsv`). Both enums are
+  `#[non_exhaustive]`, so no `match` breaks, and their serialized names are
+  unchanged.
 
 ### Added
 - **`blut-export-derive` 0.4.0-alpha.2, a new crate:** `#[derive(Classified)]`
@@ -542,8 +568,8 @@ earlier release had.
   `launch = "p2p"` or `--launcher cloud`, which promise another machine, the
   node fails rather than run anywhere without its seed.
   `blut_types::semantics::Determinism` was already `#[non_exhaustive]`, so the
-  new variant is not a breaking change; `Determinism::is_reproducible` and
-  `is_seeded` come with it.
+  new variant breaks no `match` (it moves `Nondeterministic`'s `as` number:
+  see Breaking); `Determinism::is_reproducible` and `is_seeded` come with it.
 - **Semantic graphs run on the executor (`crates/blut-semantic`).**
   `blut_semantic::projection` is the one total mapping from graph-core's
   determinism, effect and partiality onto `blut_types::semantics`
@@ -825,7 +851,11 @@ earlier release had.
   index-wide lock covers each whole receive and prune; paths are
   resolved). A folder is replaced or deleted only when its `.blut-tree-id`
   token is the one the marker names; a tree received by an earlier build
-  has none and is left alone.
+  has none and is left alone. A tree is removed with its token last, so a
+  prune that stops part way (an entry it cannot remove) leaves a tree that
+  is still ours, which the next prune removes; removed in directory order,
+  the token could go first, and the rest stayed on disk, dropped from the
+  index as not ours, and refused by the next receive to that path.
 - **A remote host's node units get that host's memory caps.** Every command
   node got `MemoryMax=44G`/`MemoryHigh=40G`, the launcher's built-in figures
   for a 62 GB box, whatever the RAM of the host it ran on (11 GB on the
@@ -1093,6 +1123,13 @@ earlier release had.
   written and the others are stale (409).
 
 ### Security
+- **blut-tray is on ksni 0.4 and zbus 6.12.** Its lockfile held zbus 5.19.0
+  (RUSTSEC-2026-0724, -0740 and -0752: one message, or a deadlock, can cut
+  a program off from D-Bus or use up its memory) and zvariant 5.15.1
+  (RUSTSEC-2026-0741), and zvariant, zbus_names and zvariant_derive are
+  unmaintained since zbus 6 took them in (RUSTSEC-2026-0370 to -0372, no
+  fix on zbus 5). ksni 0.4 is on zbus 6, which has none of them. blut-tray
+  is unpublished; its tray menu and tooltip are unchanged.
 - **A host refuses a node another host sent it, Open by the sender, when
   the node names a relative path its `cwd` holds restricted.** The host
   judged a node's relative text against `node-exec`'s own folder and the

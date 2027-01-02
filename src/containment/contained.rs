@@ -178,8 +178,10 @@ impl std::fmt::Debug for ContainedChild {
 /// child (PT-REL: SIGTERM for `graceful`, SIGKILL for `now`). Under systemd
 /// every process of the unit gets it (`systemctl --user kill`); elsewhere,
 /// or when that call fails, the child's process group when the child leads
-/// one, else the child. Best-effort.
+/// one, else the child. Best-effort. Windows has no signals: there it
+/// sends nothing, and its fields go unread.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct Signaller {
     unit: String,
     systemd: bool,

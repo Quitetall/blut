@@ -232,11 +232,10 @@ jobs:
 
   # ── publish: the crate chain to crates.io, in dependency order ──────
   # MANUAL + owner-gated. blut-export-derive → blut-types → blut-stats →
-  # blut-notify → blut → blut-dsl, then
-  # blut-operator. blut-web is publish=false and ships as a binary above.
-  # blut-tui is NOT: it is published (0.2.0-alpha.1 is on crates.io) and ships
-  # both ways. It is not in this chain because the chain is the four crates the
-  # release train publishes together.
+  # blut-notify → blut → blut-dsl, then blut-operator and blut-tui, as
+  # RELEASING.md's registry sequence has them. blut-web is publish=false and
+  # ships as a binary above. blut-tui ships both ways: as a binary above and
+  # as a crate here (this chain left it out until 0.4.0-alpha.2).
   publish-crates:
     name: publish crate chain (IRREVERSIBLE)
     needs: kind-smoke
@@ -302,9 +301,11 @@ jobs:
           publish blut-notify
           publish blut
           publish blut-dsl --manifest-path crates/blut-dsl/Cargo.toml
-          # blut-operator depends on no crate in this repository; it is last
-          # only so the engine chain is never held up behind it.
+          # blut-operator depends on no crate in this repository; it comes
+          # after the engine chain only so the chain is never held up behind it.
           publish blut-operator --manifest-path crates/blut-operator/Cargo.toml
+          # blut-tui depends on blut at the exact version (indexed above).
+          publish blut-tui --manifest-path crates/blut-tui/Cargo.toml
           # blut-graph-core is INDEPENDENT of this chain: nothing in the train
           # depends on it since the LamQuant semantic-graph adapter moved to the (unpublished)
           # blut-semantic sidecar. Publish it on its own schedule once its

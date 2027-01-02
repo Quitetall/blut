@@ -495,6 +495,10 @@ pub const PROGRAMS: &[(&str, Class)] = &[
     ("systemd-run", Local("this host's service manager")),
     ("systemd-analyze", Local("this host's service manager")),
     ("git", Local("the local repository")),
+    (
+        "tar",
+        Local("unpacks a tree this host received into its own directory"),
+    ),
     ("nvidia-smi", Local("this host's GPUs")),
     ("rocm-smi", Local("this host's GPUs")),
     ("df", Local("this host's disks")),

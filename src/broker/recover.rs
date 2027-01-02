@@ -1362,9 +1362,17 @@ mod tests {
             &[("LAMU_TRAIN_JOBS_DIR".to_string(), "/j obs".to_string())],
         );
         // M4: the runner hosts the engine and its library stages; its unit
-        // gets the OOM backstop every unit BLUT starts gets.
-        let backstop = crate::containment::systemd::oom_backstop_properties(|| Ok(100));
-        assert_eq!(backstop, ["OOMScoreAdjust=500", "OOMPolicy=kill"]);
+        // gets the OOM backstop every unit BLUT starts gets (systemd, so
+        // Linux only; the arguments are checked everywhere).
+        let backstop = [
+            "OOMScoreAdjust=500".to_string(),
+            "OOMPolicy=kill".to_string(),
+        ];
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::containment::systemd::oom_backstop_properties(|| Ok(100)),
+            backstop
+        );
         assert_eq!(
             systemd_run_argv(&request, &backstop),
             [

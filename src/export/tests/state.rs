@@ -485,6 +485,7 @@ fn a_tightening_reaches_a_job_that_read_its_directory_under_an_unlisted_root() {
 /// so holds B's directory), was withheld by the predicate when B was
 /// tightened and admitted by the sidecars. A reader is filed under every
 /// job its read reads.
+#[cfg(unix)]
 #[test]
 fn a_tightening_reaches_a_read_that_resolves_into_its_directory() {
     let w = World::new();

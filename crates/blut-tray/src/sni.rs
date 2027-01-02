@@ -10,7 +10,7 @@
 use std::sync::mpsc::Sender;
 
 use ksni::blocking::TrayMethods as _;
-use ksni::menu::{StandardItem, SubMenu};
+use ksni::menu::{StandardItem, Submenu};
 
 use crate::controller::Surface;
 use crate::view::{Command, Entry, Icon, TrayView};
@@ -55,7 +55,9 @@ fn items(entries: &[Entry]) -> Vec<ksni::MenuItem<SniTray>> {
                 StandardItem {
                     label: menu_label(label),
                     enabled: *enabled,
-                    activate: Box::new(move |tray: &mut SniTray| {
+                    // The XDG activation token is for raising a window;
+                    // a command opens none itself, so it goes unused.
+                    activate: Box::new(move |tray: &mut SniTray, _token: Option<String>| {
                         // The controller is gone only when the tray is
                         // quitting; then there is nobody to run it.
                         let _ = tray.commands.send(command);
@@ -68,7 +70,7 @@ fn items(entries: &[Entry]) -> Vec<ksni::MenuItem<SniTray>> {
                 label,
                 entries,
                 enabled,
-            } => SubMenu {
+            } => Submenu {
                 label: menu_label(label),
                 enabled: *enabled,
                 submenu: items(entries),
@@ -134,7 +136,7 @@ pub fn menu_outline(view: &TrayView) -> Vec<String> {
                 ksni::MenuItem::Standard(s) => {
                     out.push(format!("{pad}{} enabled={}", s.label, s.enabled))
                 }
-                ksni::MenuItem::SubMenu(s) => {
+                ksni::MenuItem::Submenu(s) => {
                     out.push(format!("{pad}{} > enabled={}", s.label, s.enabled));
                     walk(&s.submenu, depth + 1, out);
                 }
@@ -159,7 +161,7 @@ pub fn click(tray: &mut SniTray, path: &[&str]) -> bool {
         let label = menu_label(first);
         list.iter().find_map(|item| match item {
             ksni::MenuItem::Standard(s) if rest.is_empty() && s.label == label => Some(s),
-            ksni::MenuItem::SubMenu(s) if !rest.is_empty() && s.label == label => {
+            ksni::MenuItem::Submenu(s) if !rest.is_empty() && s.label == label => {
                 find(&s.submenu, rest)
             }
             _ => None,
@@ -168,7 +170,7 @@ pub fn click(tray: &mut SniTray, path: &[&str]) -> bool {
     let menu = items(&tray.view.menu);
     match find(&menu, path) {
         Some(item) => {
-            (item.activate)(tray);
+            (item.activate)(tray, None);
             true
         }
         None => false,
@@ -197,6 +199,6 @@ impl Surface for SniSurface {
     }
 
     fn closed(&self) -> bool {
-        self.handle.is_closed()
+        self.handle.is_stopped()
     }
 }

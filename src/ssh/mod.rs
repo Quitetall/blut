@@ -1598,6 +1598,8 @@ mod tests {
     /// transport (`node-exec --receive-tree`); the host's answer comes back
     /// as received, present, or a refusal that names the host, and a host
     /// running other code is refused naming both digests.
+    // Unix-only: a tree is received only at a plain `/` path.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_checkout_is_sent_over_the_transport() {
         let sandbox = Sandbox::new();
@@ -1725,6 +1727,8 @@ mod tests {
     /// the node is held (`stage_held`, host hold `tree_in_use`), the
     /// checkout is sent again until it goes in, and the node then runs in
     /// it under its pin (`stage_admitted`).
+    // Unix-only: a tree is received only at a plain `/` path.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_whose_tree_is_in_use_there_is_held_then_runs() {
         let sandbox = Sandbox::new();

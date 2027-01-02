@@ -482,6 +482,31 @@ fn token_of(dir: &Path) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// Remove the tree at `dir`, its [`TOKEN_FILE`] last: everything else, then
+/// the token, then the directory. A removal that stops part way (an entry
+/// it cannot remove) leaves the token, so what is left is still a tree this
+/// host made, and the next prune or receive removes the rest. Removed in
+/// readdir order, the token could go before the entry that stops it.
+fn remove_tree_dir(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == TOKEN_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    if let Err(e) = std::fs::remove_file(dir.join(TOKEN_FILE))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    std::fs::remove_dir(dir)
+}
+
 /// The reason codes of `verdict`, as words.
 fn codes(verdict: &crate::custody::Verdict) -> String {
     verdict
@@ -598,8 +623,7 @@ impl Beside {
                     leftover.display()
                 ));
             }
-            std::fs::remove_dir_all(leftover)
-                .map_err(|e| format!("remove {}: {e}", leftover.display()))?;
+            remove_tree_dir(leftover).map_err(|e| format!("remove {}: {e}", leftover.display()))?;
         }
         Ok(())
     }
@@ -765,8 +789,9 @@ pub(crate) struct Pruned {
 }
 
 /// [`prune_locked`] under the index lock (tests; a receive prunes with the
-/// lock it holds). Blocking.
-#[cfg(test)]
+/// lock it holds). Blocking. The tests that prune receive a tree first, so
+/// they are Unix-only.
+#[cfg(all(test, unix))]
 pub(crate) fn prune(
     index: &Path,
     policy: &crate::config::broker::trees::TreesConfig,
@@ -878,7 +903,7 @@ fn remove_tree(beside: &Beside, now: std::time::SystemTime) -> Removal {
     if ours {
         // The marker stops naming the commit first; then the tree goes.
         let token = token_of(&beside.path).unwrap_or_default();
-        if beside.unsettle(&[token]).is_err() || std::fs::remove_dir_all(&beside.path).is_err() {
+        if beside.unsettle(&[token]).is_err() || remove_tree_dir(&beside.path).is_err() {
             return Removal::InUse;
         }
     }
@@ -1106,7 +1131,7 @@ where
     let bytes = match unpacked {
         Ok(bytes) => bytes,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&beside.staging);
+            let _ = remove_tree_dir(&beside.staging);
             return Err(error);
         }
     };
@@ -1118,7 +1143,7 @@ where
     if let Err(error) =
         write_record(&cfg.tree_index, &path, commit).and_then(|()| beside.unsettle(&tokens))
     {
-        let _ = std::fs::remove_dir_all(&beside.staging);
+        let _ = remove_tree_dir(&beside.staging);
         return Err(error);
     }
     install(&beside, exists)?;
@@ -1144,7 +1169,7 @@ fn install(beside: &Beside, exists: bool) -> Result<(), String> {
     std::fs::rename(&beside.staging, &beside.path)
         .map_err(|e| format!("put the tree in place: {e}"))?;
     if exists {
-        let _ = std::fs::remove_dir_all(&beside.old);
+        let _ = remove_tree_dir(&beside.old);
     }
     sync_dir(beside.path.parent().unwrap_or(Path::new("/")))
         .map_err(|e| format!("sync {}: {e}", beside.path.display()))
@@ -1193,8 +1218,11 @@ where
 }
 
 #[cfg(test)]
+// Every test that receives a tree is Unix-only: a tree is received only at
+// a plain `/` path (`plain_path`), and no Windows directory is one.
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::Arc;
 
     /// Everything in the checkout at `dir`, committed.
@@ -1234,6 +1262,7 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
+    #[cfg(unix)]
     fn cfg(td: &Path, judge: Arc<crate::custody::gate::testing::RuleJudge>) -> ServeConfig {
         ServeConfig {
             admission: None,
@@ -1247,6 +1276,7 @@ mod tests {
     }
 
     /// Send `tree` to `path` under `cfg`: the host's reply.
+    #[cfg(unix)]
     async fn send(cfg: &ServeConfig, path: &Path, tree: &TreeShip) -> TreeReply {
         let mut out = Vec::new();
         serve_receive(
@@ -1264,6 +1294,7 @@ mod tests {
     }
 
     /// The node `reply` sent `tree` to `dest` for starts: its hold.
+    #[cfg(unix)]
     fn start(dest: &Path, tree: &TreeShip, reply: &TreeReply) -> Result<TreeHold, String> {
         hold_for_node(
             &TreeUse {
@@ -1276,6 +1307,7 @@ mod tests {
     }
 
     /// The file contents of `dest/src/lib.rs`.
+    #[cfg(unix)]
     fn lib(dest: &Path) -> String {
         std::fs::read_to_string(dest.join("src/lib.rs")).unwrap()
     }
@@ -1286,6 +1318,7 @@ mod tests {
     /// the host answers Busy and replaces nothing. A node whose tree moved
     /// is refused, never run in another tree. A pin older than PIN_GRACE no
     /// longer counts.
+    #[cfg(unix)]
     #[tokio::test]
     async fn another_commit_waits_while_a_node_uses_the_tree() {
         let td = tempfile::tempdir().unwrap();
@@ -1359,6 +1392,7 @@ mod tests {
     /// own `[trees]`: past `max_bytes` the least recently used go, never one
     /// in use, never the one just received, and never a directory the host
     /// did not receive.
+    #[cfg(unix)]
     #[tokio::test]
     async fn receiving_prunes_by_the_hosts_trees_config() {
         let td = tempfile::tempdir().unwrap();
@@ -1412,6 +1446,7 @@ mod tests {
     /// tree under it was half swapped (install) or half deleted (prune). It
     /// now names no commit before either starts, so a stop part way leaves
     /// a tree no node runs in, which the next receive or prune clears.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_marker_never_names_a_commit_over_a_partial_tree() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1459,9 +1494,18 @@ mod tests {
         std::fs::create_dir(&stuck).unwrap();
         std::fs::write(stuck.join("f"), b"x").unwrap();
         std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // The token written again is the newest entry, so a filesystem that
+        // lists newest first (tmpfs) reaches it before `stuck`, as one that
+        // lists by name hash (ext4) may: a removal in readdir order would
+        // drop the token and leave a tree no longer ours.
+        let token = std::fs::read(dest.join(TOKEN_FILE)).unwrap();
+        std::fs::remove_file(dest.join(TOKEN_FILE)).unwrap();
+        std::fs::write(dest.join(TOKEN_FILE), &token).unwrap();
         let all = crate::config::broker::trees::TreesConfig::new().with_max_bytes(0);
         let pruned = prune(&cfg.tree_index, &all, None, std::time::SystemTime::now());
         assert!(pruned.removed.is_empty(), "{pruned:?}");
+        assert!(pruned.not_ours.is_empty(), "{pruned:?}");
+        assert!(dest.join(TOKEN_FILE).exists(), "the token goes last");
         assert!(
             std::fs::read_to_string(&marker)
                 .unwrap()
@@ -1478,13 +1522,15 @@ mod tests {
             None,
             std::time::SystemTime::now(),
         );
-        assert_eq!(pruned.removed, vec![dest.clone()]);
+        assert_eq!(pruned.removed, vec![dest.clone()], "{pruned:?}");
+        assert!(pruned.not_ours.is_empty(), "{pruned:?}");
         assert!(!dest.exists() && !marker.exists());
     }
 
     /// Review finding (2026-12-27): pruning or replacing a tree removed any
     /// tree received inside it, in use or not. A tree is never received
     /// inside or around another indexed tree.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_tree_is_never_received_inside_or_around_another() {
         let td = tempfile::tempdir().unwrap();
@@ -1516,6 +1562,7 @@ mod tests {
     /// nesting check before either wrote its record. One index-wide lock
     /// now covers a whole receive, so a second receive waits until the
     /// first is done, then sees its tree.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receives_wait_for_each_other() {
         use tokio::io::AsyncWriteExt as _;
@@ -1568,6 +1615,7 @@ mod tests {
     /// (`.blut-tree-id`) the marker names; a folder at the path without it
     /// is not this host's, is never replaced or deleted, and is dropped
     /// from the index.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_folder_without_the_trees_token_is_never_replaced_or_pruned() {
         let td = tempfile::tempdir().unwrap();
@@ -1612,6 +1660,7 @@ mod tests {
     /// Review finding 2b: a symlink alias of a received tree's folder is the
     /// same tree, and a path through the files kept beside a tree is
     /// refused.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_alias_of_a_tree_is_the_same_tree() {
         let td = tempfile::tempdir().unwrap();
@@ -1654,6 +1703,7 @@ mod tests {
     /// it is the directory this host put there (its token in the marker); a
     /// directory someone else put there stays, and only the install's
     /// token-bearing leftovers go.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_unsettled_path_someone_else_filled_is_left_alone() {
         let td = tempfile::tempdir().unwrap();
@@ -1700,6 +1750,7 @@ mod tests {
     /// `[trees] max_age`: a tree unused that long goes even under
     /// `max_bytes`; a younger one stays; a record whose tree is gone is
     /// dropped.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_tree_unused_past_max_age_is_pruned() {
         let td = tempfile::tempdir().unwrap();
@@ -1746,6 +1797,7 @@ mod tests {
     /// tracked files changed is refused; the host unpacks it at the path,
     /// keeps a tree already at that commit, replaces only a tree it
     /// received, and refuses a path its stores do not hold open.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_checkout_goes_to_the_same_path_once_per_commit() {
         let td = tempfile::tempdir().unwrap();
@@ -1908,6 +1960,7 @@ mod tests {
     }
 
     /// A symlink whose target leaves the checkout is refused.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_out_of_the_checkout_is_refused() {
         for target in ["../../outside", "/etc/passwd"] {
@@ -1944,6 +1997,7 @@ mod tests {
     /// or link inside it is the stores' rule, tested in
     /// `export::tests::a_record_at_inside_or_around_a_restricted_record_is_withheld`
     /// and `custody::tests::findings::a_directory_read_judges_the_links_inside_it`.)
+    #[cfg(unix)]
     #[test]
     fn every_path_of_the_commit_is_listed_and_the_checkout_judged() {
         let td = tempfile::tempdir().unwrap();

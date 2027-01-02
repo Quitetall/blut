@@ -376,7 +376,7 @@ fn add_env(
 /// Judge a node another host asked this one to run (§4.3, §14) by this
 /// host's stores and filesystem: its `args` (origin [`Origin::Node`],
 /// `node` its registered stage, recorded as the args' stage:
-/// [`remote_node_inputs`]), and the values of this host's stage environment it
+/// `remote_node_inputs`), and the values of this host's stage environment it
 /// is handed by name (its `env_pass` names and this host's `judged_env`
 /// list), resolved against this host's bases in `scope`: this process's
 /// folder, the node's job directory and, as a launch's own nodes are, the

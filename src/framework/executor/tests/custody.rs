@@ -427,10 +427,12 @@ async fn the_executor_admits_each_spawned_subplan() {
 /// `{ path }` -> Counter: on its first attempt it points the symlink
 /// `link` at `to` and fails; its retry returns 1 when its context lets it
 /// leave the machine.
+#[cfg(unix)]
 struct RetargetsThenRetries {
     link: std::path::PathBuf,
     to: std::path::PathBuf,
 }
+#[cfg(unix)]
 #[async_trait]
 impl Stage for RetargetsThenRetries {
     const NAME: &'static str = "custody_retargets";
@@ -462,10 +464,12 @@ impl Stage for RetargetsThenRetries {
         })
     }
 }
+#[cfg(unix)]
 impl Compatible<LamuTrainerBackend> for RetargetsThenRetries {}
 
 /// Files `site/a.edf`, `site/b.edf` and `ward/c.edf` under `root`
 /// (canonical), and the symlink `data.edf` to `site/a.edf`.
+#[cfg(unix)]
 fn retarget_fixture(
     root: &Path,
 ) -> (
@@ -493,6 +497,7 @@ fn retarget_fixture(
     )
 }
 
+#[cfg(unix)]
 fn retargets(link: &Path, to: &Path) -> CompiledPlan {
     Plan::<(), LamuTrainerBackend>::new("custody_retargets", serde_json::json!({}))
         .start(
@@ -540,6 +545,7 @@ async fn the_node_gate_runs_again_as_each_attempt_starts() {
 }
 
 /// The key a run's node 0 was cached under, by its `cache-proof.json`.
+#[cfg(unix)]
 fn proven_key(job_dir: &Path) -> String {
     let stages = job_dir.join("stages");
     let stage = std::fs::read_dir(&stages)

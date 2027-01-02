@@ -1,36 +1,20 @@
-error[E0015]: cannot call non-const function `args` in constants
- --> tests/ui/fail_word_from_text.rs:8:32
-  |
-8 |     const TEXT: &'static str = std::env::args().next().unwrap().leak();
-  |                                ^^^^^^^^^^^^^^^^
-  |
-note: function `args` is not const
- --> $RUST/std/src/env.rs
-  |
-  | pub fn args() -> Args {
-  | ^^^^^^^^^^^^^^^^^^^^^
-  = note: calls in constants are limited to constant functions, tuple structs and tuple variants
-
-error[E0015]: cannot call non-const method `<std::env::Args as Iterator>::next` in constants
- --> tests/ui/fail_word_from_text.rs:8:49
-  |
-8 |     const TEXT: &'static str = std::env::args().next().unwrap().leak();
-  |                                                 ^^^^^^
-  |
-  = note: calls in constants are limited to constant functions, tuple structs and tuple variants
+error[E0015]: cannot call non-const function `read_at_run_time` in constants
+  --> tests/ui/fail_word_from_text.rs:14:32
+   |
+14 |     const TEXT: &'static str = read_at_run_time().leak();
+   |                                ^^^^^^^^^^^^^^^^^^
+   |
+note: function `read_at_run_time` is not const
+  --> tests/ui/fail_word_from_text.rs:7:1
+   |
+ 7 | fn read_at_run_time() -> String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: calls in constants are limited to constant functions, tuple structs and tuple variants
 
 error[E0015]: cannot call non-const method `String::leak::<'_>` in constants
- --> tests/ui/fail_word_from_text.rs:8:65
-  |
-8 |     const TEXT: &'static str = std::env::args().next().unwrap().leak();
-  |                                                                 ^^^^^^
-  |
-  = note: calls in constants are limited to constant functions, tuple structs and tuple variants
-
-error[E0493]: destructor of `std::env::Args` cannot be evaluated at compile-time
- --> tests/ui/fail_word_from_text.rs:8:32
-  |
-8 |     const TEXT: &'static str = std::env::args().next().unwrap().leak();
-  |                                ^^^^^^^^^^^^^^^^                      - value is dropped here
-  |                                |
-  |                                the destructor for this type cannot be evaluated in constants
+  --> tests/ui/fail_word_from_text.rs:14:51
+   |
+14 |     const TEXT: &'static str = read_at_run_time().leak();
+   |                                                   ^^^^^^
+   |
+   = note: calls in constants are limited to constant functions, tuple structs and tuple variants
