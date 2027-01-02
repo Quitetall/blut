@@ -341,7 +341,8 @@ pub(crate) fn is_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-#[cfg(test)]
+// Its one test makes symlinks and a FIFO: Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -349,7 +350,6 @@ mod tests {
     /// short. A symlink out of the stage directory (to a file, to a folder,
     /// to nothing) and a FIFO leave the list unknown; a symlink inside it
     /// (`latest -> ckpt-3`, a file link) adds nothing.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_or_special_file_makes_the_stage_list_unknown() {
         let td = tempfile::tempdir().unwrap();

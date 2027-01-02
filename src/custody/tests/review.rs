@@ -3,8 +3,6 @@
 //! One test per gap the adversarial review of the resolver found (R1–R13),
 //! and AL-R1, named for it.
 
-use std::path::{Path, PathBuf};
-
 use serde_json::{Value, json};
 
 use super::world::{J1, J2, World, codes, has_read, open, path_text, reaches};
@@ -60,20 +58,20 @@ fn all_open(w: &World, launch: &LaunchBase, values: &[Value]) {
 }
 
 /// Sets a directory's mode back when dropped, so the world can be removed.
-struct Mode(PathBuf);
+/// Only Unix sets modes (R10).
+#[cfg(unix)]
+struct Mode(std::path::PathBuf);
 
+#[cfg(unix)]
 impl Drop for Mode {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
     }
 }
 
 #[cfg(unix)]
-fn running_as_root(path: &Path) -> bool {
+fn running_as_root(path: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::metadata(path).expect("the world").uid() == 0
 }

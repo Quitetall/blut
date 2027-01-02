@@ -872,7 +872,8 @@ mod run_record_tests {
     }
 }
 
-#[cfg(test)]
+// Every test runs a fake kubectl, a shell script: Unix only.
+#[cfg(all(test, unix))]
 mod custody_tests {
     use super::{ClusterSettings, ClusterSource, file_source, submit_and_follow};
     use crate::run_record::test_support::Sandbox;
@@ -883,7 +884,6 @@ mod custody_tests {
     /// the script meanwhile fails with ETXTBSY. One probe run that succeeds
     /// proves no such copy is left. A script exits at once when
     /// `FAKE_KUBECTL_PROBE` is set.
-    #[cfg(unix)]
     fn install_kubectl(path: &std::path::Path, script: &str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(path, script).unwrap();
@@ -940,7 +940,6 @@ mod custody_tests {
     /// The cluster gets `plan.<ext>` and `plan-<job>`, the local name never;
     /// and the settings' words are judged with the launch, so a namespace,
     /// an image path or a store that names what is not Open refuses it.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_k8s_launch_sends_no_file_name_and_judges_its_settings() {
         let sandbox = Sandbox::new();
@@ -1050,7 +1049,6 @@ exit 0
     /// there, and the operator retried it. The follower asks the job's
     /// effective custody before each status read, and deletes the plan as
     /// soon as the job is not Open; the job ends Cancelled.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_k8s_plan_is_deleted_when_its_job_stops_being_open() {
         let sandbox = Sandbox::new();
@@ -1137,7 +1135,6 @@ exit 0
     /// epoch but left the log Open, and the plan ran on. The follower asks
     /// what every other off-box point asks, `check_before_leaving`: the
     /// epoch moved, the job is judged again, and the plan is deleted.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_k8s_plan_is_deleted_when_the_registry_restricts_its_job_without_a_sweep() {
         let sandbox = Sandbox::new();
@@ -1240,7 +1237,6 @@ exit 0
     /// node it compiles to here): one whose node reads a restricted record
     /// is refused before any job exists, and an Open one records its
     /// custody, with every input it judged, before anything else.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_k8s_file_launch_persists_what_it_judged() {
         use std::os::unix::fs::PermissionsExt;

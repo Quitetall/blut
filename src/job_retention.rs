@@ -905,6 +905,7 @@ mod tests {
     /// goes first, so the predicate withholds the directory until it is
     /// gone), and its marker says whether its run mirrored the custody
     /// first, which a resumed run keeps.
+    #[cfg(unix)]
     #[test]
     fn the_custody_record_goes_first_and_the_marker_says_it_was_mirrored() {
         use std::os::unix::fs::PermissionsExt as _;
